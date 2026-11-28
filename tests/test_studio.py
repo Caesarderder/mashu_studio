@@ -338,6 +338,19 @@ class TestStudio(Base):
         studio.user_chat(self.conn, ch, '批准', f'crew:builda/{key}')
         self.assertEqual(studio.report(self.conn, g['id'])['status'], 'answered')
 
+    def test_user_chat_blocks_otp_after_2fa_prompt(self):
+        """对话里刚提过 2FA / 验证码时，用户发来的 6 位数字不转给会话；没提过时照常发（可能是数量、编号）。"""
+        key, crew = self.pitch('chat-code')
+        self.tick()
+        ch = f'builda/{key}'
+        n = lambda: studio.one(self.conn, "SELECT COUNT(*) n FROM messages WHERE channel=? AND sender='executive'", ch)['n']
+        studio.user_chat(self.conn, ch, '123456', f'crew:builda/{key}')
+        self.assertEqual(n(), 1)
+        studio.post(self.conn, 'system', ch, 'notice', '请在工单网页 2FA 栏输入验证码')
+        with self.assertRaises(studio.MashuError):
+            studio.user_chat(self.conn, ch, ' 654321 ', f'crew:builda/{key}')
+        self.assertEqual(n(), 1)
+
     def test_report_chain_up_to_executive_and_answer_back(self):
         key, crew = self.pitch('export-csv')
         self.tick()

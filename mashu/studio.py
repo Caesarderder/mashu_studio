@@ -3768,6 +3768,12 @@ def user_chat(conn, channel, text, target):
     if seq:
         seq = find_seq(conn, require_film(conn, film_id), seq)['key']
     role = 'crew' if seq else 'producer'
+    if re.fullmatch(r'\s*\d{6}\s*', text or ''):
+        recent = rows(conn, "SELECT text FROM messages WHERE channel=? AND sender!='executive' AND kind NOT IN ('brief', 'handover') ORDER BY id DESC LIMIT 3", channel)
+        if any(re.search(r'2FA|验证码|验证器|\bOTP\b|一次性', m['text'] or '') for m in recent):
+            notice(conn, channel, '刚才那条像一次性验证码，已拦下、没有转给会话。请在要验证码的工单网页 2FA 栏里输入。')
+            fail('otp_rejected', '这像是一次性验证码：请在要验证码的那个网页里输入，聊天里的这条没有转发',
+                 fix='在工单网页的 2FA 栏输入验证码', exit_code=EXIT_RULE)
     opens = [r for r in open_reports(conn, 'executive') if r['film_id'] == film_id and (r['seq_key'] or None) == (seq or None)
              and r['source_role'] == role and not json.loads(r['meta'] or '{}').get('external')]
     key = _PUNCT.sub('', text)
