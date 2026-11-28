@@ -3762,13 +3762,13 @@ _PUNCT = re.compile(r'[\s，。,.！!？?：:；;、"“”「」『』（）()+
 def user_chat(conn, channel, text, target):
     """用户在对话里直接发话（网页输入框）。这个对话里如果有等用户回的卡（执行者 / 子脑在这个对话发起、现在在用户手上）：
     - 话正好是卡上某个选项（忽略空格标点）→ 当成点了这个选项，走正常批复（闸门、开工审批也照常生效）；
-    - 否则这个对话里只有一张普通请示（不是闸门、不是阶段确认）→ 这句话就是回答：卡收起，话照常送给对方。
+    - 否则这个对话里只有一张弹出超过 60 秒的普通请示（不是闸门、不是阶段确认）→ 这句话就是回答：卡收起，话照常送给对方。
     其余情况只发话，卡留着。返回消息 id。"""
     film_id, seq = split_channel(channel)
     if seq:
         seq = find_seq(conn, require_film(conn, film_id), seq)['key']
     role = 'crew' if seq else 'producer'
-    if re.fullmatch(r'\s*\d{6}\s*', text or ''):
+    if len((text or '').strip()) <= 40 and re.search(r'(?<!\d)\d{6}(?!\d)', text or ''):
         recent = rows(conn, "SELECT text FROM messages WHERE channel=? AND sender!='executive' AND kind NOT IN ('brief', 'handover') ORDER BY id DESC LIMIT 3", channel)
         if any(re.search(r'2FA|验证码|验证器|\bOTP\b|一次性', m['text'] or '') for m in recent):
             notice(conn, channel, '刚才那条像一次性验证码，已拦下、没有转给会话。请在要验证码的工单网页 2FA 栏里输入。')
@@ -3783,7 +3783,8 @@ def user_chat(conn, channel, text, target):
         answer_report(conn, r['id'], None, opt)
         return one(conn, 'SELECT MAX(id) n FROM messages')['n']
     mid = post(conn, 'executive', channel, 'chat', text, target=target)
-    plain = [r for r in opens if r['kind'] == 'ask' and not r['gate']]
+    # 刚弹出不到 60 秒的卡不收：用户多半还在说上一件事（11-27 #302 推送卡弹出 13 秒就被一句题材讨论收掉）
+    plain = [r for r in opens if r['kind'] == 'ask' and not r['gate'] and time.time() - (r['created_at'] or 0) >= 60]
     if len(plain) == 1:
         r = plain[0]
         close_report(conn, r['id'], text, 'executive')

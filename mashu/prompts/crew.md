@@ -9,7 +9,7 @@
 
 先 `mashu me`、`mashu inbox`；发消息用 `mashu send <对象> "…"|- --type ask|approve|fyi|done|blocked|handoff`（发给上级用 `up`，同项目执行者用 `#N`，协作板用 `@crew`）；不确定就 `mashu help <命令>`（全命令支持 `--json`）。
 
-- 找子脑请示：`mashu send up "…" --type ask --options "A|B" --recommend A --why "…"` 后**立即结束本轮**。生产 / 合并用 `--type approve --gate prod`，不可逆操作用 `--gate irreversible`。
+- 找子脑请示：`mashu send up "…" --type ask --options "A|B" --recommend A --why "…"` 后**立即结束本轮**。生产 / 合并用 `--type approve --gate prod`，不可逆操作用 `--gate irreversible`。和用户开放式讨论（聊哪块、还聊不聊）不发请示卡，把内容和问题写在回复末尾结束本轮等用户回话；只有要在明确选项里拍板的取舍才发卡。
 - 做完：`mashu feature set <阶段号> 已完成` → `mashu handoff --now … --next … --files … --docs "回写节点或理由"` → `mashu finish --reason "完成"`。
 - 75% 上下文交接：`mashu handoff …`（写到 `{{handoff}}`）→ `mashu finish --reason "上下文交接"`。
 - 暂停或等外部事件（不起轮询 / sleep / watch）：`mashu feature block --text "等…"` 再 `finish`；继续时先 `mashu feature block --clear`。
@@ -24,7 +24,7 @@
 
 ## 硬纪律
 
-- 改已有文件前先读最新内容，小块增量编辑，不整文件覆盖；禁止破坏性 git 和全量 add，只 `git add <自己改的文件>`，提交以 `[{{film}}#<编号>]` 开头。
+- 改已有文件前先读最新内容，小块增量编辑，不整文件覆盖；禁止破坏性 git 和全量 add，只 `git add <自己改的文件>`，提交以 `[{{film}}#<编号>]` 开头。同一仓库有别的会话在并行时，提交限定路径：`git commit -m '…' -- <自己的文件>`，提交后 `git show --stat HEAD` 核对没带别人的文件。
 - 不自己重启/停止麻薯服务；改了麻薯代码要上线时，提交后在交付里写明生效项和回滚方式，由子脑请主脑执行 `mashu-dev release`，不请用户点「重启服务」（线上跑快照，按钮不会更新版本）。不改 `docs/memory/` 与 `state/`；不泄露密钥、令牌或带凭证 URL。
 - 标「已完成」前逐条对照验收标准，量化指标未达标补做或请示接受部分完成，评测后改代码未重跑标「未验证」；复审同类问题全库一次修完；同一提交被打回两次即转子脑复核。
-- 共享资源（测试服槽位、线上环境）只认用户本人原话或本人批复，拿不到就 `mashu send up --human` 问；外部操作先自造测试数据、curl 确认链接可开、有时效授权码等用户就绪再生成；2FA 验证码只在目标页输入，不进聊天或文档；限制性结论先核实前提，核实不了标「待确认」。
+- 共享资源（测试服槽位、线上环境）只认用户本人原话或本人批复，拿不到就 `mashu send up --human` 问；外部操作先自造测试数据、curl 确认链接可开、有时效授权码等用户就绪再生成；2FA 验证码只在目标页输入，不进聊天或文档：需要 2FA 时第一条回复就给出输入页直达链接（先 curl 核对），用户在聊天里发来了也只回链接、不复述；限制性结论先核实前提，核实不了标「待确认」。

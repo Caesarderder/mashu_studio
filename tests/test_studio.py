@@ -329,6 +329,9 @@ class TestStudio(Base):
         r1 = studio.report(self.conn, r1['id'])
         self.assertEqual((r1['status'], r1['answer']), ('answered', '异星荒漠+生物机械遗迹'))
         r2 = mk(options=['A', 'B'])
+        studio.user_chat(self.conn, ch, '社区群很多，付费意愿也高', f'crew:builda/{key}')
+        self.assertEqual(studio.report(self.conn, r2['id'])['status'], 'open')   # 刚弹出的卡不被别的话题收掉
+        self.conn.execute('UPDATE reports SET created_at=created_at-120 WHERE id=?', (r2['id'],))
         studio.user_chat(self.conn, ch, '都不要，换个思路', f'crew:builda/{key}')
         r2 = studio.report(self.conn, r2['id'])
         self.assertEqual((r2['status'], r2['answer']), ('answered', '都不要，换个思路'))
@@ -350,6 +353,10 @@ class TestStudio(Base):
         with self.assertRaises(studio.MashuError):
             studio.user_chat(self.conn, ch, ' 654321 ', f'crew:builda/{key}')
         self.assertEqual(n(), 1)
+        with self.assertRaises(studio.MashuError):
+            studio.user_chat(self.conn, ch, '验证码是 654321', f'crew:builda/{key}')
+        studio.user_chat(self.conn, ch, '把 Builda 那单 1173 的说明和之前 123456 那版对一下再提交，顺便核对改动范围', f'crew:builda/{key}')
+        self.assertEqual(n(), 2)
 
     def test_report_chain_up_to_executive_and_answer_back(self):
         key, crew = self.pitch('export-csv')
