@@ -723,14 +723,19 @@ def quote_name(name):
     return quote(name)
 
 
+SECRET_DIRS = {'.ssh', '.git', '.gnupg', '.aws', '.docker', '.kube', '.config', '.password-store', '.env', '.secrets'}
+
+
 def viewable(conn, p):
     home = Path.home()
     roots = [studio.HOME / 'uploads', studio.CONTENT, studio.CODE, Path(tempfile.gettempdir()), Path('/tmp'), Path('/private/tmp'),
              home / 'Desktop', home / 'Downloads', home / 'Pictures']
     roots += [Path(f['path']).expanduser() for f in studio.films(conn) if f.get('path')]
-    if any(part.startswith('.') and part not in ('.mashu', '.claude-shots') for part in p.parts[:-1]) and \
-            (studio.HOME / 'uploads').resolve() not in p.parents:
-        return False      # 不给 .ssh / .git / .env 目录之类
+    dots = [part for part in p.parts[:-1] if part.startswith('.') and part not in ('.mashu', '.claude-shots')]
+    if dots and (studio.HOME / 'uploads').resolve() not in p.parents:
+        media = (mimetypes.guess_type(p.name)[0] or '').startswith(('image/', 'video/'))
+        if not media or any(d in SECRET_DIRS for d in dots):
+            return False      # 点开头目录只给图片 / 视频（项目的 .cache、.local 截图），.ssh / .git 之类一律不给
     if p.name.startswith('.env') or p.suffix in ('.pem', '.key'):
         return False
     return any(r.resolve() in p.parents for r in roots if r.exists())

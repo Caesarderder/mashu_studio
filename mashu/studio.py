@@ -458,8 +458,33 @@ def split_channel(channel):
     return film, (seq or None)
 
 
+TEMP_DIRS = ('/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/')
+IMG_EXT = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.mp4', '.webm', '.mov')
+
+
+def keep_temp_images(text):
+    """消息里引用的临时目录图片（会话草稿区、浏览器截图）会话一结束就被清掉，入库前复制进 uploads 并改写路径。"""
+    def one(m):
+        p = m.group(2)
+        if not p.startswith(TEMP_DIRS) or not p.lower().endswith(IMG_EXT):
+            return m.group(0)
+        try:
+            src = Path(p)
+            if not src.is_file() or src.stat().st_size > 30 << 20:
+                return m.group(0)
+            d = HOME / 'uploads' / today() / 'kept'
+            d.mkdir(parents=True, exist_ok=True)
+            dst = d / f'{uuid.uuid5(uuid.NAMESPACE_URL, p).hex[:8]}-{src.name}'
+            shutil.copy2(src, dst)
+            return f'![{m.group(1)}]({dst})'
+        except OSError:
+            return m.group(0)
+    return re.sub(r'!\[([^\]]*)\]\(([^)\s]+)\)', one, text or '') if text and '](' in text else text
+
+
 def post(conn, sender, channel, kind, text, target='web', camera=None, report_id=None):
     film, seq = split_channel(channel)
+    text = keep_temp_images(text)
     cur = conn.execute(
         'INSERT INTO messages(ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id, delivered) '
         'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -3661,6 +3686,7 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
         meta['recommend'] = resolve_recommend(options, meta['recommend'])
     mt = msg_type if msg_type in MSG_TYPES else infer_msg_type(dict(kind=kind, gate=gate, confirm_stage=confirm_stage))
     summary = summary or text.strip().splitlines()[0][:80]
+    text = keep_temp_images(text)
     cur = conn.execute(
         'INSERT INTO reports(kind, film_id, seq_key, source_camera, source_role, source_name, text, summary, options, gate, '
         'confirm_stage, need, holder, holder_since, route, created_at, meta, msg_type, to_addr, supersedes, re_id, dedupe_key) '
