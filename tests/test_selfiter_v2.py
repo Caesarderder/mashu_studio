@@ -112,6 +112,34 @@ class TestSignal(V2Base):
         self.assertEqual((x['priority'], x['source'], x['status']), ('高', '验效', '待定'))
         self.assertEqual(selfiter.recurrence_items(self.conn, run, effs), [])     # 只补一次
 
+    def test_effects_pending_feature_and_no_user_activity(self):
+        """改法并进还没做完的功能 → 待落实；做完后从完工时刻开始计数。信号靠用户行为、采纳后用户没活动 → 看不出。"""
+        now = time.time()
+        decided = now - 2 * DAY
+        if not studio.one(self.conn, "SELECT id FROM films WHERE id='builda'"):
+            studio.greenlight(self.conn, self.make_repo('builda'), 'builda', 'Builda')
+        f, key, _ = studio.pitch(self.conn, 'builda', 'later-fix', '以后再做')
+        num = studio.one(self.conn, 'SELECT num FROM sequences WHERE film_id=? AND key=?', 'builda', key)['num']
+        sig = dict(kind='audit', query='archive@executive', expect='下降')
+        iid = self.item('自动归档', decided=decided, signal=sig)
+        self.conn.execute('UPDATE self_iterate_items SET note=? WHERE id=?', (f'并进麻薯 #{num}（等开工）', iid))
+        self.conn.commit()
+        for t in (decided - 0.5 * DAY, decided - 1.5 * DAY):
+            self.audit_at(t, 'archive')
+        with mock.patch.dict(selfiter._FEAT_FILM, {'麻薯': 'builda'}):
+            by = {e['id']: e for e in selfiter.effects(self.conn, now)}
+            self.assertEqual(by[iid]['verdict'], '待落实')
+            self.assertIn('还没做完', selfiter.effect_line(by[iid]))
+            data = studio.seq_state(f, key)
+            for st in data['stages']:
+                st.update(status='已完成', updated_at=iso_at(now - DAY))
+            studio.save_state(f, key, data)
+            by = {e['id']: e for e in selfiter.effects(self.conn, now)}
+            self.assertEqual(by[iid]['verdict'], '看不出')             # 完工后用户没活动，0 次说明不了
+            self.audit_at(now - 0.5 * DAY, 'answer')                 # 用户有别的操作、归档 0 次 → 生效
+            by = {e['id']: e for e in selfiter.effects(self.conn, now)}
+            self.assertEqual(by[iid]['verdict'], '生效')
+
     def test_adopt_requires_signal_and_signal_action(self):
         boss = self.assistant_cam()
         iid = self.item('待定的建议', status='待定', decided=0)

@@ -3759,6 +3759,16 @@ def close_report(conn, rid, answer, by, status='answered'):
 _PUNCT = re.compile(r'[\s，。,.！!？?：:；;、"“”「」『』（）()+＋/／·-]+')
 
 
+def otp_guard(conn, channel, text):
+    """用户在对话里发来的短句带 6 位数字、而这个对话刚提过 2FA / 验证码：拦下不转发，提示去网页输入（主对话、项目、功能频道都过这里）。"""
+    if len((text or '').strip()) <= 40 and re.search(r'(?<!\d)\d{6}(?!\d)', text or ''):
+        recent = rows(conn, "SELECT text FROM messages WHERE channel=? AND sender!='executive' AND kind NOT IN ('brief', 'handover') ORDER BY id DESC LIMIT 3", channel)
+        if any(re.search(r'2FA|验证码|验证器|\bOTP\b|一次性', m['text'] or '') for m in recent):
+            notice(conn, channel, '刚才那条像一次性验证码，已拦下、没有转给会话。请在要验证码的网页 2FA 栏里输入。')
+            fail('otp_rejected', '这像是一次性验证码：请在要验证码的那个网页里输入，聊天里的这条没有转发',
+                 fix='在要验证码的网页 2FA 栏输入', exit_code=EXIT_RULE)
+
+
 def user_chat(conn, channel, text, target):
     """用户在对话里直接发话（网页输入框）。这个对话里如果有等用户回的卡（执行者 / 子脑在这个对话发起、现在在用户手上）：
     - 话正好是卡上某个选项（忽略空格标点）→ 当成点了这个选项，走正常批复（闸门、开工审批也照常生效）；
@@ -3768,12 +3778,7 @@ def user_chat(conn, channel, text, target):
     if seq:
         seq = find_seq(conn, require_film(conn, film_id), seq)['key']
     role = 'crew' if seq else 'producer'
-    if len((text or '').strip()) <= 40 and re.search(r'(?<!\d)\d{6}(?!\d)', text or ''):
-        recent = rows(conn, "SELECT text FROM messages WHERE channel=? AND sender!='executive' AND kind NOT IN ('brief', 'handover') ORDER BY id DESC LIMIT 3", channel)
-        if any(re.search(r'2FA|验证码|验证器|\bOTP\b|一次性', m['text'] or '') for m in recent):
-            notice(conn, channel, '刚才那条像一次性验证码，已拦下、没有转给会话。请在要验证码的工单网页 2FA 栏里输入。')
-            fail('otp_rejected', '这像是一次性验证码：请在要验证码的那个网页里输入，聊天里的这条没有转发',
-                 fix='在工单网页的 2FA 栏输入验证码', exit_code=EXIT_RULE)
+    otp_guard(conn, channel, text)
     opens = [r for r in open_reports(conn, 'executive') if r['film_id'] == film_id and (r['seq_key'] or None) == (seq or None)
              and r['source_role'] == role and not json.loads(r['meta'] or '{}').get('external')]
     key = _PUNCT.sub('', text)

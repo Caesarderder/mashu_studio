@@ -424,6 +424,35 @@ def daily_text(daily, decided_day):
     return ' · '.join(out) or '无'
 
 
+_FEAT_RE = re.compile(r'并进\s*(麻薯|cysj|caesar[-_]?games|caesar)?\s*#(\d+)', re.I)
+_FEAT_FILM = {'麻薯': 'mashu', 'cysj': 'cysj', 'caesar': 'caesar-games'}
+
+
+def pending_feature(conn, note):
+    """处理记录写了「并进麻薯 #N」的：返回 {label, done_ts}；功能没做完 done_ts=None。找不到功能返回 None。"""
+    m = _FEAT_RE.search(note or '')
+    if not m:
+        return None
+    film_id = _FEAT_FILM.get((m.group(1) or '麻薯').lower().replace('_', '-').split('-')[0], 'mashu')
+    seq = studio.one(conn, 'SELECT key FROM sequences WHERE film_id=? AND num=?', film_id, int(m.group(2)))
+    f = studio.one(conn, 'SELECT * FROM films WHERE id=?', film_id)
+    if not seq or not f:
+        return None
+    data = studio.seq_state(f, seq['key'])
+    done = studio._seq_done_timestamp(data) if studio.seq_done(data) else None
+    return dict(label=f'{film_id} #{m.group(2)}', done_ts=done)
+
+
+def user_active_since(conn, since, now):
+    """since 之后用户（executive）有没有发过消息或在网页上做过操作。"""
+    for table, col in (('messages', 'sender'), ('audit', 'actor')):
+        for r in rows(conn, f"SELECT ts FROM {table} WHERE {col}='executive' ORDER BY id DESC LIMIT 200"):
+            t = ts_of(r['ts'])
+            if t is not None and since <= t <= now:
+                return True
+    return False
+
+
 def effects(conn, now=None, days=14):
     """近 N 天采纳 / 已覆盖的建议逐条验效 → [dict]（复发在前）。没写信号的 verdict=无信号。"""
     now = now or time.time()
@@ -434,6 +463,12 @@ def effects(conn, now=None, days=14):
         sig = load_signal(x.get('signal'))
         base = dict(id=x['id'], title=x['title'], status=x['status'], decided_at=x['decided_at'] or '', signal=signal_text(sig))
         decided = ts_of(x['decided_at'])
+        feat = pending_feature(conn, x.get('note') or '')
+        if feat and feat['done_ts'] is None:      # 改法并进的功能还没做完：不判生效 / 复发
+            out.append(dict(base, verdict='待落实', feature=feat['label']))
+            continue
+        if feat:
+            decided = max(decided or 0, feat['done_ts'])
         if not sig or sig['kind'] == 'none' or not decided:
             out.append(dict(base, verdict='无信号' if not sig else '无法量化'))
             continue
@@ -442,8 +477,11 @@ def effects(conn, now=None, days=14):
         except ValueError as exc:
             out.append(dict(base, verdict='查询出错', error=str(exc)))
             continue
+        if ev['verdict'] in ('生效', '看不出') and not ev['after'] and 'executive' in base['signal'] \
+                and not user_active_since(conn, decided, now):
+            ev['verdict'] = '看不出'               # 信号靠用户行为，采纳后用户一条消息、一个操作都没有：0 次说明不了什么
         out.append(dict(base, **ev, daily_text=daily_text(ev['daily'], (x['decided_at'] or '')[:10])))
-    order = {'复发': 0, '未见效': 1, '查询出错': 2, '生效': 3, '待观察': 4, '看不出': 5, '无法量化': 6, '无信号': 7}
+    order = {'复发': 0, '未见效': 1, '查询出错': 2, '生效': 3, '待观察': 4, '待落实': 5, '看不出': 6, '无法量化': 7, '无信号': 8}
     return sorted(out, key=lambda e: (order.get(e['verdict'], 9), e['id']))
 
 
@@ -451,6 +489,8 @@ def effect_line(e):
     head = f'#{e["id"]} [{e["status"]}] {short(e["title"], 80)}'
     if e['verdict'] in ('无信号', '无法量化'):
         return f'- {head} → {e["verdict"]}'
+    if e['verdict'] == '待落实':
+        return f'- {head} → 待落实（改法在 {e["feature"]}，还没做完；做完后才开始计数）'
     if e['verdict'] == '查询出错':
         return f'- {head} · 信号 {e["signal"]} → 查询出错：{short(e.get("error"), 160)}'
     cover = '（当时判「已覆盖」，也算复发）' if e['verdict'] in ('复发', '未见效') and e['status'] == '已覆盖' else ''

@@ -357,6 +357,9 @@ class TestStudio(Base):
             studio.user_chat(self.conn, ch, '验证码是 654321', f'crew:builda/{key}')
         studio.user_chat(self.conn, ch, '把 Builda 那单 1173 的说明和之前 123456 那版对一下再提交，顺便核对改动范围', f'crew:builda/{key}')
         self.assertEqual(n(), 2)
+        studio.post(self.conn, 'assistant', 'assistant', 'chat', '请到发布器页面输入 2FA 验证码')
+        with self.assertRaises(studio.MashuError):                   # 主对话同样拦
+            studio.otp_guard(self.conn, 'assistant', '987654')
 
     def test_report_chain_up_to_executive_and_answer_back(self):
         key, crew = self.pitch('export-csv')
