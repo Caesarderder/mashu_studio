@@ -75,6 +75,7 @@ DEFAULTS = dict(
     report_timeout_minutes=10,    # 上报在某一级停留超时后自动上交
     urgent_timeout_minutes=3,     # 闸门审批、阶段确认的超时
     user_ask_remind_minutes=120,  # 发给用户的 ask 挂了这么久没人回：回到发卡子脑 inbox 提醒，不再重复推用户
+    user_ask_nudge_hours=6,       # 同一批挂满 2 小时的用户卡，微信「还有 N 张卡在等你」最多隔这么久再推一次（#156）
     approval_ttl_hours=2,
     context_window=200000,
     context_window_large=1000000,
@@ -3543,7 +3544,34 @@ def triage_reports(conn, notify_remind=True):
                     reminded += 1
     if changed or reminded:
         conn.commit()
+    if notify_remind:
+        user_ask_nudge(conn, now)
     return dict(updated=changed, reminded=reminded)
+
+
+def user_ask_nudge(conn, now=None):
+    """发给用户的 ask / approve 挂满 2 小时：主对话发一句（微信 ClawBot 会转发）「还有 N 张卡在等你」。
+    同一批卡每 6 小时最多推一次，有新卡挂满 2 小时算新一批；北京时间 23:00–08:00 不推（自迭代 #156）。"""
+    now = now or time.time()
+    if not 8 <= datetime.datetime.fromtimestamp(now, datetime.timezone(datetime.timedelta(hours=8))).hour < 23:
+        return None
+    wait = (cfg('user_ask_remind_minutes') or 120) * 60
+    due = [r for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" ORDER BY id')
+           if infer_msg_type(r) in ('ask', 'approve') and now - (r['holder_since'] or r['created_at'] or now) >= wait]
+    if not due:
+        return None
+    try:
+        last = json.loads(meta_get(conn, 'user_ask_nudge') or '{}')
+    except ValueError:
+        last = {}
+    ids = [r['id'] for r in due]
+    if not set(ids) - set(last.get('ids') or []) and now - (last.get('at') or 0) < (cfg('user_ask_nudge_hours') or 6) * 3600:
+        return None
+    items = '；'.join(f'#{r["id"]} {(r["summary"] or "").strip()[:40]}' for r in due[:8]) + ('……' if len(due) > 8 else '')
+    text = f'还有 {len(due)} 张卡在等你：{items}'
+    post(conn, 'assistant', 'assistant', 'reply', text)
+    meta_set(conn, 'user_ask_nudge', json.dumps(dict(at=now, ids=ids)))
+    return text
 
 
 def next_level(level):
