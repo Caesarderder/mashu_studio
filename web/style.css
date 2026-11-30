@@ -1629,14 +1629,14 @@ details.sd-sec summary { cursor: pointer; }
 .film-bulk { padding: 4px 10px 4px 26px; border-bottom: 1px dashed var(--line); }
 .bulk-arch-btn { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); color: var(--muted); font-size: 11.5px; cursor: pointer; transition: border-color .15s, color .15s, background .15s; }
 .bulk-arch-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
-.batch-kickoff { padding: 10px 22px; background: var(--card-2); border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; }
+.batch-kickoff { padding: 10px 22px; background: var(--card-2); border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; max-height: 40vh; overflow-y: auto; }
 .batch-kickoff[hidden] { display: none; }
-.bk-group { background: var(--card); border: 1px solid var(--warn-line, var(--line)); border-radius: 12px; padding: 10px 12px; box-shadow: var(--shadow-card, none); }
-.bk-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 8px; }
+.bk-group { background: var(--card); border: 1px solid var(--warn-line, var(--line)); border-radius: 12px; padding: 0; box-shadow: var(--shadow-card, none); }
+.bk-head { position: sticky; top: -10px; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px 8px; background: var(--card); border-bottom: 1px solid var(--line); border-radius: 11px 11px 0 0; }
 .bk-ht { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 13px; }
 .bk-all { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); cursor: pointer; }
 .bk-sub { font-size: 12px; color: var(--muted); }
-.bk-rows { display: flex; flex-direction: column; gap: 6px; }
+.bk-rows { display: flex; flex-direction: column; gap: 6px; padding: 8px 12px 10px; }
 .bk-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 10px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 9px; background: var(--card-2); }
 .bk-chk { display: inline-flex; align-items: center; cursor: pointer; }
 .bk-title { display: inline-flex; align-items: center; gap: 5px; min-width: 150px; max-width: 260px; font-size: 13px; font-weight: 600; }
