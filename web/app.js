@@ -139,23 +139,101 @@ function icon(name, size = 16, cls = '') {
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
-// 聊天里的图片 / 文件：消息里带本机绝对路径（`![说明](/abs/x.png)`、`📎 [名](/abs/x.pdf)`），经 /api/blob 显示
+// 聊天里的图片 / 文件：消息里带本机绝对路径（`![说明](/abs/x.png)`、`📎 [名](/abs/x.pdf)`、`[名](file:///abs/x.md#L10-L20)`），经 /api/blob 显示
 const IMG_RX = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
 function blobUrl(p) { return `/api/blob?token=${encodeURIComponent(TOKEN)}&path=${encodeURIComponent(p)}`; }
 function unesc(s) { return String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'); }
-function baseName(p) { return String(p).split('/').pop(); }
-function fileIcon(name) { return icon(IMG_RX.test(name) ? 'image' : /\.pdf$/i.test(name) ? 'doc' : /\.(zip|tar|gz|tgz|7z)$/i.test(name) ? 'archive' : /\.(mp4|mov|webm)$/i.test(name) ? 'film' : 'clip', 15); }
+function baseName(p) { return String(p).replace(/\/+$/, '').split('/').pop(); }
+function fileIcon(name) {
+  const k = IMG_RX.test(name) ? 'image'
+    : /\.(md|markdown|pdf|txt)$/i.test(name) ? 'doc'
+    : /\.(zip|tar|gz|tgz|7z|rar)$/i.test(name) ? 'archive'
+    : /\.(mp4|mov|webm|mkv)$/i.test(name) ? 'film'
+    : /\.(js|ts|tsx|jsx|mjs|cjs|py|json|css|scss|html|xml|yaml|yml|toml|sh|bash|zsh|go|rs|java|kt|swift|dart|c|cc|cpp|h|hpp|sql)$/i.test(name) ? 'file'
+    : 'clip';
+  return icon(k, 13);
+}
 function imgHtml(p, alt) {
   return `<a class="img-wrap" data-img="${esc(p)}" data-name="${esc(alt || baseName(p))}" title="${esc(p)}"><img class="md-img" loading="lazy" src="${esc(blobUrl(p))}" alt="${esc(alt || baseName(p))}"></a>`;
 }
-function fileChip(p, name) {
-  if (/\/$/.test(name || '')) return `<span class="md-file" data-reveal="${esc(p)}" title="在访达中打开：${esc(p)}"><span>${icon('folder', 15)}</span>${esc(name)}</span>`;   // 拖进来的文件夹
+function resolveRelPath(baseDir, rel) {
+  const abs = String(baseDir || '').startsWith('/');
+  const segs = String(baseDir || '').split('/').filter(Boolean);
+  for (const part of String(rel || '').split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') segs.pop();
+    else segs.push(part);
+  }
+  return (abs ? '/' : '') + segs.join('/');
+}
+function parseLocalTarget(raw) {
+  let s = String(raw || '').trim();
+  if (s.startsWith('<') && s.endsWith('>')) s = s.slice(1, -1).trim();
+  let isFileUrl = false;
+  if (/^file:\/\//i.test(s)) {
+    isFileUrl = true;
+    s = s.replace(/^file:\/\/(?:localhost)?/i, '');
+  }
+  let hash = '';
+  const hi = s.lastIndexOf('#');
+  if (hi > 0) {
+    const before = s.slice(0, hi);
+    const after = s.slice(hi);
+    const isLineHash = /^#L\d+(?:-L?\d+)?$/i.test(after);
+    const lastSeg = before.split('/').pop() || '';
+    const hasExtBefore = /\.[a-z0-9]{1,10}$/i.test(lastSeg);
+    const hasDelimAfter = /[/)）]/.test(after);
+    const looksLikeExtAfter = /\.[a-z][a-z0-9]{0,7}$/i.test(after);
+    if (isLineHash || (!hasDelimAfter && (hasExtBefore || (isFileUrl && !looksLikeExtAfter)))) {
+      hash = after;
+      s = before;
+    }
+  }
+  if (isFileUrl) {
+    try { s = decodeURIComponent(s); } catch { /* 非法转义时保留原样 */ }
+  }
+  if (!/^(\/|~\/)/.test(s)) return null;
+  return { path: s, hash };
+}
+function mdLinkTarget(rawSpec) {
+  let s = String(rawSpec || '').trim();
+  let title = '';
+  if (s.startsWith('<')) {
+    const end = s.indexOf('>');
+    if (end > 0) {
+      const url = s.slice(1, end).trim();
+      const rest = s.slice(end + 1).trim();
+      const tm = rest.match(/^(?:"([^"]*)"|'([^']*)')$/);
+      if (tm) title = tm[1] ?? tm[2] ?? '';
+      else if (rest) return null;
+      return { url, title };
+    }
+  }
+  const tm = s.match(/^(\S+)\s+(?:"([^"]*)"|'([^']*)')$/);
+  if (tm) return { url: tm[1], title: tm[2] ?? tm[3] ?? '' };
+  if (/^file:\/\//i.test(s)) return { url: s, title: '' };
+  if (/\s/.test(s)) return null;
+  return { url: s, title: '' };
+}
+function fileChip(p, name, opts = {}) {
+  const label = opts.labelHtml || esc(name || baseName(p) || p);
+  const full = p + (opts.hash || '');
+  if (/\/$/.test(name || '') || (p.length > 1 && /\/$/.test(p))) {
+    return `<span class="md-file" data-reveal="${esc(p)}" title="在访达中打开：${esc(full)}"><span class="md-file-ic">${icon('folder', 13)}</span><span class="md-file-t">${label}</span></span>`;   // 拖进来的文件夹或目录链接
+  }
   if (IMG_RX.test(p)) return imgHtml(p, name);
-  return `<a class="md-file" data-reveal="${esc(p)}" href="${esc(blobUrl(p))}" target="_blank" rel="noopener" title="${/\.(md|markdown)$/i.test(p) ? '点击在网页里查看' : '点击在访达中显示'}，⌘ 点击在浏览器打开：${esc(p)}"><span>${fileIcon(p)}</span>${esc(name || baseName(p))}</a>`;
+  const tip = `${/\.(md|markdown)$/i.test(p) ? '点击在网页里查看' : '点击在访达中显示'}，⌘ 点击在浏览器打开：${full}`;
+  return `<a class="md-file" data-reveal="${esc(p)}" href="${esc(blobUrl(p))}" target="_blank" rel="noopener" title="${esc(opts.title ? `${opts.title} · ${tip}` : tip)}"><span class="md-file-ic">${fileIcon(p)}</span><span class="md-file-t">${label}</span></a>`;
 }
 // 正文里没写成 markdown 的图片路径（“截图在 /tmp/x.png”）也在气泡下面直接显示
 function bareImages(text) {
-  const linked = new Set([...String(text).matchAll(/\]\(([^)\s]+)\)/g)].map((m) => m[1]));
+  const linked = new Set();
+  for (const m of String(text).matchAll(/\]\(([^)\n]+)\)/g)) {
+    linked.add(m[1]);
+    const spec = mdLinkTarget(m[1]);
+    const loc = spec && parseLocalTarget(spec.url);
+    if (loc) linked.add(loc.path);
+  }
   const out = [];
   for (const m of String(text).matchAll(/(?:^|[\s`'"(（：:，,])((?:~\/|\/(?!\/))[^\s`'"()（）<>，。；;]*\.(?:png|jpe?g|gif|webp))(?=$|[\s`'"()（）<>，。；;:：,]|\.(?:\s|$))/gim)) {
     if (!linked.has(m[1]) && !out.includes(m[1])) out.push(m[1]);
@@ -167,17 +245,77 @@ function galleryHtml(text) {
   return list.length ? `<div class="att-gallery">${list.map((p) => imgHtml(p)).join('')}</div>` : '';
 }
 function mdLines(p) {
-  let h = esc(p);
-  h = h.replace(/!\[([^\]]*)\]\(((?:\/|~\/)[^)\s]+)\)/g, (m, alt, x) => imgHtml(unesc(x), unesc(alt)));
-  h = h.replace(/(?:📎\s*)?\[([^\]]+)\]\(((?:\/|~\/)[^)\s]+)\)/g, (m, name, x) => fileChip(unesc(x), unesc(name)));
-  h = h.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  let h = esc(String(p ?? '').replace(/\x00/g, ''));
+  const stash = [];
+  const codeRaw = {};
+  const put = (html) => { const i = stash.length; stash.push(html); return `\x00M${i}\x00`; };
+  const toPlain = (s) => unesc(s.replace(/\x00M(\d+)\x00/g, (_, i) => codeRaw[i] ?? ''));
+  const fmtLabel = (s) => s.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
+
+  // 1. 先保护行内代码，避免代码里的 `[a](b)` 被当成链接，同时支持 `[`code`](url)` 的链接文字
+  h = h.replace(/`([^`\n]+)`/g, (m, c) => {
+    const idx = stash.length;
+    codeRaw[idx] = unesc(c);
+    return put(`<code>${c}</code>`);
+  });
+
+  // 2. Markdown 图片（本机路径与 file:// 渲染为图片，外网图片降级为链接不留多余感叹号）
+  const linkSpec = '(?:&lt;(?:(?!&gt;)[^\\n])+&gt;(?:\\s+(?:&quot;(?:(?!&quot;)[^\\n])*&quot;|&#39;(?:(?!&#39;)[^\\n])*&#39;))?|(?:[^()\\n]|\\([^()\\n]*\\))+)';
+  h = h.replace(new RegExp(`!\\[((?:[^\\[\\]\\n]|\\[[^\\[\\]\\n]*\\])*)\\]\\((${linkSpec})\\)`, 'g'), (m, alt, rawSpec) => {
+    const spec = mdLinkTarget(unesc(rawSpec));
+    if (!spec) return m;
+    const loc = parseLocalTarget(spec.url);
+    if (loc) return put(imgHtml(loc.path, toPlain(alt)));
+    if (/^https?:\/\/\S+$/i.test(spec.url)) {
+      const labelHtml = fmtLabel(alt) || esc(spec.url);
+      return put(`<a class="md-a" href="${esc(spec.url)}" target="_blank" rel="noopener"${spec.title ? ` title="${esc(spec.title)}"` : ''}>${labelHtml}</a>`);
+    }
+    return m;
+  });
+
+  // 3. Markdown 超链接（本机文件 / file:// / http(s) / mailto / 相对 md|json）
+  h = h.replace(new RegExp(`(?:📎\\s*)?\\[((?:[^\\[\\]\\n]|\\[[^\\[\\]\\n]*\\])+)\\]\\((${linkSpec})\\)`, 'g'), (m, label, rawSpec) => {
+    const spec = mdLinkTarget(unesc(rawSpec));
+    if (!spec) return m;
+    const labelHtml = fmtLabel(label);
+    const plain = toPlain(label);
+    const loc = parseLocalTarget(spec.url);
+    if (loc) return put(fileChip(loc.path, plain, { labelHtml, hash: loc.hash, title: spec.title }));
+    if (/^https?:\/\/\S+$/i.test(spec.url)) {
+      return put(`<a class="md-a" href="${esc(spec.url)}" target="_blank" rel="noopener"${spec.title ? ` title="${esc(spec.title)}"` : ''}>${labelHtml}</a>`);
+    }
+    if (/^mailto:[^\s]+$/i.test(spec.url)) {
+      return put(`<a class="md-a" href="${esc(spec.url)}"${spec.title ? ` title="${esc(spec.title)}"` : ''}>${labelHtml}</a>`);
+    }
+    const rm = spec.url.match(/^([^:\s#]+\.(?:md|markdown|json))(#[^\s]*)?$/i);
+    if (rm) {
+      return put(`<a class="md-link" data-md-link="${esc(rm[1])}" title="${esc(spec.title || spec.url)}">${labelHtml}</a>`);
+    }
+    return m;
+  });
+
+  // 4. CommonMark 尖括号自动链接：<https://...> / <file:///...>
+  h = h.replace(/&lt;(https?:\/\/(?:(?!&gt;|&lt;)[^\s])+)&gt;/gi, (m, u) => {
+    const url = unesc(u);
+    return put(`<a class="md-a" href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>`);
+  });
+  h = h.replace(/&lt;(file:\/\/(?:(?!&gt;|&lt;)[^\s])+)&gt;/gi, (m, u) => {
+    const loc = parseLocalTarget(unesc(u));
+    return loc ? put(fileChip(loc.path, baseName(loc.path) || loc.path, { hash: loc.hash })) : m;
+  });
+
+  // 5. 其余行内与行级格式（受 stash 保护，不会误伤代码与链接属性）
   h = h.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
   h = h.replace(/^#{1,6}\s+(.+)$/gm, '<b>$1</b>');
   h = h.replace(/^([ \t]*)[-*]\s+/gm, (m, sp) => `${'&nbsp;'.repeat(sp.length * 2)}• `);
-  h = h.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
-  h = h.replace(/\[([^\]]+)\]\(([^)\s:]+\.(?:md|json))\)/g, '<a class="md-link" data-md-link="$2">$1</a>');
   h = h.replace(/^&gt;\s?(.*)$/gm, '<span class="quote">$1</span>');
-  return h.replace(/\n/g, '<br>');
+  h = h.replace(/\n/g, '<br>');
+
+  // 6. 还原占位符（展开链接内的行内代码）
+  for (let pass = 0; pass < 3 && h.includes('\x00M'); pass++) {
+    h = h.replace(/\x00M(\d+)\x00/g, (_, i) => stash[Number(i)] ?? '');
+  }
+  return h;
 }
 const MD_ROW = /^\s*\|.*\|\s*$/;
 const MD_SEP = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
@@ -3444,10 +3582,11 @@ async function openDoc(ref, path) {
     let text = '';
     try { text = (await api(`/api/docs?ref=${encodeURIComponent(ref)}&path=${encodeURIComponent(p)}`)).text; } catch (e) { text = e.message; }
     const [f, s] = seqOf(ref);
+    const docDir = f && f.path && s ? resolveRelPath(`${f.path.replace(/\/+$/, '')}/.mashu/features/${s.key}/`, p).replace(/[^/]*$/, '') : '';
     openModal(`<div class="doc-head"><b>${f && s ? esc(seqLabel(f, s)) : ''}</b>
         <div class="doc-tabs">${list.map((d) => `<button class="${d.path === p ? 'active' : ''}" data-doc="${esc(ref)}" data-path="${esc(d.path)}">${esc(d.label)}</button>`).join('')}</div>
         <button class="btn" data-close>关闭</button></div>
-      <div class="doc-body">${md(text)}</div><div class="hint path">${esc(p)}</div>`);
+      <div class="doc-body"${docDir ? ` data-md-dir="${esc(docDir)}"` : ''}>${md(text)}</div><div class="hint path">${esc(p)}</div>`);
   };
   show(path || (list[0] && list[0].path) || '');
 }
@@ -3681,12 +3820,12 @@ async function mdViewer(p) {
     text = await r.text();
   } catch (e) { return toast(e.message); }
   const dir = p.replace(/[^/]*$/, '');
-  text = text.replace(/!\[([^\]]*)\]\((?!\/|~\/|[a-z]+:)([^)\s]+)\)/gi, (m, alt, rel) => `![${alt}](${dir}${rel.replace(/^\.\//, '')})`);
+  text = text.replace(/!\[([^\]]*)\]\((?!\/|~\/|[a-z]+:)([^)\s]+)\)/gi, (m, alt, rel) => `![${alt}](${resolveRelPath(dir, rel)})`);
   openModal(`<div class="md-viewer"><div class="lb-bar"><span class="path">${esc(p)}</span>
       <button class="btn" data-copy="${esc(p)}">复制路径</button>
       <button class="btn" data-reveal="${esc(p)}">在访达中显示</button>
       <button class="btn" data-close>关闭</button></div>
-    <div class="md-viewer-body">${md(text)}</div></div>`);
+    <div class="md-viewer-body" data-md-dir="${esc(dir)}">${md(text)}</div></div>`);
   $('#modalBox').classList.remove('wide');
 }
 document.addEventListener('error', (ev) => {        // 图片打不开（文件不在 / 不让看）：换成文字
@@ -3707,10 +3846,26 @@ document.addEventListener('click', async (ev) => {
   if (lib) { libSel = { root: lib.dataset.libRoot, path: lib.dataset.libPath }; save('mashu.lib', libSel);
     document.querySelectorAll('.lib-item').forEach((x) => x.classList.toggle('active', x === lib)); return showLibFile(); }
   const ml = ev.target.closest('[data-md-link]');
-  if (ml && view === 'library' && libSel) {
-    const dir = libSel.path.includes('/') ? libSel.path.replace(/[^/]+$/, '') : '';
-    libSel = { root: libSel.root, path: dir + ml.dataset.mdLink }; save('mashu.lib', libSel);
-    return renderLibrary();
+  if (ml) {
+    const viewer = ml.closest('[data-md-dir]');
+    if (viewer && viewer.dataset.mdDir) {
+      ev.preventDefault();
+      const target = resolveRelPath(viewer.dataset.mdDir, ml.dataset.mdLink);
+      if (/\.(md|markdown)$/i.test(target)) return mdViewer(target);
+      return api('/api/reveal', { path: target }).catch((e) => toast(e.message));
+    }
+    if (view === 'library' && libSel) {
+      const dir = libSel.path.includes('/') ? libSel.path.replace(/[^/]+$/, '') : '';
+      libSel = { root: libSel.root, path: resolveRelPath(dir, ml.dataset.mdLink) }; save('mashu.lib', libSel);
+      return renderLibrary();
+    }
+    const [f] = seqOf(current);
+    if (f && f.path) {
+      ev.preventDefault();
+      const target = resolveRelPath(`${f.path.replace(/\/+$/, '')}/`, ml.dataset.mdLink);
+      if (/\.(md|markdown)$/i.test(target)) return mdViewer(target);
+      return api('/api/reveal', { path: target }).catch((e) => toast(e.message));
+    }
   }
   const ol = ev.target.closest('[data-open-lib]');
   if (ol) return openLib(ol.dataset.openLib, ol.dataset.path);
@@ -4065,7 +4220,7 @@ document.addEventListener('click', (ev) => {
   const ua = ev.target.closest('[data-unattach]');
   if (ua) { attach = attach.filter((a) => a.id !== Number(ua.dataset.unattach)); return renderTray(); }
   const rv = ev.target.closest('[data-reveal]');
-  if (rv && /\.(md|markdown)$/i.test(rv.dataset.reveal) && !rv.closest('#modalBox') && !(ev.metaKey || ev.ctrlKey)) {
+  if (rv && /\.(md|markdown)$/i.test(rv.dataset.reveal) && !rv.closest('.lb-bar') && !(ev.metaKey || ev.ctrlKey)) {
     ev.preventDefault(); ev.stopPropagation();
     return mdViewer(rv.dataset.reveal);
   }
