@@ -50,10 +50,11 @@ related:
 | `mashu handoff --now … --next … [--open … --files … --evidence … --risk … --docs …]` / `--file PATH` | 写交接文档。`--docs` 记录回写节点或无需回写的理由 |
 | `mashu skills status [--json]` | 列出 caesar-docs 来源和各安装位置的版本、指纹及漂移 |
 | `mashu skills sync [--apply] [--managed-only] [--project ID]` | 默认预览。应用时备份并替换用户级链接，`--managed-only` 跳过用户级位置，`--project` 限定工程副本 |
-| `mashu finish --reason "…"` | 本阶段完成 / 交接 |
+| `mashu finish --reason "…"` | 本阶段完成 / 交接；执行者本会话改过代码却没跑过 `.mashu/check.sh` / caesar-docs validate 时提醒一次（不拦） |
 | `mashu release [--sha <提交>] [--rollback] [--same] [--dry-run] [--no-restart] [--reason "…"] [--json]` | 发布已提交版本到 `state/runtime/` 快照并重启服务（只给主脑和终端用户；先在临时 worktree 跑 `.mashu/check.sh`，再用目标代码和真实数据副本跑一次状态接口（超过 `release_status_max_seconds`，默认 5 秒，也算不过），失败拒绝发布返回 `code=check_failed`；`--rollback` 回滚上一版本跳过检查；`--same` 仅重启不换版本；`--no-restart` 只更新快照不重启；详见 [平台说明](platforms.md)） |
 | `mashu restart-server [--same] [--sha <提交>] [--dry-run] --reason "…" --confirm` | 和网页「重启服务」按钮同一道快速门禁：换版本时查语法和状态接口测速（约 2 秒），不跑单测；同一版本重启全免；切换后自动健康检查，不过切回旧版（只给主脑，需确认信封 `--confirm`；各会话不受影响） |
 | `mashu state-probe [--code <目录>] [--limit <秒>] [--json]` | 状态接口测速：用指定代码（默认工作区）和真实数据只读副本跑一次 `status_data`；超限（默认 5 秒）、出错、拿不到真实数据（未验证）都返回非 0。副本用完即删，报告不含密钥。发布门禁和 `.mashu/check.sh`（改到 `mashu/studio.py` / `mashu/server.py` 时）共用 |
+| `mashu invariants [--root <目录>] [--json]` | 核对 `.mashu/invariants.json` 登记的不可回退的用户决定（每条 id、来源、说明、file、contains / not_contains / match / not_match）；有违反返回非 0（`code=invariant_violated`）。合并上游后先跑它再发布；发布门禁换版本时按目标提交自动核对（不看检查开关），`tests/test_invariants.py` 让 `check.sh` 也覆盖 |
 | `bin/mashu-dev <命令>` | 开发入口：固定跑工作区代码（设 `MASHU_DEV=1` 绕过 `state/runtime/` 快照）；手测须配合独立临时 `MASHU_HOME` |
 
 ### 兼容别名（旧通信命令全部保留）

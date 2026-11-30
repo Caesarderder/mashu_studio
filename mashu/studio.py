@@ -90,6 +90,7 @@ DEFAULTS = dict(
     context_force=0.9,            # 提醒后又跑过一轮仍 ≥ 此值：调度器强制交接
     handoff_grace_minutes=10,     # 提醒后超过这么久还没交接：调度器强制交接
     crew_linger_minutes=30,       # 功能全部完成后执行者先不收工，空闲这么久（或功能归档）再收工；期间的微调发回同一会话
+    crew_ask_park_minutes=30,     # 执行者的请示挂这么久没回复：功能挂起「等请示 #N 回复」、执行者写 handoff 收工，回复到了再拉起（0 = 不挂起）
     docs_skill='skills/caesar-docs',   # 启用仓库里的唯一来源；保留旧配置字段，空值跳过受管挂载
     permission_mode='bypassPermissions',
     claude='claude',
@@ -2056,6 +2057,38 @@ def budget_label(b):
     return f'合计 {tot} / 单会话 {ses}（含缓存读写）'
 
 
+_RULES_BUDGET_RX = re.compile(r'token[ \t]*上限[ \t]*[:：][ \t]*' + _TOK_VAL_RX, re.I)
+_RULES_BUDGET_CACHE = {}    # rules.md 路径 → (mtime, 合计预算)
+
+
+def project_budget_total(f):
+    """项目默认的功能合计预算：工程 .mashu/rules.md 里固定格式一行「token 上限：N 万（合计）」。没写返回 None。"""
+    p = film_docs(f) / 'rules.md'
+    try:
+        mt = p.stat().st_mtime
+    except OSError:
+        return None
+    hit = _RULES_BUDGET_CACHE.get(str(p))
+    if hit and hit[0] == mt:
+        return hit[1]
+    val = None
+    try:
+        m = _RULES_BUDGET_RX.search(p.read_text(errors='replace'))
+        val = parse_token_amount(m.group(1)) if m else None
+    except (OSError, ValueError):
+        val = None
+    _RULES_BUDGET_CACHE[str(p)] = (mt, val)
+    return val
+
+
+def feature_budget_total(f, b):
+    """功能合计预算：状态文件里的 total 优先，没有就用项目 rules.md 的默认值。"""
+    t = (b or {}).get('total') if isinstance(b, dict) else None
+    if t:
+        return int(t)
+    return project_budget_total(f) if f else None
+
+
 def feature_budget_missing(data):
     """存量功能是否缺少结构化 token 预算（state.budget 字典）。"""
     if not isinstance(data, dict):
@@ -2115,7 +2148,68 @@ def set_feature_budget(conn, f, key, budget=None, session_budget=None, confirm_o
         close_report(conn, r['id'], f'已补写预算：{budget_label(b)}', actor, status='closed')
     audit(conn, actor, 'set-budget', f['id'], key, budget_label(b) + ('（已确认超额）' if confirm_over else ''))
     notice(conn, f'{f["id"]}/{key}', f'已设置 token 预算：{budget_label(b)}' + ('（已确认超额继续）' if confirm_over else ''))
+    if data.get('budget_hold') and not feature_over_budget(conn, f, key, data):
+        release_budget_hold(conn, f, key, data, f'{actor}已追加预算：{budget_label(b)}')
     return b
+
+
+BUDGET_HOLD_PREFIX = '功能累计 token 超预算'
+
+
+def feature_over_budget(conn, f, key, data=None):
+    """功能累计 token 达到合计预算（含 rules.md 默认）且子脑没对这个上限确认超额：返回 (已用, 上限)，否则 None。"""
+    data = seq_state(f, key) if data is None else data
+    b = (data or {}).get('budget') if isinstance((data or {}).get('budget'), dict) else {}
+    lim = feature_budget_total(f, b)
+    if not lim:
+        return None
+    used = feature_total_tokens(conn, f['id'], key)
+    if used < lim or (b.get('confirmed_over_at') and int(b.get('confirmed_tokens') or 0) >= lim):
+        return None
+    return used, lim
+
+
+def budget_hold_on_handoff(conn, c, f):
+    """执行者交接换会话前：功能累计超预算且没确认超额 → 不拉起接班会话，功能标阻塞，确保子脑手上有追加预算的卡。返回是否挂起。"""
+    key = c['seq_key']
+    data = seq_state(f, key)
+    over = feature_over_budget(conn, f, key, data) if data is not None else None
+    if not over:
+        return False
+    used, lim = over
+    ref = f'{f["id"]}/{seq_num(key) if seq_num(key) is not None else key}'
+    data['blocker'] = (f'{BUDGET_HOLD_PREFIX}（{fmt_tokens(used)} / {fmt_tokens(lim)}），等子脑追加预算'
+                       f'（mashu feature budget --ref {ref} --budget <新合计> 或 --confirm-over）后再续')
+    data['budget_hold'] = True
+    save_state(f, key, data)
+    if not one(conn, 'SELECT id FROM reports WHERE status="open" AND film_id=? AND seq_key=? AND '
+                     '(dedupe_key LIKE "budget-total:%" OR dedupe_key LIKE "budget-hold:%")', f['id'], key):
+        create_report(conn, 'ask', None, f['id'], key,
+                      f'{seq_label(f, key)} 功能累计已用 {fmt_tokens(used)}，超过合计预算 {fmt_tokens(lim)}；执行者要交接换会话，'
+                      f'调度器先不拉起接班会话、功能已挂起。\n追加预算：`mashu feature budget --ref {ref} --budget <新合计>`；'
+                      f'确认超额继续：`mashu feature budget --ref {ref} --confirm-over`；不做了就 `mashu stop` / 归档。',
+                      summary=f'{seq_label(f, key)} 功能 token 超预算，交接前等追加', options=['追加预算继续', '暂停功能'],
+                      holder='producer', dedupe_key=f'budget-hold:{f["id"]}/{key}:{lim}', auto_supersede=False)
+    if not wrote_handoff(c):
+        auto_handoff(conn, c, '功能累计 token 超预算，交接时挂起')
+    end_camera(conn, c['id'], 'wrap', data['blocker'])
+    notice(conn, channel_of(c), f'「{c["name"]}」交接后不自动续会话：{data["blocker"]}')
+    log_event(conn, 'budget-hold', c, level='warn', value=used, limit=lim)
+    return True
+
+
+def release_budget_hold(conn, f, key, data, why):
+    """子脑追加预算 / 确认超额后：清掉超预算挂起，结案对应的卡，给功能发消息拉起执行者从 handoff 续做。"""
+    data.pop('budget_hold', None)
+    if (data.get('blocker') or '').startswith(BUDGET_HOLD_PREFIX):
+        data['blocker'] = ''
+    save_state(f, key, data)
+    for r in rows(conn, 'SELECT id FROM reports WHERE status="open" AND film_id=? AND seq_key=? AND '
+                        '(dedupe_key LIKE "budget-total:%" OR dedupe_key LIKE "budget-hold:%")', f['id'], key):
+        close_report(conn, r['id'], why, 'producer', status='closed')
+    ch = f'{f["id"]}/{key}'
+    if not data.get('blocker') and not seq_done(data) and not active_crew(conn, f['id'], key):
+        post(conn, 'system', ch, 'note', f'[系统] {why}。超预算挂起已解除，先读 handoff.md，按「下一步」续做。', target=f'crew:{ch}')
 
 
 def budget_guard(conn):
@@ -2162,9 +2256,22 @@ def budget_guard(conn):
                         options=['要求立即交接', '允许继续本会话'], holder='producer',
                         dedupe_key=f'budget-15x:{c["id"]}',
                     )
-            tot_lim = b.get('total')
+            tot_lim = feature_budget_total(f, b)      # 没写合计就用项目 rules.md 的「token 上限」
             if tot_lim and int(tot_lim) > 0:
                 feat_tok = feature_total_tokens(conn, f['id'], c['seq_key'])
+                if int(tot_lim) * 0.8 <= feat_tok < int(tot_lim):
+                    k80 = f'budget_80:{f["id"]}/{c["seq_key"]}'
+                    if meta_get(conn, k80) != str(int(tot_lim)):
+                        meta_set(conn, k80, str(int(tot_lim)))
+                        log_event(conn, 'budget-feature-80', c, value=feat_tok, limit=int(tot_lim))
+                        create_report(
+                            conn, 'tell', None, f['id'], c['seq_key'],
+                            f'{seq_label(f, c["seq_key"])} 功能累计已用 {fmt_tokens(feat_tok)}，到合计预算 {fmt_tokens(tot_lim)} 的 '
+                            f'{feat_tok / int(tot_lim):.0%}。超过 100% 后执行者交接时不再自动续会话，要追加的话提前 '
+                            f'`mashu feature budget --ref {f["id"]}/{seq_num(c["seq_key"])} --budget <新合计>`。',
+                            summary=f'{seq_label(f, c["seq_key"])} 功能 token 已用到预算 80%', holder='producer', msg_type='fyi',
+                            dedupe_key=f'budget-80:{f["id"]}/{c["seq_key"]}:{int(tot_lim)}',
+                        )
                 confirmed_tok = int(b.get('confirmed_tokens') or 0) if b.get('confirmed_over_at') else 0
                 if feat_tok >= int(tot_lim) and (not confirmed_tok or feat_tok > confirmed_tok):
                     kt = f'budget_total:{f["id"]}/{c["seq_key"]}'
@@ -2175,8 +2282,9 @@ def budget_guard(conn):
                         create_report(
                             conn, 'ask', None, f['id'], c['seq_key'],
                             f'{seq_label(f, c["seq_key"])} 功能累计已用 {fmt_tokens(feat_tok)}，'
-                            f'超过功能合计预算（{fmt_tokens(tot_lim)}）（不强杀）。'
-                            f'请决定追加预算（`mashu feature budget --ref {f["id"]}/{seq_num(c["seq_key"])} --budget <新合计>`）或暂停。',
+                            f'超过功能合计预算（{fmt_tokens(tot_lim)}）（不强杀；执行者下次交接时不自动续会话，等你决定）。'
+                            f'请决定追加预算（`mashu feature budget --ref {f["id"]}/{seq_num(c["seq_key"])} --budget <新合计>`，'
+                            f'或 `--confirm-over` 确认超额继续）或暂停。',
                             summary=f'{seq_label(f, c["seq_key"])} 功能合计 token 超预算',
                             options=['追加预算继续', '暂停功能'], holder='producer',
                             dedupe_key=f'budget-total:{f["id"]}/{c["seq_key"]}:{stamp}',
@@ -2434,7 +2542,8 @@ def status_text(f, key):
     if shas:
         lines.append('本功能的提交：' + ' '.join(x[:8] for x in shas[:12]) + f'（提交信息以 {feature_tag(f, key)} 开头）')
     if data.get('budget'):
-        lines.append(f'token 预算：{budget_label(data["budget"])}')
+        dflt = None if not isinstance(data['budget'], dict) or data['budget'].get('total') else project_budget_total(f)
+        lines.append(f'token 预算：{budget_label(data["budget"])}' + (f'（合计按项目 rules.md 默认 {fmt_tokens(dflt)}）' if dflt else ''))
     for st in data.get('stages', []):
         if isinstance(st.get('check_result'), dict):
             ck = st['check_result']
@@ -4472,16 +4581,17 @@ def _resume_after_user_reply(conn, r, reply_text='', already_notified_crew=False
     """用户答复了曾触发自动阻塞的真人卡：自动 clear blocker，并拉起执行者继续。"""
     if not (r.get('film_id') and r.get('seq_key')):
         return False
+    unparked = ask_unpark(conn, r, reply_text, already_notified_crew)
     f = film(conn, r['film_id'])
     if not f:
-        return False
+        return unparked
     data = seq_state(f, r['seq_key'])
     if not data:
-        return False
+        return unparked
     blocker = data.get('blocker') or ''
     matched = (data.get('auto_block_report') == r['id']) or (f'等用户 #{r["id"]}' in blocker)
     if not matched:
-        return False
+        return unparked
     data['blocker'] = ''
     data.pop('auto_block_report', None)
     save_state(f, r['seq_key'], data)
@@ -4492,6 +4602,107 @@ def _resume_after_user_reply(conn, r, reply_text='', already_notified_crew=False
         post(conn, 'system', ch, 'note',
              f'用户已答复 #{r["id"]}' + (f'：{ans}' if ans else '') + '。阻塞已自动解除，请从断点继续。',
              target=f'crew:{ch}', report_id=r['id'])
+    return True
+
+
+def ask_parked(data):
+    """功能是否因执行者请示超时被挂起（ask_park_report 记卡号，blocker 还在）。"""
+    return bool(data) and bool(data.get('ask_park_report')) and bool((data.get('blocker') or '').strip())
+
+
+def crew_ask_park(conn, now=None):
+    """执行者的请示（发给子脑 / 主脑 / 用户的 ask）挂满 crew_ask_park_minutes 没回复（#161）：
+    功能 block「等请示 #N 回复：…」，叫执行者写 handoff 后 finish 收工；执行者空闲又过 handoff_grace_minutes 还没收工，
+    调度器代写交接并停掉。每张卡只挂一次（meta ask_park:<卡号>）。卡结案（回复、结案、被取代）后解除并拉起续做。"""
+    now = now or time.time()
+    lim = (cfg('crew_ask_park_minutes') or 0) * 60
+    for k in [x['k'] for x in rows(conn, 'SELECT k FROM meta WHERE k LIKE "ask_park:%"')]:
+        r = one(conn, 'SELECT * FROM reports WHERE id=?', int(k.split(':', 1)[1]))
+        if not r or r['status'] != 'open':       # 兜底：别的路径结了卡（被取代、过时清理）
+            if r:
+                ask_unpark(conn, r, r.get('answer') or '')
+            else:
+                conn.execute('DELETE FROM meta WHERE k=?', (k,))
+                conn.commit()
+            continue
+        f = film(conn, r['film_id'])
+        data = seq_state(f, r['seq_key']) if f else None
+        c = active_crew(conn, r['film_id'], r['seq_key'])
+        if not (c and c['state'] in LIVE and not c['wrap_reason'] and ask_parked(data) and data['ask_park_report'] == r['id']):
+            continue
+        parked_at = float(meta_get(conn, k) or now)
+        if c['last_stop'] < c['last_active'] or now - parked_at < (cfg('handoff_grace_minutes') or 10) * 60:
+            continue
+        try:
+            if bg_tasks_of(conn, c):
+                continue
+        except Exception:
+            pass
+        if not wrote_handoff(c):
+            auto_handoff(conn, c, f'请示 #{r["id"]} 超时挂起后执行者没按时交接，调度器代写')
+        end_camera(conn, c['id'], 'wrap', data['blocker'])
+        _drop_park_notice(conn, r)      # 没送到的「请写交接收工」别再把执行者拉起来
+        notice(conn, channel_of(c), f'「{c["name"]}」收工：{data["blocker"]}；回复到了会自动拉起续做')
+        log_event(conn, 'ask-park-stop', c, report=r['id'])
+    if lim <= 0:
+        return
+    for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND source_role="crew" AND film_id IS NOT NULL '
+                        'AND seq_key IS NOT NULL AND holder IN ("producer","assistant","executive") AND created_at<? ORDER BY id',
+                  now - lim):
+        if infer_msg_type(r) != 'ask' or r['gate'] or r['confirm_stage'] or meta_get(conn, f'ask_park:{r["id"]}'):
+            continue
+        m = dict(report_meta(r))
+        if m.get('ask_parked_at'):
+            continue
+        f = film(conn, r['film_id'])
+        data = seq_state(f, r['seq_key']) if f else None
+        c = active_crew(conn, r['film_id'], r['seq_key'])
+        # 执行者已不在（回复照常投递并拉起）、功能已有别的阻塞或已做完：不挂
+        if not data or seq_done(data) or (data.get('blocker') or '').strip() or not c or c['state'] not in LIVE or c['wrap_reason']:
+            continue
+        mins = int((now - (r['created_at'] or now)) / 60)
+        data['blocker'] = f'等请示 #{r["id"]} 回复：{_short_text(r["summary"] or r["text"], 40)}'
+        data['ask_park_report'] = r['id']
+        save_state(f, r['seq_key'], data)
+        m['ask_parked_at'] = now
+        conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(m, ensure_ascii=False), r['id']))
+        meta_set(conn, f'ask_park:{r["id"]}', now)
+        post(conn, 'system', channel_of(c), 'notice',
+             f'[系统] 你的请示 #{r["id"]} 已 {mins} 分钟没有回复，调度器已把本功能挂起（阻塞「{data["blocker"]}」），不要空等：'
+             f'先 `mashu handoff --now "现状" --next "拿到 #{r["id"]} 的回复后怎么做"`，再 `mashu finish --reason "等请示 #{r["id"]} 回复"` 收工。'
+             '回复到了会自动解除阻塞、拉起新会话从 handoff 续做。', target=target_of(c), report_id=r['id'])
+        notice(conn, channel_of(c), f'#{r["id"]} 请示 {mins} 分钟没回复：已挂起本功能并请「{c["name"]}」写交接收工，回复到了自动拉起')
+        log_event(conn, 'ask-park', c, report=r['id'], minutes=mins)
+
+
+def _drop_park_notice(conn, r):
+    conn.execute('UPDATE messages SET delivered=1 WHERE delivered=0 AND sender="system" AND kind="notice" AND report_id=? AND target=?',
+                 (r['id'], f'crew:{r["film_id"]}/{r["seq_key"]}'))
+    conn.commit()
+
+
+def ask_unpark(conn, r, reply_text='', notified=False):
+    """请示超时挂起的卡有了结果（回复 / 结案）：清掉阻塞；执行者不在且这次没投递消息给它，就发一条消息拉起续做。"""
+    k = f'ask_park:{r["id"]}'
+    if not meta_get(conn, k):
+        return False
+    conn.execute('DELETE FROM meta WHERE k=?', (k,))
+    conn.commit()
+    f = film(conn, r['film_id']) if r.get('film_id') else None
+    data = seq_state(f, r['seq_key']) if f and r.get('seq_key') else None
+    _drop_park_notice(conn, r)
+    if not data or data.get('ask_park_report') != r['id']:
+        return False
+    data.pop('ask_park_report', None)
+    if (data.get('blocker') or '').startswith(f'等请示 #{r["id"]} '):
+        data['blocker'] = ''
+    save_state(f, r['seq_key'], data)
+    ch = f'{f["id"]}/{r["seq_key"]}'
+    notice(conn, ch, f'请示 #{r["id"]} 有结果了，已解除挂起' + ('' if data.get('blocker') else '，执行者续做'))
+    if not notified and not data.get('blocker') and not seq_done(data) and not active_crew(conn, f['id'], r['seq_key']):
+        ans = (reply_text or '').strip()[:300]
+        post(conn, 'system', ch, 'note', f'[系统] 请示 #{r["id"]} 有结果了' + (f'：{ans}' if ans else '') +
+             '。挂起已解除，先读 handoff.md，从断点继续。', target=f'crew:{ch}', report_id=r['id'])
     return True
 
 
@@ -5420,6 +5631,7 @@ def close_report_action(conn, rid, cam, why, silent=False, confirm=False):
     add_route(conn, rid, action='close', who=who, level=role, note=why.strip(), silent=bool(silent))
     audit(conn, role, 'close', r['film_id'], r['seq_key'], f'#{rid} {"静默" if silent else ""}结案：{why.strip()}')
     notice(conn, report_channel(r), f'#{rid} 已由{who}{"静默" if silent else ""}结案：{why.strip()}')
+    ask_unpark(conn, r, f'已结案：{why.strip()}')     # 请示超时挂起的卡被结案：解除并拉起执行者
     return dict(id=rid, status=status, why=why.strip(), silent=bool(silent), closed_by=role)
 
 
@@ -6386,6 +6598,8 @@ def finish_checks(conn, c):
             notes.append('自动检查：已获豁免（用掉了）')
         else:
             res = run_check(f, key, n, repos, data.setdefault('docs_baseline', {}))
+            if not res['unconfigured']:
+                meta_set(conn, f'ran_check:{c["id"]}', time.time())
             st['check_result'] = dict(ok=res['ok'], unconfigured=res['unconfigured'], evidence=res['path'], at=now_iso())
             if res['unconfigured']:
                 notes.append('项目还没配置 .mashu/check.sh')
@@ -6773,7 +6987,9 @@ def handle_wrap(conn, c):
     """finish 之后、本轮结束时处理（04-B11）。功能全部完成 → 执行者收工；其余（上下文交接、阶段没做完就 finish、
     子脑、主脑）→ 同一个身份在同一个窗格换新会话。非上下文交接时，手上有未结上报先等（04-B12）；上下文交接不等。"""
     ctx_wrap = bool(c['context_warned']) or '强制' in (c['wrap_reason'] or '')
-    if not ctx_wrap:
+    f = film(conn, c['film_id']) if c['role'] == 'crew' else None
+    parked = bool(f) and ask_parked(seq_state(f, c['seq_key']))      # 请示超时挂起：不等那张卡，直接收工
+    if not ctx_wrap and not parked:
         pending_src = one(conn, 'SELECT id FROM reports WHERE status="open" AND source_camera=? AND kind NOT IN '
                                 '("tell","report","stage-done","sequence-done") LIMIT 1', c['id'])
         holding = c['role'] in ('producer', 'assistant') and open_reports(conn, c['role'], c['film_id'] if c['role'] == 'producer' else None)
@@ -6781,8 +6997,7 @@ def handle_wrap(conn, c):
             return
     reason = c['wrap_reason'] or ''
     if c['role'] == 'crew':
-        f = film(conn, c['film_id'])
-        blocker = f and not ctx_wrap and (seq_state(f, c['seq_key']) or {}).get('blocker')
+        blocker = f and (not ctx_wrap or parked) and (seq_state(f, c['seq_key']) or {}).get('blocker')
         if blocker and not seq_done(seq_state(f, c['seq_key'])):     # 功能阻塞 / 暂停：不换新会话空等，收工释放并发槽
             end_camera(conn, c['id'], 'wrap', f'功能阻塞：{blocker}')
             notice(conn, channel_of(c), f'「{c["name"]}」收工：功能阻塞「{blocker}」；解除后发消息会拉起新执行者')
@@ -6795,6 +7010,8 @@ def handle_wrap(conn, c):
                 return
             end_camera(conn, c['id'], 'wrap', reason)
             notice(conn, channel_of(c), f'「{c["name"]}」收工：{reason}')
+            return
+        if budget_hold_on_handoff(conn, c, f):      # 功能累计超预算没确认：不续会话，等子脑追加
             return
     if c['role'] == 'crew':
         # 换会话空转保护：198 曾在功能状态没标完成时，每 20 秒换一个新会话（每个都说「做完了」又 finish）
@@ -7273,6 +7490,7 @@ def _tick(conn):
     budget_guard(conn)
     report_timeouts(conn)
     triage_reports(conn)
+    crew_ask_park(conn)
     peer_wait_tick(conn)
     auto_archive_tick(conn)
     worktree_tick(conn)
@@ -10265,6 +10483,9 @@ def record_docs_usage(conn, c, f, tool, ti):
         meta_set(conn, key, json.dumps(summary, ensure_ascii=False))
 
 
+RAN_CHECK_RX = re.compile(r'\.mashu/check\.sh|caesar[-_]docs\S*\s+validate\b')
+
+
 def _pretool(tool, ti):
     conn = db()
     c = env_camera(conn)       # 安全拦截对嵌套子会话照样生效，不用 hook_camera
@@ -10286,6 +10507,8 @@ def _pretool(tool, ti):
             cmd = ti.get('command', '')
             if writes_protected_state(cmd):
                 return deny('acceptance.json 和 state.json 只能用 mashu ac / mashu feature 修改')
+            if RAN_CHECK_RX.search(cmd):      # finish 时据此判断本会话跑没跑过检查（#165）
+                meta_set(conn, f'ran_check:{c["id"]}', time.time())
         elif tool in ('Edit', 'Write', 'MultiEdit', 'NotebookEdit'):
             why = edit_guard(conn, c, f, ti.get('file_path') or ti.get('notebook_path') or '')
             if why:
@@ -11901,14 +12124,74 @@ def _run_release_check(repo, target_sha, cur_sha=None):
                     status_seconds=probe['seconds'])
 
 
+INVARIANTS_FILE = '.mashu/invariants.json'
+
+
+def check_invariants(root, read=None):
+    """不可回退的用户决定（#168）：读 <root>/.mashu/invariants.json 的 invariants 列表，逐条核对 file 的内容：
+    contains / not_contains 是字面子串，match / not_match 是正则（多行模式）。read(相对路径) 返回文本或 None，
+    默认读 root 下的文件（发布门禁传按提交读的）。返回 (条目数, [违反说明…])；没有这个文件返回 (0, [])。"""
+    root = Path(root)
+    if read is None:
+        def read(rel):
+            p = root / rel
+            return p.read_text(errors='replace') if rel and p.is_file() else None
+    raw = read(INVARIANTS_FILE)
+    if raw is None:
+        return 0, []
+    try:
+        doc = json.loads(raw)
+    except ValueError as exc:
+        return 0, [f'{INVARIANTS_FILE} 不是合法 JSON：{exc}']
+    items = doc.get('invariants') if isinstance(doc, dict) else doc
+    items = [x for x in items if isinstance(x, dict)] if isinstance(items, list) else []
+    bad = []
+    for it in items:
+        label, fn = f'{it.get("id") or "?"}（{it.get("source") or "来源未写"}：{it.get("desc") or ""}）', it.get('file') or ''
+        text = read(fn)
+        if text is None:
+            bad.append(f'{label}：找不到文件 {fn or "（没写 file）"}')
+            continue
+        try:
+            miss = [f'「{s}」' for s in it.get('contains') or [] if s not in text]
+            miss += [f'/{p}/' for p in it.get('match') or [] if not re.search(p, text, re.M)]
+            hit = [f'「{s}」' for s in it.get('not_contains') or [] if s in text]
+            hit += [f'/{p}/' for p in it.get('not_match') or [] if re.search(p, text, re.M)]
+        except re.error as exc:
+            bad.append(f'{label}：正则写错了（{exc}）')
+            continue
+        if miss:
+            bad.append(f'{label}：{fn} 缺少 ' + '、'.join(miss))
+        if hit:
+            bad.append(f'{label}：{fn} 不应出现 ' + '、'.join(hit))
+    return len(items), bad
+
+
+def _invariants_gate(repo, target_sha):
+    """发布门禁里按目标提交的内容核对 invariants.json；有违反就拒发（check_failed）。返回条目数。"""
+    def read(rel):
+        rc, out, _ = _git_output(repo, 'show', f'{target_sha}:{rel}') if rel else (1, '', '')
+        return out if rc == 0 else None
+    n, bad = check_invariants(repo, read)
+    if bad:
+        fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：违反不可回退的用户决定（{INVARIANTS_FILE}）\n- ' + '\n- '.join(bad),
+             fix='把这些用户定过的行为改回来（合并上游时常被冲掉）并提交后再发布；确实要改，先问用户，再改 invariants.json',
+             exit_code=EXIT_RULE, data={'sha': target_sha, 'failures': bad})
+    return n
+
+
 def release_gate(repo, target_sha, cur_sha, *, full):
     """发布门禁（#63）：网页「重启服务」、mashu restart-server、mashu release 共用。
+    换版本都先核对 .mashu/invariants.json（不可回退的用户决定，#168），不看 full。
     full（mashu release）：check.sh 单测 + 知识地图 + 状态接口测速。
     快速（网页按钮、restart-server，用户要求重启要快）：换版本时查语法 + 状态接口测速（约 2 秒），不跑单测；同一版本重启全免。
     返回 dict(ran, skipped, status_seconds)。"""
     if not full and target_sha == cur_sha:
         return dict(ran=[], skipped=['全部（同版本重启）'], status_seconds=None, check_skipped=True)
     ran, skipped = [], []
+    n_inv = _invariants_gate(repo, target_sha)      # 不可回退的用户决定：换版本就查，不看 check 开关（毫秒级）
+    if n_inv:
+        ran.append(f'不可回退约定 {n_inv} 条')
     if full:
         chk = _run_release_check(repo, target_sha, cur_sha=cur_sha)
         (skipped if chk['skipped'] else ran).append('check.sh（单测、知识地图）')
@@ -11924,6 +12207,18 @@ def release_gate(repo, target_sha, cur_sha, *, full):
     else:
         skipped.append(_probe_text(probe))
     return dict(ran=ran, skipped=skipped, status_seconds=probe['seconds'], check_skipped=not full)
+
+
+def cmd_invariants(args):
+    """mashu invariants：核对工作区（或 --root）里 .mashu/invariants.json 登记的不可回退的用户决定（#168）。"""
+    root = Path(getattr(args, 'root', None) or CONTENT).resolve()
+    n, bad = check_invariants(root)
+    if bad:
+        fail('invariant_violated', f'违反 {len(bad)} 条不可回退的用户决定（{INVARIANTS_FILE}）：\n- ' + '\n- '.join(bad),
+             fix='把这些用户定过的行为改回来（合并上游时常被冲掉）；确实要改，先问用户，再改 invariants.json',
+             exit_code=EXIT_RULE, data=dict(root=str(root), total=n, failures=bad))
+    out_ok(dict(root=str(root), total=n, failures=[]),
+           f'不可回退约定 {n} 条，全部满足' if n else f'{root / INVARIANTS_FILE} 不存在或没有条目', as_json=getattr(args, 'json', False))
 
 
 def cmd_state_probe(args):
@@ -11980,12 +12275,12 @@ def release_identity(conn=None, entry='cli'):
     return dict(entry='cli', session=s, actor=s)
 
 
-CHECK_LOGIC_FILES = ('.mashu/check.sh', 'mashu/release_health.py')
+CHECK_LOGIC_FILES = ('.mashu/check.sh', '.mashu/invariants.json', 'mashu/release_health.py')
 CHECK_LOGIC_FUNCS = {'release_runtime', 'release_logged', 'restart_auto', 'release_gate', '_run_release_check', '_probe_gate',
                      'state_probe', '_run_probe_once', '_record_state_probe', '_temp_worktree', '_assert_compiles',
                      '_assert_runtime_compatible', 'cmd_release', 'cmd_restart_server', 'cmd_state_probe',
                      'spawn_release_health', 'release_provenance', 'ensure_commit_trailer_hook', 'timed_status_data',
-                     'record_state_timing', 'quarantined', '_keep_runtime_meta'}
+                     'record_state_timing', 'quarantined', '_keep_runtime_meta', 'check_invariants', '_invariants_gate'}
 SESSION_TRAILER = 'Mashu-Session'
 _TRAILER_HOOK = '''#!/bin/sh
 # mashu-session-trailer：麻薯会话里的提交自动带会话编号（调度器安装，见 studio.ensure_commit_trailer_hook）
@@ -12907,18 +13202,21 @@ def cmd_finish(args):
     c = my_camera(conn)
     msg = ''
     as_json = getattr(args, 'json', False)
+    check_tip = ''
     if c['role'] == 'crew':
         ok, msg = finish_checks(conn, c)
         if not ok:
             fail('finish_blocked', '不能交接：' + msg,
                  fix='补齐交接或修复检查项后再运行 mashu finish --reason "完成"', exit_code=EXIT_RULE)
+        check_tip = finish_check_tip(conn, c)
         f = film(conn, c['film_id'])
         data = seq_state(f, c['seq_key'])
         st = next((x for x in (data or {}).get('stages', []) if x['id'] == (c['stage_no'] or 1)), None)
         if st and st['status'] == '已完成':
             action, info = advance_crew(conn, c)       # 阶段之间不换人；'hold'（功能阻塞）直接收工
             if action not in ('done', 'hold') and not c['context_warned']:
-                out_ok(dict(action=action, info=info, note=msg), (f'{msg}。' if msg else '') + info, as_json=as_json)
+                out_ok(dict(action=action, info=info, note=msg, check_tip=check_tip),
+                       (f'{msg}。' if msg else '') + info + (f'\n{check_tip}' if check_tip else ''), as_json=as_json)
                 return
             if action != 'done':
                 msg = (f'{msg}；' if msg else '') + info
@@ -12927,9 +13225,32 @@ def cmd_finish(args):
         tip = f'还没写 {handoff_path(conn, c)}：本轮结束时会自动生成最小交接，最好先 `mashu handoff --now … --next …`。'
     conn.execute('UPDATE cameras SET wrap_reason=? WHERE id=?', (args.reason, c['id']))
     conn.commit()
-    out_ok(dict(wrap_reason=args.reason, note=msg, tip=tip),
-           '已登记：本轮结束后处理（做完就收工，没做完就同一个你换新会话接着做）。' + (f'{msg}。' if msg else '') + tip + '现在结束本轮。',
+    out_ok(dict(wrap_reason=args.reason, note=msg, tip=tip, check_tip=check_tip),
+           '已登记：本轮结束后处理（做完就收工，没做完就同一个你换新会话接着做）。' + (f'{msg}。' if msg else '') + tip + '现在结束本轮。'
+           + (f'\n{check_tip}' if check_tip else ''),
            as_json=as_json)
+
+
+def finish_check_tip(conn, c):
+    """#165：执行者本会话改过代码（范围内有未提交改动，或开工后有带本功能标签的提交），却没跑过 .mashu/check.sh /
+    caesar-docs validate（pretool 记 ran_check:<机位>）：finish 时提醒一次，不拦。返回提示文本或空串。"""
+    if not c['seq_key'] or meta_get(conn, f'ran_check:{c["id"]}') or meta_get(conn, f'check_tip:{c["id"]}'):
+        return ''
+    f = film(conn, c['film_id'])
+    if not f:
+        return ''
+    try:
+        changed = bool(own_dirty(f, c['seq_key']))
+        if not changed and c['started_at']:
+            since = datetime.datetime.fromtimestamp(c['started_at']).isoformat()
+            changed = bool(feature_commit_entries(f, c['seq_key'], since))
+    except Exception:
+        return ''
+    if not changed:
+        return ''
+    meta_set(conn, f'check_tip:{c["id"]}', time.time())
+    cmd = 'bash .mashu/check.sh' if (film_docs(f) / 'check.sh').is_file() else 'caesar-docs validate'
+    return f'提醒（本会话只提示这一次，不拦）：本会话改过代码，但没看到跑过 `{cmd}`；没验证过的话，先跑一遍再交付。'
 
 
 def cmd_worktree(args):
@@ -13699,6 +14020,10 @@ CMD_EXAMPLES = {
         'mashu release --rollback',
         'mashu release --same',
     ],
+    'invariants': [
+        'mashu invariants',
+        'mashu invariants --root /path/to/mashu_studio --json',
+    ],
     'state-probe': [
         'mashu state-probe',
         'mashu state-probe --code state/runtime --json',
@@ -13938,6 +14263,8 @@ def build_parser(include_selfiter=True):
     s.add_argument('--same', action='store_true', help='不换版本，仅重启服务')
     s.add_argument('--sha', help='指定发布的提交（默认 HEAD）')
     s.add_argument('--dry-run', action='store_true', help='只跑检查并预览结果，不切换快照也不重启')
+    s = add('invariants', help='核对 .mashu/invariants.json 登记的不可回退的用户决定（合并上游后、发布前跑）；有违反返回非 0')
+    s.add_argument('--root', help='仓库根目录（默认工作区）')
     s = add('state-probe', help='状态接口测速：用指定代码和真实数据只读副本跑一次 status_data，超限 / 出错 / 未验证返回非 0')
     s.add_argument('--code', help='代码目录（默认工作区；可指运行快照 state/runtime）')
     s.add_argument('--limit', type=float, help='耗时上限秒数（默认 release_status_max_seconds=5）')
@@ -14081,7 +14408,7 @@ def main(argv=None):
         'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills,
         'statusline': cmd_statusline, 'hook-prompt': cmd_hook_prompt, 'hook-stop': cmd_hook_stop, 'hook-notify': cmd_hook_notify,
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,
-        'release': cmd_release, 'restart-server': cmd_restart_server, 'state-probe': cmd_state_probe, 'gemini-models': cmd_gemini_models, 'platforms': cmd_platforms,
+        'release': cmd_release, 'restart-server': cmd_restart_server, 'state-probe': cmd_state_probe, 'invariants': cmd_invariants, 'gemini-models': cmd_gemini_models, 'platforms': cmd_platforms,
         'opencode-models': cmd_opencode_models, 'init': cmd_init, 'account': cmd_account, 'preset': cmd_preset, 'config': cmd_config,
         'self-iterate': lambda a: __import__('selfiter').cmd(a)}[cmd]
     try:

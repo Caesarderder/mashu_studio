@@ -1,0 +1,20 @@
+{
+  "说明": "不可回退的用户决定（#168）：合并上游、重构都不能改回去。发布门禁（换版本时）和 mashu invariants、tests/test_invariants.py 都按这里核对。每条：id、source（用户原话或卡号）、desc、file（仓库内相对路径）、contains / not_contains（字面子串）、match / not_match（正则，多行模式），后四项可选。确实要改，先问用户，再改这里。",
+  "invariants": [
+    {
+      "id": "web-restart-same",
+      "source": "用户 #402",
+      "desc": "网页「重启服务」按钮只重启、不换版本；发布新版本由主脑 mashu-dev release 做",
+      "file": "web/app.js",
+      "contains": [
+        "closest('[data-restart]')) return restartServer({ same: true })"
+      ],
+      "not_contains": [
+        "restartServer({ auto: true })"
+      ],
+      "not_match": [
+        "data-restart[^\\n]*auto\\s*:\\s*true"
+      ]
+    }
+  ]
+}
