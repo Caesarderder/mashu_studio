@@ -130,10 +130,10 @@ class TestSchedule(SelfIterBase):
         self.seed()
         self.baseline_yesterday()
         before = studio.one(self.conn, 'SELECT COUNT(*) n FROM cameras WHERE role="crew"')['n']
-        self.setenv(FAKE_SI_SLEEP='1')
+        self.setenv(FAKE_SI_SLEEP='5')   # 假 claude 跑 5 秒；tick 在并行单测高负载下自身可能超 1 秒，阈值留到 3 秒
         t0 = time.time()
         studio.tick(self.conn)
-        self.assertLess(time.time() - t0, 1.0, 'tick 不能等 claude 跑完')
+        self.assertLess(time.time() - t0, 3.0, 'tick 不能等 claude 跑完')
         self.assertEqual([r['status'] for r in self.runs()], ['running'])
         self.join_threads()
         r = self.runs()
