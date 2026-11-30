@@ -71,9 +71,9 @@ LIVE = ('running', 'idle')
 DEFAULTS = dict(
     brain_review_enabled=False,   # #23：默认关闭（验收后再开）；打开后给每个项目建「子脑每日复盘」定时任务（建出默认停用，确认后再启用）
     brain_review_time='03:30',
-    stages=3,                     # 并发槽：每个账号（Claude、Codex 每个号、Gemini、OpenCode 各算一个）同时跑的写代码执行者上限；总数不封顶
+    stages=0,                     # 已废弃：不再限制每个 CLI 账号同时跑的执行者数（用户 2026-11-30）；留着兼容旧配置
     producer_desks=3,             # 子脑并发：同时运行中的子脑上限
-    max_stages_per_film=0,        # 已废弃：项目不再限并发，只按账号限（stages）；留着兼容旧配置
+    max_stages_per_film=0,        # 已废弃：项目与各账号均不限并发；留着兼容旧配置
     hotspot_lease_minutes=15,
     peer_wait_minutes=30,         # 点对点等待超时分钟数：超时先提示已超时，再过一拍自动清除
     scan_roots=['~/workspace'],   # 扫描未登记项目的根目录
@@ -6640,7 +6640,7 @@ def crew_linger_guard(conn):
         archived = bool(f) and seq_flag(conn, f, c['seq_key'], 'archive', data)
         if f and not archived and not seq_done(data):
             continue
-        yield_ = c['film_id'] in queued or (queued and crew_by_account(conn).get(cam_account_key(conn, c), 0) >= cfg('stages'))   # 有新功能在排队就让位
+        yield_ = c['film_id'] in queued   # 本项目有新功能在排队就让位
         if not f or archived or yield_ or time.time() - c['last_stop'] > limit:
             why = '功能已归档' if archived else '让位给排队的新功能' if yield_ else f'完成后空闲超过 {limit / 60:g} 分钟'
             end_camera(conn, c['id'], 'wrap', why)
@@ -6872,9 +6872,8 @@ def crew_by_account(conn):
 
 
 def full_accounts(conn, prov):
-    """这个平台里执行者已占满并发槽的号（自动选号时先避开）。"""
-    cap = cfg('stages')
-    return {k.split(':', 1)[1] for k, n in crew_by_account(conn).items() if n >= cap and k.startswith(prov + ':')}
+    """已废弃：不再限制每个 CLI 账号同时跑的执行者数（用户 2026-11-30），不把任何号标成已满。"""
+    return set()
 
 
 def queued_account_key(conn, c):
@@ -6932,15 +6931,7 @@ def launch_queue(conn):
             else:
                 meta_set(conn, f'qreason:{c["id"]}', f'只读名额已满 {r}/{r_max}')
             continue
-        # 项目不设并发上限（用户 2026-11-27）：只按账号限（每个订阅 / API 号同时最多 stages 个执行者）
-        k = queued_account_key(conn, c)
-        a_used, a_max = crew_by_account(conn).get(k, 0), cfg('stages')
-        if a_used >= a_max:
-            meta_set(conn, f'qreason:{c["id"]}', f'{account_key_label(k)} 已满 {a_used}/{a_max}')
-            if c['id'] not in _acct_full_noted:
-                _acct_full_noted.add(c['id'])
-                notice(conn, f'{f["id"]}/{c["seq_key"]}', f'排队：{account_key_label(k)} 已有 {a_max} 个执行者在跑（每个账号上限），等它空出来')
-            continue
+        # 项目与各 CLI 账号均不设并行上限（用户 2026-11-30）：不再因单号上限排队，只统计在跑数量
         for other, why in scope_conflicts(conn, f, c['seq_key']):
             text = f'#{seq_num(c["seq_key"])} 与 #{seq_num(other)} 并行，{why}。请子脑更新 .mashu/codex.md 的分工。'
             board_post(f, '调度器', text)
@@ -10863,7 +10854,7 @@ def status_data(conn):
     )
     return dict(
         assistant=asst, assistant_detail=a_det, assistant_detail_since=a_det_since, films=out_films, cameras=cams,
-        stages=dict(used=crew_slots(conn)[0], max=cfg('stages'),
+        stages=dict(used=crew_slots(conn)[0], max=0,
                     by_account=[dict(key=k, label=account_key_label(k), used=n) for k, n in sorted(crew_by_account(conn).items())]),
         reads=dict(used=crew_slots(conn)[1], max=cfg('read_slots')),
         desks=dict(used=live_count(conn, 'producer'), max=cfg('producer_desks')),
@@ -11063,7 +11054,7 @@ def cmd_callsheet(args):
     print(_format_runtime_line(data.get('runtime')))
     st = data['stages']
     per = '、'.join(f'{x["label"]} {x["used"]}' for x in st['by_account'])
-    print(f'状态总览 {today()}：执行者 {st["used"]} 个（每个账号上限 {st["max"]}{"：" + per if per else ""}），子脑并发 '
+    print(f'状态总览 {today()}：执行者 {st["used"]} 个在跑{"（" + per + "）" if per else ""}，子脑并发 '
           f'{data["desks"]["used"]}/{data["desks"]["max"]}，待用户处理 {len(data["inbox"])} 件，决策记录待追认 {data["decisions_pending"]} 条')
     for f in data['films']:
         if args.film and f['id'] != args.film:

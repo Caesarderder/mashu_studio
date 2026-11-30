@@ -1017,11 +1017,10 @@ body.panel-off .pg-btn::before { content: "‹"; }
 .qf-card.q-dim { opacity: .62; }
 .qf-h { display: flex; align-items: center; gap: 5px; font-size: 11px; line-height: 1.25; }
 .qf-name { font-weight: 650; color: var(--text); font-size: 11.5px; display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
-.qf-slots { display: inline-flex; align-items: center; gap: 3px; margin-left: auto; }
-.qf-cells { display: inline-flex; gap: 2px; align-items: center; }
-.qf-cells i { display: block; width: 4px; height: 6px; border-radius: 1.5px; background: var(--line-strong); }
-.qf-cells i.on { background: var(--accent); }
-.qf-sc { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.qf-slots { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; }
+.qf-run-dot { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: var(--accent); flex: none; }
+.qf-sc { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.qf-slots.running .qf-sc { color: var(--text-2); font-weight: 500; }
 .qf-age { font-size: 10px; color: var(--faint); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .qf-b { display: flex; flex-direction: column; gap: 1px; margin-top: 1px; }
 .qf-mini { display: none; }

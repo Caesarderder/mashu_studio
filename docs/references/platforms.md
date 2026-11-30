@@ -4,7 +4,7 @@ km_type: reference
 domain: mashu
 status: active
 owner: mashu
-last_verified: 2026-11-27
+last_verified: 2026-11-30
 source_of_truth:
   - mashu/studio.py
   - mashu/platforms.py
@@ -170,7 +170,7 @@ Codex 也支持兼容 OpenAI Responses 的 API 号：在模型池点「加 API �
 
 ### 1. 主文件结构（`state/studio.json`，0600）
 
-- `settings`：全局设置（并发槽 `stages` = 每个账号同时跑的执行者上限、备选切换阈值 `preset_fallback_pct` 默认 95、扫描根目录、端口、价格 `prices`、平台版本 `platform_versions` 等 `DEFAULTS` 键）。
+- `settings`：全局设置（备选切换阈值 `preset_fallback_pct` 默认 95、扫描根目录、端口、价格 `prices`、平台版本 `platform_versions` 等 `DEFAULTS` 键；旧 `stages`/`max_stages_per_film` 已废弃保留兼容，项目和各 CLI 账号均不设并行上限）。
 - `presets` / `role_presets`：模型池预设列表及各角色默认预设（`schema_version: 2`；首次迁移自动把旧 `defaults` 转成预设并备份到 `state/backup/model-pool-*`，旧 `defaults` 保留只读供回滚）。
 - `accounts`：模型池默认号（`defaults`）、账号清单及凭据（`items`：Gemini 的 RT/AT/过期时间，非本机 Codex 的 `auth.json` 内容；本机 Codex 号只记 `auth_ref: "local_cli"`，不复制 RT）、Gemini OAuth 客户端缓存（`gemini_clients`）。
 - `providers`：本机 CLI 引用标记与自定义 provider API key。

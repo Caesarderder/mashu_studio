@@ -803,7 +803,6 @@ function quotaAgeLong(at) {
   return `${Math.floor(mins / 1440)} 天前`;
 }
 function slotsForProv(prov) {
-  const max = Number((state.stages && state.stages.max) || 5);
   const by = (state.stages && state.stages.by_account) || [];
   let used = 0;
   const perAcct = {};
@@ -816,14 +815,11 @@ function slotsForProv(prov) {
       if (aid) perAcct[aid] = n;
     }
   }
-  return { used, max, perAcct };
+  return { used, perAcct };
 }
-function slotCellsHtml(used, max, tip = '') {
-  const cap = Math.max(1, Math.min(8, Number(max || 5)));
-  const fill = Math.max(0, Math.min(cap, Number(used || 0)));
-  let cells = '';
-  for (let i = 0; i < cap; i++) cells += `<i class="${i < fill ? 'on' : ''}"></i>`;
-  return `<span class="qf-slots" title="${esc(tip || `在跑执行者 ${used}/${max}`)}"><span class="qf-cells">${cells}</span><span class="qf-sc">${used}/${max}</span></span>`;
+function slotCellsHtml(used, tip = '') {
+  const n = Math.max(0, Number(used || 0));
+  return `<span class="qf-slots${n > 0 ? ' running' : ''}" title="${esc(tip || `当前 ${n} 个执行者在跑`)}">${n > 0 ? '<i class="qf-run-dot"></i>' : ''}<span class="qf-sc">${n} 在跑</span></span>`;
 }
 function nearestResetTs(...vals) {
   let best = null;
@@ -884,7 +880,7 @@ function qfCard(prov, name, slots, ageTxt, ageTip, bodyHtml, miniHtml, cardTip, 
 }
 function renderClaudeCard(data) {
   const sl = slotsForProv('claude');
-  const slots = slotCellsHtml(sl.used, sl.max, `Claude 在跑执行者 ${sl.used}/${sl.max}`);
+  const slots = slotCellsHtml(sl.used, `Claude 当前 ${sl.used} 个执行者在跑`);
   if (!data || data.installed === false) {
     const msg = data && data.installed === false ? '未安装' : '等会话的状态栏报上来';
     return qfCard('claude', 'Claude', slots, '', '', `<div class="qf-empty">${msg}</div>`, `<span class="qf-empty">${msg}</span>`, `Claude：${msg}`, '', data && data.installed === false);
@@ -914,9 +910,9 @@ function renderCodexCard(data) {
   const accList = cxAccts.length ? cxAccts : ((data && data.accounts) || []);
   const multi = accList.length > 1;
   const slTip = multi && Object.keys(sl.perAcct).length
-    ? `Codex 在跑执行者共 ${sl.used}（每号≤${sl.max}）：` + accList.map((a) => `${acctName(a)} ${sl.perAcct[a.id] || 0}/${sl.max}`).join('，')
-    : `Codex 在跑执行者 ${sl.used}/${sl.max}`;
-  const slots = slotCellsHtml(sl.used, sl.max, slTip);
+    ? `Codex 当前共 ${sl.used} 个执行者在跑：` + accList.map((a) => `${acctName(a)} ${sl.perAcct[a.id] || 0} 个`).join('，')
+    : `Codex 当前 ${sl.used} 个执行者在跑`;
+  const slots = slotCellsHtml(sl.used, slTip);
   const badge = multi ? `<i class="q-n">${accList.length}号</i>` : '';
   if (data && data.installed === false) {
     return qfCard('codex', 'Codex', slots, '', '', '<div class="qf-empty">未安装</div>', '<span class="qf-empty">未安装</span>', 'Codex 未安装', '', true);
@@ -929,7 +925,7 @@ function renderCodexCard(data) {
       const q = a.quota || {};
       const name = shortAcctLabel(a);
       const aRun = sl.perAcct[a.id] || 0;
-      const lbl = multi ? `<span class="qf-tag" title="${esc(acctName(a))}${aRun ? `（在跑 ${aRun}/${sl.max}）` : ''}">${esc(name)}</span>` : '';
+      const lbl = multi ? `<span class="qf-tag" title="${esc(acctName(a))}${aRun ? `（${aRun} 个在跑）` : ''}">${esc(name)}</span>` : '';
       if (a.kind === 'api' || q.billing === 'usage') {
         return `<div class="qf-row">${lbl}<span class="qf-empty">按量计费</span></div>`;
       }
@@ -958,7 +954,7 @@ function renderCodexCard(data) {
 }
 function renderGeminiCard(data) {
   const sl = slotsForProv('gemini');
-  const slots = slotCellsHtml(sl.used, sl.max, `Gemini 在跑执行者 ${sl.used}/${sl.max}`);
+  const slots = slotCellsHtml(sl.used, `Gemini 当前 ${sl.used} 个执行者在跑`);
   if (!data || data.installed === false) {
     return qfCard('gemini', 'Gemini', slots, '', '', '<div class="qf-empty">未安装</div>', '<span class="qf-empty">未安装</span>', 'Gemini (agy) 未安装', '', true);
   }
@@ -999,7 +995,7 @@ function renderGeminiCard(data) {
 }
 function renderOpenCodeCard(data) {
   const sl = slotsForProv('opencode');
-  const slots = slotCellsHtml(sl.used, sl.max, `OpenCode 在跑执行者 ${sl.used}/${sl.max}`);
+  const slots = slotCellsHtml(sl.used, `OpenCode 当前 ${sl.used} 个执行者在跑`);
   if (!data || data.installed === false) {
     return qfCard('opencode', 'OpenCode', slots, '', '', '<div class="qf-empty">未安装</div>', '<span class="qf-empty">未安装</span>', 'OpenCode 未安装', '', true);
   }
@@ -1037,15 +1033,15 @@ function sideFootHtml() {
   const tu = todayUsageSummary();
   const tokHtml = `今日 <b>${esc(fmtTok(tu.tokens || 0))}</b>${tu.cost ? ` · <b>$${Number(tu.cost).toFixed(2)}</b>` : ''}`;
   const tokTip = `今日 token 总数：${(tu.tokens || 0).toLocaleString()}${tu.cost ? `\n今日费用：$${Number(tu.cost).toFixed(4)}` : ''}`;
-  const st = state.stages || { used: 0, max: 5, by_account: [] };
+  const st = state.stages || { used: 0, by_account: [] };
   const byAcct = st.by_account || [];
-  const execTip = `执行者并发槽：每个账号各自最多同时 ${st.max} 个（项目不限并发）` + (byAcct.length ? '\n' + byAcct.map((x) => `${x.label}：${x.used}/${st.max}`).join('\n') : '');
+  const execTip = '当前在跑执行者（不限并发）' + (byAcct.length ? '\n' + byAcct.map((x) => `${x.label}：${x.used} 个在跑`).join('\n') : '');
   const desks = state.desks || { used: 0, max: 3 };
   const reads = state.reads && state.reads.used ? ` · 只读 ${state.reads.used}/${state.reads.max}` : '';
   return `<div class="qf-wrap">${cards}</div>
     <div class="qf-sum">
       <span class="qf-st" title="${esc(tokTip)}">${tokHtml}</span>
-      <span class="qf-st" title="${esc(execTip)}">执行 <b>${st.used || 0}</b>（每号≤${st.max}）</span>
+      <span class="qf-st" title="${esc(execTip)}">在跑 <b>${st.used || 0}</b></span>
       <span class="qf-st" title="同时在岗的子脑${reads ? `；${reads.slice(3)}` : ''}">子脑 <b>${desks.used}/${desks.max}</b></span>
     </div>`;
 }
@@ -1053,7 +1049,7 @@ function quotaPopHtml(prov) {
   const L = state.limits || {}, V = state.vendors || {};
   const rst = (w) => (w && w.resets_at ? resetText(w.resets_at) : '');
   const sl = slotsForProv(prov);
-  const slots = slotCellsHtml(sl.used, sl.max);
+  const slots = slotCellsHtml(sl.used, `${PROV_CN[prov] || prov} 当前 ${sl.used} 个执行者在跑`);
   let title = PROV_CN[prov] || prov, body = '', at = null;
   if (prov === 'claude') {
     const cl = L.claude || (L.five_hour || L.seven_day ? L : {}) || {};
@@ -1072,7 +1068,7 @@ function quotaPopHtml(prov) {
       body = list.map((a) => {
         const q = a.quota || {};
         const run = sl.perAcct[a.id] || 0;
-        const head = `<div class="qpop-sub"><b>${esc(acctName(a))}</b> <span class="ac-id">${esc(a.id)}</span>${a.plan ? ` <i class="ac-plan">${esc(a.plan)}</i>` : ''} · <span class="ac-st acs-${esc(a.disabled ? 'off' : a.status || '')}">${esc(a.disabled ? '已禁用' : a.status_cn || a.status || '')}</span> · 执行 ${run}/${sl.max}</div>`;
+        const head = `<div class="qpop-sub"><b>${esc(acctName(a))}</b> <span class="ac-id">${esc(a.id)}</span>${a.plan ? ` <i class="ac-plan">${esc(a.plan)}</i>` : ''} · <span class="ac-st acs-${esc(a.disabled ? 'off' : a.status || '')}">${esc(a.disabled ? '已禁用' : a.status_cn || a.status || '')}</span> · ${run} 个在跑</div>`;
         if (a.kind === 'api' || q.billing === 'usage') return head + `<div class="hint">按量计费${a.base_url ? ` · ${esc(a.base_url)}` : ''}</div>`;
         return head + quotaBars([
           ['5 小时', q.five_hour ? q.five_hour.used_percentage : null, q.five_hour ? rst(q.five_hour) : '等会话报上来'],
@@ -2341,7 +2337,7 @@ function panelInto(p) {
         <div style="margin-top:6px"><button class="btn" data-cam="digest-now">现在就要一份</button></div></div>
       <h3>今天</h3>
       <div class="kv"><span class="k">项目</span><div class="v">${state.films.length} 个项目，${state.films.reduce((n, f) => n + f.sequences.length, 0)} 个功能</div></div>
-      <div class="kv"><span class="k">并发槽</span><div class="v">${live} 个执行者在运行 · 每个账号上限 ${state.stages.max}（总数不限）</div></div>`;
+      <div class="kv"><span class="k">在跑执行者</span><div class="v">${live} 个执行者在运行（不限并发）</div></div>`;
     return;
   }
   const [f, s] = seqOf(current);
@@ -2363,7 +2359,7 @@ function panelInto(p) {
       <div class="kv"><span class="k">工程文件夹</span><div class="v path">${esc(f.path)}</div></div>
       <div class="kv"><span class="k">子脑</span><div class="v">${camText(f.producer, '休息中')}${f.producer ? ` · 上下文 ${pct(f.producer.context_pct)}` : ''}</div></div>
       <div class="kv"><span class="k">今日 token</span><div class="v">${num(b.today_tokens)}${b.today_cost != null ? ` · $${b.today_cost.toFixed(2)}` : ''}</div></div>
-      <div class="kv"><span class="k">同时运行上限</span><div class="v">项目不限；只按账号限（每个订阅 / API 号同时最多 ${num((state.stages && state.stages.max) || 5)} 个）</div></div>
+      <div class="kv"><span class="k">并发限制</span><div class="v">不限（项目和各 CLI 账号均不设并行上限）</div></div>
       <h3>功能</h3>${(acctsOf(f) ? acctGroups(f, f.sequences) : [[null, f.sequences]]).map(([a, list]) => (a ? `<div class="acct-sub">${acctDot(f, a.id)}${esc(a.name)}<b>${list.length}</b></div>` : '')
         + list.map((x) => `<div class="inbox-item" data-go="${esc(f.id)}/${esc(x.key)}">
         <div class="o">#${esc(x.num)} · ${esc(statusName(x))}</div>${strip(x.stages)} ${esc(x.title)}</div>`).join('')).join('') || '<div class="kv"><span class="k">还没有</span></div>'}

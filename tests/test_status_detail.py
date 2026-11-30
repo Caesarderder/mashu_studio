@@ -174,18 +174,15 @@ class StatusDetailTests(Base):
         self.assertIn('空闲 6 分钟 · 上次：idleit 第一步完成', cli_out)
 
     def test_queue_reasons_three_kinds_and_clear_on_launch(self):
-        # 1) 项目不限并发（用户 2026-11-27）；2) 账号满（账号上限 stages=2）
+        # 1) 项目和各 CLI 账号均不限并发（用户 2026-11-30）：即使留有旧 stages=2 也直接起、不排队
         studio.CONFIG_OVERRIDES.update(stages=2, read_slots=1)
         self._pitch_live('q1', '先跑1', idle=False)
         self._pitch_live('q2', '先跑2', idle=False)
-        _, k3, c3 = studio.pitch(self.conn, 'demo', 'q3', '等账号', title='账号满')
+        _, k3, c3 = studio.pitch(self.conn, 'demo', 'q3', '同账号不排队', title='同账号并行')
         studio.launch_queue(self.conn)
-        data = studio.status_data(self.conn)
-        s3 = self._seq_of(data, k3)
-        self.assertEqual(s3['status'], 'queued')
-        self.assertIn('已满 2/2', s3['detail'])
+        self.assertEqual(self.cam(c3['id'])['state'], 'running')
 
-        # 3) 只读名额满（standard 工作流阶段 1 writes=False，read_slots=1）
+        # 2) 只读名额满（standard 工作流阶段 1 writes=False，read_slots=1）
         _, kr1, cr1 = studio.pitch(self.conn, 'demo', 'r1', '只读1', title='只读1', playbook='standard')
         _, kr2, cr2 = studio.pitch(self.conn, 'demo', 'r2', '只读2', title='只读2', playbook='standard')
         studio.launch_queue(self.conn)
@@ -196,11 +193,11 @@ class StatusDetailTests(Base):
         self.assertEqual(sr2['status'], 'queued')
         self.assertIn('排队：只读名额已满 1/1', sr2['detail'])
 
-        # 放宽限制后启动，qreason 自动清除
-        studio.CONFIG_OVERRIDES.update(stages=5, read_slots=5)
+        # 放宽只读名额后启动，qreason 自动清除
+        studio.CONFIG_OVERRIDES.update(read_slots=5)
         studio.launch_queue(self.conn)
-        self.assertEqual(self.cam(c3['id'])['state'], 'running')
-        self.assertIsNone(studio.meta_get(self.conn, f'qreason:{c3["id"]}'))
+        self.assertEqual(self.cam(cr2['id'])['state'], 'running')
+        self.assertIsNone(studio.meta_get(self.conn, f'qreason:{cr2["id"]}'))
 
     def test_bg_tasks_list_and_detail(self):
         key, cam = self._pitch_live('bgit', '后台功能')

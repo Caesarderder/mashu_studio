@@ -301,25 +301,24 @@ class TestStudio(Base):
         self.assertEqual(self.cam(a['id'])['state'], 'running')
         self.assertEqual(self.cam(b['id'])['state'], 'running')
 
-    def test_stage_limit_is_per_account(self):
-        """并发槽按账号算：同一个号满了就排队，占着名额的换成别的号（Codex cx-9）后，Claude 这边空出来就能开。"""
+    def test_no_per_account_stage_limit(self):
+        """项目和各 CLI 账号均不设并行上限（用户 2026-11-30）：即使配置留有旧 stages=1 也不排队，仅按账号统计在跑数。"""
         studio.CONFIG_OVERRIDES['stages'] = 1
         conf = json.loads(studio.film_file('builda').read_text())
-        conf['max_stages'] = 5
+        conf['max_stages'] = 1
         studio.film_file('builda').write_text(json.dumps(conf))
         ka, kb = self.pitch('a')[0], self.pitch('b')[0]
         a, b = self.writing(ka, ['src/a/**']), self.writing(kb, ['src/b/**'])
         self.tick()
         self.assertEqual(self.cam(a['id'])['state'], 'running')
-        self.assertEqual(self.cam(b['id'])['state'], 'queued')
-        self.assertEqual(studio.crew_by_account(self.conn), {'claude': 1})
+        self.assertEqual(self.cam(b['id'])['state'], 'running')
+        self.assertEqual(studio.crew_by_account(self.conn), {'claude': 2})
+        self.assertEqual(studio.full_accounts(self.conn, 'claude'), set())
         studio.meta_set(self.conn, f'camprov:{a["id"]}', 'codex')
         studio.meta_set(self.conn, f'camacct:{a["id"]}', 'cx-9')
-        self.tick()
-        self.assertEqual(self.cam(b['id'])['state'], 'running')
         self.assertEqual(studio.crew_by_account(self.conn), {'claude': 1, 'codex:cx-9': 1})
         st = studio.status_data(self.conn)['stages']
-        self.assertEqual((st['used'], st['max']), (2, 1))
+        self.assertEqual((st['used'], st['max']), (2, 0))
         self.assertEqual([x['label'] for x in st['by_account']], ['Claude', 'Codex cx-9'])
 
     def test_user_chat_answers_open_card(self):
