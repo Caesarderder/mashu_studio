@@ -1,37 +1,92 @@
 #!/usr/bin/env bash
 set -eu
+# 全机只跑一份全量检查：用 state 外的锁文件 flock 排队（不继承锁 fd 给子进程，防 tmux 等后台进程占锁）。
+LOCK_FILE="${MASHU_CHECK_LOCK:-/tmp/mashu-check.lock}"
+if [[ "${MASHU_CHECK_LOCKED:-}" != 1 ]]; then
+  exec python3 -c '
+import fcntl, os, signal, subprocess, sys
+lock, script, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o666)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("另一份检查在跑，排队中", flush=True)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+env = dict(os.environ, MASHU_CHECK_LOCKED="1")
+proc = subprocess.Popen(["bash", script, *args], env=env)
+def _fwd(signum, _frame):
+    if proc.poll() is None:
+        proc.send_signal(signum)
+for sig in (signal.SIGTERM, signal.SIGINT):
+    signal.signal(sig, _fwd)
+raise SystemExit(proc.wait())
+' "$LOCK_FILE" "$0" "$@"
+fi
 cd "$(dirname "$0")/.."
-# 单测按模块并行跑（各模块用独立临时目录和 tmux socket，互不干扰）：串行约 2.5 分钟，并行约 45 秒，
-# 网页「重启服务」发布前要跑它，越快重启越快。MASHU_TEST_SERIAL=1 退回串行。
+# 单测按模块限量并行 + nice 10 降优先级，避免跟网页服务抢 CPU：
+# 默认并发上限 min(4, 核数/2)，可用 MASHU_TEST_JOBS 覆盖；MASHU_TEST_SERIAL=1 退回串行。
 # 禁止单测触发后台 opencode/gemini 模型刷新（否则每个临时目录残留 62 MB .opencode/node_modules）。
 export MASHU_NO_BG_REFRESH=1
 if [[ "${MASHU_TEST_SERIAL:-}" == 1 ]]; then
-  python3 -m unittest discover -s tests || { echo 'ERROR 麻薯单测失败'; exit 1; }
+  nice -n 10 python3 -m unittest discover -s tests || { echo 'ERROR 麻薯单测失败'; exit 1; }
 else
-  LOG="$(mktemp -d "${TMPDIR:-/tmp}/mashu-check-XXXXXX")"
-  trap 'rm -rf "$LOG"' EXIT
-  pids=()
-  for f in tests/test_*.py; do
-    n="$(basename "$f")"
-    python3 -m unittest discover -s tests -p "$n" >"$LOG/$n.log" 2>&1 &
-    pids+=("$!:$n")
-  done
-  failed=()
-  for p in "${pids[@]}"; do
-    wait "${p%%:*}" || failed+=("${p#*:}")
-  done
-  total=0
-  for f in "$LOG"/*.log; do
-    c="$(sed -n 's/^Ran \([0-9]*\) tests\{0,1\} in .*/\1/p' "$f" | tail -1)"
-    total=$((total + ${c:-0}))
-  done
-  if (( ${#failed[@]} )); then
-    for n in "${failed[@]}"; do echo "---------- $n ----------"; tail -60 "$LOG/$n.log"; done
-    echo "ERROR 麻薯单测失败：${failed[*]}"
-    exit 1
-  fi
-  echo "Ran $total tests（${#pids[@]} 个模块并行）"
-  echo OK
+  python3 - <<'PY'
+import concurrent.futures, glob, os, re, subprocess, sys
+
+cpus = os.cpu_count() or 2
+default_jobs = min(4, max(1, cpus // 2))
+raw_jobs = os.environ.get('MASHU_TEST_JOBS', '').strip()
+if raw_jobs:
+    try:
+        jobs = max(1, int(raw_jobs))
+    except ValueError:
+        sys.stderr.write(f'ERROR 非法 MASHU_TEST_JOBS={raw_jobs!r}\n')
+        raise SystemExit(2)
+else:
+    jobs = default_jobs
+
+mods = sorted(
+    (os.path.basename(p) for p in glob.glob('tests/test_*.py')),
+    key=lambda m: (-os.path.getsize(os.path.join('tests', m)), m),
+)
+if not mods:
+    print('ERROR 未找到 tests/test_*.py')
+    raise SystemExit(1)
+
+def run_mod(name):
+    p = subprocess.run(
+        ['nice', '-n', '10', sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-p', name],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    return name, p.returncode, p.stdout or ''
+
+results = []
+with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(mods))) as ex:
+    futs = [ex.submit(run_mod, m) for m in mods]
+    for fut in concurrent.futures.as_completed(futs):
+        results.append(fut.result())
+
+results.sort(key=lambda x: x[0])
+total = 0
+failed = []
+for name, rc, out in results:
+    matches = re.findall(r'^Ran (\d+) tests? in ', out, flags=re.M)
+    if matches:
+        total += int(matches[-1])
+    if rc != 0:
+        failed.append((name, out))
+
+if failed:
+    for name, out in failed:
+        print(f'---------- {name} ----------')
+        lines = out.splitlines()
+        print('\n'.join(lines[-60:]))
+    print('ERROR 麻薯单测失败：' + ' '.join(n for n, _ in failed))
+    raise SystemExit(1)
+
+print(f'Ran {total} tests（{len(mods)} 个模块，并发上限 {jobs}，nice 10）')
+print('OK')
+PY
 fi
 # 状态接口测速（#69）：改到 mashu/studio.py 或 mashu/server.py（相对线上版本或工作区未提交）时，
 # 用工作区代码和真实数据只读副本跑一次 status_data，超 5 秒、出错、拿不到真实数据（未验证）都不算通过。
