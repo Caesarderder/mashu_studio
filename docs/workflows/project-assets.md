@@ -196,7 +196,7 @@ related:
 
 项目要把外部系统（例如研发工单系统）接进麻薯调度时，在 `.mashu/adapter.py` 写几个约定好的函数；没有这个文件就完全按默认行为。麻薯按需调用，**适配器出错只记运行日志（`mashu logs`，kind=`adapter-error`），不影响调度**；`adapter.py` 或 `adapter/*.py` 改了自动重新加载，不用重启服务。适配器归项目自己维护（写在哪个功能里就由那个功能的执行者改），例子：cysj 工作区的 wf 适配器。
 
-每个函数第一个参数是 `ctx`（麻薯给的接口）：`ctx.root` 工程目录、`ctx.docs` 即 `.mashu/`、`ctx.get(k)` / `ctx.set(k, v)` 持久键值（存麻薯数据库，重启不丢）、`ctx.notice(text, key=None)` 发到项目 / 功能频道、`ctx.log(kind, **detail)` 记运行日志、`ctx.features()` / `ctx.feature(key)` 功能列表。`feature` 是 dict：`key`、`num`、`slug`、`title`、`data`（state.json）、`adapter`（state.json 里适配器自己的字段）、`workdir`、`dir`（执行者工作目录的绝对路径）、`done`、`open_cards`（这个功能名下还开着的外部卡片 ref）。
+每个函数第一个参数是 `ctx`（麻薯给的接口）：`ctx.root` 工程目录、`ctx.docs` 即 `.mashu/`、`ctx.get(k)` / `ctx.set(k, v)` 持久键值（存麻薯数据库，重启不丢）、`ctx.notice(text, key=None)` 发到项目 / 功能频道、`ctx.log(kind, **detail)` 记运行日志、`ctx.features()` / `ctx.feature(key)` 功能列表；在 `pretool` 中还会附上 `ctx.role`（`'crew'` / `'producer'`）与 `ctx.camera`。`feature` 是 dict：`key`、`num`、`slug`、`title`、`data`（state.json）、`adapter`（state.json 里适配器自己的字段）、`workdir`、`dir`（执行者工作目录的绝对路径）、`done`、`open_cards`（这个功能名下还开着的外部卡片 ref）；对子脑（`producer`）调用 `pretool` 时 `feature` 为 `None`。
 
 | 函数 | 什么时候调 | 返回 |
 | --- | --- | --- |
@@ -204,7 +204,7 @@ related:
 | `kickoff_confirmed(ctx, feature)` | 子脑 / 主脑开功能、发开工审批卡前 | `{"confirmed": true, "ref": "#1153/req/2", "who": "…"}` = 方案已在项目系统里由用户确认，跳过开工审批卡直接开工；`None` 照常发卡。只在用户本人确认过时返回 confirmed |
 | `launch_env(ctx, feature, session)` | 启动执行者 | 追加的环境变量（不能改 `MASHU_*`、`PATH`）。`session["resume"]` 为真时 `session["env"]` 是这个会话上次的值，恢复会话要沿用 |
 | `launch_prompt(ctx, feature)` | 启动执行者 | 系统提示附加文本；或 `{"text": …, "replace": true, "first": …}`：`replace` 换掉默认的「怎么做」一节，`first` 接在开场「继续 …」后面 |
-| `pretool(ctx, feature, tool, input, risky)` | 执行者每次调工具（在麻薯自己的 git 规矩、写文件检查之后） | `None` 没意见（照麻薯的闸门）；字符串 = 拒绝原因；`True` = 适配器担保放行，跳过麻薯的 prod 审批（不可逆操作照样要用户审批）。`risky` 是麻薯的判定 `[闸门, 说明]` 或 `None`。hook 只有 10 秒，外部调用要更短 |
+| `pretool(ctx, feature, tool, input, risky[, role=...])` | 执行者（以及声明了模块常量 `PRETOOL_ROLES = ('crew', 'producer')` 时的子脑）每次调工具，在麻薯自己的 git 规矩、写文件检查之后 | `None` 没意见（照麻薯的闸门）；字符串 = 拒绝原因；`True` = 适配器担保放行，跳过麻薯的 prod 审批（不可逆操作照样要用户审批）。未声明 `PRETOOL_ROLES` 的适配器默认仅对 `crew` 调用（向后兼容，不误伤子脑）；支持在 `ctx.role` 或可选关键字参数 `role`（`'crew'`/`'producer'`）里按角色分流。`risky` 是麻薯的判定 `[闸门, 说明]` 或 `None`。hook 只有 10 秒，外部调用要更短 |
 | `sync(ctx, known)` | 每 `SYNC_SECONDS` 秒（默认 20，后台线程） | `{"cards": [...], "close": [...], "messages": [...]}`。`known` 是麻薯里还开着的外部卡片 `[{ref, key, rid}]` |
 | `answer(ctx, card, text)` | 用户在麻薯网页回答外部卡片 | `{"status": "answered"/"closed"/"error", "answer", "deliver", "notice", "message"}` |
 | `on_idle(ctx, feature, session)` | 随 sync，对每个空闲（本轮结束、没有后台任务）的执行者 | `None`，或 `{"action": "continue"/"stop"/"done", "note", "prompt"}`：`continue` 关掉本会话、换一个新执行者（新名字、不恢复会话）带着 `prompt` 接手；`stop` 收工；`done` 收工并把功能标为完成 |

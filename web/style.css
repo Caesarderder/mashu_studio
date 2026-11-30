@@ -1264,9 +1264,13 @@ table { border-radius: var(--r-card); box-shadow: var(--shadow-card); border: 1p
 /* ---------- 会话状态：等待后台任务 / 已完成待查看小点 / 归档 ---------- */
 .st-waiting { --c: var(--blue); }
 .st-peer { --c: #0d9488; }
+.st-followup { --c: var(--amber); }
+.st-close_pending { --c: #8a6fb0; }
 .st-archived { --c: var(--faint); }
 .pill.st-waiting { color: var(--blue); background: color-mix(in srgb, var(--blue) 12%, transparent); }
 .pill.st-peer { color: #0d9488; background: color-mix(in srgb, #0d9488 12%, transparent); }
+.pill.st-followup { color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, transparent); }
+.pill.st-close_pending { color: #8a6fb0; background: color-mix(in srgb, #8a6fb0 13%, transparent); }
 .pill.st-archived { color: var(--faint); background: color-mix(in srgb, var(--faint) 12%, transparent); }
 .st-done.pill { background: color-mix(in srgb, var(--green) 12%, transparent); }
 .row.seq-row { position: relative; }

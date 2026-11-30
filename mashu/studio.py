@@ -22,6 +22,7 @@ import datetime
 import difflib
 import fcntl
 import fnmatch
+import inspect
 import json
 import os
 from pathlib import Path
@@ -120,6 +121,7 @@ DEFAULTS = dict(
     api_retry_max=3,              # 屏幕出现 API 报错时自动发“继续”的最多次数
     preset_fallback_pct=95,       # 备选预设自动切换阈值：已知额度任一窗口已用 ≥ 该百分比时切到备选预设
     default_session_budget=80_000_000,   # 单会话默认 token 预算（含缓存读写）；到线提醒带 handoff 换会话（11-29 用户定 3000 万→8000 万）
+    default_feature_budget=0,            # 功能默认合计预算（0 表示 2×default_session_budget，写进 state.budget 并在开工卡展示，#77）
     auto_archive_hours=24,        # 已完成且通报已结、无未结卡、无阻塞且这么久无新用户消息的功能自动归档
     trust_streak=20,              # 某类审批连续原样批准多少次后，提议交给麻薯                    # {"claude-opus-5-5": {"input": 每百万 token 单价, "output":…, "cache_read":…, "cache_write":…}}
 )
@@ -1359,9 +1361,12 @@ def adapter_of(f):
 
 
 class AdapterCtx:
-    """交给适配器的麻薯接口：项目信息、持久键值（存麻薯数据库，重启不丢）、通知、功能列表。"""
-    def __init__(self, conn, f):
+    """交给适配器的麻薯接口：项目信息、持久键值（存麻薯数据库，重启不丢）、通知、功能列表。
+    在按角色触发的钩子（如 pretool）里，ctx.role 为 'crew' | 'producer'，ctx.camera 为触发会话信息。"""
+    def __init__(self, conn, f, role=None, camera=None):
         self.conn, self.film, self.root, self.docs = conn, f, Path(f['path']), film_docs(f)
+        self.role = role
+        self.camera = camera
 
     def get(self, k, default=None):
         v = meta_get(self.conn, f'adapter:{self.film["id"]}:{k}')
@@ -1415,7 +1420,7 @@ def session_view(conn, c):
 _adapter_err_seen = {}
 
 
-def adapter_call(conn, f, hook, *args, default=None, raise_errors=False):
+def adapter_call(conn, f, hook, *args, default=None, raise_errors=False, ctx_role=None, ctx_camera=None, kwargs=None):
     """调用适配器钩子。没有适配器 / 没写这个钩子 → default；出错记 adapter-error，返回 default（raise_errors 时抛 AdapterError）。"""
     if not f:
         return default
@@ -1424,7 +1429,15 @@ def adapter_call(conn, f, hook, *args, default=None, raise_errors=False):
         fn = getattr(mod, hook, None) if mod else None
         if not callable(fn):
             return default
-        return fn(AdapterCtx(conn, f), *args)
+        ctx = AdapterCtx(conn, f, role=ctx_role, camera=ctx_camera)
+        call_kw = {}
+        if kwargs:
+            sig = inspect.signature(fn)
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            for k, val in kwargs.items():
+                if has_var_kw or k in sig.parameters:
+                    call_kw[k] = val
+        return fn(ctx, *args, **call_kw)
     except Exception as exc:
         err = f'{type(exc).__name__}: {exc}'[:500]
         log_event(conn, 'adapter-error', level='error', film=f['id'], where=hook, err=err)
@@ -1446,6 +1459,26 @@ def has_adapter_hook(f, hook):
     except AdapterError:
         return False
     return bool(mod) and callable(getattr(mod, hook, None))
+
+
+def adapter_pretool_roles(f):
+    """适配器声明 pretool 支持的角色（模块常量 PRETOOL_ROLES，如 ('crew', 'producer')）；
+    未声明时默认仅 ('crew',)，保证老适配器向后兼容、不误伤子脑。"""
+    try:
+        mod = adapter_of(f) if f else None
+    except AdapterError:
+        return ()
+    if not mod or not callable(getattr(mod, 'pretool', None)):
+        return ()
+    declared = getattr(mod, 'PRETOOL_ROLES', None)
+    if declared is None:
+        return ('crew',)
+    if isinstance(declared, str):
+        return (declared.strip(),) if declared.strip() else ()
+    try:
+        return tuple(str(x).strip() for x in declared if str(x).strip())
+    except TypeError:
+        return ('crew',)
 
 
 def external_cards(conn, film_id):
@@ -1513,6 +1546,55 @@ def adapter_snapshot(conn, f):
     return dict(idle=idle, known=known)
 
 
+def seq_close_pending(data):
+    """功能是否处于外部结单待审或刚被打回状态（保持「等结单审核」，不自动归档，#76）。"""
+    if not isinstance(data, dict):
+        return False
+    cr = data.get('close_review')
+    return isinstance(cr, dict) and cr.get('status') in ('pending', 'bounced')
+
+
+def _infer_close_state(text, explicit=None):
+    """从适配器返回字段或说明文案推断外部结单状态：pending / bounced / approved / None。"""
+    if explicit:
+        e = str(explicit).strip().lower()
+        if e in ('pending', 'close_requested'):
+            return 'pending'
+        if e in ('bounced', 'rejected', 'changes'):
+            return 'bounced'
+        if e in ('approved', 'closed', 'observed', 'observe'):
+            return 'approved'
+    s = str(text or '')
+    if not s:
+        return None
+    if '打回了结单请求' in s:
+        return 'bounced'
+    if '已提交结单请求' in s or '等主脑审查' in s or '等结单审核' in s:
+        return 'pending'
+    if '主脑已结单' in s or '主脑进入观察期' in s or ('已结单' in s and '未结单' not in s and '不能结单' not in s):
+        return 'approved'
+    return None
+
+
+def _find_ticket_seq(conn, f, text):
+    """从「#1089 主脑已结单…」这类项目频道通知里反查绑定了该工单号的功能 key。"""
+    m = re.search(r'#(\d+)', str(text or ''))
+    if not m:
+        return None
+    num = int(m.group(1))
+    matched = []
+    for s in sequences(conn, f):
+        data = seq_state(f, s['key']) or {}
+        if (data.get('adapter') or {}).get('ticket') == num:
+            matched.append((s['key'], data))
+    if not matched:
+        return None
+    for k, d in matched:
+        if seq_close_pending(d):
+            return k
+    return matched[-1][0]
+
+
 def adapter_work(f, snap, *, idle_only=False):
     """后台线程：sync + 每个空闲执行者的 on_idle + cron。只读外部系统、写适配器自己的键值，结果交回调度线程落地。"""
     conn = db()
@@ -1525,7 +1607,7 @@ def adapter_work(f, snap, *, idle_only=False):
                 if not c['seq_key']:
                     continue
                 act = adapter_call(conn, f, 'on_idle', feature_view(conn, f, c['seq_key']), session_view(conn, c))
-                if isinstance(act, dict) and act.get('action') in ('continue', 'stop', 'done'):
+                if isinstance(act, dict) and act.get('action') in ('continue', 'stop', 'done', 'close_pending'):
                     out['idle'].append((c, act))
                 else:
                     out['checked'].append((c['id'], c['last_stop']))
@@ -1547,7 +1629,7 @@ def _apply_pending_adapter_handoffs(conn, f):
             act = json.loads(raw)
         except ValueError:
             act = None
-        if isinstance(act, dict) and act.get('action') in ('continue', 'stop', 'done'):
+        if isinstance(act, dict) and act.get('action') in ('continue', 'stop', 'done', 'close_pending'):
             apply_idle_action(conn, f, c, act)
 
 
@@ -1644,10 +1726,69 @@ def apply_adapter_result(conn, f, res):
         _resume_after_user_reply(conn, r, item.get('answer') or '已在外部处理', already_notified_crew=notified)
     for m in s.get('messages') or []:
         key = m.get('key')
-        if key in keys and m.get('text'):
-            post(conn, 'system', f'{f["id"]}/{key}', 'notice', m['text'], target=f'crew:{f["id"]}/{key}')
-        elif m.get('text'):
-            notice(conn, f['id'], m['text'])
+        text = m.get('text') or ''
+        if not text:
+            continue
+        ce = _infer_close_state(text, m.get('close_event'))
+        if ce == 'bounced' and key in keys:
+            # #76：wf 结单被打回 → 保持「等结单审核」、不自动归档、通知子脑决定是否叫回执行者
+            data = seq_state(f, key) or {}
+            prev_cr = data.get('close_review') if isinstance(data.get('close_review'), dict) else {}
+            bounces = int(prev_cr.get('bounces') or 0) + 1
+            ref_m = re.search(r'#\d+/req/\d+', text)
+            ref_str = m.get('ref') or (ref_m.group(0) if ref_m else '')
+            was_arch = bool(seq_flag(conn, f, key, 'archive', data) or meta_get(conn, f'archive:{f["id"]}/{key}'))
+            data['close_review'] = dict(status='bounced', note=text[:300], ref=ref_str, bounces=bounces, at=now_iso())
+            save_state(f, key, data)
+            if was_arch:
+                unarchive_feature(conn, f, key, reason=f'wf 结单被打回（{ref_str or "结单审核"}）', actor='adapter', trigger='close-bounced')
+            notice(conn, f'{f["id"]}/{key}', text)
+            warn_repeat = f'已连续被打回 {bounces} 次，请子脑直接介入核对，勿让执行者盲目重提第三次。' if bounces >= 2 else ''
+            post(conn, 'system', f['id'], 'notice',
+                 f'[结单打回] {seq_label(f, key)}（第 {bounces} 次）：{text[:300]}\n'
+                 f'功能已保持「等结单审核」且不自动归档。{warn_repeat}'
+                 f'请子脑核对原因后决定是否 `mashu note {f["id"]}/{seq_num(key)} "…"` 叫回执行者。',
+                 target=f'producer:{f["id"]}')
+            log_event(conn, 'close-review-bounced', level='warn', film=f['id'], seq=key, bounces=bounces, ref=ref_str, text=text[:300])
+            if m.get('wake_crew'):
+                post(conn, 'system', f'{f["id"]}/{key}', 'notice', text, target=f'crew:{f["id"]}/{key}')
+            continue
+        if ce == 'pending' and key in keys:
+            data = seq_state(f, key) or {}
+            prev_cr = data.get('close_review') if isinstance(data.get('close_review'), dict) else {}
+            was_arch = bool(seq_flag(conn, f, key, 'archive', data) or meta_get(conn, f'archive:{f["id"]}/{key}'))
+            data['close_review'] = dict(status='pending', note=text[:300], ref=m.get('ref') or prev_cr.get('ref') or '',
+                                        bounces=int(prev_cr.get('bounces') or 0), at=now_iso())
+            save_state(f, key, data)
+            if was_arch:
+                unarchive_feature(conn, f, key, reason='wf 结单待审', actor='adapter', trigger='close-pending')
+            notice(conn, f'{f["id"]}/{key}', text)
+            continue
+        if ce == 'approved':
+            target_key = key if key in keys else _find_ticket_seq(conn, f, text)
+            if target_key:
+                data = seq_state(f, target_key) or {}
+                if seq_close_pending(data):
+                    cr = dict(data.get('close_review') or {})
+                    cr.update(status='approved', note=text[:300], at=now_iso())
+                    data['close_review'] = cr
+                    save_state(f, target_key, data)
+                    if seq_done(data) and not one(conn, 'SELECT 1 x FROM reports WHERE film_id=? AND seq_key=? AND kind="sequence-done" LIMIT 1',
+                                                  f['id'], target_key):
+                        label = seq_label(f, target_key)
+                        create_report(conn, 'sequence-done', None, f['id'], target_key,
+                                      f'{label}「{data.get("title", "")}」结单审核已通过。',
+                                      summary=f'{label} {done_label(data)}', holder='digest')
+                    log_event(conn, 'close-review-approved', film=f['id'], seq=target_key, text=text[:200])
+            notice(conn, f['id'], text)
+            continue
+        if key in keys:
+            data = seq_state(f, key)
+            if seq_flag(conn, f, key, 'archive', data):
+                unarchive_feature(conn, f, key, reason=f'适配器消息：{text[:80]}', actor='adapter', trigger='adapter-msg')
+            post(conn, 'system', f'{f["id"]}/{key}', 'notice', text, target=f'crew:{f["id"]}/{key}')
+        else:
+            notice(conn, f['id'], text)
     for cid, lstop in res.get('checked') or []:
         _adapter_idle_checked[cid] = lstop
         _adapter_idle_hold.pop(cid, None)
@@ -1683,6 +1824,12 @@ def apply_idle_action(conn, f, c0, act):
                           summary=f'{channel} 交班空转（{n} 次），等子脑决定怎么收敛', holder='producer')
             log_event(conn, 'handoff-loop', c, level='warn', value=n)
             return
+        # #77：适配器交班拉起新会话也走同一个结构化预算校验，防止绕过
+        try:
+            ensure_crew_budget(conn, f, key)
+        except ValueError as exc:
+            notice(conn, channel, f'「{c["name"]}」交班后暂缓拉起新会话：{exc}')
+            return
         name = pick_song(conn, f['id'], key)
         create_camera(conn, 'crew', f['id'], key, continue_prompt(f, key, act.get('prompt') or ''), name=name)
         notice(conn, channel, f'「{c["name"]}」交班' + (f'：{note}' if note else '') + f'；由新会话「{name}」接手')
@@ -1690,13 +1837,26 @@ def apply_idle_action(conn, f, c0, act):
     end_camera(conn, c['id'], 'wrap', f'适配器：{note}' if note else '适配器：收工')
     conn.execute('DELETE FROM meta WHERE k=?', (f'adapter-handoff:{c["id"]}',))
     conn.commit()
-    if act['action'] == 'done':
-        data = seq_state(f, key)
-        if data and not seq_done(data):
-            for st in data['stages']:
-                if st['status'] not in DONE:
-                    st.update(status='已完成', updated_at=now_iso(), note=note or st.get('note', ''))
-            save_state(f, key, data)
+    close_state = 'pending' if act['action'] == 'close_pending' else _infer_close_state(note, act.get('close_state'))
+    data = seq_state(f, key)
+    changed = False
+    if data and act['action'] == 'done' and not seq_done(data):
+        for st in data['stages']:
+            if st['status'] not in DONE:
+                st.update(status='已完成', updated_at=now_iso(), note=note or st.get('note', ''))
+        changed = True
+    if data and close_state == 'pending':
+        prev_cr = data.get('close_review') if isinstance(data.get('close_review'), dict) else {}
+        data['close_review'] = dict(status='pending', note=note[:300], ref=act.get('ref') or prev_cr.get('ref') or '',
+                                    bounces=int(prev_cr.get('bounces') or 0), at=now_iso())
+        changed = True
+    elif data and close_state == 'approved' and isinstance(data.get('close_review'), dict):
+        data['close_review'].update(status='approved', note=note[:300], at=now_iso())
+        changed = True
+    if changed:
+        save_state(f, key, data)
+    if close_state == 'pending' and data and meta_get(conn, f'archive:{f["id"]}/{key}'):
+        unarchive_feature(conn, f, key, reason='wf 结单待审', actor='adapter', trigger='close-pending')
     notice(conn, channel, f'「{c["name"]}」收工' + (f'：{note}' if note else ''))
 
 
@@ -2028,19 +2188,44 @@ def parse_plan_budget(plan_text):
     return {'total': total, 'session': session}
 
 
-def normalize_budget(raw=None, plan=None, budget=None, session_budget=None):
-    """归一化功能 token 预算结构：{total: int|None, session: int}。CLI 参数 > 显式 raw > 方案解析 > 默认单会话 8000 万。"""
+def default_feature_budget_tokens(sess=None):
+    """功能默认合计预算：若配置了 default_feature_budget 则取配置，否则为 2×单会话默认预算（#77）。"""
+    explicit = int(cfg('default_feature_budget') or 0)
+    if explicit > 0:
+        return explicit
+    s = int(sess or cfg('default_session_budget') or 80_000_000)
+    return s * 2
+
+
+def normalize_budget(raw=None, plan=None, budget=None, session_budget=None, default_total=False):
+    """归一化功能 token 预算结构：{total: int|None, session: int}。CLI 参数 > 显式 raw > 方案解析 > 默认单会话 8000 万。
+    default_total=True 时，若合计预算未指定则写入明确的默认合计预算并标 default_total=True（#77）。"""
     parsed = parse_plan_budget(plan) if plan else {'total': None, 'session': None}
     raw = raw if isinstance(raw, dict) else {}
-    total = parse_token_amount(budget) if budget not in (None, '') else (
-        parse_token_amount(raw.get('total')) if raw.get('total') not in (None, '') else parsed['total']
-    )
+    explicit_total = False
+    if budget not in (None, ''):
+        total = parse_token_amount(budget)
+        explicit_total = total is not None
+    elif raw.get('total') not in (None, ''):
+        total = parse_token_amount(raw.get('total'))
+        explicit_total = total is not None and not raw.get('default_total')
+    else:
+        total = parsed['total']
+        explicit_total = total is not None
     sess = parse_token_amount(session_budget) if session_budget not in (None, '') else (
         parse_token_amount(raw.get('session')) if raw.get('session') not in (None, '') else parsed['session']
     )
     if not sess:
         sess = int(cfg('default_session_budget') or 80_000_000)
+    used_default_total = False
+    if default_total and not total:
+        total = default_feature_budget_tokens(sess)
+        used_default_total = True
+    elif raw.get('default_total') and not explicit_total:
+        used_default_total = True
     out = dict(total=total, session=sess)
+    if used_default_total:
+        out['default_total'] = True
     if raw.get('confirmed_over_at'):
         out['confirmed_over_at'] = raw['confirmed_over_at']
     if raw.get('confirmed_tokens') is not None:
@@ -2051,19 +2236,33 @@ def normalize_budget(raw=None, plan=None, budget=None, session_budget=None):
 def budget_label(b):
     if not isinstance(b, dict):
         return '未设置'
-    tot = fmt_tokens(b.get('total')) if b.get('total') else '不限'
+    tot = (fmt_tokens(b.get('total')) + ('（默认）' if b.get('default_total') else '')) if b.get('total') else '不限'
     ses = fmt_tokens(b.get('session') or cfg('default_session_budget') or 80_000_000)
     return f'合计 {tot} / 单会话 {ses}（含缓存读写）'
 
 
-def feature_budget_missing(data):
-    """存量功能是否缺少结构化 token 预算（state.budget 字典）。"""
+def validate_feature_budget(data):
+    """统一校验功能的结构化 token 预算（new-feature / pitch 与拉起会话共用，#77）。
+    返回 (ok, reason)。要求 state.budget 同时包含有效的正整数 total 与 session。"""
     if not isinstance(data, dict):
-        return False
+        return False, '缺少状态文件'
     b = data.get('budget')
     if not isinstance(b, dict):
-        return True
-    return not b.get('session') and not b.get('total')
+        return False, '尚未设置结构化 token 预算'
+    sess = b.get('session')
+    tot = b.get('total')
+    if not isinstance(sess, (int, float)) or int(sess) <= 0:
+        return False, '缺少有效的单会话 token 预算'
+    if not isinstance(tot, (int, float)) or int(tot) <= 0:
+        return False, '缺少有效的功能合计 token 预算'
+    return True, ''
+
+
+def feature_budget_missing(data):
+    """功能是否缺少结构化 token 预算（与 validate_feature_budget 同源，#77）。"""
+    if not isinstance(data, dict):
+        return False
+    return not validate_feature_budget(data)[0]
 
 
 def camera_tokens(c):
@@ -2073,27 +2272,46 @@ def camera_tokens(c):
 
 
 def feature_total_tokens(conn, film_id, key):
-    """功能累计 token（含缓存读写）：取 usage 表与各机位累计的较大值，避免未刷盘前漏算。"""
-    r = one(conn, 'SELECT SUM(tokens_in+tokens_out+cache_read+cache_write) AS tok FROM usage WHERE film_id=? AND seq_key=?',
-            film_id, key)
+    """功能累计 token（含缓存读写）：复用同一口径给 budget_guard 与自迭代用量异常统计（#83）。
+    使用 COALESCE 防 NULL 列清零，并把未刷入 usage 表的进行中会话一并计入。"""
+    tok_expr = 'COALESCE(tokens_in,0)+COALESCE(tokens_out,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)'
+    r = one(conn, f'SELECT SUM({tok_expr}) AS tok FROM usage WHERE film_id=? AND seq_key=?', film_id, key)
     u_tok = int((r or {}).get('tok') or 0)
-    c_row = one(conn, 'SELECT SUM(tokens_in+tokens_out+cache_read+cache_write) AS tok FROM cameras WHERE film_id=? AND seq_key=?',
-                film_id, key)
+    c_row = one(conn, f'SELECT SUM({tok_expr}) AS tok FROM cameras WHERE film_id=? AND seq_key=?', film_id, key)
     c_tok = int((c_row or {}).get('tok') or 0)
-    return max(u_tok, c_tok)
+    live_row = one(conn, f'SELECT SUM({tok_expr}) AS tok FROM cameras WHERE film_id=? AND seq_key=? AND state IN {LIVE} '
+                         'AND id NOT IN (SELECT DISTINCT camera_id FROM usage WHERE film_id=? AND seq_key=? AND camera_id IS NOT NULL)',
+                   film_id, key, film_id, key)
+    live_unflushed = int((live_row or {}).get('tok') or 0)
+    return max(c_tok, u_tok + live_unflushed)
 
 
 def notify_budget_missing(conn, f, key):
-    """存量功能无预算：给子脑发卡（去重），避免静默卡死也避免默认放行。"""
+    """无完整结构化预算：给子脑发卡（去重），避免静默卡死也避免默认放行。"""
     used = feature_total_tokens(conn, f['id'], key)
     ref = f'{f["id"]}/{seq_num(key) if seq_num(key) is not None else key}'
     dk = f'budget-missing:{f["id"]}/{key}'
-    text = (f'存量功能 {seq_label(f, key)} 尚未设置结构化 token 预算（累计已用 {fmt_tokens(used)}），'
+    sess_def = fmt_tokens(int(cfg('default_session_budget') or 80_000_000))
+    text = (f'功能 {seq_label(f, key)} 尚未设置完整的结构化 token 预算（累计已用 {fmt_tokens(used)}），'
             f'调度器已暂缓拉起执行者。\n请补写预算（若已超额加 `--confirm-over`）：\n'
-            f'`mashu feature budget --ref {ref} --budget <合计> --session-budget 8000万`')
+            f'`mashu feature budget --ref {ref} --budget <合计> --session-budget {sess_def}`')
     return create_report(conn, 'ask', None, f['id'], key, text,
                          summary=f'{seq_label(f, key)} 缺少 token 预算，拉起前请补写',
                          options=['已补写预算', '暂不拉起'], holder='producer', dedupe_key=dk)
+
+
+def ensure_crew_budget(conn, f, key, *, notify=True):
+    """拉起执行者前的统一预算校验入口（request_crew / deliver / 交班 / relaunch / fresh_session 共用，#77）。"""
+    data = seq_state(f, key)
+    ok, why = validate_feature_budget(data)
+    if ok:
+        return data['budget']
+    if notify:
+        notify_budget_missing(conn, f, key)
+    ref = f'{f["id"]}/{seq_num(key) if seq_num(key) is not None else key}'
+    sess_def = fmt_tokens(int(cfg('default_session_budget') or 80_000_000))
+    raise ValueError(f'{seq_label(f, key)} 尚未设置结构化 token 预算（{why}），拉起执行者前请先补写预算：'
+                     f'mashu feature budget --ref {ref} --budget <合计> --session-budget {sess_def}')
 
 
 def set_feature_budget(conn, f, key, budget=None, session_budget=None, confirm_over=False, actor='子脑'):
@@ -2102,7 +2320,7 @@ def set_feature_budget(conn, f, key, budget=None, session_budget=None, confirm_o
     if not data:
         raise ValueError(f'{seq_label(f, key)} 还没有状态文件')
     cur = data.get('budget') if isinstance(data.get('budget'), dict) else {}
-    b = normalize_budget(cur, budget=budget, session_budget=session_budget)
+    b = normalize_budget(cur, budget=budget, session_budget=session_budget, default_total=True)
     used = feature_total_tokens(conn, f['id'], key)
     if confirm_over:
         b['confirmed_over_at'] = now_iso()
@@ -2285,7 +2503,10 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     if workdir and not set_dir_ok(f, workdir):
         raise ValueError(f'工作目录 {workdir} 必须是工程文件夹里已存在的子目录（相对 {f["path"]}）')
     exec_cfg = check_exec(exec_cfg) if exec_cfg else None
-    budget_cfg = normalize_budget(plan=plan, budget=budget, session_budget=session_budget)
+    budget_cfg = normalize_budget(plan=plan, budget=budget, session_budget=session_budget, default_total=True)
+    ok_b, why_b = validate_feature_budget({'budget': budget_cfg})
+    if not ok_b:
+        raise ValueError(f'token 预算无效：{why_b}')
     pb = load_template(playbook.rpartition('/')[2], f) if playbook else (film_playbook(f) if workflow else load_template(DEFAULT_PLAYBOOK))
     slug = slugify(slug)
     sync_feature_dirs(conn, f, force=True)
@@ -2435,6 +2656,10 @@ def status_text(f, key):
         lines.append('本功能的提交：' + ' '.join(x[:8] for x in shas[:12]) + f'（提交信息以 {feature_tag(f, key)} 开头）')
     if data.get('budget'):
         lines.append(f'token 预算：{budget_label(data["budget"])}')
+    if seq_close_pending(data):
+        cr_c = data.get('close_review') or {}
+        st_lbl = f'被打回（第 {cr_c.get("bounces") or 1} 次）' if cr_c.get('status') == 'bounced' else '已提交结单请求'
+        lines.append(f'结单审核：等结单审核（{st_lbl}）')
     for st in data.get('stages', []):
         if isinstance(st.get('check_result'), dict):
             ck = st['check_result']
@@ -2619,9 +2844,9 @@ def grant_kickoff(conn, f, key, who, exec_cfg=None, budget_cfg=None):
     if exec_cfg:
         data['exec'] = check_exec(exec_cfg)
     if budget_cfg is not None:
-        data['budget'] = normalize_budget(budget_cfg)
+        data['budget'] = normalize_budget(budget_cfg, default_total=True)
     elif feature_budget_missing(data):
-        data['budget'] = normalize_budget(rmeta.get('budget'))
+        data['budget'] = normalize_budget(rmeta.get('budget'), default_total=True)
     data['kickoff'] = 'approved'
     save_state(f, key, data)
     if exec_cfg:
@@ -2641,13 +2866,16 @@ def request_crew(conn, f, key, prompt, resume_sid=None, last_from=None):
         return cur, False
     if kickoff_pending(f, key):
         raise ValueError(f'{seq_label(f, key)} 还没经用户批准开工，不能派执行者')
+    ensure_crew_budget(conn, f, key)
     data = seq_state(f, key)
-    if feature_budget_missing(data):
-        notify_budget_missing(conn, f, key)
-        ref = f'{f["id"]}/{seq_num(key) if seq_num(key) is not None else key}'
-        raise ValueError(f'{seq_label(f, key)} 尚未设置结构化 token 预算（存量功能），拉起执行者前请先补写预算：'
-                         f'mashu feature budget --ref {ref} --budget <合计> --session-budget 8000万')
-    return create_camera(conn, 'crew', f['id'], key, prompt, resume_sid, last_from), True
+    was_arch = bool(seq_flag(conn, f, key, 'archive', data))
+    if was_arch:
+        unarchive_feature(conn, f, key, reason=f'拉起执行者（{last_from or "系统"}）', actor=last_from or 'system', trigger='request_crew')
+    cam = create_camera(conn, 'crew', f['id'], key, prompt, resume_sid, last_from)
+    if was_arch or seq_done(data):
+        notify_post_done_activity(conn, f, key, reason=f'拉起执行者（{last_from or "系统"}）', actor=last_from or 'system',
+                                  cam=cam, was_archived=was_arch)
+    return cam, True
 
 
 def end_camera(conn, cid, reason, detail=None):
@@ -2880,6 +3108,13 @@ def relaunch(conn, c, forced=False):
     elif c['role'] == 'producer':
         prompt = producer_prompt(f, f'[系统] 你是子脑换上的新会话。{tip}')
     else:
+        # #77：上下文交接换执行者会话前也走统一预算校验，防绕过
+        if f and c['seq_key']:
+            ok_b, _ = validate_feature_budget(seq_state(f, c['seq_key']))
+            if not ok_b:
+                notify_budget_missing(conn, f, c['seq_key'])
+                notice(conn, channel_of(c), f'「{c["name"]}」交接后因缺少结构化 token 预算暂缓拉起新会话，已发卡请子脑补写预算')
+                return None
         prompt = continue_prompt(f, c['seq_key'], f'[系统] {tip}')
     new = create_camera(conn, c['role'], c['film_id'], c['seq_key'], prompt, name=c['name'], quiet=True)
     post(conn, 'system', channel_of(c), 'handover',
@@ -4396,10 +4631,10 @@ def is_film_paused(conn, film_id):
     return st in ('paused', '暂停')
 
 
-def is_blocking_user_card(r):
+def is_blocking_user_card(r, allow_closed=False):
     """是否是正在阻塞功能的用户卡：开工、prod/irreversible 审批、阶段确认、适配器外部批准、--human。
     非阻塞普通请示和告知类（fyi/done/tell/report/stage-done/sequence-done）不计入。"""
-    if r.get('status') != 'open' or r.get('holder') != 'executive':
+    if (not allow_closed and r.get('status') != 'open') or r.get('holder') != 'executive':
         return False
     if r.get('kind') in NOTIFY_KINDS or infer_msg_type(r) in ('fyi', 'done'):
         return False
@@ -4429,9 +4664,26 @@ def is_human_only_card(r):
     return False
 
 
-def notify_stale_blocking_cards(conn, now=None):
+def _card_type(r):
+    """阻塞卡分类标签（给 card-stale-notify 结构化事件用，#78）。"""
+    m = report_meta(r)
+    if r.get('gate') == 'kickoff':
+        return 'kickoff'
+    if m.get('external'):
+        return 'external'
+    if m.get('human') or m.get('web_only'):
+        return 'human'
+    if r.get('gate'):
+        return f'gate:{r["gate"]}'
+    if r.get('kind') == 'confirm':
+        return 'confirm'
+    return infer_msg_type(r) or r.get('kind') or 'ask'
+
+
+def notify_stale_blocking_cards(conn, now=None, auto_stopped_map=None):
     """正在阻塞功能的用户卡超过 2 小时：通过直接通知通道合并发一次桌面通知（每张卡只提醒一次），
-    记事件 card-stale-notify。跳过非阻塞卡、告知类、已过时卡和已暂停项目的卡。"""
+    逐张记 card-stale-notify 事件（带卡号、功能、卡类型及是否停掉空闲执行者，#78）。
+    跳过非阻塞卡、告知类、已过时卡和已暂停项目的卡。"""
     now = time.time() if now is None else now
     remind_sec = (cfg('user_ask_remind_minutes') or 120) * 60
     due = []
@@ -4464,7 +4716,20 @@ def notify_stale_blocking_cards(conn, now=None):
         msg = f'{len(due)} 张阻塞卡已等超 2 小时：' + '；'.join(parts)
     direct_notify(conn, '麻薯 · 阻塞卡待处理', msg)
     ids = [r['id'] for r, _, _ in due]
-    log_event(conn, 'card-stale-notify', level='warn', value=len(due), cards=ids, text=msg[:500])
+    stopped_map = auto_stopped_map or {}
+    for (r, m, hours), part in zip(due, parts):
+        st_info = stopped_map.get(r['id'])
+        feat = f'{r["film_id"]}/{r["seq_key"]}' if r.get('film_id') and r.get('seq_key') else (r.get('film_id') or '')
+        log_event(
+            conn, 'card-stale-notify', level='warn',
+            film=r.get('film_id'), seq=r.get('seq_key'),
+            camera=st_info.get('camera_id') if isinstance(st_info, dict) else None,
+            value=round(hours, 1),
+            card_id=r['id'], feature=feat, card_type=_card_type(r),
+            auto_stopped=bool(st_info),
+            stopped_crew=st_info.get('camera_name', '') if isinstance(st_info, dict) else '',
+            cards=ids, text=part[:300],
+        )
     return ids
 
 
@@ -4505,6 +4770,7 @@ def triage_reports(conn, notify_remind=True, now=None):
     changed = 0
     reminded = 0
     auto_stopped = 0
+    auto_stopped_map = {}
     notified_ids = []
     for r in rows(conn, 'SELECT * FROM reports WHERE status="open" ORDER BY id'):
         sr = evaluate_stale(conn, r)
@@ -4559,6 +4825,10 @@ def triage_reports(conn, notify_remind=True, now=None):
                                 m['auto_blocked_at'] = now
                                 conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(m, ensure_ascii=False), r['id']))
                                 log_event(conn, 'card-human-autostop', c, report=r['id'], hours=round(hours, 1))
+                                auto_stopped_map[r['id']] = dict(
+                                    camera_id=c['id'], camera_name=c['name'], film_id=f['id'], seq_key=r['seq_key'],
+                                    hours=round(hours, 1), card_type=_card_type(r), summary=r.get('summary') or '',
+                                )
                                 auto_stopped += 1
             else:
                 if not m.get('reminded_at'):
@@ -4575,7 +4845,19 @@ def triage_reports(conn, notify_remind=True, now=None):
     if changed or reminded or auto_stopped:
         conn.commit()
     if notify_remind:
-        notified_ids = notify_stale_blocking_cards(conn, now=now)
+        notified_ids = notify_stale_blocking_cards(conn, now=now, auto_stopped_map=auto_stopped_map)
+        # #78：若停掉空闲执行者的卡之前已发过桌面提醒（不在本次 notified_ids 中），也补写 card-stale-notify 事件
+        for rid, st_info in auto_stopped_map.items():
+            if rid in notified_ids:
+                continue
+            feat = f'{st_info["film_id"]}/{st_info["seq_key"]}'
+            log_event(
+                conn, 'card-stale-notify', level='warn',
+                film=st_info['film_id'], seq=st_info['seq_key'], camera=st_info['camera_id'],
+                value=st_info['hours'], card_id=rid, feature=feat, card_type=st_info['card_type'],
+                auto_stopped=True, stopped_crew=st_info['camera_name'], action='auto-stop',
+                cards=[rid], text=f'#{rid} 停掉空闲执行者「{st_info["camera_name"]}」：{st_info["summary"]}'[:300],
+            )
         user_ask_nudge(conn, now)
     return dict(updated=changed, reminded=reminded, auto_stopped=auto_stopped, notified=notified_ids)
 
@@ -4864,13 +5146,16 @@ def user_chat(conn, channel, text, target):
     其余情况只发话，卡留着。返回消息 id。"""
     film_id, seq = split_channel(channel)
     f = require_film(conn, film_id) if film_id else None
+    was_archived = False
+    seq_is_done = False
     if seq:
         seq = find_seq(conn, f, seq)['key']
-        # 用户在已归档功能频道发消息：自动取消归档
-        if seq_flag(conn, f, seq, 'archive', seq_state(f, seq)):
-            conn.executemany('DELETE FROM meta WHERE k=?', [(f'{x}:{f["id"]}/{seq}',) for x in ('archive', 'archived_at')])
-            meta_set(conn, f'unarchived_at:{f["id"]}/{seq}', time.time())
-            notice(conn, channel, '用户发来新消息，已自动取消归档')
+        st_data = seq_state(f, seq)
+        seq_is_done = seq_done(st_data)
+        # 用户在已归档功能频道发消息：自动取消归档并记录唤起原因（#80）
+        if seq_flag(conn, f, seq, 'archive', st_data):
+            was_archived = True
+            unarchive_feature(conn, f, seq, reason=f'用户发消息：{text.strip()[:80]}', actor='executive', trigger='user_chat')
     role = 'crew' if seq else 'producer'
     otp_guard(conn, channel, text)
     opens = [r for r in open_reports(conn, 'executive') if r['film_id'] == film_id and (r['seq_key'] or None) == (seq or None)
@@ -4882,6 +5167,9 @@ def user_chat(conn, channel, text, target):
         answer_report(conn, r['id'], None, opt)
         return one(conn, 'SELECT MAX(id) n FROM messages')['n']
     mid = post(conn, 'executive', channel, 'chat', text, target=target)
+    if seq and (was_archived or seq_is_done):
+        notify_post_done_activity(conn, f, seq, reason=f'用户发消息：{text.strip()[:80]}', actor='executive',
+                                  cam=active_crew(conn, f['id'], seq), was_archived=was_archived)
     # 刚弹出不到 60 秒的卡不收：用户多半还在说上一件事（11-27 #302 推送卡弹出 13 秒就被一句题材讨论收掉）
     plain = [r for r in opens if r['kind'] == 'ask' and not r['gate'] and time.time() - (r['created_at'] or 0) >= 60]
     if len(plain) == 1:
@@ -5241,8 +5529,17 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
         return res
     if route == 'note':
         sender = cam['role'] if cam else 'executive'
+        who = actor_label(cam)
+        nf, nk = dest['film'], dest['seq_key']
+        ndata = seq_state(nf, nk)
+        was_arch = bool(seq_flag(conn, nf, nk, 'archive', ndata))
+        if was_arch:
+            unarchive_feature(conn, nf, nk, reason=f'{who} 发来指令：{text.strip()[:80]}', actor=who, trigger='note')
         mid = post(conn, sender, f'{dest["film_id"]}/{dest["seq_key"]}', 'note' if cam else 'chat', text,
                    target=f'crew:{dest["film_id"]}/{dest["seq_key"]}', camera=cam)
+        if was_arch or seq_done(ndata):
+            notify_post_done_activity(conn, nf, nk, reason=f'{who} 发来指令：{text.strip()[:80]}', actor=who,
+                                      cam=active_crew(conn, nf['id'], nk), was_archived=was_arch)
         return dict(route='note', addr=dest['addr'], film_id=dest['film_id'], seq_key=dest['seq_key'],
                     message_id=mid, msg_type=msg_type or 'fyi')
     if route == 'memo':
@@ -5769,7 +6066,96 @@ def parallel_roster(conn, f):
     active = rows(conn, f'SELECT c.seq_key, c.name, s.title FROM cameras c JOIN sequences s ON '
                   f's.film_id=c.film_id AND s.key=c.seq_key WHERE c.film_id=? AND c.role="crew" '
                   f'AND c.state IN {ACTIVE} ORDER BY c.id', f['id'])
-    return '当前并行功能（自动）\n' + ('\n'.join(f'#{seq_num(c["seq_key"])} {c["title"]} · {c["name"]}' for c in active) or '无')
+    lines = []
+    for c in active:
+        data = seq_state(f, c['seq_key'])
+        tag = ''
+        if seq_close_pending(data):
+            tag = '（等结单审核）'
+        elif seq_done(data) or seq_flag(conn, f, c['seq_key'], 'archive', data):
+            tag = '（收尾后追加中）'
+        lines.append(f'#{seq_num(c["seq_key"])} {c["title"]} · {c["name"]}{tag}')
+    return '当前并行功能（自动）\n' + ('\n'.join(lines) or '无')
+
+
+def _overlapping_active_crews(conn, f, key):
+    """查找同项目下与 key 改动范围重叠的活跃执行者（含 queued/running/idle，#86）。
+    返回 [(other_key, why, other_cam), ...]。"""
+    mine, hs, out = claims_of(f, key), hotspots(f), []
+    seen = set()
+    for oc in rows(conn, f'SELECT * FROM cameras WHERE role="crew" AND film_id=? AND state IN {ACTIVE} ORDER BY id', f['id']):
+        other = oc.get('seq_key')
+        if not other or other == key or other in seen:
+            continue
+        seen.add(other)
+        theirs = claims_of(f, other)
+        if not mine or not theirs:
+            out.append((other, '有一方尚未声明改动范围', oc))
+            continue
+        hit = next(((a, b) for a in mine for b in theirs if globs_overlap(a, b)), None)
+        if hit:
+            out.append((other, f'改动范围重叠：{hit[0]} ↔ {hit[1]}', oc))
+            continue
+        hot = next((h for h in hs if any(globs_overlap(h, a) for a in mine) and any(globs_overlap(h, b) for b in theirs)), None)
+        if hot:
+            out.append((other, f'都要改热点文件 {hot}', oc))
+    return out
+
+
+def notify_post_done_activity(conn, f, key, *, reason='', actor='', cam=None, was_archived=False):
+    """#86：已完成 / 已归档功能仍有活会话或被消息唤起时，标「收尾后追加中」并通知子脑及声明范围重叠的执行者。"""
+    if not f or not key:
+        return False
+    data = seq_state(f, key)
+    if not (was_archived or seq_done(data) or seq_flag(conn, f, key, 'archive', data)):
+        return False
+    if seq_close_pending(data):
+        return False
+    overlaps = _overlapping_active_crews(conn, f, key)
+    sig = f'{cam["id"] if cam else 0}:{(reason or "")[:40]}:{",".join(sorted(k for k, _, _ in overlaps))}'
+    mk = f'post_done_notified:{f["id"]}/{key}'
+    if meta_get(conn, mk) == sig:
+        return False
+    meta_set(conn, mk, sig)
+    lbl = seq_label(f, key)
+    num = seq_num(key)
+    why_txt = f'被唤起（{reason[:120]}）' if reason else '仍有活跃会话'
+    ov_desc = '、'.join(f'#{seq_num(ok)}（{ow}）' for ok, ow, _ in overlaps)
+    p_msg = (f'[收尾后追加中] {lbl} 原已完成/归档，现{why_txt}，状态已标为「收尾后追加中」。'
+             + (f'与在跑功能 {ov_desc} 范围重叠，已同步提醒对方，请核对 .mashu/codex.md 分工避免撞车。' if overlaps else ''))
+    post(conn, 'system', f['id'], 'notice', p_msg, target=f'producer:{f["id"]}')
+    if overlaps:
+        board_post(f, '调度器', f'#{num} 已完成/归档后进入「收尾后追加中」（{why_txt}），与 {ov_desc} 范围重叠，请注意协调。')
+    for ok, ow, oc in overlaps:
+        alert = (f'[收尾后追加提醒] #{num} 原已完成/归档，现{why_txt}（{ow}），状态已标为「收尾后追加中」。'
+                 f'继续编辑前请先核对 #{num} 的最新改动或用 `mashu send #{num} "…"` 协调避免撞车。')
+        conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (oc['id'], alert))
+        notice(conn, f'{f["id"]}/{ok}', alert)
+    conn.commit()
+    log_event(conn, 'post-done-followup', level='warn', film=f['id'], seq=key,
+              camera=cam['id'] if cam else None, reason=reason[:200], actor=actor,
+              overlaps=[ok for ok, _, _ in overlaps])
+    return True
+
+
+def post_done_activity_guard(conn, alive=None):
+    """#86 兜底巡检：已完成或归档功能若仍有运行中/活跃会话（如收尾后未退出仍在改代码），及时通知子脑和范围重叠的执行者。"""
+    alive = alive_panes() if alive is None else alive
+    for c in rows(conn, 'SELECT * FROM cameras WHERE role="crew" AND state IN ("running","idle") AND wrap_reason IS NULL'):
+        if c['pane'] not in alive:
+            continue
+        f = film(conn, c['film_id']) if c['film_id'] else None
+        if not f or not c['seq_key']:
+            continue
+        data = seq_state(f, c['seq_key'])
+        archived = seq_flag(conn, f, c['seq_key'], 'archive', data)
+        if not (seq_done(data) or archived) or seq_close_pending(data):
+            continue
+        busy = c['last_active'] > c['last_stop']
+        if busy or archived:
+            notify_post_done_activity(conn, f, c['seq_key'],
+                                      reason='已完成/归档功能仍有活跃会话在运行' if busy else '已归档功能仍有未退出会话',
+                                      actor=c['name'], cam=c, was_archived=archived)
 
 
 def active_peer_waits(conn, film_id=None, now=None):
@@ -6749,7 +7135,9 @@ def watch_stages(conn):
             nxt = (data.get('handoff') or {}).get('next') or ''
             newly = [st for st in data['stages'] if st['status'] == '已完成' and prev.get(str(st['id'])) != '已完成']
             if seq_done(data) and not all(v in DONE for v in prev.values()):
-                if seq_check_failed(data):
+                if seq_close_pending(data):
+                    event(conn, f['id'], s['key'], f'warn|「{data.get("title", "")}」已提交结单请求，等结单审核')
+                elif seq_check_failed(data):
                     cr = data.get('check_review') if isinstance(data.get('check_review'), dict) else {}
                     bad_st = next((x for x in data.get('stages', []) if isinstance(x.get('check_result'), dict) and x['check_result'].get('ok') is False), None)
                     st_no = cr.get('stage') or (bad_st['id'] if bad_st else 1)
@@ -7046,6 +7434,18 @@ def deliver(conn):
         conn.execute('UPDATE cameras SET state="running", last_active=?, last_from=? WHERE id=?',
                      (time.time(), (urgent or msgs)[-1]['sender'], c['id']))
         conn.commit()
+        if c['role'] == 'crew' and c['film_id'] and c['seq_key']:
+            f_live = film(conn, c['film_id'])
+            d_live = seq_state(f_live, c['seq_key']) if f_live else None
+            was_arch = bool(f_live and seq_flag(conn, f_live, c['seq_key'], 'archive', d_live))
+            if was_arch:
+                unarchive_feature(conn, f_live, c['seq_key'],
+                                  reason=f'消息投递唤起（{(urgent or msgs)[-1]["sender"]}）：{((urgent or msgs)[-1]["text"] or "")[:80]}',
+                                  actor=(urgent or msgs)[-1]['sender'], trigger=f'deliver:{(urgent or msgs)[-1]["kind"]}')
+            if f_live and (was_arch or seq_done(d_live)):
+                notify_post_done_activity(conn, f_live, c['seq_key'],
+                                          reason=f'收到新消息（{(urgent or msgs)[-1]["sender"]}）：{((urgent or msgs)[-1]["text"] or "")[:80]}',
+                                          actor=(urgent or msgs)[-1]['sender'], cam=c, was_archived=was_arch)
     # 收件人不运行中：带着消息开机位
     for t, msgs in held.items():
         if all(piggyback_only(m) for m in msgs):
@@ -7066,14 +7466,22 @@ def deliver(conn):
                 continue
             if crash_looping(conn, 'crew', film_id, key) or kickoff_pending(f, key):
                 continue        # 没批准开工：消息留着，批准后执行者启动时一起收到
-            if feature_budget_missing(seq_state(f, key)):
+            ok_b, _ = validate_feature_budget(seq_state(f, key))
+            if not ok_b:
                 notify_budget_missing(conn, f, key)
-                continue        # 存量无预算功能：提醒子脑补写预算，不静默卡死也不默认放行
+                continue        # 无完整结构化预算：提醒子脑补写预算，不静默卡死也不默认放行（#77）
+            d_held = seq_state(f, key)
+            was_arch = bool(seq_flag(conn, f, key, 'archive', d_held))
+            wake_reason = f'消息唤起（{last_from}）：{(msgs[-1]["text"] or "")[:80]}'
+            if was_arch:
+                unarchive_feature(conn, f, key, reason=wake_reason, actor=last_from, trigger=f'deliver:{msgs[-1]["kind"]}')
             last = last_camera(conn, 'crew', film_id, key)
             if can_resume(conn, last):
-                request_crew(conn, f, key, extra, resume_sid=last['claude_sid'], last_from=last_from)
+                new_cam, _ = request_crew(conn, f, key, extra, resume_sid=last['claude_sid'], last_from=last_from)
             else:
-                request_crew(conn, f, key, continue_prompt(f, key, extra), last_from=last_from)
+                new_cam, _ = request_crew(conn, f, key, continue_prompt(f, key, extra), last_from=last_from)
+            if was_arch or seq_done(d_held):
+                notify_post_done_activity(conn, f, key, reason=wake_reason, actor=last_from, cam=new_cam, was_archived=was_arch)
         conn.executemany('UPDATE messages SET delivered=1 WHERE id=?', [(m['id'],) for m in msgs])
         conn.commit()
 
@@ -7266,6 +7674,7 @@ def _tick(conn):
         if c['last_stop'] >= c['last_active']:
             handle_wrap(conn, c)
     crew_linger_guard(conn)
+    post_done_activity_guard(conn, alive)
     bg_done_wake(conn, alive)
     adapters_tick(conn, threaded=ADAPTER_THREADED)
     accounts_tick(conn)
@@ -8843,6 +9252,8 @@ def fresh_session(conn, channel, by='用户'):
     role = 'assistant' if channel == 'assistant' else ('crew' if key else 'producer')
     if c and c['wrap_reason']:
         return f'「{c["name"]}」正在交接，等它换完再开'
+    if role == 'crew' and f and key:
+        ensure_crew_budget(conn, f, key)
     if c:
         conn.execute('UPDATE cameras SET state="ended", ended_reason="new", wrap_reason=NULL, updated=? WHERE id=?', (time.time(), c['id']))
         conn.commit()
@@ -10055,27 +10466,62 @@ def _git_repo_root(path):
     return p if is_git(p) else None
 
 
-def _active_crews_in_repo(conn, repo_root):
-    """统计同一 git 仓库下当前活跃的执行者会话（不同功能计为不同会话）。"""
+def _paths_related(a, b):
+    """两个路径是否相同或存在包含关系（纯路径比较，不启 git 子进程）。"""
+    return a == b or a in b.parents or b in a.parents
+
+
+def _active_crews_in_repo(conn, repo_root, film_id=None):
+    """统计同一 git 仓库下当前活跃的执行者会话（不同功能计为不同会话）。
+    #622 性能优化：先按当前项目与路径包含关系过滤无关项目，只查相关执行者并复用
+    feature_git_repos(..., deep=False) 的磁盘缓存（state/cache/feature-git.json），保证 PreToolUse 快速返回。"""
     if not repo_root:
         return []
+    try:
+        target_root = Path(repo_root).resolve()
+    except OSError:
+        target_root = Path(repo_root)
     found = []
     seen_keys = set()
+    film_cache = {}
     for cam in rows(conn, f'SELECT * FROM cameras WHERE role="crew" AND state IN {LIVE} ORDER BY id'):
-        f2 = film(conn, cam['film_id']) if cam.get('film_id') else None
-        if not f2 or not cam.get('seq_key'):
+        fid = cam.get('film_id')
+        key = cam.get('seq_key')
+        if not fid or not key:
             continue
-        k = (f2['id'], cam['seq_key'])
+        k = (fid, key)
         if k in seen_keys:
             continue
-        repos = set(feature_git_repos(f2, cam['seq_key']))
-        wd_root = _git_repo_root(set_dir(f2, cam['seq_key']))
-        if wd_root:
-            repos.add(wd_root)
-        f_root = _git_repo_root(f2['path'])
-        if f_root:
-            repos.add(f_root)
-        if repo_root in repos:
+        if fid not in film_cache:
+            film_cache[fid] = film(conn, fid)
+        f2 = film_cache[fid]
+        if not f2:
+            continue
+        try:
+            f_path = Path(f2['path']).resolve()
+        except OSError:
+            f_path = Path(f2['path'])
+        wd = set_dir(f2, key)
+        try:
+            wd_path = wd.resolve()
+        except OSError:
+            wd_path = wd
+        same_film = bool(film_id and fid == film_id)
+        if not same_film and not _paths_related(f_path, target_root) and not _paths_related(wd_path, target_root):
+            continue
+        repos = set(feature_git_repos(f2, key, deep=False))
+        matched = target_root in repos
+        if not matched and not feature_worktree(seq_state(f2, key)):
+            if f_path in target_root.parents:
+                try:
+                    rel_repo = str(target_root.relative_to(f_path))
+                except ValueError:
+                    rel_repo = ''
+                if rel_repo:
+                    claims = claims_of(f2, key)
+                    if any(globs_overlap(pat, f'{rel_repo}/**') or claim_match(rel_repo, pat) for pat in claims):
+                        matched = True
+        if matched:
             seen_keys.add(k)
             found.append((f2, cam))
     return found
@@ -10123,7 +10569,7 @@ def parallel_commit_guard(conn, c, f, cmd, workdir=None):
             else:
                 i += 1
         repo_root = _git_repo_root(target_dir) or (_git_repo_root(f['path']) if f else None)
-        peers = _active_crews_in_repo(conn, repo_root)
+        peers = _active_crews_in_repo(conn, repo_root, film_id=f['id'] if f else None)
         if len(peers) >= 2:
             others = '、'.join(f'#{seq_num(cm["seq_key"])}「{cm["name"]}」' for _, cm in peers
                                if not (cm['film_id'] == c.get('film_id') and cm['seq_key'] == c.get('seq_key')))
@@ -10292,17 +10738,21 @@ def _pretool(tool, ti):
                 audit(conn, actor_label(c), 'blocked-write', c['film_id'], c['seq_key'], why)
                 return deny(why)
     hit = risky(tool, ti, f)
-    if f and c['role'] == 'crew' and c['seq_key'] and has_adapter_hook(f, 'pretool'):
-        # 项目适配器的闸门（例如工单系统的发布批准）：拒绝就拒绝；担保放行（True）就不再要麻薯的 prod 审批
-        v = adapter_call(conn, f, 'pretool', feature_view(conn, f, c['seq_key']), tool, ti, list(hit) if hit else None)
-        if isinstance(v, str) and v.strip():
-            audit(conn, actor_label(c), 'blocked-adapter', c['film_id'], c['seq_key'], v[:300])
-            return deny(v)
-        if v is True and (not hit or hit[0] != 'irreversible'):
-            if hit:
-                audit(conn, actor_label(c), 'adapter-allow', c['film_id'], c['seq_key'],
-                      f'{hit[1]}：{json.dumps(ti, ensure_ascii=False)[:200]}')
-            return
+    if f and c['role'] in ('crew', 'producer') and has_adapter_hook(f, 'pretool'):
+        # 项目适配器的闸门（例如工单系统的发布批准 / 结单前检查）：拒绝就拒绝；担保放行（True）就不再要麻薯的 prod 审批
+        # 未声明 PRETOOL_ROLES 的适配器默认仅对 crew 生效；声明了 'producer' 的也对子脑生效（feature=None，ctx.role / role='producer'）
+        if c['role'] in adapter_pretool_roles(f) and (c['role'] != 'crew' or c['seq_key']):
+            feat = feature_view(conn, f, c['seq_key']) if c['seq_key'] else None
+            v = adapter_call(conn, f, 'pretool', feat, tool, ti, list(hit) if hit else None,
+                             ctx_role=c['role'], ctx_camera=dict(c), kwargs=dict(role=c['role']))
+            if isinstance(v, str) and v.strip():
+                audit(conn, actor_label(c), 'blocked-adapter', c['film_id'], c['seq_key'], v[:300])
+                return deny(v)
+            if v is True and (not hit or hit[0] != 'irreversible'):
+                if hit:
+                    audit(conn, actor_label(c), 'adapter-allow', c['film_id'], c['seq_key'],
+                          f'{hit[1]}：{json.dumps(ti, ensure_ascii=False)[:200]}')
+                return
     if not hit:
         try:
             record_docs_usage(conn, c, f, tool, ti)
@@ -10562,16 +11012,20 @@ def cam_view_bg(conn, c, alive):
 
 
 def seq_status(crew, reports_open, data, executive_open, archived=False, waits=None):
-    """(状态键, 直白说明)。会话状态：空闲 / 执行中 / 阻塞 / 待回复 / 待审批 / 等待后台任务 / 等会话回复 / 已完成 / 已归档。"""
+    """(状态键, 直白说明)。会话状态：空闲 / 执行中 / 收尾后追加中 / 等结单审核 / 阻塞 / 待回复 / 待审批 / 等待后台任务 / 等会话回复 / 已完成 / 已归档。"""
     if executive_open:
         return 'sign', '等用户审批'
     if reports_open:
         return 'asking', '请示中'
+    live_crew = bool(crew and (crew['state'] == 'queued' or crew.get('alive')))
+    if crew and crew.get('alive') and crew.get('health') in ('stuck', 'apierr'):
+        return crew['health'], crew.get('health_note') or ('可能卡住' if crew['health'] == 'stuck' else 'API 报错')
+    # #86：已完成或归档的功能只要还有活着的会话（或排队被唤起），优先显示「收尾后追加中」
+    if live_crew and (seq_done(data) or archived) and not seq_close_pending(data):
+        return 'followup', '收尾后追加中'
     if crew:
         if crew['state'] == 'queued':
             return 'queued', '排队'
-        if crew['alive'] and crew.get('health') in ('stuck', 'apierr'):
-            return crew['health'], crew.get('health_note') or ('可能卡住' if crew['health'] == 'stuck' else 'API 报错')
         if crew['alive'] and crew['busy']:
             return 'shooting', '运行中'
         if crew['alive'] and crew.get('bg'):
@@ -10582,6 +11036,9 @@ def seq_status(crew, reports_open, data, executive_open, archived=False, waits=N
         return 'archived', '已归档'
     if data and data.get('blocker'):
         return 'blocked', '阻塞'
+    # #76：wf 结单待审或刚被打回保持「等结单审核」
+    if seq_close_pending(data):
+        return 'close_pending', '等结单审核'
     if seq_done(data):
         return ('closed' if done_label(data) == '已关闭' else 'done'), done_label(data)
     if crew and crew['alive']:
@@ -10721,6 +11178,26 @@ def seq_detail(status_key, status_label, crew, last, ro, exec_ro, data, waits=No
                                    fallback_since=(crew or {}).get('last_stop') or None)
     elif status_key == 'peer':
         detail, since = _peer_wait_detail(waits)
+    elif status_key == 'followup':
+        if crew and crew.get('state') == 'queued':
+            detail = '收尾后追加中 · 排队'
+            since = crew.get('updated') or crew.get('started_at') or None
+        elif crew and crew.get('busy'):
+            detail = f'收尾后追加中 · {_live_detail_text(live_entry) or "运行中"}'
+            since = crew.get('last_active') or crew.get('started_at') or None
+        elif crew and crew.get('bg'):
+            bg_t, bg_s = _bg_detail(crew.get('bg_tasks') or [], crew.get('bg') or 0, fallback_since=crew.get('last_stop'))
+            detail, since = f'收尾后追加中 · {bg_t}', bg_s
+        else:
+            detail = '收尾后追加中 · 会话仍在运行'
+            since = (crew or {}).get('last_stop') or (crew or {}).get('started_at') or None
+    elif status_key == 'close_pending':
+        cr = (data or {}).get('close_review') or {}
+        if cr.get('status') == 'bounced':
+            b_n = cr.get('bounces') or 1
+            detail = f'等结单审核 · 被打回第 {b_n} 次，待子脑处理'
+        else:
+            detail = '等结单审核 · 已提交结单请求'
     elif status_key == 'archived':
         detail = '已归档'
     elif status_key == 'blocked':
@@ -10827,6 +11304,40 @@ def seq_flag(conn, f, key, kind, data):
     return bool(v) and v == done_stamp(data)
 
 
+def _archive_batch(source):
+    return f'{source}-{uuid.uuid4().hex[:8]}'
+
+
+def unarchive_feature(conn, f, key, *, reason, actor='system', trigger='message'):
+    """取消归档并记录归档后被唤起的原因（#80）。"""
+    conn.executemany('DELETE FROM meta WHERE k=?', [(f'{x}:{f["id"]}/{key}',) for x in ('archive', 'archived_at')])
+    meta_set(conn, f'unarchived_at:{f["id"]}/{key}', time.time())
+    meta_set(conn, f'unarchive_reason:{f["id"]}/{key}', reason[:200])
+    audit(conn, actor, 'unarchive', f['id'], key, f'来源={trigger} 原因={reason[:200]}')
+    log_event(conn, 'archive-wake', level='info', film=f['id'], seq=key, reason=reason[:200], trigger=trigger, actor=actor)
+    notice(conn, f'{f["id"]}/{key}', f'已自动取消归档（原因：{reason[:120]}）')
+
+
+def _ensure_session_exited_before_archive(conn, f, key, *, force_stop=False):
+    """#86：归档前确认会话已退出。force_stop=False 时遇到忙碌/排队的会话返回 False；空闲会话先优雅退出并复核。"""
+    c = active_crew(conn, f['id'], key)
+    if not c:
+        return True, ''
+    if not force_stop:
+        busy = c['state'] == 'queued' or (c['last_active'] > c['last_stop'])
+        if not busy and c['state'] in LIVE:
+            try:
+                busy = bool(bg_tasks_of(conn, c))
+            except Exception:
+                busy = False
+        if busy:
+            return False, f'执行者「{c["name"]}」仍在运行'
+    end_camera(conn, c['id'], 'archive' if force_stop else 'wrap', '归档前退出会话')
+    if active_crew(conn, f['id'], key):
+        return False, f'执行者「{c["name"]}」尚未退出'
+    return True, c['name']
+
+
 def web_seq_action(conn, f, key, action, payload=None):
     """网页对功能会话的标记：archive 归档 / unarchive 取消归档 / seen 看过已完成的结果。返回 None 表示不认识这个动作。"""
     if action not in ('archive', 'unarchive', 'seen'):
@@ -10835,15 +11346,21 @@ def web_seq_action(conn, f, key, action, payload=None):
     if action == 'unarchive':
         conn.executemany('DELETE FROM meta WHERE k=?', [(f'{x}:{f["id"]}/{key}',) for x in ('archive', 'archived_at')])
         meta_set(conn, f'unarchived_at:{f["id"]}/{key}', time.time())
+        audit(conn, 'executive', 'unarchive', f['id'], key, '来源=manual 原因=用户手动取消归档')
         return '已取消归档'
-    if action == 'archive':      # 任何状态都能归档（阻塞、没完成的也行）；之后功能又有新进展就自动回到列表
+    if action == 'archive':      # 任何状态都能归档；归档前先确认会话已退出（#86），审计记录来源=single 和批次号（#80）
         if not done_stamp(data):
             raise ValueError('功能还没有状态文件，不能归档')
+        ok_exit, why_exit = _ensure_session_exited_before_archive(conn, f, key, force_stop=True)
+        if not ok_exit:
+            raise ValueError(f'归档前会话未退出：{why_exit}')
+        batch = _archive_batch('single')
         meta_set(conn, f'archive:{f["id"]}/{key}', done_stamp(data))
         meta_set(conn, f'archived_at:{f["id"]}/{key}', time.time())
         if seq_done(data):
             meta_set(conn, f'seen:{f["id"]}/{key}', done_stamp(data))
-        audit(conn, 'executive', 'archive', f['id'], key, seq_label(f, key))
+        audit(conn, 'executive', 'archive', f['id'], key, f'来源=single 批次={batch} {seq_label(f, key)}')
+        log_event(conn, 'archive', film=f['id'], seq=key, source='single', batch=batch, actor='executive')
         return '已归档'
     if not seq_done(data):
         raise ValueError('功能还没完成')
@@ -10863,12 +11380,12 @@ def _last_user_message_ts(conn, channel):
 
 def auto_archive_eligible(conn, f, key, data, now=None):
     """判断一个功能是否满足全部自动归档条件：
-    1) 已完成且无待复核的检查失败；
-    2) 完成通报（sequence-done）已结；
-    3) 没有未结卡，也没有阻塞；
+    1) 已完成且无待复核的检查失败（子脑已放行的检查失败允许归档，#80），且不在等结单审核（#76）；
+    2) 完成通报（sequence-done）已结（或子脑已放行 check_review）；
+    3) 没有未结卡、没有阻塞、会话已退出（#86）；
     4) 24 小时内没有新的用户消息（且完成/上次取消归档已满 24 小时）。"""
     now = time.time() if now is None else now
-    if not data or not done_stamp(data) or not seq_done(data) or seq_check_failed(data):
+    if not data or not done_stamp(data) or not seq_done(data) or seq_check_failed(data) or seq_close_pending(data):
         return False
     if seq_flag(conn, f, key, 'archive', data):
         return False
@@ -10877,14 +11394,16 @@ def auto_archive_eligible(conn, f, key, data, now=None):
     # 存在未结卡（包括任何 open 的上报）
     if one(conn, 'SELECT 1 AS x FROM reports WHERE film_id=? AND seq_key=? AND status="open" LIMIT 1', f['id'], key):
         return False
-    # 完成通报（sequence-done）须已产生并已结案
+    # #80：子脑已放行检查失败（check_review.status == 'approved'）也满足完成复核条件
+    cr = data.get('check_review')
+    check_approved = isinstance(cr, dict) and cr.get('status') == 'approved'
+    # 完成通报（sequence-done）须已产生并已结案（或子脑已放行检查失败）
     sd = one(conn, 'SELECT status FROM reports WHERE film_id=? AND seq_key=? AND kind="sequence-done" ORDER BY id DESC LIMIT 1',
              f['id'], key)
-    if not sd or sd['status'] == 'open':
+    if not check_approved and (not sd or sd['status'] == 'open'):
         return False
-    # 正在忙的执行者不归档
-    c = active_crew(conn, f['id'], key)
-    if c and c['state'] in LIVE and c['last_active'] > c['last_stop']:
+    # #86：归档前确认会话已完全退出（不再归档仍有活跃/排队执行者的功能）
+    if active_crew(conn, f['id'], key):
         return False
     # 24 小时内没有新的用户消息（以完成时间、最后用户消息时间、上次取消归档时间中的最晚者为准）
     limit = float(cfg('auto_archive_hours') or 24) * 3600
@@ -10899,27 +11418,31 @@ def auto_archive_eligible(conn, f, key, data, now=None):
 
 
 def auto_archive_tick(conn, now=None):
-    """自动归档巡检：满足全部条件的已完成功能自动归档，归档后仍可搜索和恢复。"""
+    """自动归档巡检：满足全部条件的已完成功能自动归档，审计带来源=auto 与批次号（#80）。"""
     now = time.time() if now is None else now
     archived = []
+    batch = None
     for f in films(conn):
         for s in sequences(conn, f):
             data = seq_state(f, s['key'])
             if not auto_archive_eligible(conn, f, s['key'], data, now=now):
                 continue
+            batch = batch or _archive_batch('auto')
             meta_set(conn, f'archive:{f["id"]}/{s["key"]}', done_stamp(data))
             meta_set(conn, f'archived_at:{f["id"]}/{s["key"]}', now)
             meta_set(conn, f'seen:{f["id"]}/{s["key"]}', done_stamp(data))
-            audit(conn, 'system', 'auto-archive', f['id'], s['key'], seq_label(f, s['key']))
-            log_event(conn, 'auto-archive', film=f['id'], seq=s['key'])
+            audit(conn, 'system', 'auto-archive', f['id'], s['key'], f'来源=auto 批次={batch} {seq_label(f, s["key"])}')
+            log_event(conn, 'auto-archive', film=f['id'], seq=s['key'], source='auto', batch=batch)
             archived.append(f'{f["id"]}/{s["key"]}')
     return archived
 
 
 def archive_all_done(conn, film_id):
-    """一键归档某项目下全部已完成（且无阻塞、无未结用户卡、无待复核检查失败）的未归档功能。"""
+    """一键归档某项目下全部已完成（无阻塞、无未结用户卡、无待复核检查失败、不在等结单审核、会话已退出或空闲）的未归档功能。
+    同一批次共用一个批次号（来源=bulk，#80）。"""
     f = require_film(conn, film_id)
     now = time.time()
+    batch = _archive_batch('bulk')
     archived = []
     for s in sequences(conn, f):
         data = seq_state(f, s['key'])
@@ -10927,15 +11450,19 @@ def archive_all_done(conn, film_id):
             continue
         if seq_flag(conn, f, s['key'], 'archive', data):
             continue
-        if data.get('blocker') or seq_check_failed(data):
+        if data.get('blocker') or seq_check_failed(data) or seq_close_pending(data):
             continue
         if one(conn, 'SELECT 1 AS x FROM reports WHERE film_id=? AND seq_key=? AND status="open" AND holder!="digest" LIMIT 1',
                f['id'], s['key']):
             continue
+        ok_exit, _ = _ensure_session_exited_before_archive(conn, f, s['key'], force_stop=False)
+        if not ok_exit:
+            continue
         meta_set(conn, f'archive:{f["id"]}/{s["key"]}', done_stamp(data))
         meta_set(conn, f'archived_at:{f["id"]}/{s["key"]}', now)
         meta_set(conn, f'seen:{f["id"]}/{s["key"]}', done_stamp(data))
-        audit(conn, 'executive', 'archive', f['id'], s['key'], seq_label(f, s['key']))
+        audit(conn, 'executive', 'archive', f['id'], s['key'], f'来源=bulk 批次={batch} {seq_label(f, s["key"])}')
+        log_event(conn, 'archive', film=f['id'], seq=s['key'], source='bulk', batch=batch, actor='executive')
         archived.append(s['key'])
     return f'已归档 {len(archived)} 个已完成功能' if archived else '没有可归档的已完成功能'
 
@@ -11083,6 +11610,7 @@ def status_data(conn):
                 budget=(data or {}).get('budget') if isinstance((data or {}).get('budget'), dict) else None,
                 tokens=feature_total_tokens(conn, f['id'], s['key']),
                 check_review=(data or {}).get('check_review') if isinstance((data or {}).get('check_review'), dict) else None,
+                close_review=(data or {}).get('close_review') if isinstance((data or {}).get('close_review'), dict) else None,
                 claims_extra=((data or {}).get('claims') or {}).get('extra') or [],
                 commits=[x[:8] for x in all_feature_commits(f, s['key'], deep=False)[:12]],
                 checks=[dict(stage=x['id'], **x['check_result']) for x in (data or {}).get('stages', []) if isinstance(x.get('check_result'), dict)]))

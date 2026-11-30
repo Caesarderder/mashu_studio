@@ -321,8 +321,10 @@ class TestMaterialV2(V2Base):
 
     def test_usage_anomaly(self):
         f, key, cam = self.seed()
-        (studio.seq_dir(f, key) / 'docs').mkdir(exist_ok=True)
-        (studio.seq_dir(f, key) / 'docs' / 'plan.md').write_text('## 预算\n- 执行者会话 token 目标 ≤ 1M\n')
+        # #83：用量异常只读结构化 state['budget']，不从 plan.md 猜数字
+        st = studio.seq_state(f, key)
+        st['budget'] = {'total': None, 'session': 1_000_000}
+        studio.save_state(f, key, st)
         now = time.time()
         for i in range(6):
             cur = self.conn.execute('INSERT INTO cameras(role, name, state, film_id, started_at, last_active, tokens_in, cache_read) '

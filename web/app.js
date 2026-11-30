@@ -513,20 +513,23 @@ function moveTabInd() {
 // 会话状态：空闲 / 执行中 / 阻塞 / 待回复 / 待审批 / 等待后台任务 / 已完成（待查看带小点）/ 已归档（手点归档）
 const ST = {
   approve: '待审批', answer: '待回复', relay: '待回复', busy: '执行中', queued: '排队中', waiting: '等后台', peer: '等会话',
+  followup: '收尾后追加中', close_pending: '等结单审核',
   idle: '空闲', blocked: '阻塞', done: '已完成', archived: '已归档', off: '空闲', rest: '空闲',
   stuck: '可能卡住', apierr: 'API 报错',
 };
 const ST_TIP = { relay: '在等子脑回复', queued: '排队等空位', waiting: '等待后台任务完成', peer: '发了点对点消息，在等对方会话回复', off: '还没启动', rest: '会话在休息，有事会自动叫醒',
+  followup: '功能已完成或归档，但仍有会话在运行或被唤起追加修改', close_pending: '已提交结单请求或刚被打回，等结单审核（不自动归档）',
   stuck: '忙碌中但很久没有任何进展，可能卡住了', apierr: '调用接口报错，麻薯会自动让它继续' };
-const SEQ_ST = { stuck: 'stuck', apierr: 'apierr', sign: 'answer', asking: 'relay', queued: 'queued', shooting: 'busy', waiting: 'waiting', peer: 'peer', idle: 'idle', blocked: 'blocked',
+const SEQ_ST = { stuck: 'stuck', apierr: 'apierr', sign: 'answer', asking: 'relay', queued: 'queued', shooting: 'busy', waiting: 'waiting', peer: 'peer',
+  followup: 'followup', close_pending: 'close_pending', idle: 'idle', blocked: 'blocked',
   done: 'done', closed: 'done', archived: 'archived', stopped: 'off' };
 // 左侧筛选胶囊：每类对应哪些状态（已归档只在「全部」底下的折叠组里）
-const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'answer', 'blocked']], ['busy', '执行中', ['busy', 'relay', 'queued', 'waiting', 'peer']],
+const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'answer', 'blocked']], ['busy', '执行中', ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer', 'close_pending']],
   ['idle', '空闲', ['idle', 'off', 'rest']], ['done', '已完成', ['done']]];
 let sideFilter = null;   // 只看某类
 function inFilter(k, f = sideFilter) { const x = FILTERS.find((y) => y[0] === f); return !x || !x[2] || x[2].includes(k); }
 // 侧栏功能排序：需要我 → 执行中 → 等后台 / 等会话回复 → 已完成 → 空闲（已归档另收进折叠组）
-const ST_RANK = { approve: 0, answer: 0, blocked: 1, relay: 2, busy: 2, queued: 3, waiting: 3, peer: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
+const ST_RANK = { approve: 0, answer: 0, blocked: 1, relay: 2, busy: 2, followup: 2, close_pending: 3, queued: 3, waiting: 3, peer: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
 const unseenDone = (s) => s.seen === false && SEQ_ST[s.status] === 'done';   // 老服务没有 seen 字段时不显示小点
 function needOf(list) {
   if (!list.length) return null;
@@ -633,7 +636,7 @@ function formatStatusDetail(rawDetail, since, k, ch, waits, waitedBy) {
 function compactSideDetail(rawDetail, since, k, ch, waits, waitedBy) {
   const mins = ageMinutes(since);
   const full = formatStatusDetail(rawDetail, since, k, ch, waits, waitedBy);
-  const age = ['busy', 'peer', 'waiting', 'queued', 'stuck', 'apierr', 'approve', 'answer', 'relay', 'idle'].includes(k) ? ageCompact(mins) : '';
+  const age = ['busy', 'followup', 'peer', 'waiting', 'queued', 'stuck', 'apierr', 'approve', 'answer', 'relay', 'idle'].includes(k) ? ageCompact(mins) : '';
   if (ch && liveBusy(ch) && !['approve', 'answer'].includes(k)) {
     let text = liveText(ch);
     const suf = waitSuffixes(waits, waitedBy, 'busy', true);
@@ -646,6 +649,8 @@ function compactSideDetail(rawDetail, since, k, ch, waits, waitedBy) {
   if (k === 'blocked') text = text.replace(/^阻塞[：:]\s*/, '');
   else if (k === 'queued') text = text.replace(/^排队[：:]\s*/, '').replace(/已满\s*/, '满 ').replace(/^本项目已有\s*/, '本项目 ');
   else if (k === 'waiting') text = text.replace(/^后台[：:]\s*/, '');
+  else if (k === 'followup') text = text.replace(/^收尾后追加中(?:\s*[·・]\s*)?/, '');
+  else if (k === 'close_pending') text = text.replace(/^等结单审核(?:\s*[·・]\s*)?/, '');
   else if (k === 'done') text = text.replace(/^已完成(?:\s*[·・]\s*)?/, '');
   else if (k === 'idle') text = text.replace(/^空闲(?:\s*\d+\s*分钟)?(?:\s*[·・]\s*)?/, '');
   else if (k === 'relay') text = text.replace(/^等子脑回复\s*/, '等子脑 ');
@@ -658,7 +663,7 @@ function compactSideDetail(rawDetail, since, k, ch, waits, waitedBy) {
 }
 function detailTone(k, isLive) {
   if (k === 'blocked' || k === 'stuck' || k === 'apierr') return 'bad';
-  if (isLive || k === 'busy' || k === 'approve' || k === 'answer') return 'em';
+  if (isLive || k === 'busy' || k === 'followup' || k === 'approve' || k === 'answer') return 'em';
   return '';
 }
 function workingLine() { return `<div class="working">工作中 <span class="dots"><i></i><i></i><i></i></span></div>`; }
@@ -1211,7 +1216,7 @@ function renderSide() {
     const bk = brainState(f);
     if ((q || sideFilter) && !seqs.length && !(pass(bk) && hit(f.title, f.id))) continue;
     const open = !collapsed[f.id] || !!sideFilter;
-    const nRun = all.filter(([, k]) => ['busy', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
+    const nRun = all.filter(([, k]) => ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
     const nLive = all.filter(([, , k]) => k !== 'archived').length;   // 已归档的不计数、不算未读
     const nDone = all.filter(([s, , k]) => k === 'done' && !s.blocker && (!s.check_review || s.check_review.status !== 'pending')).length;
     const subChs = all.filter(([, , k]) => k !== 'archived').map(([s]) => `${f.id}/${s.key}`);

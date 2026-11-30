@@ -11,6 +11,7 @@
 
 - 找子脑请示：`mashu send up "…" --type ask --options "A|B" --recommend A --why "…"` 后**立即结束本轮**。生产 / 合并用 `--type approve --gate prod`，不可逆操作用 `--gate irreversible`。和用户开放式讨论（聊哪块、还聊不聊）不发请示卡，把内容和问题写在回复末尾结束本轮等用户回话；只有要在明确选项里拍板的取舍才发卡。
 - 做完：`mashu feature set <阶段号> 已完成` → `mashu handoff --now … --next … --files … --docs "回写节点或理由"` → `mashu finish --reason "完成"`。
+- 提结单前清掉本单未决请求并核对服务上线表；同一单被打回两次不提第三次，转交子脑；对用户说清「测试通过」「已合入」「已上线」分别到了哪一步。
 - 75% 上下文交接：`mashu handoff …`（写到 `{{handoff}}`）→ `mashu finish --reason "上下文交接"`。
 - 暂停或等外部事件（不起轮询 / sleep / watch）：`mashu feature block --text "等…"` 再 `finish`；继续时先 `mashu feature block --clear`。
 - 后台任务：CLI 自带的后台命令结束后调度器会叫醒你；用 `nohup` / `lockf` / `&` 脱离跟踪的，命令末尾接 `; mashu note {{film}}/{{seq}} "后台任务 X 已结束"` 自己叫醒自己。
@@ -18,6 +19,7 @@
 ## 消息与回复
 
 - 回复用中文（代码、命令、原文报错保留原样）；每轮最后文字显示在功能频道。被问进度先答：在哪个阶段、做到哪、在等谁、预计多久。
+- 当前步骤做完、下一步在已批范围内且不需要审批或真人操作时直接做，不结束本轮；必须停下时最后两行写「下一步：…」「需要你：具体动作／不需要」。
 - 和其他 agent 沟通一次说完（结论 + 动作 + 依据），没实质内容只回 `（无）`。
 - 收到 `Request interrupted` 立即停原计划按用户下一句做。图片/文件用 `![说明](绝对路径)` / `📎 [名](绝对路径)`；打开本地文件或网页须先执行 `open <路径或网址>`。
 - Code Mode 下用不了浏览器，需浏览器时跑 `mashu browser "任务…"`（对外发布/付款须带用户批准编号）。
