@@ -467,8 +467,12 @@ class Handler(BaseHTTPRequestHandler):
             text = (data.get('text') or '').strip()
             if not text:
                 raise ValueError('批复内容为空')
-            r = studio.answer_report(conn, int(data['report_id']), None, text, exec_cfg=data.get('exec') or None)
+            r = studio.answer_report(conn, int(data['report_id']), None, text,
+                                     exec_cfg=data.get('exec') or None,
+                                     budget_cfg=data.get('budget') if 'budget' in data and data.get('budget') is not None else None)
             return {'ok': True, 'status': r['status']}
+        if path == '/api/batch-kickoff':
+            return studio.batch_approve_kickoff(conn, data.get('items') or [])
         if path == '/api/camera':
             return {'result': self.camera_action(conn, data)}
         if path == '/api/decision':
@@ -609,6 +613,8 @@ class Handler(BaseHTTPRequestHandler):
             if a:
                 studio.end_camera(conn, a['id'], 'restart', '用户在网页让麻薯交接')
             return '麻薯交接中'
+        if action == 'archive-all-done':
+            return studio.archive_all_done(conn, data['film'])
         if action in ('producer-call', 'producer-off'):
             f = studio.require_film(conn, data['film'])
             p = studio.active_producer(conn, f['id'])

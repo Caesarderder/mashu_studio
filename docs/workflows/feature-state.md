@@ -4,7 +4,7 @@ km_type: workflow
 domain: mashu
 status: active
 owner: mashu
-last_verified: 2026-11-27
+last_verified: 2026-11-29
 source_of_truth:
   - mashu/studio.py
 validated_by:
@@ -41,6 +41,7 @@ mashu feature set <阶段号> <未开始|进行中|待确认|已完成|跳过> [
 mashu handoff --now "做到哪" --next "下一步" [--open "未决事项"] [--files "改了哪些文件、提交"] [--evidence "命令和结果"] [--risk "…"] [--docs "回写节点或无需修改的理由"]
 mashu feature handoff --progress … --next …      # 旧写法，效果同上
 mashu feature block --text "阻塞原因"            # 解除：mashu feature block --clear
+mashu feature budget --budget 4000万 --session-budget 3000万 [--confirm-over]
 mashu ac add "WHEN … THE system SHALL …"         # 任何阶段都能加
 mashu ac pass AC-1 --evidence "命令和结果"  /  mashu ac fail AC-1 --evidence "…"  /  mashu ac list
 mashu claim "src/export/**" "tests/export/**" [--add]
@@ -56,7 +57,11 @@ mashu peer 12 "请确认导出接口"                   # 默认记为等待对�
 
 - 功能标签下既有 `docs/` 外的提交又没有文档改动时，在 `handoff --docs` 写一句无需回写的理由即可。
 - 本功能删除其他功能提交过的 Markdown 一级到三级标题时，完成检查会报告原功能编号。恢复小节，或在获得用户确认后通过 `--docs '允许删除 #N「标题」及其依据'` 说明。
-- 带 check 的阶段在工程脚本之外校验涉及的知识地图。以该仓库首个功能提交之前的版本为基线，原有错误只提示。项目可在 `.mashu/docs-governance.json` 写 `{"validate":"warn"}` 改为只提示，cysj 默认使用该模式。
+- 带 check 的阶段在工程脚本之外校验涉及的知识地图，并按 `workdir` / `touches` 遍历嵌套 git 仓库和 submodule 统计提交（按 SHA 去重）。自动检查失败时不静默结单，发标 ⚠ 的复核卡给子脑，放行须写原因并记入状态文件。以该仓库首个功能提交之前的版本为基线，原有错误只提示。项目可在 `.mashu/docs-governance.json` 写 `{"validate":"warn"}` 改为只提示，cysj 默认使用该模式。
+- 同一 git 仓库存在 ≥2 个活跃执行者时，PreToolUse hook 拦截不带 `-- <路径>` 的 `git commit`，避免共享暂存区串提交。
+- token 预算（含缓存读写）由调度器巡检强制：单会话到线发一次交接提醒（执行者、子脑、主脑均适用，不看上下文比例），执行者到 1.5 倍或功能合计超预算给子脑发卡（不强杀）；存量未写预算的功能下次拉起执行者前需由子脑补写预算或确认超额。
+- 阻塞功能的用户卡（开工、`prod`/`irreversible`、外部发布批准、`--human`）超 2 小时合并发桌面通知并记 `card-stale-notify`（跳过已暂停项目、非阻塞请示与告知类）；只能真人处理的未过时卡不再唤起子脑，若执行者空闲且无后台任务则自动 `feature block` 并停掉执行者，用户答复后自动解除并拉起。
+- 已完成、完成通报已结、无未结卡且无阻塞、24 小时内无新用户消息的功能自动归档；用户在已归档频道发消息自动取消归档；项目列表提供「归档全部已完成（N）」一键归档。
 
 ## 相关节点
 

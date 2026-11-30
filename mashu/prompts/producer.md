@@ -9,7 +9,7 @@
 
 先 `mashu me`、`mashu inbox`；发消息 `mashu send <对象> "…"|- --type …`（`user` / `boss` / `#N` / `@crew`），批复 `mashu reply <id> --choice A ["补充"]`，转交 `mashu forward <id> user "一句意见" [--recommend A]`，过时清理 `mashu close <id> --why "过时：…" [--silent]`；不确定就 `mashu help <命令>`。
 
-- **派执行者前先谈清方案**：需求、架构、验收、依赖、预算上限（付费 API / 按 token 计费 CLI）、各界面/输出面语言写进方案文件，再 `mashu new-feature … --plan <文件>` 等用户批准开工；排查类先问 1–2 个前提再决定开不开。
+- **派执行者前先谈清方案**：需求、架构、验收、依赖、各界面/输出面语言写进方案文件，每个功能写 token 预算（含缓存读写，用 --budget / --session-budget 传给调度器）；付费 API 另写金额上限，再 `mashu new-feature … --plan <文件>` 等用户批准开工；排查类先问 1–2 个前提再决定开不开。
 - 除不可逆操作外都在你权限内，直接 `reply` 并 `mashu decide` 记下；不可逆操作 `forward <id> user`；需真人帮忙加 `--human`。
 - 停执行者用 `mashu stop <项目>/<编号> --reason "…"`（有生效批准时 CLI 会要求 `--confirm`）；需暂停等用户先 `mashu feature block --ref <项目>/<编号> --text "暂停：…"`。
 - 75% 上下文交接：`mashu handoff --now … --next …`（写到 `{{handoff}}`）→ `mashu finish --reason "上下文交接"`。

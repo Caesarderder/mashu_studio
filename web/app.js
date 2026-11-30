@@ -1057,6 +1057,7 @@ function renderSide() {
     const open = !collapsed[f.id] || !!sideFilter;
     const nRun = all.filter(([, k]) => ['busy', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
     const nLive = all.filter(([, , k]) => k !== 'archived').length;   // 已归档的不计数、不算未读
+    const nDone = all.filter(([s, , k]) => k === 'done' && !s.blocker && (!s.check_review || s.check_review.status !== 'pending')).length;
     const subChs = all.filter(([, , k]) => k !== 'archived').map(([s]) => `${f.id}/${s.key}`);
     const fLive = liveBusy(f.id);
     const fDet = compactSideDetail(f.detail || f.producer?.detail || '', f.detail_since ?? f.producer?.detail_since, bk, f.id, f.waits);
@@ -1073,6 +1074,9 @@ function renderSide() {
       </div>
       ${fDet.text ? `<div class="fh-detail ${fTone}" title="${esc(fDet.full)}"><span class="st-dt">${esc(fDet.text)}</span>${fDet.age ? `<span class="st-age">${esc(fDet.age)}</span>` : ''}</div>` : ''}</div>`);
     if (!open) { html.push('</div>'); continue; }
+    if (nDone > 0) {
+      html.push(`<div class="film-bulk"><button class="bulk-arch-btn" data-cam="archive-all-done" data-film="${esc(f.id)}" title="一键归档本项目全部已完成的功能">${icon('archive', 12)}<span>归档全部已完成（${nDone}）</span></button></div>`);
+    }
     const seqRow = ([s, , k]) => {
       const ch = `${f.id}/${s.key}`;
       const c = s.crew;
@@ -1463,6 +1467,48 @@ function kickModelOpts(prov, cur, aid) {
     + list.map((x) => `<option value="${esc(x)}" ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
 }
 const kickSel = {};       // 卡片上改过但还没批的执行配置：重画消息时保留
+const kickBudgetSel = {}; // 卡片上改过但还没批的 token 预算（单位：万）：{ total, session }
+const batchKickChecked = {}; // 批量开工勾选项：rid -> boolean
+function tokToWan(n) {
+  if (n == null || n === '' || Number.isNaN(Number(n)) || Number(n) <= 0) return '';
+  const w = Number(n) / 10000;
+  return Math.abs(w - Math.round(w)) < 0.05 ? String(Math.round(w)) : String(Number(w.toFixed(1)));
+}
+function fmtTokCn(n) {
+  if (n == null || n === '' || Number(n) <= 0) return '不限';
+  const v = Number(n);
+  if (v >= 1e8) return `${(v / 1e8).toFixed(2).replace(/\.?0+$/, '')} 亿`;
+  if (v >= 1e4) { const w = v / 1e4; return `${Math.abs(w - Math.round(w)) < 0.05 ? Math.round(w) : w.toFixed(1)} 万`; }
+  return v.toLocaleString();
+}
+function kickBudgetInit(r) {
+  if (kickBudgetSel[r.id]) return kickBudgetSel[r.id];
+  const full = reports[r.id] || r;
+  const f = r.film_id ? filmOf(r.film_id) : null;
+  const s = f && r.seq_key ? (f.sequences || []).find((x) => x.key === r.seq_key) : null;
+  const b = (full.meta || {}).budget || (r.meta || {}).budget || (s && s.budget) || {};
+  return { total: tokToWan(b.total), session: tokToWan(b.session || 30000000) || '3000' };
+}
+function kickBudgetHtml(r, compact = false) {
+  const b = kickBudgetInit(r);
+  return `<div class="kick-budget ${compact ? 'compact' : ''}" data-kick-budget="${r.id}" title="token 预算（含缓存读写，单位：万；功能合计留空表示不限，单会话默认 3000 万）">
+    ${compact ? '' : `<span class="ke-l">${icon('inbox', 13)}token 预算</span>`}
+    <label><span>合计</span><input type="number" min="1" step="100" data-kb-total="${r.id}" value="${esc(b.total)}" placeholder="不限"><em>万</em></label>
+    <label><span>单会话</span><input type="number" min="1" step="100" data-kb-session="${r.id}" value="${esc(b.session)}" placeholder="3000"><em>万</em></label>
+    ${compact ? '' : '<span class="kb-hint">含缓存读写</span>'}
+  </div>`;
+}
+function kickBudgetOf(rid, el) {
+  const box = (el && el.querySelector(`[data-kick-budget="${rid}"]`)) || document.querySelector(`[data-kick-budget="${rid}"]`);
+  const tEl = box?.querySelector('[data-kb-total]');
+  const sEl = box?.querySelector('[data-kb-session]');
+  const saved = kickBudgetSel[rid];
+  const tRaw = tEl ? tEl.value.trim() : (saved?.total ?? '');
+  const sRaw = sEl ? sEl.value.trim() : (saved?.session ?? '3000');
+  const total = tRaw && Number(tRaw) > 0 ? Math.round(Number(tRaw) * 10000) : null;
+  const session = sRaw && Number(sRaw) > 0 ? Math.round(Number(sRaw) * 10000) : 30000000;
+  return { total, session };
+}
 function execMatchesPreset(ex, pr) {
   if (!pr) return false;
   return execSame({ cli: ex.cli || 'claude', model: ex.model || '', effort: ex.effort || '',
@@ -1470,9 +1516,10 @@ function execMatchesPreset(ex, pr) {
     effort: pr.effort || '', account: pr.account || '', code: !!pr.code_mode });
 }
 function kickExecHtml(r) {
+  const full = reports[r.id] || r;
   const defPr = rolePreset('crew');
   const defEx = roleDefaultExec('crew');
-  const raw = kickSel[r.id] || (r.meta || {}).exec || { preset: defPr ? defPr.id : '', cli: defEx.cli, model: defEx.model, effort: defEx.effort, account: defEx.account, code_mode: defEx.code };
+  const raw = kickSel[r.id] || (full.meta || {}).exec || (r.meta || {}).exec || { preset: defPr ? defPr.id : '', cli: defEx.cli, model: defEx.model, effort: defEx.effort, account: defEx.account, code_mode: defEx.code };
   const ex = { preset: raw.preset || '', cli: raw.cli || 'claude', model: raw.model || '', effort: raw.effort || '',
     account: raw.account || '', code_mode: !!raw.code_mode };
   const matchedPr = ex.preset ? presetById(ex.preset) : null;
@@ -1548,6 +1595,25 @@ document.addEventListener('change', (ev) => {
   }
   kickSel[box.dataset.kick] = kickExecOf(box.dataset.kick, box.parentElement);
 });
+document.addEventListener('input', (ev) => {
+  const inp = ev.target.closest('input[data-kb-total],input[data-kb-session]');
+  if (!inp) return;
+  const box = inp.closest('[data-kick-budget]');
+  if (!box) return;
+  const rid = box.dataset.kickBudget;
+  kickBudgetSel[rid] = {
+    total: box.querySelector('[data-kb-total]')?.value.trim() || '',
+    session: box.querySelector('[data-kb-session]')?.value.trim() || '',
+  };
+  // 同步另一处（批量区与卡片区）相同 rid 的预算输入
+  document.querySelectorAll(`[data-kick-budget="${rid}"]`).forEach((other) => {
+    if (other === box) return;
+    const ot = other.querySelector('[data-kb-total]');
+    const os = other.querySelector('[data-kb-session]');
+    if (ot && ot.value !== kickBudgetSel[rid].total) ot.value = kickBudgetSel[rid].total;
+    if (os && os.value !== kickBudgetSel[rid].session) os.value = kickBudgetSel[rid].session;
+  });
+});
 function muteBtn(r) { return `<button class="btn ghost mute" data-mute="${r.id}" title="静默：不处理这件事、不叫醒任何人，维持现状">${icon('moon', 13)}静默</button>`; }
 async function muteReport(rid) {
   try { await api('/api/mute', { report_id: Number(rid) }); expanded.delete(Number(rid)); await refresh(); if (view === 'mail') await loadMail(); toast(`#${rid} 已静默`); }
@@ -1570,7 +1636,7 @@ function cardActions(r) {
         <div class="acts reject" id="rej-${r.id}" hidden><input data-reject-input="${r.id}" placeholder="理由（可选，会转给提出的人）">
         <button class="btn danger" data-reject-go="${r.id}" data-label="${esc(opts[1])}">确认${esc(opts[1])}</button></div>`;
     }
-    return `${r.gate === 'kickoff' ? kickExecHtml(r) : ''}<div class="acts">
+    return `${r.gate === 'kickoff' ? kickExecHtml(r) + kickBudgetHtml(r) : ''}<div class="acts">
       <button class="btn primary" data-answer="${r.id}" data-text="${esc(opts[0])}">${yes}</button>
       <button class="btn danger" data-reject="${r.id}" data-label="${esc(opts[1])}">${esc(opts[1])}…</button>
       ${muteBtn(r)}<span class="hint-inline">${r.gate ? `审批后 ${esc(String(state.approval_ttl_hours || 2))} 小时内有效` : ''}</span></div>
@@ -1731,7 +1797,7 @@ function renderPendingBar() {
   const bar = $('#pendingBar');
   let list = state.inbox || [];
   if (current !== MAIN) list = list.filter((r) => current === r.film_id || current === `${r.film_id}/${r.seq_key}`);
-  if (!list.length) { bar.hidden = true; return; }
+  if (!list.length) { bar.hidden = true; renderBatchKickoff(); return; }
   bar.hidden = false;
   const inSeq = current.includes('/');
   const focusOf = (r) => (inSeq ? `raised-${r.id}` : `card-${r.id}`);
@@ -1740,6 +1806,88 @@ function renderPendingBar() {
     <div class="pb-list">${list.slice(0, 5).map((r) => `<button class="pb-item ${r.gate ? 'gate' : ''}" data-go="${esc(goOf(r))}" data-focus="${focusOf(r)}">${current === MAIN && r.film_id ? `<span class="pb-film">${esc((filmOf(r.film_id) || {}).title || r.film_id)}</span>` : ''}
       <span class="tag k-${r.gate ? 'gate' : (r.kind === 'confirm' ? 'confirm' : 'ask')}">${esc(KIND[r.kind] || r.kind)}</span>${esc(r.summary || '')}</button>`).join('')}</div>
     <button class="btn small" data-next="0">逐件处理${icon('arrow-d', 13)}</button>`;
+  renderBatchKickoff();
+}
+function renderBatchKickoff() {
+  const box = $('#batchKickoff');
+  if (!box) return;
+  if (current.includes('/')) { box.hidden = true; box._sig = ''; return; }
+  const kicks = (state.inbox || []).filter((r) => r.gate === 'kickoff' && r.status === 'open' && !r.stale_reason && r.film_id);
+  const byFilm = new Map();
+  for (const r of kicks) {
+    if (current !== MAIN && r.film_id !== current) continue;
+    if (!byFilm.has(r.film_id)) byFilm.set(r.film_id, []);
+    byFilm.get(r.film_id).push(r);
+  }
+  const groups = [...byFilm.entries()].filter(([, arr]) => arr.length >= 2);
+  if (!groups.length) { box.hidden = true; box._sig = ''; return; }
+  box.hidden = false;
+  const sig = `${current}|${groups.map(([fid, arr]) => `${fid}:${arr.map((r) => r.id).join(',')}`).join(';')}`;
+  if (box._sig === sig && box.contains(document.activeElement)) return;   // 正在编辑预算或下拉框时不打断焦点
+  if (box._sig === sig) {
+    // 只更新选中计数
+    groups.forEach(([fid, arr]) => {
+      const btn = box.querySelector(`[data-bk-approve="${fid}"]`);
+      const n = arr.filter((r) => batchKickChecked[r.id] !== false).length;
+      if (btn) { btn.textContent = `批准所选（${n}）`; btn.disabled = n === 0; }
+    });
+    return;
+  }
+  box._sig = sig;
+  const html = groups.map(([fid, arr]) => {
+    const f = filmOf(fid);
+    const fTitle = f ? f.title : fid;
+    arr.forEach((r) => { if (!(r.id in batchKickChecked)) batchKickChecked[r.id] = true; });
+    const nChecked = arr.filter((r) => batchKickChecked[r.id] !== false).length;
+    const rowsHtml = arr.map((r) => {
+      const checked = batchKickChecked[r.id] !== false;
+      const s = f && r.seq_key ? (f.sequences || []).find((x) => x.key === r.seq_key) : null;
+      const title = s ? `#${s.num ?? ''} ${s.title}` : (r.summary || `#${r.id}`);
+      const goCh = r.seq_key ? `${fid}/${r.seq_key}` : fid;
+      return `<div class="bk-row" data-bk-row="${r.id}" data-bk-film="${esc(fid)}">
+        <label class="bk-chk"><input type="checkbox" data-bk-check="${r.id}" data-bk-film="${esc(fid)}" ${checked ? 'checked' : ''}></label>
+        <div class="bk-title"><a class="bk-link" data-go="${esc(goCh)}" title="${esc(r.summary || '')}">${esc(title)}</a><span class="bk-rid">#${r.id}</span></div>
+        <div class="bk-budget">${kickBudgetHtml(r, true)}</div>
+        <div class="bk-exec">${kickExecHtml(r)}</div>
+      </div>`;
+    }).join('');
+    return `<div class="bk-group" data-bk-group="${esc(fid)}">
+      <div class="bk-head">
+        <div class="bk-ht">
+          <label class="bk-all"><input type="checkbox" data-bk-all="${esc(fid)}" ${nChecked === arr.length ? 'checked' : ''}><span>全选</span></label>
+          <b>${current === MAIN ? `${esc(fTitle)} · ` : ''}待批开工（${arr.length} 张）</b>
+          <span class="bk-sub">可逐行调整预算与执行配置，逐张记审计</span>
+        </div>
+        <button class="btn primary small" data-bk-approve="${esc(fid)}" ${nChecked === 0 ? 'disabled' : ''}>批准所选（${nChecked}）</button>
+      </div>
+      <div class="bk-rows">${rowsHtml}</div>
+    </div>`;
+  }).join('');
+  box.innerHTML = html;
+}
+async function batchApproveKickoff(fid, btn) {
+  const group = document.querySelector(`[data-bk-group="${fid}"]`);
+  if (!group) return;
+  const rows = [...group.querySelectorAll('.bk-row')].filter((row) => row.querySelector('[data-bk-check]')?.checked);
+  if (!rows.length) return toast('请先勾选要批准的开工卡');
+  const items = rows.map((row) => {
+    const rid = Number(row.dataset.bkRow);
+    return { report_id: rid, exec: kickExecOf(rid, row), budget: kickBudgetOf(rid, row) };
+  });
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api('/api/batch-kickoff', { items });
+    items.forEach((it) => { delete batchKickChecked[it.report_id]; delete kickSel[it.report_id]; delete kickBudgetSel[it.report_id]; });
+    const box = $('#batchKickoff');
+    if (box) box._sig = '';
+    await refresh();
+    const okN = (res.approved || []).length;
+    const failN = (res.failed || []).length;
+    toast(failN ? `已批准 ${okN} 张，${failN} 张失败：${res.failed[0]?.error || ''}` : `已批量批准 ${okN} 张开工卡`);
+  } catch (e) {
+    toast(e.message);
+    if (btn) btn.disabled = false;
+  }
 }
 function renderMessages(stick) {
   const box = $('#messages');
@@ -2094,7 +2242,10 @@ function panelInto(p) {
     <h3>改动范围</h3><div class="kv">${(s.claims || []).map((g) => `<code>${esc(g)}</code>`).join(' ') || '<span class="k">还没声明</span>'}
       ${(s.claims_extra || []).length ? `<div class="k" style="margin-top:4px">范围外写过：${s.claims_extra.map((g) => `<code>${esc(g)}</code>`).join(' ')}</div>` : ''}</div>
     ${(s.commits || []).length ? `<div class="kv"><span class="k">提交</span><div class="v">${s.commits.map((x) => `<code>${esc(x)}</code>`).join(' ')}</div></div>` : ''}
-    ${(s.checks || []).map((ck) => `<div class="kv"><span class="k">阶段 ${ck.stage} 自动检查</span> ${ck.unconfigured ? '<span class="ck">未配置</span>' : (ck.ok ? `<span class="ck ok">${icon('check-c', 13)}通过</span>` : `<span class="ck bad">${icon('x-c', 13)}失败</span>`)}</div>`).join('')}
+    ${s.budget ? `<div class="kv"><span class="k">token 预算</span><div class="v">合计 ${esc(fmtTokCn(s.budget.total))} · 单会话 ${esc(fmtTokCn(s.budget.session || 30000000))}（累计已用 ${esc(fmtTokCn(s.tokens || 0))}）</div></div>` : ''}
+    ${(s.checks || []).map((ck) => `<div class="kv"><span class="k">阶段 ${ck.stage} 自动检查</span> ${ck.unconfigured ? '<span class="ck">未配置</span>' : (ck.ok ? `<span class="ck ok">${icon('check-c', 13)}通过</span>` : `<span class="ck bad">${icon('x-c', 13)}失败</span>${ck.waived_by ? ` <span class="k">（${esc(ck.waived_by)}放行：${esc(ck.waived_reason || '')}）</span>` : ''}`)}</div>`).join('')}
+    ${s.check_review && s.check_review.status === 'pending' ? `<div class="kv"><span class="ck bad">⚠ 自动检查失败，待子脑复核</span></div>` : ''}
+    ${s.check_review && s.check_review.status === 'approved' ? `<div class="kv"><span class="k">检查放行</span><div class="v">${esc(s.check_review.by || '子脑')}：${esc(s.check_review.reason || '')}</div></div>` : ''}
     <h3>资料</h3>${docsHtml(current)}
     <h3>工作目录</h3><div class="kv"><span class="k">与本项目其他功能共用</span><div class="v path">${esc(s.set_dir)}</div></div>
     <div class="kv"><span class="k">排队优先级 ${s.priority}</span><div><button class="btn" data-prio="${esc(current)}" data-v="${s.priority + 1}">提前</button>
@@ -3261,8 +3412,10 @@ async function answer(rid, text, el = null) {
   card?.querySelectorAll('button,input').forEach((x) => { x.disabled = true; });
   try {
     const rr = reports[rid];
-    const exec = rr && rr.gate === 'kickoff' && (rr.options || [])[0] === text ? kickExecOf(rid, card) : null;
-    await api('/api/answer', { report_id: Number(rid), text, ...(exec ? { exec } : {}) });
+    const isKickYes = rr && rr.gate === 'kickoff' && (rr.options || [])[0] === text;
+    const exec = isKickYes ? kickExecOf(rid, card) : null;
+    const budget = isKickYes ? kickBudgetOf(rid, card) : null;
+    await api('/api/answer', { report_id: Number(rid), text, ...(exec ? { exec } : {}), ...(budget ? { budget } : {}) });
     expanded.delete(Number(rid));
     await refresh();
     if (view === 'mail') await loadMail();
@@ -3551,8 +3704,9 @@ document.addEventListener('click', async (ev) => {
   }
   const ol = ev.target.closest('[data-open-lib]');
   if (ol) return openLib(ol.dataset.openLib, ol.dataset.path);
-  const t = ev.target.closest('[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn');
+  const t = ev.target.closest('[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn');
   if (!t) { if (ev.target.id === 'modal') closeModal(); return; }
+  if (t.dataset.bkApprove) return batchApproveKickoff(t.dataset.bkApprove, t);
   if (t.dataset.toggle) { ev.stopPropagation(); collapsed[t.dataset.toggle] = !collapsed[t.dataset.toggle]; save('mashu.collapsed', collapsed); renderSide(); return; }
   if (t.dataset.sfilter) { const v = t.dataset.sfilter === 'all' ? null : t.dataset.sfilter; sideFilter = sideFilter === v ? null : v; renderSide(); return; }
   if (t.dataset.pmbox || t.dataset.pmail) {
@@ -3628,6 +3782,31 @@ document.addEventListener('keydown', (ev) => {
   if (ev.target.dataset?.rejectInput && ev.key === 'Enter' && !ev.isComposing) (ev.target.closest('.card') || document).querySelector(`[data-reject-go="${ev.target.dataset.rejectInput}"]`).click();
 });
 document.addEventListener('change', (ev) => {
+  if (ev.target.dataset?.bkAll) {
+    const fid = ev.target.dataset.bkAll;
+    const on = ev.target.checked;
+    const grp = document.querySelector(`[data-bk-group="${fid}"]`);
+    grp?.querySelectorAll('[data-bk-check]').forEach((cb) => { cb.checked = on; batchKickChecked[cb.dataset.bkCheck] = on; });
+    const n = grp ? grp.querySelectorAll('[data-bk-check]:checked').length : 0;
+    const btn = grp?.querySelector(`[data-bk-approve="${fid}"]`);
+    if (btn) { btn.textContent = `批准所选（${n}）`; btn.disabled = n === 0; }
+    return;
+  }
+  if (ev.target.dataset?.bkCheck) {
+    const rid = ev.target.dataset.bkCheck;
+    const fid = ev.target.dataset.bkFilm;
+    batchKickChecked[rid] = ev.target.checked;
+    const grp = document.querySelector(`[data-bk-group="${fid}"]`);
+    if (grp) {
+      const allCbs = [...grp.querySelectorAll('[data-bk-check]')];
+      const n = allCbs.filter((cb) => cb.checked).length;
+      const allCb = grp.querySelector(`[data-bk-all="${fid}"]`);
+      if (allCb) allCb.checked = n === allCbs.length;
+      const btn = grp.querySelector(`[data-bk-approve="${fid}"]`);
+      if (btn) { btn.textContent = `批准所选（${n}）`; btn.disabled = n === 0; }
+    }
+    return;
+  }
   if (ev.target.dataset && 'mpend' in ev.target.dataset) { mailPendingOnly = ev.target.checked; drawMail(); }
   if (ev.target.dataset?.pref) {
     const t = ev.target;
