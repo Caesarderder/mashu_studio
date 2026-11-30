@@ -79,6 +79,20 @@ class TestReleaseGate(StableRuntimeBase):
             self.assertEqual(studio.release_identity(self.conn, 'cli')['actor'], 'unknown')
         self.assertEqual(studio.release_identity(self.conn, 'web'), dict(entry='web', session='external', actor='executive'))
 
+    def test_same_sha_release_summary_says_unchanged(self):
+        studio.release_runtime(self.conn, restart=False)
+        res = studio.release_runtime(self.conn, check=False, restart_fn=lambda: None,
+                                     health_fn=lambda *a: self.fail('同版本不该健康检查'))
+        self.assertTrue(res['unchanged'])
+        text = studio._release_summary(res)
+        self.assertIn('版本没变', text)
+        self.assertNotIn('已发布', text)
+        (self.repo / 'mashu' / 'm4.txt').write_text('4\n')
+        _commit_all(self.repo, 'v2')
+        res = studio.release_runtime(self.conn, check=False, restart=False)
+        self.assertFalse(res['unchanged'])
+        self.assertIn('已发布', studio._release_summary(res))
+
     def test_trailer_hook_and_provenance(self):
         """#68：会话里的提交自动带 trailer；发布区间标出来源不明的提交和检查逻辑改动。"""
         self.assertEqual(studio.ensure_commit_trailer_hook(self.repo), 'installed')

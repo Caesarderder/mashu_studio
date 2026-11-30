@@ -11102,7 +11102,8 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                         check_skipped=bool(gate.get('check_skipped')), checks_ran=gate['ran'],
                         checks_skipped=gate['skipped'], status_seconds=gate.get('status_seconds'),
                         unknown_commits=prov['unknown'], check_changes=prov['check_changes'],
-                        health_check=health, restarting=bool(restart), reason=reason or '')
+                        health_check=health, unchanged=bool(cur_sha) and cur_sha == target_sha,
+                        restarting=bool(restart), reason=reason or '')
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
 
@@ -11152,6 +11153,10 @@ def _release_summary(res):
         if mode == 'same':
             return f'[演练] 将保持线上版本 {short} 重启服务（未实际重启）'
         return f'[演练] 提交 {short} 检查通过，可以发布（未切换快照、未重启）'
+    if mode == 'release' and res.get('unchanged'):
+        # 同版本 release：版本没变，只重启；不做上线后健康检查（11-29 主脑指出提示写成「已发布」容易误会）
+        return (f'线上已是 {short}，版本没变，' + ('只重启网页服务与调度器（各会话不受影响）' if res.get('restarting') else '未重启服务')
+                + '；同版本不做上线后健康检查。')
     if not res.get('restarting'):
         if mode == 'rollback':
             return f'已回滚线上快照到 {short}（未重启服务）。'
