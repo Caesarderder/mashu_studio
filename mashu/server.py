@@ -412,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
                 studio.log_event(studio.db(), 'error', level='error', where=f'POST {url.path}',
                                  err=studio.acct.redact(f'{type(exc).__name__}: {exc}')[:500])
                 return self.send_json({'error': studio.acct.redact(f'{type(exc).__name__}: {exc}')}, 500)
-        if url.path == '/api/restart-server':   # 发布快照并重启服务：要跑 check.sh，不占全局锁
+        if url.path == '/api/restart-server':   # 发布快照并重启服务：网页按钮（auto）不跑单测，几秒重启；不占全局锁
             try:
                 data = self.body() or {}
                 # 都走 studio.release_runtime（release_logged 失败时记事件；auto：网页按钮用，落后已提交代码就发布并重启，不落后只重启）

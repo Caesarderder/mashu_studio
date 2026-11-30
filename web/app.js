@@ -3899,8 +3899,8 @@ async function restartServer(opts = {}) {
   if (restartBusy) return;
   restartBusy = true;
   renderSide();
-  const willRelease = !opts.same && (!opts.auto || Number(state.runtime?.ahead || 0) > 0);
-  if (willRelease) toast('正在检查并准备发布新快照…');
+  toast('正在重启网页服务…');
+  const oldStart = state.server?.started;
   let res, data = {};
   try {
     res = await fetch('/api/restart-server', {
@@ -3920,19 +3920,17 @@ async function restartServer(opts = {}) {
     return showReleaseFailure(data, res.statusText);
   }
   const shortSha = data.sha ? String(data.sha).slice(0, 7) : '';
-  toast(data.mode === 'same' ? '正在重启网页服务，几秒后自动刷新…' : `检查通过${shortSha ? `（${shortSha}）` : ''}，已发布，正在重启网页服务…`);
+  toast(data.mode === 'same' ? '正在重启网页服务，马上自动刷新…' : `已切到最新代码${shortSha ? `（${shortSha}）` : ''}，正在重启网页服务…`);
   const t0 = Date.now();
-  const poll = async () => {      // 等新服务起来、并且能取到状态数据再刷新：刷新前旧页面一直保留数据，不会出现空白
+  const poll = async () => {      // 新进程（启动时间变了）能取到状态就刷新；刷新前旧页面一直保留数据，不会出现空白
     try {
-      if (Date.now() - t0 > 2500 && (await fetch('/', { cache: 'no-store' })).ok) {
-        try { await api('/api/state', undefined, 20000); } catch (e) { if (Date.now() - t0 < 45000) return setTimeout(poll, 1000); }
-        return location.reload();
-      }
+      const s = await api('/api/state', undefined, 8000);
+      if (s.server && (oldStart ? s.server.started !== oldStart : Date.now() - t0 > 2500)) return location.reload();
     } catch (e) {}
-    if (Date.now() - t0 < 60000) setTimeout(poll, 1000);
+    if (Date.now() - t0 < 60000) setTimeout(poll, 400);
     else { restartBusy = false; renderSide(); toast('重启超时，请手动刷新页面'); }
   };
-  setTimeout(poll, 1500);
+  setTimeout(poll, 600);
 }
 function togglePanel(force) {
   const off = force ?? !document.body.classList.contains('panel-off');

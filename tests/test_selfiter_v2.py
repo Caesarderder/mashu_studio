@@ -361,7 +361,7 @@ class TestMaterialV2(V2Base):
 
 
 class TestRestartAuto(unittest.TestCase):
-    """网页按钮：落后已提交代码 → 发布并重启（检查不过不切换，记 release-fail）；不落后 → 只重启。"""
+    """网页按钮：落后已提交代码 → 不跑单测直接切换并重启（只拦语法错误，拦下记 release-fail）；不落后 → 只重启。"""
 
     def test_auto_release_or_same(self):
         from test_stable_runtime import StableRuntimeBase, _commit_all
@@ -373,18 +373,26 @@ class TestRestartAuto(unittest.TestCase):
                 res = studio.restart_auto(inner.conn, actor='executive', reason='x', same=False, restart_fn=lambda: restarts.append(1))
                 inner.assertEqual((res['mode'], res['ahead_before']), ('same', 0))
                 (inner.repo / '.mashu' / 'check.sh').write_text('#!/usr/bin/env bash\necho boom >&2\nexit 1\n')
-                bad = _commit_all(inner.repo, 'bad')
+                failing = _commit_all(inner.repo, 'check fails')
+                res = studio.restart_auto(inner.conn, actor='executive', restart_fn=lambda: restarts.append(2))
+                inner.assertEqual((res['mode'], res['sha'], res['check_skipped']), ('release', failing, True))   # 重启不跑单测
+                broken = inner.repo / 'mashu' / 'zz_broken.py'
+                broken.write_text('def oops(:\n')
+                bad = _commit_all(inner.repo, 'syntax error')
                 with inner.assertRaises(studio.MashuError) as cm:
-                    studio.restart_auto(inner.conn, actor='executive', restart_fn=lambda: restarts.append(2))
+                    studio.restart_auto(inner.conn, actor='executive', restart_fn=lambda: restarts.append(3))
                 inner.assertEqual(cm.exception.code, 'check_failed')
-                inner.assertNotEqual(studio.runtime_info()['sha'], bad)            # 检查不过不切换
+                inner.assertNotEqual(studio.runtime_info()['sha'], bad)            # 语法错不切换
                 ev = studio.rows(inner.conn, 'SELECT * FROM events WHERE kind="release-fail"')
                 inner.assertEqual(json.loads(ev[0]['detail'])['code'], 'check_failed')
-                (inner.repo / '.mashu' / 'check.sh').write_text('#!/usr/bin/env bash\necho ok\n')
+                broken.unlink()
                 good = _commit_all(inner.repo, 'good')
-                res = studio.restart_auto(inner.conn, actor='executive', restart_fn=lambda: restarts.append(3))
+                res = studio.restart_auto(inner.conn, actor='executive', restart_fn=lambda: restarts.append(4))
                 inner.assertEqual((res['mode'], res['sha'], res['ahead_before']), ('release', good, 2))
-                inner.assertEqual(restarts, [1, 3])
+                inner.assertEqual(restarts, [1, 2, 4])
+                with inner.assertRaises(studio.MashuError):                          # mashu release 照旧跑检查
+                    (inner.repo / '.mashu' / 'check.sh').write_text('#!/usr/bin/env bash\nexit 1\n')
+                    studio.release_runtime(inner.conn, actor='executive', sha=_commit_all(inner.repo, 'dev'), restart=False)
                 inner.assertIn('restartServer({ auto: true })', (Path(studio.__file__).parent.parent / 'web' / 'app.js').read_text())
 
         r = unittest.TestResult()

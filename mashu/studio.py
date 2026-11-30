@@ -10597,13 +10597,29 @@ def _run_release_check(repo, target_sha):
 def schedule_server_restart():
     env = dict(os.environ, NO_OPEN='1', MASHU_HOME=str(HOME), MASHU_CONTENT=str(CONTENT))
     env.pop('MASHU_DEV', None)
-    subprocess.Popen(['bash', '-c', 'sleep 1; ./start.sh restart'], cwd=str(CONTENT), env=env,
+    subprocess.Popen(['bash', '-c', 'sleep 0.3; ./start.sh restart'], cwd=str(CONTENT), env=env,
                      start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _assert_compiles(repo, target_sha):
+    """不跑检查直接发布时的最低保障：目标提交的 mashu/*.py 都能编译，语法错的代码不上线（否则重启后网页直接起不来）。毫秒级。"""
+    rc, names, _ = _git_output(repo, 'ls-tree', '--name-only', f'{target_sha}', 'mashu/')
+    for name in (names.splitlines() if rc == 0 else []):
+        if not name.endswith('.py'):
+            continue
+        rc, src, _ = _git_output(repo, 'show', f'{target_sha}:{name}')
+        try:
+            compile(src, name, 'exec')
+        except SyntaxError as exc:
+            fail('check_failed', f'提交 {target_sha[:7]} 的 {name} 有语法错误（第 {exc.lineno} 行：{exc.msg}），不切换',
+                 fix='修好语法错误并提交后再重启', exit_code=EXIT_RULE, data={'sha': target_sha, 'file': name})
+
+
 def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False,
-                    actor='executive', reason='', restart=True, restart_fn=None):
-    """发布已提交快照到 state/runtime/ 并重启服务（或 --rollback / --same / --dry-run）。"""
+                    actor='executive', reason='', restart=True, restart_fn=None, check=True):
+    """发布已提交快照到 state/runtime/ 并重启服务（或 --rollback / --same / --dry-run）。
+    check=False（网页「重启服务」、mashu restart-server）：不跑单测和状态接口测速，只做毫秒级的快照兼容和语法检查，几秒内重启；
+    测试放在开发迭代时（执行者收尾检查、mashu release）跑。"""
     if sum(bool(x) for x in (rollback, same, sha)) > 1:
         fail('usage_error', '--rollback、--same 和 --sha 不能同时使用',
              fix='只传其中一个选项，例如 mashu release --rollback 或 mashu release --same', exit_code=EXIT_USAGE)
@@ -10673,10 +10689,14 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 fail('invalid_sha', f'找不到提交：{ref}' + (f'（{err}）' if err else ''),
                      fix='检查提交号后重试，例如 git log -n 5 --oneline', exit_code=EXIT_NOT_FOUND)
             _assert_runtime_compatible(repo, target_sha)
-            chk = _run_release_check(repo, target_sha)
+            if check:
+                chk = _run_release_check(repo, target_sha)
+            else:
+                _assert_compiles(repo, target_sha)
+                chk = dict(skipped=True)
             if dry_run:
                 return dict(mode='release', dry_run=True, sha=target_sha, prev_sha=cur_sha,
-                            check_passed=True, check_skipped=bool(chk.get('skipped')),
+                            check_passed=bool(check), check_skipped=bool(chk.get('skipped')),
                             restarting=False, reason=reason or '')
             _checkout_runtime(repo, rdir, target_sha)
             ts = now_iso()
@@ -10688,7 +10708,7 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
             if restart:
                 (restart_fn or schedule_server_restart)()
             return dict(mode='release', dry_run=False, sha=target_sha, prev_sha=new_prev,
-                        released_at=ts, released_by=actor, check_passed=True,
+                        released_at=ts, released_by=actor, check_passed=bool(check),
                         check_skipped=bool(chk.get('skipped')), restarting=bool(restart), reason=reason or '')
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
@@ -10706,10 +10726,12 @@ def release_logged(conn, **kw):
 
 
 def restart_auto(conn, **kw):
-    """网页「重启服务」按钮：线上快照落后已提交代码（ahead>0）时发布 HEAD 并重启（检查不过不切换）；不落后时只重启。"""
+    """网页「重启服务」按钮：线上快照落后已提交代码（ahead>0）时切到 HEAD 并重启，不落后时只重启。
+    不跑单测（用户要求重启要快，测试放在开发迭代时跑），只拦快照不兼容和语法错误。"""
     ahead = int(runtime_info().get('ahead') or 0)
     for k in ('same', 'sha', 'rollback'):
         kw.pop(k, None)
+    kw['check'] = False
     res = release_logged(conn, **kw) if ahead > 0 else release_logged(conn, same=True, **kw)
     return dict(res, ahead_before=ahead)
 
@@ -10738,10 +10760,10 @@ def _release_summary(res):
             return f'保持线上版本 {short}（未重启服务）。'
         return f'已发布线上快照 {short}（未重启服务）。'
     if mode == 'rollback':
-        return f'已回滚线上快照到 {short}，1 秒后重启网页服务与调度器（各会话不受影响）。'
+        return f'已回滚线上快照到 {short}，马上重启网页服务与调度器（各会话不受影响）。'
     if mode == 'same':
-        return f'保持线上版本 {short}，1 秒后重启网页服务与调度器（各会话不受影响）。'
-    return f'已发布线上快照 {short}，1 秒后重启网页服务与调度器（各会话不受影响）。'
+        return f'保持线上版本 {short}，马上重启网页服务与调度器（各会话不受影响）。'
+    return f'已发布线上快照 {short}，马上重启网页服务与调度器（各会话不受影响）。'
 
 
 def cmd_release(args):
@@ -10776,7 +10798,7 @@ def cmd_restart_server(args):
             cfm_cmd += f' --sha {shlex.quote(sha)}'
         if args.reason:
             cfm_cmd += f' --reason {shlex.quote(args.reason)}'
-        changes = ['保持当前版本重启网页服务与调度器进程'] if same else ['对目标提交运行检查、更新 state/runtime/ 快照并重启网页服务与调度器']
+        changes = ['保持当前版本重启网页服务与调度器进程'] if same else ['更新 state/runtime/ 快照到目标提交（不跑单测，只查语法）并重启网页服务与调度器']
         confirm_or_fail(args, 'confirm_required', '重启网页服务与调度器会断开网页连接数秒（各受管会话不受影响），请确认',
                         cfm_cmd, changes=changes)
     res = release_logged(
@@ -10786,6 +10808,7 @@ def cmd_restart_server(args):
         dry_run=dry_run,
         actor=actor,
         reason=args.reason or '',
+        check=False,
     )
     out_ok(res, _release_summary(res), as_json=getattr(args, 'json', False))
 
