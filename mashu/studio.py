@@ -46,6 +46,7 @@ import docs_governance as docs  # noqa: E402
 import skill_sync as skills_dist  # noqa: E402
 import worktrees as wtree  # noqa: E402   执行者按功能开的 git worktree（#23）
 import schedules as sched  # noqa: E402   定时任务（#23）
+import brain_memory as brainmem  # noqa: E402   子脑的人格与记忆（#23）
 
 CODE = Path(__file__).resolve().parent.parent
 CONTENT = Path(os.environ.get('MASHU_CONTENT') or (
@@ -68,6 +69,8 @@ ACTIVE = ('queued', 'running', 'idle')
 LIVE = ('running', 'idle')
 
 DEFAULTS = dict(
+    brain_review_enabled=True,    # #23：每个项目自动建「子脑每日复盘」定时任务（有活动才唤醒子脑整理自己的人格与记忆）
+    brain_review_time='03:30',
     stages=3,                     # 并发槽：每个账号（Claude、Codex 每个号、Gemini、OpenCode 各算一个）同时跑的写代码执行者上限；总数不封顶
     producer_desks=3,             # 子脑并发：同时运行中的子脑上限
     max_stages_per_film=0,        # 已废弃：项目不再限并发，只按账号限（stages）；留着兼容旧配置
@@ -843,6 +846,19 @@ def ensure_film_docs(f):
     return d
 
 
+def ensure_brain(f):
+    """#23 子脑的人格与记忆：缺哪个建哪个（有知识地图放 docs/brain/，否则 .mashu/brain/）。出错不影响登记项目。"""
+    d = film_docs(f)
+    try:
+        notes = d / 'producer-notes.md'
+        legacy = str(notes) if notes.is_file() and len(notes.read_text(errors='replace').strip().splitlines()) > 3 else ''
+        duties = d / '子脑职责.md'
+        return brainmem.ensure(f['path'], f['id'], f['title'], f.get('producer_name') or '子脑',
+                               str(duties) if duties.is_file() else str(d / 'README.md'), legacy)
+    except OSError:
+        return []
+
+
 def seq_dir(f, key):
     """功能资料目录（状态文件、需求设计、测试结果）：在项目资料里。"""
     return film_docs(f) / 'features' / key
@@ -1178,6 +1194,56 @@ def schedule_action(conn, data, cam=None):
             raise ValueError(f'投递失败：{schedule_state(conn, sid).get("history", [{}])[0].get("detail", "")}')
         return dict(schedule=schedule_view(conn, item), result=f'已投递 {sid}')
     raise ValueError(f'不认识的动作 {action}')
+
+
+# ---------- 子脑每日复盘（#23）：每个项目一条定时任务，有活动才唤醒子脑整理人格与记忆 ----------
+
+_BRAIN_SCHED = {'at': 0.0}
+
+
+def brain_schedule_id(f):
+    return 'brain-' + re.sub(r'[^a-z0-9-]+', '-', f['id'].lower()).strip('-')[:34]
+
+
+def brain_review_prompt(f):
+    p = brainmem.paths(f['path'])
+    return (f'【每日记忆复盘】按 {KMAP / "workflows" / "brain-memory.md"} 复盘这个项目过去 24 小时：从用户的话、批复、交接、'
+            f'执行者的上报里提炼用户的偏好、定下的决定、踩过的坑，用 caesar-docs 的做法更新你的人格 {p["soul"]} 和记忆 {p["memory"]}'
+            f'（每条带日期和来源，索引最多 {brainmem.INDEX_CAP} 条，细节放 memory/<主题>.md，旧的移到 archive.md）。'
+            '改完跑 mashu brain status 自查，再按项目规则提交这几个文件。没什么可记的就只回一句「今天没有要记的」。')
+
+
+def brain_active(conn, film_id, hours=24):
+    """过去 hours 小时这个项目有没有「别人」的动静：用户、主脑、执行者的消息或上报（子脑自己和系统的不算，免得复盘自己触发自己）。"""
+    since = (datetime.datetime.now().astimezone() - datetime.timedelta(hours=hours)).isoformat(timespec='seconds')
+    m = one(conn, 'SELECT COUNT(*) n FROM messages WHERE film_id=? AND ts>=? AND sender IN ("executive","assistant","crew")',
+            film_id, since)
+    r = one(conn, 'SELECT COUNT(*) n FROM reports WHERE film_id=? AND created_at>=? AND IFNULL(source_role,"")<>"producer"',
+            film_id, time.time() - hours * 3600)
+    return (m['n'] if m else 0) + (r['n'] if r else 0)
+
+
+def ensure_brain_schedules(conn, now=None):
+    """每小时看一次：还没建过复盘任务的项目建一条（只建一次，用户删了不再建）。"""
+    now = now or time.time()
+    if not cfg('brain_review_enabled') or now - _BRAIN_SCHED['at'] < 3600:
+        return
+    _BRAIN_SCHED['at'] = now
+    have = {x['id'] for x in schedules_all()}
+    for f in films(conn):
+        if meta_get(conn, f'brain-schedule:{f["id"]}'):
+            continue
+        sid = brain_schedule_id(f)
+        if sid not in have:
+            try:
+                schedule_action(conn, dict(
+                    action='add', id=sid, name=f'{f["title"]} 子脑每日复盘', when=f'daily {cfg("brain_review_time")}', to=f['id'],
+                    prompt=brain_review_prompt(f), grace_minutes=180, enabled=True,
+                    precheck=f'{shlex.quote(str(BIN / "mashu"))} brain active {shlex.quote(f["id"])} --hours 24'))
+            except (ValueError, LookupError, PermissionError) as e:
+                log_event(conn, 'brain-schedule-fail', level='warn', film=f['id'], err=str(e))
+                continue
+        meta_set(conn, f'brain-schedule:{f["id"]}', now_iso())
 
 
 def state_path(f, key):
@@ -3509,6 +3575,10 @@ def brain_profile(role, f=None):
     for path in sources + [MEMORY / '守则.md']:
         if path.is_file():
             text += f'\n\n## {path.stem}（{path}）\n' + strip_frontmatter(path.read_text())
+    if role == 'producer' and f:
+        mine = brainmem.render(f['path'])     # #23：这个项目子脑自己的人格与记忆；改了会经 collaboration_context 推给在跑的子脑
+        if mine:
+            text += '\n\n' + mine + f'\n\n（每天按 {KMAP / "workflows" / "brain-memory.md"} 复盘、维护上面两份文件。）'
     return text + '\n\n' + (PROMPTS / 'brain.md').read_text()
 
 
@@ -3532,6 +3602,8 @@ def system_prompt(conn, cam):
     # Claude 的 Bash 工具会加载用户的 shell 配置，可能覆盖 tmux 传进来的 PATH：写明完整路径
     text = (f'> 下文所有 `mashu …` 命令的完整路径是 `{BIN / "mashu"}`。如果直接敲 `mashu` 提示找不到，就用完整路径，'
             '不用再报告这个问题。\n\n') + text
+    if cam['role'] == 'producer' and f:
+        ensure_brain(f)          # #23：子脑真正启动时才给项目建人格与记忆（登记项目、单测都不会动工程文件）
     if cam['role'] in ('assistant', 'producer'):     # 主脑和子脑是同一个麻薯，共用守则
         profile = brain_profile(cam['role'], f)
         text += '\n\n' + profile
@@ -6922,6 +6994,7 @@ def _tick(conn):
     auto_archive_tick(conn)
     worktree_tick(conn)
     schedules_tick(conn)
+    ensure_brain_schedules(conn)
     maybe_digest(conn)
     selfiter_call('maybe_run', conn)
     deliver(conn)
@@ -9993,8 +10066,8 @@ def session_context(conn, c):
     if c['role'] == 'producer':
         return (f'[上下文恢复 · 子脑] 项目 {f["title"]}（{f["path"]}）\n项目说明：\n{head(d / "README.md", 5000)}\n\n'
                 f'{brain_profile("producer", f)[:2400]}\n{project_codex(f)[:2200]}\n{parallel_roster(conn, f)}\n'
-                f'项目笔记（节选）：\n{tail(d / "producer-notes.md", 1500)}\n\n'
-                f'你手上的上报：{len(open_reports(conn, "producer", f["id"]))} 个（mashu reports）；项目状态：mashu status {f["id"]}'
+                + ('' if brainmem.paths(f['path'])['memory'].is_file() else f'项目笔记（节选）：\n{tail(d / "producer-notes.md", 1500)}\n\n')
+                + f'你手上的上报：{len(open_reports(conn, "producer", f["id"]))} 个（mashu reports）；项目状态：mashu status {f["id"]}'
                 + docs.routes(f['path']) + handoff_context(conn, c))
     work = set_dir(f, c['seq_key'])
     return ('[上下文恢复 · 执行者]\n' + status_text(f, c['seq_key'])
@@ -11139,27 +11212,176 @@ def _assert_runtime_compatible(repo, target_sha):
 
 _STATUS_PROBE = r'''
 import json, sys, time
+t_imp = time.time()
 sys.path.insert(0, 'mashu')
 import studio
+imp_s = round(time.time() - t_imp, 3)
+t_db = time.time()
 conn = studio.db()
+db_s = round(time.time() - t_db, 3)
+phases = {'import': imp_s, 'db': db_s}
+_depth = [0]
+for _name in ('alive_panes', 'live_replies', 'seq_state', 'all_feature_commits', 'platforms_view', 'cli_accounts', 'runtime_info'):
+    _orig = getattr(studio, _name, None)
+    if callable(_orig):
+        def _make(_n, _fn):
+            def _w(*a, **kw):
+                _depth[0] += 1
+                _t0 = time.time()
+                try:
+                    return _fn(*a, **kw)
+                finally:
+                    _dt = time.time() - _t0
+                    _depth[0] -= 1
+                    if _depth[0] == 0:
+                        phases[_n] = round(phases.get(_n, 0.0) + _dt, 3)
+            return _w
+        setattr(studio, _name, _make(_name, _orig))
 t = time.time()
 studio.status_data(conn)
-print('MASHU_STATUS_SECONDS=' + json.dumps(round(time.time() - t, 3)))
+st_s = round(time.time() - t, 3)
+inner = sum(v for k, v in phases.items() if k not in ('import', 'db'))
+phases['other'] = round(max(0.0, st_s - inner), 3)
+print('MASHU_STATUS_SECONDS=' + json.dumps(st_s))
+print('MASHU_STATUS_PHASES=' + json.dumps(phases, ensure_ascii=False))
 '''
 
 _PROBE_ENV_DROP = ('MASHU_SESSION', 'MASHU_ROLE', 'MASHU_NAME', 'MASHU_FILM', 'MASHU_SEQ', 'MASHU_SEQ_DIR',
                    'MASHU_HOME', 'MASHU_CONTENT', 'MASHU_MEMORY', 'MASHU_DEV')
 
 
-def state_probe(code_dir, *, home=None, limit=None):
-    """状态接口测速（#69，发布门禁、mashu state-probe、check.sh 共用）：用 code_dir 的代码、真实数据的只读副本跑一次 status_data。
+def _system_load():
+    """返回 (load1, load5, load15, ncpu)；拿不到系统负载时前三项为 None。"""
+    ncpu = os.cpu_count() or 1
+    try:
+        l1, l5, l15 = os.getloadavg()
+        return round(l1, 2), round(l5, 2), round(l15, 2), ncpu
+    except (OSError, AttributeError):
+        return None, None, None, ncpu
+
+
+def _format_load(load, ncpu=None):
+    if not load or load[0] is None:
+        return ''
+    s = f'{load[0]:.2f}/{load[1]:.2f}/{load[2]:.2f}'
+    return f'{s}（{ncpu} 核）' if ncpu else s
+
+
+def _format_phases(phases, top=5):
+    if not isinstance(phases, dict) or not phases:
+        return ''
+    items = [(k, float(v)) for k, v in phases.items() if isinstance(v, (int, float)) and v >= 0.01]
+    items.sort(key=lambda kv: -kv[1])
+    return ', '.join(f'{k} {v:.2f}s' for k, v in items[:top])
+
+
+def _run_probe_once(code_dir, ph, limit):
+    """在已准备好的只读数据副本 ph 上跑一次 status_data，返回耗时、系统负载和分段耗时。"""
+    env = {k: v for k, v in os.environ.items() if k not in _PROBE_ENV_DROP}
+    env['MASHU_HOME'] = str(ph)
+    env['MASHU_NO_BG_REFRESH'] = '1'
+    cap = max(30, int(limit * 6))
+    try:
+        proc = subprocess.run([sys.executable, '-c', _STATUS_PROBE], cwd=str(code_dir), env=env,
+                              capture_output=True, text=True, timeout=cap)
+    except subprocess.TimeoutExpired:
+        l1, l5, l15, ncpu = _system_load()
+        return dict(status='slow', seconds=None, error=f'超过 {cap}s 没返回',
+                    load=[l1, l5, l15] if l1 is not None else None, load1=l1, ncpu=ncpu, phases={})
+    l1, l5, l15, ncpu = _system_load()
+    load = [l1, l5, l15] if l1 is not None else None
+    m = re.search(r'MASHU_STATUS_SECONDS=([0-9.]+)', proc.stdout or '')
+    if proc.returncode != 0 or not m:
+        tail = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-1200:]
+        return dict(status='error', seconds=None, error=acct.redact(tail), load=load, load1=l1, ncpu=ncpu, phases={})
+    secs = float(m.group(1))
+    phases = {}
+    pm = re.search(r'MASHU_STATUS_PHASES=(\{[^\n]*\})', proc.stdout or '')
+    if pm:
+        try:
+            got = json.loads(pm.group(1))
+            if isinstance(got, dict):
+                phases = got
+        except ValueError:
+            pass
+    return dict(status='pass' if secs <= limit else 'slow', seconds=secs, error='',
+                load=load, load1=l1, ncpu=ncpu, phases=phases)
+
+
+def _record_state_probe(home, sha, run, limit, *, verdict=None, baseline=None, retest=None):
+    """#75：每次测速记 sha、耗时、负载；仅在负载 < 核数、耗时 > 2s 且 > 历史基线 2 倍时打 WARN。返回 (hist_baseline, warn)。"""
+    import statistics
+    dbp = Path(home) / 'studio.db'
+    secs = run.get('seconds')
+    l1 = run.get('load1')
+    ncpu = run.get('ncpu') or 1
+    hist_baseline = None
+    warn = False
+    if not dbp.is_file():
+        return hist_baseline, warn
+    try:
+        conn = sqlite3.connect(dbp, timeout=15)
+        try:
+            conn.executescript(EVENTS_SCHEMA)
+            prev = conn.execute('SELECT value, detail FROM events WHERE kind="state-probe" ORDER BY id DESC LIMIT 30').fetchall()
+            low_samples, any_samples = [], []
+            for val, raw in prev:
+                if val is None:
+                    continue
+                try:
+                    d = json.loads(raw or '{}')
+                except ValueError:
+                    d = {}
+                if d.get('status') != 'pass':
+                    continue
+                v = float(val)
+                any_samples.append(v)
+                pl1, pncpu = d.get('load1'), d.get('ncpu') or ncpu
+                if pl1 is None or (pncpu and pl1 < pncpu):
+                    low_samples.append(v)
+            samples = low_samples or any_samples
+            if samples:
+                hist_baseline = round(float(statistics.median(samples)), 3)
+            low_load = l1 is not None and ncpu > 0 and l1 < ncpu
+            warn = bool(low_load and secs is not None and secs > 2.0
+                        and hist_baseline is not None and hist_baseline > 0 and secs > hist_baseline * 2.0)
+            detail = {k: v for k, v in dict(
+                sha=(sha or '')[:12], status=run['status'], seconds=secs, limit=limit,
+                load=run.get('load'), load1=l1, ncpu=ncpu, phases=run.get('phases') or None,
+                baseline_seconds=hist_baseline, warn=warn,
+                verdict=verdict or None, baseline=baseline, retest=retest,
+            ).items() if v is not None}
+            level = 'warn' if warn else 'info'
+            conn.execute('INSERT INTO events(ts, kind, level, value, detail) VALUES(?,?,?,?,?)',
+                         (time.time(), 'state-probe', level, round(secs, 3) if secs is not None else None,
+                          json.dumps(detail, ensure_ascii=False, default=str)))
+            conn.commit()
+        finally:
+            conn.close()
+        logs = Path(home) / 'logs'
+        logs.mkdir(exist_ok=True)
+        with open(logs / f'events-{time.strftime("%Y-%m")}.jsonl', 'a') as fh:
+            fh.write(json.dumps(dict(ts=now_iso(), kind='state-probe', level='warn' if warn else 'info',
+                                     value=round(secs, 3) if secs is not None else None, **detail),
+                                ensure_ascii=False, default=str) + '\n')
+    except Exception:
+        pass
+    return hist_baseline, warn
+
+
+def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None, baseline_sha=None, record=True):
+    """状态接口测速（#69/#74/#75，发布门禁、mashu state-probe、check.sh 共用）：用 code_dir 的代码、真实数据的只读副本跑一次 status_data。
     副本只含 studio.db 的只读备份和几份小配置，放在 0700 临时目录，用完就删；项目工程按真实路径只读扫描。
-    返回 dict(status, seconds, limit, error)：status 为 pass / slow / error / unverified（拿不到真实数据）/ off（上限为 0）。
-    报错内容只给末尾几行并去掉密钥。11-29 #21：/api/state 每次遍历嵌套仓库要 40 秒，单测用小数据测不出来。"""
+    #74：超限时记 load average 和分段耗时，用同一份数据测线上版本作基线再复测一次，产出 verdict（新版独慢 / 新旧都慢），5s 线不放宽。
+    #75：每次测速记 sha、耗时、负载到 events(state-probe)，只在负载 < 核数、耗时 > 2s 且 > 基线 2 倍时打 WARN。"""
     import tempfile
     home = Path(home or HOME)
+    code_dir = Path(code_dir)
     limit = float(cfg('release_status_max_seconds') if limit is None else limit)
-    res = dict(status='off', seconds=None, limit=limit, error='', code=str(code_dir))
+    target_sha = sha or git_head(code_dir) or ''
+    res = dict(status='off', seconds=None, limit=limit, error='', code=str(code_dir), sha=target_sha[:12],
+               load=None, load1=None, ncpu=os.cpu_count() or 1, phases={},
+               verdict='', baseline=None, retest=None, baseline_seconds=None, warn=False)
     if limit <= 0:
         return res
     src_db = home / 'studio.db'
@@ -11170,6 +11392,7 @@ def state_probe(code_dir, *, home=None, limit=None):
         os.chmod(tmp, 0o700)
         ph = tmp / 'home'
         ph.mkdir()
+        t_copy = time.time()
         try:
             src = sqlite3.connect(f'file:{src_db}?mode=ro', uri=True, timeout=15)
             dst = sqlite3.connect(ph / 'studio.db')
@@ -11186,31 +11409,79 @@ def state_probe(code_dir, *, home=None, limit=None):
         for d in ('films', 'statusline', 'live'):
             if (home / d).is_dir():
                 shutil.copytree(home / d, ph / d, symlinks=True)
-        env = {k: v for k, v in os.environ.items() if k not in _PROBE_ENV_DROP}
-        env['MASHU_HOME'] = str(ph)
-        env['MASHU_NO_BG_REFRESH'] = '1'
-        cap = max(30, int(limit * 6))
-        try:
-            proc = subprocess.run([sys.executable, '-c', _STATUS_PROBE], cwd=str(code_dir), env=env,
-                                  capture_output=True, text=True, timeout=cap)
-        except subprocess.TimeoutExpired:
-            return dict(res, status='slow', error=f'超过 {cap}s 没返回')
-        m = re.search(r'MASHU_STATUS_SECONDS=([0-9.]+)', proc.stdout or '')
-        if proc.returncode != 0 or not m:
-            tail = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-1200:]
-            return dict(res, status='error', error=acct.redact(tail))
-        secs = float(m.group(1))
-        return dict(res, status='pass' if secs <= limit else 'slow', seconds=secs)
+        copy_s = round(time.time() - t_copy, 3)
+
+        r1 = _run_probe_once(code_dir, ph, limit)
+        r1['phases']['copy'] = copy_s
+        res.update(status=r1['status'], seconds=r1['seconds'], error=r1['error'],
+                   load=r1['load'], load1=r1['load1'], ncpu=r1['ncpu'], phases=r1['phases'])
+
+        # #74：测速超限时，用同一份只读数据副本测线上版本作基线，再复测目标版本一次；5s 线不放宽
+        if r1['status'] == 'slow':
+            b_code = Path(baseline_code) if baseline_code else (home / 'runtime')
+            same_dir = False
+            try:
+                same_dir = b_code.resolve() == code_dir.resolve()
+            except OSError:
+                pass
+            if not same_dir and (b_code / 'mashu' / 'studio.py').is_file():
+                b_sha = baseline_sha or git_head(b_code) or (read_runtime_meta().get('sha') or '')
+                b1 = _run_probe_once(b_code, ph, limit)
+                r2 = _run_probe_once(code_dir, ph, limit)
+                res['baseline'] = dict(sha=b_sha[:12], status=b1['status'], seconds=b1['seconds'],
+                                       load=b1['load'], phases=b1['phases'], error=b1['error'])
+                res['retest'] = dict(status=r2['status'], seconds=r2['seconds'],
+                                     load=r2['load'], phases=r2['phases'], error=r2['error'])
+                if b1['status'] == 'slow':
+                    res['verdict'] = '新旧都慢'
+                elif b1['status'] == 'pass' and r2['status'] == 'slow':
+                    res['verdict'] = '新版独慢'
+                elif b1['status'] == 'pass' and r2['status'] == 'pass':
+                    if (r2['seconds'] is not None and b1['seconds'] is not None
+                            and r2['seconds'] > max(b1['seconds'] * 2.0, 2.0)):
+                        res['verdict'] = '新版独慢（复测回落仍偏慢）'
+                    else:
+                        res['verdict'] = '新旧都慢（偶发波动，复测已回落）'
+                else:
+                    res['verdict'] = '基线出错'
+            else:
+                res['verdict'] = '无线上基线'
+
+        if record and r1['status'] in ('pass', 'slow'):
+            hist_b, warn = _record_state_probe(home, target_sha, r1, limit,
+                                               verdict=res['verdict'], baseline=res['baseline'], retest=res['retest'])
+            res['baseline_seconds'] = hist_b
+            res['warn'] = warn
+        return res
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _probe_text(r):
+    ld = _format_load(r.get('load'), r.get('ncpu'))
+    ph = _format_phases(r.get('phases'))
     if r['status'] == 'pass':
-        return f'状态接口 {r["seconds"]:.1f}s（上限 {r["limit"]:g}s）'
+        base = f'状态接口 {r["seconds"]:.1f}s（上限 {r["limit"]:g}s' + (f'，load {ld}' if ld else '') + '）'
+        if r.get('warn'):
+            b = r.get('baseline_seconds')
+            base += f' WARN：低负载下超过 2s 且超过基线 {b:.2f}s 的 2 倍' + (f'（分段：{ph}）' if ph else '')
+        return base
     if r['status'] == 'slow':
-        return (f'状态接口用真实数据耗时 {r["seconds"]:.1f}s，超过上限 {r["limit"]:g}s' if r['seconds'] is not None
-                else f'状态接口{r["error"]}（上限 {r["limit"]:g}s）')
+        v = f'【{r["verdict"]}】' if r.get('verdict') else ''
+        head = (f'{v}状态接口用真实数据耗时 {r["seconds"]:.1f}s，超过上限 {r["limit"]:g}s' if r['seconds'] is not None
+                else f'{v}状态接口{r["error"]}（上限 {r["limit"]:g}s）')
+        parts = [head]
+        if ld:
+            parts.append(f'load {ld}')
+        b, rt = r.get('baseline'), r.get('retest')
+        if isinstance(b, dict) and isinstance(rt, dict):
+            b_s = f'{b["seconds"]:.1f}s' if b.get('seconds') is not None else (b.get('error') or b.get('status') or '?')
+            r_s = f'{rt["seconds"]:.1f}s' if rt.get('seconds') is not None else (rt.get('error') or rt.get('status') or '?')
+            b_tag = f'({b["sha"][:7]})' if b.get('sha') else ''
+            parts.append(f'同数据对照：线上基线{b_tag} {b_s} / 复测 {r_s}')
+        if ph:
+            parts.append(f'分段：{ph}')
+        return '；'.join(parts)
     if r['status'] == 'unverified':
         return f'状态接口测速未验证：{r["error"]}'
     if r['status'] == 'off':
@@ -11218,15 +11489,18 @@ def _probe_text(r):
     return f'用真实数据副本跑状态接口出错：\n{r["error"]}'
 
 
-def _probe_gate(code_dir, target_sha):
+def _probe_gate(code_dir, target_sha, cur_sha=None):
     """发布门禁里的测速：slow / error 拒发（check_failed）；unverified / off 放行但记进跳过的检查。返回 state_probe 结果。"""
-    r = state_probe(code_dir)
+    b_code = runtime_dir() if (cur_sha != target_sha and (runtime_dir() / 'mashu' / 'studio.py').is_file()) else None
+    r = state_probe(code_dir, sha=target_sha, baseline_code=b_code, baseline_sha=cur_sha)
     if r['status'] in ('slow', 'error'):
         fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data {_probe_text(r)}',
              fix='状态页不要在每次请求里做全量扫描或大量 git 调用（加缓存或只看必要仓库），提交后再发布；'
                  '确需放宽改 studio.json 的 release_status_max_seconds',
              exit_code=EXIT_RULE, data={'sha': target_sha, 'status_seconds': r['seconds'], 'limit': r['limit'],
-                                        'check_output': r['error']})
+                                        'check_output': r['error'], 'verdict': r.get('verdict'),
+                                        'load': r.get('load'), 'ncpu': r.get('ncpu'), 'phases': r.get('phases'),
+                                        'baseline': r.get('baseline'), 'retest': r.get('retest')})
     return r
 
 
@@ -11247,7 +11521,7 @@ def _temp_worktree(repo, target_sha):
         _git_output(repo, 'worktree', 'prune')
 
 
-def _run_release_check(repo, target_sha):
+def _run_release_check(repo, target_sha, cur_sha=None):
     """完整检查（mashu release）：目标提交的 .mashu/check.sh（单测 + 知识地图）+ 状态接口测速。"""
     with _temp_worktree(repo, target_sha) as wt:
         check_sh = wt / '.mashu' / 'check.sh'
@@ -11272,7 +11546,7 @@ def _run_release_check(repo, target_sha):
                 fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：\n{summary}',
                      fix='修复失败项并提交后再运行 mashu release', exit_code=EXIT_RULE,
                      data={'sha': target_sha, 'check_output': summary, 'returncode': proc.returncode})
-        probe = _probe_gate(wt, target_sha)
+        probe = _probe_gate(wt, target_sha, cur_sha=cur_sha)
         return dict(checked=not skipped, skipped=skipped, output=combined[-2000:], probe=probe,
                     status_seconds=probe['seconds'])
 
@@ -11286,7 +11560,7 @@ def release_gate(repo, target_sha, cur_sha, *, full):
         return dict(ran=[], skipped=['全部（同版本重启）'], status_seconds=None, check_skipped=True)
     ran, skipped = [], []
     if full:
-        chk = _run_release_check(repo, target_sha)
+        chk = _run_release_check(repo, target_sha, cur_sha=cur_sha)
         (skipped if chk['skipped'] else ran).append('check.sh（单测、知识地图）')
         probe = chk['probe']
     else:
@@ -11294,9 +11568,9 @@ def release_gate(repo, target_sha, cur_sha, *, full):
         ran.append('语法')
         skipped.append('单测')
         with _temp_worktree(repo, target_sha) as wt:
-            probe = _probe_gate(wt, target_sha)
+            probe = _probe_gate(wt, target_sha, cur_sha=cur_sha)
     if probe['status'] == 'pass':
-        ran.append(f'状态接口测速 {probe["seconds"]:.1f}s')
+        ran.append(f'状态接口测速 {probe["seconds"]:.1f}s' + ('（WARN）' if probe.get('warn') else ''))
     else:
         skipped.append(_probe_text(probe))
     return dict(ran=ran, skipped=skipped, status_seconds=probe['seconds'], check_skipped=not full)
@@ -11358,10 +11632,10 @@ def release_identity(conn=None, entry='cli'):
 
 CHECK_LOGIC_FILES = ('.mashu/check.sh', 'mashu/release_health.py')
 CHECK_LOGIC_FUNCS = {'release_runtime', 'release_logged', 'restart_auto', 'release_gate', '_run_release_check', '_probe_gate',
-                     'state_probe', '_temp_worktree', '_assert_compiles', '_assert_runtime_compatible', 'cmd_release',
-                     'cmd_restart_server', 'cmd_state_probe', 'spawn_release_health', 'release_provenance',
-                     'ensure_commit_trailer_hook', 'timed_status_data', 'record_state_timing', 'quarantined',
-                     '_keep_runtime_meta'}
+                     'state_probe', '_run_probe_once', '_record_state_probe', '_temp_worktree', '_assert_compiles',
+                     '_assert_runtime_compatible', 'cmd_release', 'cmd_restart_server', 'cmd_state_probe',
+                     'spawn_release_health', 'release_provenance', 'ensure_commit_trailer_hook', 'timed_status_data',
+                     'record_state_timing', 'quarantined', '_keep_runtime_meta'}
 SESSION_TRAILER = 'Mashu-Session'
 _TRAILER_HOOK = '''#!/bin/sh
 # mashu-session-trailer：麻薯会话里的提交自动带会话编号（调度器安装，见 studio.ensure_commit_trailer_hook）
@@ -11685,8 +11959,12 @@ def release_logged(conn, **kw):
         return release_runtime(conn, **kw)
     except MashuError as exc:
         if exc.code != 'usage_error' and not kw.get('dry_run'):
+            d = exc.data if isinstance(exc.data, dict) else {}
             log_event(conn, 'release-fail', level='warn', code=exc.code, err=str(exc.message)[:500], actor=kw.get('actor'),
-                      entry=kw.get('entry'), sha=kw.get('sha'), rollback=bool(kw.get('rollback')) or None)
+                      entry=kw.get('entry'), sha=d.get('sha') or kw.get('sha'), rollback=bool(kw.get('rollback')) or None,
+                      verdict=d.get('verdict') or None, status_seconds=d.get('status_seconds'),
+                      load=d.get('load'), ncpu=d.get('ncpu'), phases=d.get('phases') or None,
+                      baseline=d.get('baseline'), retest=d.get('retest'))
         raise
 
 
@@ -12335,6 +12613,41 @@ def cmd_schedule(args):
 SCHEDULE_FIX = 'mashu schedule add --id daily-check --when "weekdays 09:00" --to boss --prompt "…" [--precheck "命令"]'
 
 
+def cmd_brain(args):
+    """#23 子脑的人格与记忆：status（位置、条数、健康检查、复盘任务）/ active（过去 N 小时有没有活动，复盘的 precheck 用）/ init。"""
+    conn = db()
+    cam = caller(conn)
+    as_json = getattr(args, 'json', False)
+    fid = args.project or (cam['film_id'] if cam else None)
+    f = film(conn, fid) if fid else None
+    if not f:
+        fail('usage_error', '要指明项目：mashu brain status <项目id>', fix='mashu brain status mashu', exit_code=EXIT_USAGE)
+    if args.action == 'active':
+        n = brain_active(conn, f['id'], args.hours)
+        if not n:
+            fail('no_activity', f'{f["title"]} 过去 {args.hours} 小时没有动静，跳过复盘', exit_code=EXIT_ERR)
+        out_ok(dict(film=f['id'], activity=n), f'{f["title"]} 过去 {args.hours} 小时有 {n} 条动静', as_json=as_json)
+        return
+    if args.action == 'init':
+        made = ensure_brain(f)
+        out_ok(dict(film=f['id'], created=[str(x) for x in made]),
+               ('已建：' + '、'.join(str(x) for x in made)) if made else '人格和记忆都已存在', as_json=as_json)
+        return
+    p = brainmem.paths(f['path'])
+    items = [x for x in brainmem.memory_items(p['memory'].read_text(errors='replace')) if '（还没有' not in x] if p['memory'].is_file() else []
+    warns = brainmem.lint(f['path'])
+    sid = brain_schedule_id(f)
+    sv = next((schedule_view(conn, x) for x in schedules_all() if x['id'] == sid), None)
+    data = dict(film=f['id'], soul=str(p['soul']), memory=str(p['memory']), items=len(items), cap=brainmem.INDEX_CAP,
+                warnings=warns, schedule=sv)
+    text = (f'人格：{p["soul"]}{"" if p["soul"].is_file() else "（没有，mashu brain init）"}\n'
+            f'记忆：{p["memory"]}（{len(items)}/{brainmem.INDEX_CAP} 条）\n'
+            + ('\n'.join(f'⚠ {w}' for w in warns) + '\n' if warns else '健康检查通过\n')
+            + (f'每日复盘：{sv["id"]} {"启用" if sv["enabled"] else "停用"}，下次 {sv["next"] or "—"}，上次 {sv["last_status"] or "—"}'
+               if sv else '每日复盘：还没建（调度器每小时会自动补建）'))
+    out_ok(data, text, as_json=as_json)
+
+
 def cmd_handoff(args):
     conn = db()
     c = my_camera(conn)
@@ -12946,6 +13259,7 @@ CMD_EXAMPLES = {
     'feature': ['mashu feature status', 'mashu feature set 1 已完成', 'mashu feature block --text "等外部审批"'],
     'handoff': ['mashu handoff --now "完成了什么" --next "下一步或无" --files "改了哪些文件" --docs "无文档变更"'],
     'finish': ['mashu finish --reason "完成"', 'mashu finish --reason "上下文交接"'],
+    'brain': ['mashu brain status', 'mashu brain status mashu --json', 'mashu brain active mashu --hours 24', 'mashu brain init mashu'],
     'schedule': ['mashu schedule list',
                  'mashu schedule add --id triage --name "工作日早上分拣" --when "weekdays 09:00" --to mashu --prompt "看一遍收件箱和过时卡片" --precheck "git log --since=1.day --oneline | grep -q ."',
                  'mashu schedule enable triage', 'mashu schedule run triage', 'mashu schedule rm triage'],
@@ -13162,6 +13476,9 @@ def build_parser(include_selfiter=True):
     s = add('worktree', help='功能的隔离 worktree：查看 / 手动合回（#23）')
     s.add_argument('action', nargs='?', default='status', choices=['status', 'land'])
     s.add_argument('--feature'); s.add_argument('--project')
+    s = add('brain', help='子脑的人格与记忆：status / active / init（#23）')
+    s.add_argument('action', nargs='?', default='status', choices=['status', 'active', 'init'])
+    s.add_argument('project', nargs='?'); s.add_argument('--hours', type=int, default=24)
     s = add('schedule', help='定时任务：到点给主脑 / 子脑 / 执行者发一段话，可带 precheck（#23）')
     s.add_argument('action', nargs='?', default='list', choices=['list', 'add', 'rm', 'enable', 'disable', 'run'])
     s.add_argument('id', nargs='?')
@@ -13333,7 +13650,7 @@ def main(argv=None):
         'stop': cmd_cut, 'restart': cmd_retake, 'note': cmd_note, 'memo': cmd_memo, 'say': cmd_say, 'ask': cmd_ask,
         'tell': cmd_tell, 'report': cmd_report, 'pass': cmd_pass, 'answer': cmd_answer, 'decide': cmd_decide, 'browser': cmd_browser,
         'finish': cmd_finish, 'handoff': cmd_handoff, 'reports': cmd_reports, 'priority': cmd_priority, 'feature': cmd_seq, 'tick': cmd_tick,
-        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'schedule': cmd_schedule, 'waive': cmd_waive, 'digest': cmd_digest,
+        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'schedule': cmd_schedule, 'brain': cmd_brain, 'waive': cmd_waive, 'digest': cmd_digest,
         'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills,
         'statusline': cmd_statusline, 'hook-prompt': cmd_hook_prompt, 'hook-stop': cmd_hook_stop, 'hook-notify': cmd_hook_notify,
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,

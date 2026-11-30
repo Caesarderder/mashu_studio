@@ -38,6 +38,7 @@ related:
 | 按账号分组（一个项目运营几个账号） | `<工程>/.mashu/accounts.json` | — |
 | 并行功能各开 git worktree（可选） | `<工程>/.mashu/worktree.json`（见下文「功能 worktree」） | — |
 | 接外部系统（工单系统等）的调度扩展 | `<工程>/.mashu/adapter.py` + `adapter/`（见下文「项目适配器」） | — |
+| 子脑的人格与记忆（每日复盘维护） | `<工程>/docs/brain/`（没有知识地图时 `.mashu/brain/`），见 [子脑的人格与记忆](brain-memory.md) | — |
 | 长期记住的事、做过的决定 | `<工程>/.mashu/producer-notes.md` | 麻薯记忆 `docs/memory/`（只放跨项目的用户偏好和守则，主脑维护） |
 | 给人看的成品 | `<工程>/.mashu/deliverables/` | — |
 

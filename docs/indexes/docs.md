@@ -21,6 +21,7 @@ related:
   - workflow.report-flow
   - workflow.project-assets
   - workflow.feature-state
+  - workflow.brain-memory
   - workflow.context-handoff
   - memory.mashu-index
 ---
@@ -46,6 +47,7 @@ related:
 | 谁拍板、什么找用户、怎么上报 / 审批 | [上报与权限](../workflows/report-flow.md) |
 | 上下文到 75%、换会话 | [上下文交接](../workflows/context-handoff.md) |
 | 状态文件、验收标准、claim | [功能状态文件](../workflows/feature-state.md) |
+| 子脑的人格、记忆、每日复盘 | [子脑的人格与记忆](../workflows/brain-memory.md) |
 | 查某个 `mashu` 命令 | [命令参考](../references/commands.md) |
 | Claude / Gemini / Codex / OpenCode 怎么接、hooks 怎么注入、会话记录在哪、已知限制 | [平台说明](../references/platforms.md) |
 | 改麻薯的记忆 | [记忆索引](../memory/index.md)（记忆文件也是 docs 节点，保留 frontmatter，只改正文） |

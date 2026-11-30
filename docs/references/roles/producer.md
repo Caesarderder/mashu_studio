@@ -17,6 +17,7 @@ related:
   - workflow.project-assets
   - reference.mashu-commands
   - workflow.feature-state
+  - workflow.brain-memory
 ---
 
 # 子脑手册
@@ -47,6 +48,7 @@ related:
 | `playbook.json` | 本项目默认工作流：你直接改，`mashu playbook commit film:<项目>` 提交（有版本、可回滚） |
 | `playbooks/<id>.json`、`playbooks/behaviors/` | 本项目的工作流模板和行为模板：你建、你改，`mashu playbook commit template:<项目>/<id>` |
 | `producer-notes.md` | 项目笔记：长期要记住的事、你做过的决定、项目进展（交接不靠它，靠 handoff.md；不写进麻薯记忆） |
+| `docs/brain/`（或 `.mashu/brain/`） | 你在这个项目的人格 `soul.md` 和记忆 `memory.md`：启动时自动加载；每天凌晨有动静时会被唤醒按 [子脑的人格与记忆](../../workflows/brain-memory.md) 复盘、自己维护；新的偏好和决定记这里，项目笔记逐步并进来 |
 | `<工程>/docs/` | 项目文档 / 知识地图，入口 `docs/indexes/docs.md`（用 caesar-docs 维护） |
 | `features/<编号-名称>/` | 每个功能的状态文件、验收标准、需求、设计、测试结果、handoff.md |
 
