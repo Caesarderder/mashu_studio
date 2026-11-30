@@ -5263,10 +5263,29 @@ def feature_tag(f, key):
     return f'[{f["id"]}#{seq_num(key)}]'
 
 
-def feature_git_repos(f, key):
-    """按功能的 workdir / touches 遍历工作区内的主仓库、嵌套 git 仓库和 submodule（去重，保留顺序）。"""
+_GIT_REPOS_CACHE = {}
+_GIT_REPOS_TTL = 300
+_FEATURE_COMMITS_CACHE = {}
+_FEATURE_COMMITS_TTL = 120
+
+
+def feature_git_repos(f, key, deep=True):
+    """按功能的 workdir / touches 遍历工作区内的主仓库、嵌套 git 仓库和 submodule（去重，保留顺序）。
+    deep=False 只取 workdir / 根目录 / touches 前缀所在仓库，不遍历目录、不查 submodule（给 /api/state 这类高频路径用）。
+    结果按 (根目录, workdir, touches, deep) 缓存 5 分钟：遍历大工作区一次要几十秒。"""
     root = Path(f['path']).resolve()
     work = set_dir(f, key).resolve()
+    touches = tuple(claims_of(f, key) if key else [])
+    ck = (str(root), str(work), touches, deep)
+    hit = _GIT_REPOS_CACHE.get(ck)
+    if hit and time.time() - hit[0] < _GIT_REPOS_TTL:
+        return list(hit[1])
+    found = _feature_git_repos(root, work, touches, deep)
+    _GIT_REPOS_CACHE[ck] = (time.time(), list(found))
+    return found
+
+
+def _feature_git_repos(root, work, touches, deep):
     found = []
     seen = set()
 
@@ -5287,7 +5306,6 @@ def feature_git_repos(f, key):
         add_repo(base)
 
     # 2. 按 touches 前缀提示的目录，优先收入对应的嵌套仓库
-    touches = claims_of(f, key) if key else []
     for pat in touches:
         clean = pat.strip().lstrip('./')
         prefix = re.split(r'[*?\[\{]', clean, 1)[0].rstrip('/')
@@ -5300,10 +5318,13 @@ def feature_git_repos(f, key):
                         add_repo(cur)
                         break
                     cur = cur.parent
-                if cand.is_dir():
+                if deep and cand.is_dir():
                     for sub in docs.walk(cand):
                         if is_git(sub):
                             add_repo(sub)
+
+    if not deep:
+        return found
 
     # 3. 遍历 workdir（以及当 work == root 时的整个工作区）内的全部嵌套 git 仓库和 submodule
     scan_bases = [work] if work != root else [root]
@@ -5324,14 +5345,14 @@ def feature_git_repos(f, key):
     return found
 
 
-def feature_commit_entries(f, key, since=None):
+def feature_commit_entries(f, key, since=None, deep=True):
     """遍历主仓库与嵌套仓库/submodule，按功能标签 [film#num] 收集提交，按 SHA 去重。
     返回 [(repo_path, sha, subject), ...]。"""
     tag = feature_tag(f, key)
     tag_inner = tag[1:-1]
     seen_sha = set()
     entries = []
-    for repo in feature_git_repos(f, key):
+    for repo in feature_git_repos(f, key, deep=deep):
         args = ['log', '--format=%H\t%s', '-F', f'--grep={tag}']
         if since:
             args.append(f'--since={since}')
@@ -5348,8 +5369,8 @@ def feature_commit_entries(f, key, since=None):
     return entries
 
 
-def feature_commits(f, key, since=None):
-    return [[sha, subj] for _, sha, subj in feature_commit_entries(f, key, since=since)]
+def feature_commits(f, key, since=None, deep=True):
+    return [[sha, subj] for _, sha, subj in feature_commit_entries(f, key, since=since, deep=deep)]
 
 
 def diffstat(f, shas, key=None):
@@ -5396,13 +5417,18 @@ def own_dirty(f, key):
     return out
 
 
-def all_feature_commits(f, key):
+def all_feature_commits(f, key, deep=True):
     data = seq_state(f, key) or {}
     shas = []
     for st in data.get('stages', []):
         shas += [x for x in st.get('commits') or [] if x not in shas]
     if not shas:
-        shas = [x[0] for x in feature_commits(f, key)]
+        ck = (f['id'], key, deep)
+        hit = _FEATURE_COMMITS_CACHE.get(ck)
+        if hit and time.time() - hit[0] < _FEATURE_COMMITS_TTL:
+            return list(hit[1])
+        shas = [x[0] for x in feature_commits(f, key, deep=deep)]
+        _FEATURE_COMMITS_CACHE[ck] = (time.time(), list(shas))
     return shas
 
 
@@ -10050,7 +10076,7 @@ def status_data(conn):
                 tokens=feature_total_tokens(conn, f['id'], s['key']),
                 check_review=(data or {}).get('check_review') if isinstance((data or {}).get('check_review'), dict) else None,
                 claims_extra=((data or {}).get('claims') or {}).get('extra') or [],
-                commits=[x[:8] for x in all_feature_commits(f, s['key'])[:12]],
+                commits=[x[:8] for x in all_feature_commits(f, s['key'], deep=False)[:12]],
                 checks=[dict(stage=x['id'], **x['check_result']) for x in (data or {}).get('stages', []) if isinstance(x.get('check_result'), dict)]))
         prod = cam_view_bg(conn, active_producer(conn, f['id']), alive)
         p_waits = waits_by_cam.get(prod['id'], []) if prod else []
