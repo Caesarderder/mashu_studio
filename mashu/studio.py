@@ -44,6 +44,7 @@ import live_parsers as lp  # noqa: E402   Gemini / Codex / OpenCode 实时会话
 import accounts as acct  # noqa: E402   账号池：Codex / Gemini 多账号（#4）
 import docs_governance as docs  # noqa: E402
 import skill_sync as skills_dist  # noqa: E402
+import worktrees as wtree  # noqa: E402   执行者按功能开的 git worktree（#23）
 
 CODE = Path(__file__).resolve().parent.parent
 CONTENT = Path(os.environ.get('MASHU_CONTENT') or (
@@ -848,14 +849,125 @@ def seq_dir(f, key):
 
 def set_dir(f, key):
     """执行者的工作目录：默认就是工程文件夹本身（不建分支、不建 worktree）；
-    功能状态带 workdir（相对工程根目录的子目录，例如适配器开单时建的 issues/<单号>-<slug>）时用那个子目录。"""
+    功能状态带 workdir（相对工程根目录的子目录，例如适配器开单时建的 issues/<单号>-<slug>）时用那个子目录；
+    带 worktree（#23：工程 .mashu/worktree.json 打开后，新功能各开一个 git worktree）时用那个 worktree。"""
     root = Path(f['path'])
-    wd = (seq_state(f, key) or {}).get('workdir') if key else None
+    data = (seq_state(f, key) or {}) if key else {}
+    w = feature_worktree(data)
+    if w:
+        return Path(w['path'])
+    wd = data.get('workdir')
     if wd and isinstance(wd, str):
         p = (root / wd).resolve()
         if p == root.resolve() or root.resolve() in p.parents:
             return p
     return root
+
+
+def feature_worktree(data):
+    """状态文件里的 worktree 记录 {path, branch, base, base_sha, created_at, landed_at?}；没有返回 None。"""
+    w = (data or {}).get('worktree')
+    return w if isinstance(w, dict) and w.get('path') and w.get('branch') else None
+
+
+def worktree_home(f, key):
+    """worktree 放在工程目录外，免得被嵌套仓库扫描当成子仓库。"""
+    return HOME / 'worktrees' / f['id'] / key
+
+
+def prepare_worktree(conn, c):
+    """执行者启动前：工程打开了 worktree 就给新功能建好（老功能、带 workdir 的功能不碰）；目录被删了就按分支重建。
+    建 worktree 失败时：新功能退回主检出并记 worktree=false；已在用的 worktree 重建失败则抛 RuntimeError 不让启动。"""
+    f = film(conn, c['film_id'])
+    key = c['seq_key']
+    data = seq_state(f, key) if f and key else None
+    if not data or data.get('workdir') or data.get('worktree') is False:
+        return
+    w = feature_worktree(data)
+    if w and wtree.is_worktree(w['path']):
+        return
+    conf = wtree.load_conf(f['path'])
+    if not w:
+        if not conf:
+            return
+        prior = one(conn, 'SELECT 1 x FROM cameras WHERE role="crew" AND film_id=? AND seq_key=? AND id<? LIMIT 1',
+                    f['id'], key, c['id'])
+        if prior:
+            return        # 已经在主检出里做过的老功能：中途切过去会把未提交的改动留在主检出
+    log = seq_dir(f, key) / 'worktree-setup.log'
+    try:
+        res = wtree.ensure(f['path'], Path(w['path']) if w else worktree_home(f, key), key, conf or {}, log)
+    except wtree.WorktreeError as e:
+        if w:
+            raise RuntimeError(f'{seq_label(f, key)} 的 worktree {w["path"]} 重建失败：{e.msg}')
+        data['worktree'] = False
+        save_state(f, key, data)
+        log_event(conn, 'worktree-fail', c, level='warn', err=e.msg)
+        notice(conn, f'{f["id"]}/{key}', f'{seq_label(f, key)} 没能建隔离 worktree（{e.msg}），这次在工程目录里直接做')
+        return
+    rec = dict(w or {})
+    rec.update(path=res['path'], branch=res['branch'], base=(w or {}).get('base') or res['base'])
+    if res['base_sha'] and not rec.get('base_sha'):
+        rec['base_sha'] = res['base_sha']
+    rec.setdefault('created_at', now_iso())
+    rec.pop('landed_at', None)
+    rec.pop('landed_sha', None)
+    data['worktree'] = rec
+    save_state(f, key, data)
+    log_event(conn, 'worktree-ready', c, path=res['path'], branch=res['branch'], created=res['created'])
+    if res['notes']:
+        notice(conn, f'{f["id"]}/{key}', f'{seq_label(f, key)} 的 worktree 已建好，有几点提醒：' + '；'.join(res['notes']))
+
+
+def land_feature_worktree(f, key, data):
+    """把功能 worktree 的分支合回主检出。返回 (成功?, 说明)；没有 worktree 时 (True, '')。成功会写 landed_at / landed_sha。"""
+    w = feature_worktree(data)
+    if not w:
+        return True, ''
+    try:
+        res = wtree.land(f['path'], w['path'], w['branch'], w.get('base'))
+    except wtree.WorktreeError as e:
+        fix = {
+            'dirty': f'先在 {w["path"]} 里提交自己的改动（git commit -m "{feature_tag(f, key)} …" -- <文件>），再 mashu finish',
+            'conflict': f'在 {w["path"]} 里运行 git rebase {w.get("base") or "main"}，解决冲突（{", ".join(e.files[:8])}）后 git rebase --continue，再 mashu finish',
+            'root_dirty': '主检出里有别人的未提交改动挡住了快进合并：mashu send up 请子脑处理',
+        }.get(e.code, 'mashu send up 请子脑处理')
+        return False, f'合回 {w.get("base") or "main"} 失败：{e.msg}。{fix}'
+    w['landed_at'] = now_iso()
+    w['landed_sha'] = res['sha']
+    data['worktree'] = w
+    save_state(f, key, data)
+    return True, (f'已把 {w["branch"]} 的 {res["landed"]} 个提交合回 {w.get("base")}（{res["sha"][:8]}）'
+                  if res['landed'] else '')
+
+
+_WT_SWEEP = {'at': 0.0}
+
+
+def worktree_tick(conn, now=None):
+    """每 10 分钟：已合回（或功能已完成且没有多出的提交）、且没有存活执行者的 worktree → 清理（干净才删）。"""
+    now = now or time.time()
+    if now - _WT_SWEEP['at'] < 600:
+        return
+    _WT_SWEEP['at'] = now
+    for f in films(conn):
+        if not (HOME / 'worktrees' / f['id']).is_dir():
+            continue
+        for s in sequences(conn, f):
+            data = seq_state(f, s['key'])
+            w = feature_worktree(data)
+            if not w or not Path(w['path']).exists():
+                continue
+            if active_crew(conn, f['id'], s['key']):
+                continue
+            if not w.get('landed_at'):
+                if not seq_done(data):
+                    continue
+                st = wtree.status(f['path'], w['path'], w['branch'], w.get('base') or 'main')
+                if st['ahead'] or st['dirty']:
+                    continue
+            ok, why = wtree.remove(f['path'], w['path'], w['branch'])
+            log_event(conn, 'worktree-sweep', level='info' if ok else 'warn', film=f['id'], seq=s['key'], msg=why)
 
 
 def state_path(f, key):
@@ -1921,6 +2033,10 @@ def status_text(f, key):
     cur = current_stage(data)
     lines = [f'{seq_label(f, key)}：{data.get("title", "")}',
              f'工作目录：{set_dir(f, key)}', f'资料目录：{seq_dir(f, key)}', f'状态文件：{state_path(f, key)}']
+    w = feature_worktree(data)
+    if w:
+        lines.append(f'隔离工作区：git worktree，分支 {w["branch"]}（从 {w.get("base") or "main"} 开出）。只在这里改代码和提交；'
+                     f'mashu finish 时自动 rebase 并快进合回 {w.get("base") or "main"}' + ('（已合回）' if w.get('landed_at') else ''))
     defs = stage_defs(data)
     pb = data.get('playbook') or {}
     if pb:
@@ -3412,6 +3528,8 @@ def launch(conn, cid, pane=None, no_prompt=False):
     c = camera(conn, cid)
     respawn = bool(pane)
     try:
+        if c['role'] == 'crew' and c['film_id'] and c['seq_key']:
+            prepare_worktree(conn, c)
         cwd = camera_cwd(conn, c)
     except RuntimeError as exc:
         conn.execute('UPDATE cameras SET state="ended", ended_reason=?, updated=? WHERE id=?', (str(exc), time.time(), cid))
@@ -5421,6 +5539,8 @@ def feature_git_repos(f, key, deep=True):
     if hit and time.time() - hit[0] < _GIT_REPOS_TTL:
         return list(hit[1])
     found = _feature_git_repos(root, work, touches, deep)
+    if work.is_dir() and work != root and feature_worktree(seq_state(f, key) if key else None):
+        found = [r for r in found if r != root]     # #23：代码在 worktree 里，主检出里别人的未提交改动不算这个功能的
     _GIT_REPOS_CACHE[ck] = (time.time(), list(found))
     if not deep:
         _git_disk_save()
@@ -5599,13 +5719,17 @@ def seq_check_failed(data):
 def run_check(f, key, stage_no, repos=None, baselines=None):
     root = Path(f['path']).resolve()
     script = film_docs(f) / 'check.sh'
+    check_cwd = f['path']
+    wt = feature_worktree(seq_state(f, key))
+    if wt and (Path(wt['path']) / '.mashu' / 'check.sh').is_file():
+        script, check_cwd = Path(wt['path']) / '.mashu' / 'check.sh', wt['path']     # #23：检查 worktree 里的代码
     outputs = []
     code = 0
     ran_any_script = False
     if script.exists():
         ran_any_script = True
         try:
-            r = subprocess.run(['bash', str(script)], cwd=f['path'], capture_output=True, text=True,
+            r = subprocess.run(['bash', str(script)], cwd=check_cwd, capture_output=True, text=True,
                                timeout=cfg('check_timeout_minutes') * 60,
                                env=dict(os.environ, MASHU_FEATURE=key, MASHU_DOCS_MANAGED='1'))
             outputs.append((r.stdout or '') + (r.stderr or ''))
@@ -5756,6 +5880,12 @@ def finish_checks(conn, c):
                 if not res['unconfigured'] or res['tail'].strip() != 'MASHU_CHECK_UNCONFIGURED':
                     notes.append(f'自动检查通过（{res["path"]}）')
     save_state(f, key, data)
+    if complete and feature_worktree(data) and not feature_worktree(data).get('landed_at'):
+        ok, info = land_feature_worktree(f, key, data)
+        if not ok:
+            return False, info
+        if info:
+            notes.append(info)
     if check_failed_res is not None and complete:
         _create_check_review_card(conn, f, key, n, check_failed_res['code'], check_failed_res['path'], check_failed_res['tail'])
         notes.append(f'⚠ 自动检查失败（退出码 {check_failed_res["code"]}），已发复核卡给子脑，未静默结单')
@@ -5919,9 +6049,12 @@ def auto_confirm_dialogs(conn):
             tmux('send-keys', '-t', c['pane'], 'Enter', check=False)
             audit(conn, 'system', 'auto-trust', c['film_id'], c['seq_key'], f'{camera_title(conn, c)}：{cwd}')
         elif IMPORT_PROMPT in text and 'External imports:' in text and c['film_id'] and (c['pane'], 'import') not in _dialog_done:
-            root = Path(film(conn, c['film_id'])['path'])
+            f_imp = film(conn, c['film_id'])
+            roots = [Path(f_imp['path'])]
+            if c['seq_key']:
+                roots.append(set_dir(f_imp, c['seq_key']))      # #23：worktree 里的 CLAUDE.md 导入
             files = [Path(l.strip()) for l in text.split('External imports:', 1)[1].splitlines()[1:] if l.strip().startswith('/')]
-            if files and all(root in p.parents and p.is_file() for p in files):
+            if files and all(any(r in p.parents for r in roots) and p.is_file() for p in files):
                 _dialog_done.add((c['pane'], 'import'))
                 tmux('send-keys', '-t', c['pane'], 'Down', check=False)
                 time.sleep(0.3)
@@ -6515,6 +6648,7 @@ def _tick(conn):
     triage_reports(conn)
     peer_wait_tick(conn)
     auto_archive_tick(conn)
+    worktree_tick(conn)
     maybe_digest(conn)
     selfiter_call('maybe_run', conn)
     deliver(conn)
@@ -11839,6 +11973,53 @@ def cmd_finish(args):
            as_json=as_json)
 
 
+def cmd_worktree(args):
+    """#23：功能 worktree 的状态 / 手动合回。执行者看自己的功能；子脑、主脑或终端里要带 --feature <key>（主脑和终端还要 --project）。"""
+    conn = db()
+    c = caller(conn)
+    as_json = getattr(args, 'json', False)
+    key = getattr(args, 'feature', None)
+    if c and c['role'] == 'crew':
+        if key and key != c['seq_key']:
+            fail('permission_denied', '执行者只能操作自己功能的 worktree', fix='mashu worktree status', exit_code=EXIT_RULE)
+        f, key = film(conn, c['film_id']), c['seq_key']
+    else:
+        fid = getattr(args, 'project', None) or (c['film_id'] if c else None)
+        f = film(conn, fid) if fid else None
+        if not f or not key:
+            fail('usage_error', '要指明功能：mashu worktree status --feature <key>（不在子脑会话里还要 --project <项目id>）',
+                 fix='mashu worktree status --project mashu --feature 23-film', exit_code=EXIT_USAGE)
+        try:
+            key = find_seq(conn, f, key)['key']
+        except ValueError as e:
+            fail('not_found', str(e), fix=f'mashu status {f["id"]}', exit_code=EXIT_NOT_FOUND)
+    data = seq_state(f, key)
+    if data is None:
+        fail('not_found', f'找不到功能 {key}', fix='mashu status', exit_code=EXIT_NOT_FOUND)
+    w = feature_worktree(data)
+    conf_on = bool(wtree.load_conf(f['path']))
+    if not w:
+        out_ok(dict(feature=key, worktree=None, enabled=conf_on),
+               f'{seq_label(f, key)} 没有 worktree，' + ('工程已开启 worktree，但这个功能是开启前就开工的，或者建失败了，仍在工程目录里做'
+                                                 if conf_on else '工程没开启（.mashu/worktree.json）'), as_json=as_json)
+        return
+    if args.action == 'land':
+        ok, info = land_feature_worktree(f, key, data)
+        if not ok:
+            fail('land_failed', info, exit_code=EXIT_CONFLICT)
+        out_ok(dict(feature=key, landed=True, info=info, worktree=feature_worktree(seq_state(f, key))),
+               info or '没有要合回的提交', as_json=as_json)
+        return
+    st = wtree.status(f['path'], w['path'], w['branch'], w.get('base') or 'main')
+    st.update(base_sha=w.get('base_sha'), landed_at=w.get('landed_at'), landed_sha=w.get('landed_sha'))
+    text = (f'{seq_label(f, key)}：{w["path"]}（分支 {w["branch"]}，基于 {st["base"]}）\n'
+            f'比 {st["base"]} 多 {st["ahead"]} 个提交，落后 {st["behind"]} 个；未提交 {len(st["dirty"])} 个文件'
+            + (f'：{", ".join(st["dirty"][:10])}' if st['dirty'] else '')
+            + (f'\n已合回（{(w.get("landed_sha") or "")[:8]}，{w.get("landed_at")}）' if w.get('landed_at') else '')
+            + ('' if st['exists'] else '\n目录已清理'))
+    out_ok(dict(feature=key, worktree=st), text, as_json=as_json)
+
+
 def cmd_handoff(args):
     conn = db()
     c = my_camera(conn)
@@ -12450,6 +12631,7 @@ CMD_EXAMPLES = {
     'feature': ['mashu feature status', 'mashu feature set 1 已完成', 'mashu feature block --text "等外部审批"'],
     'handoff': ['mashu handoff --now "完成了什么" --next "下一步或无" --files "改了哪些文件" --docs "无文档变更"'],
     'finish': ['mashu finish --reason "完成"', 'mashu finish --reason "上下文交接"'],
+    'worktree': ['mashu worktree status', 'mashu worktree land', 'mashu worktree status --feature 23-film --json'],
     'ac': ['mashu ac list', 'mashu ac add "WHEN … THE system SHALL …"', 'mashu ac pass AC-1 --evidence "测试通过"'],
     'note': ['mashu note mashu/16 "补充一条说明"'],
     'release': [
@@ -12659,6 +12841,9 @@ def build_parser(include_selfiter=True):
     s.add_argument('--confirm-over', action='store_true', help='存量功能累计已超预算时确认继续')
     s = add('ac', help='验收标准'); s.add_argument('action', choices=['add', 'pass', 'fail', 'list'])
     s.add_argument('arg', nargs='?', help='add：内容；pass/fail：AC 编号'); s.add_argument('--evidence'); s.add_argument('--ref')
+    s = add('worktree', help='功能的隔离 worktree：查看 / 手动合回（#23）')
+    s.add_argument('action', nargs='?', default='status', choices=['status', 'land'])
+    s.add_argument('--feature'); s.add_argument('--project')
     s = add('claim', help='声明改动范围'); s.add_argument('globs', nargs='+'); s.add_argument('--add', action='store_true')
     s = add('sync', help='查看或更新项目协作板（兼容别名，发布等价于 send @crew）'); s.add_argument('text', nargs='?')
     sk = add('skills', help='检查或同步 caesar-docs').add_subparsers(dest='action', required=True)
@@ -12824,7 +13009,7 @@ def main(argv=None):
         'stop': cmd_cut, 'restart': cmd_retake, 'note': cmd_note, 'memo': cmd_memo, 'say': cmd_say, 'ask': cmd_ask,
         'tell': cmd_tell, 'report': cmd_report, 'pass': cmd_pass, 'answer': cmd_answer, 'decide': cmd_decide, 'browser': cmd_browser,
         'finish': cmd_finish, 'handoff': cmd_handoff, 'reports': cmd_reports, 'priority': cmd_priority, 'feature': cmd_seq, 'tick': cmd_tick,
-        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'waive': cmd_waive, 'digest': cmd_digest,
+        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'waive': cmd_waive, 'digest': cmd_digest,
         'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills,
         'statusline': cmd_statusline, 'hook-prompt': cmd_hook_prompt, 'hook-stop': cmd_hook_stop, 'hook-notify': cmd_hook_notify,
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,

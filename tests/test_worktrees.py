@@ -1,0 +1,246 @@
+"""测试 #23：执行者按功能开 git worktree（建、share/copy、合回、冲突、清理、接入调度器）。"""
+
+import json
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'mashu'))
+
+import studio  # noqa: E402
+import worktrees as wtree  # noqa: E402
+
+
+def _run(cwd, *args):
+    return subprocess.run(list(args), cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _git_init(repo: Path):
+    repo.mkdir(parents=True, exist_ok=True)
+    _run(repo, 'git', 'init', '-b', 'main')
+    _run(repo, 'git', 'config', 'user.email', 'test@example.com')
+    _run(repo, 'git', 'config', 'user.name', 'Tester')
+
+
+def _commit(repo: Path, rel: str, content: str, msg: str):
+    p = repo / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(content)
+    _run(repo, 'git', 'add', rel)
+    _run(repo, 'git', 'commit', '-m', msg, '--', rel)
+    return _run(repo, 'git', 'rev-parse', 'HEAD')
+
+
+class WorktreeModuleTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='mashu-t23-')
+        self.base = Path(self.tmp.name)
+        self.repo = self.base / 'proj'
+        _git_init(self.repo)
+        _commit(self.repo, '.gitignore', 'node_modules/\n.env\n', 'init')
+        _commit(self.repo, 'app.txt', 'one\n', 'app')
+        (self.repo / 'node_modules' / 'pkg').mkdir(parents=True)
+        (self.repo / '.env').write_text('TOKEN=x\n')
+        (self.repo / '.mashu').mkdir()
+        (self.repo / '.mashu' / 'check.sh').write_text('#!/bin/bash\npwd\n')
+        self.wt = self.base / 'wt' / '1-a'
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_load_conf(self):
+        self.assertIsNone(wtree.load_conf(self.repo))
+        (self.repo / '.mashu' / 'worktree.json').write_text(json.dumps(dict(enabled=False)))
+        self.assertIsNone(wtree.load_conf(self.repo))
+        (self.repo / '.mashu' / 'worktree.json').write_text(json.dumps(
+            dict(enabled=True, share=['node_modules', '../etc', '/abs'], copy=['.env'], setup=' echo hi ')))
+        self.assertEqual(wtree.load_conf(self.repo), dict(share=['node_modules'], copy=['.env'], setup='echo hi'))
+        (self.repo / '.mashu' / 'worktree.json').write_text('{bad')
+        self.assertIsNone(wtree.load_conf(self.repo))
+
+    def test_ensure_share_copy_and_check(self):
+        conf = dict(share=['node_modules', 'app.txt'], copy=['.env'], setup='touch setup-ran')
+        res = wtree.ensure(self.repo, self.wt, '1-a', conf, self.base / 'setup.log')
+        self.assertTrue(res['created'])
+        self.assertEqual(res['branch'], 'mashu/1-a')
+        self.assertEqual(res['base'], 'main')
+        self.assertTrue(wtree.is_worktree(self.wt))
+        self.assertTrue((self.wt / 'node_modules').is_symlink())
+        self.assertEqual((self.wt / '.env').read_text(), 'TOKEN=x\n')
+        self.assertFalse((self.wt / '.env').is_symlink())
+        self.assertTrue((self.wt / '.mashu' / 'check.sh').is_file())
+        self.assertTrue((self.wt / 'setup-ran').exists())
+        self.assertTrue(any('app.txt' in n for n in res['notes']))      # 跟踪文件不能 share
+        again = wtree.ensure(self.repo, self.wt, '1-a', conf)
+        self.assertFalse(again['created'])
+
+    def test_land_fast_forward_and_rebase(self):
+        wtree.ensure(self.repo, self.wt, '1-a', {})
+        _commit(self.wt, 'feature.txt', 'f\n', '[demo#1] feat')
+        _commit(self.repo, 'other.txt', 'o\n', 'other on main')        # main 前进了：需要 rebase
+        res = wtree.land(self.repo, self.wt, 'mashu/1-a', 'main')
+        self.assertEqual(res['landed'], 1)
+        self.assertTrue((self.repo / 'feature.txt').exists())
+        self.assertIn('[demo#1] feat', _run(self.repo, 'git', 'log', '-1', '--format=%s'))
+        self.assertEqual(wtree.land(self.repo, self.wt, 'mashu/1-a', 'main')['landed'], 0)
+        ok, why = wtree.remove(self.repo, self.wt, 'mashu/1-a')
+        self.assertTrue(ok, why)
+        self.assertFalse(self.wt.exists())
+        self.assertEqual(_run(self.repo, 'git', 'branch', '--list', 'mashu/1-a'), '')
+
+    def test_land_refuses_dirty_and_conflict(self):
+        wtree.ensure(self.repo, self.wt, '1-a', {})
+        (self.wt / 'app.txt').write_text('mine\n')
+        with self.assertRaises(wtree.WorktreeError) as cm:
+            wtree.land(self.repo, self.wt, 'mashu/1-a', 'main')
+        self.assertEqual(cm.exception.code, 'dirty')
+        _run(self.wt, 'git', 'commit', '-am', '[demo#1] mine')
+        _commit(self.repo, 'app.txt', 'theirs\n', 'theirs')
+        with self.assertRaises(wtree.WorktreeError) as cm:
+            wtree.land(self.repo, self.wt, 'mashu/1-a', 'main')
+        self.assertEqual(cm.exception.code, 'conflict')
+        self.assertEqual(cm.exception.files, ['app.txt'])
+        self.assertEqual((self.repo / 'app.txt').read_text(), 'theirs\n')
+        self.assertEqual(_run(self.wt, 'git', 'status', '--porcelain', '-uno'), '')     # rebase 已中止，worktree 干净
+
+    def test_land_refuses_root_dirty_overlap(self):
+        wtree.ensure(self.repo, self.wt, '1-a', {})
+        _commit(self.wt, 'app.txt', 'mine\n', '[demo#1] mine')
+        (self.repo / 'app.txt').write_text('someone editing\n')
+        with self.assertRaises(wtree.WorktreeError) as cm:
+            wtree.land(self.repo, self.wt, 'mashu/1-a', 'main')
+        self.assertEqual(cm.exception.code, 'root_dirty')
+        self.assertEqual((self.repo / 'app.txt').read_text(), 'someone editing\n')
+
+    def test_remove_keeps_dirty(self):
+        wtree.ensure(self.repo, self.wt, '1-a', {})
+        (self.wt / 'new.txt').write_text('x')
+        ok, _ = wtree.remove(self.repo, self.wt, 'mashu/1-a')
+        self.assertFalse(ok)
+        self.assertTrue(self.wt.exists())
+
+
+class WorktreeStudioTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='mashu-t23s-')
+        self.base = Path(self.tmp.name)
+        self.home = self.base / 'state'
+        self.repo = self.base / 'proj'
+        _git_init(self.repo)
+        _commit(self.repo, 'README.md', '# proj\n', 'init')
+        self._orig_home = studio.HOME
+        self._orig_overrides = dict(studio.CONFIG_OVERRIDES)
+        studio.HOME = self.home
+        studio.HOME.mkdir(parents=True, exist_ok=True)
+        studio.CONFIG_OVERRIDES.clear()
+        studio.CONFIG_OVERRIDES.update(notify=False, default_session_budget=30_000_000, strict_checks=False)
+        studio._WT_SWEEP['at'] = 0.0
+        self.conn = studio.db()
+        self.film, _ = studio.greenlight(self.conn, str(self.repo), 'demo', '演示项目')
+
+    def tearDown(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        studio.HOME = self._orig_home
+        studio.CONFIG_OVERRIDES.clear()
+        studio.CONFIG_OVERRIDES.update(self._orig_overrides)
+        self.tmp.cleanup()
+
+    def _enable(self):
+        d = studio.film_docs(self.film)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / 'worktree.json').write_text(json.dumps(dict(enabled=True)))
+
+    def test_disabled_keeps_old_behavior(self):
+        f, key, cam = studio.pitch(self.conn, 'demo', 'plain', '不开 worktree', session_budget='3000万')
+        studio.prepare_worktree(self.conn, cam)
+        self.assertNotIn('worktree', studio.seq_state(f, key))
+        self.assertEqual(studio.set_dir(f, key), Path(f['path']))
+
+    def test_old_feature_not_migrated(self):
+        f, key, cam = studio.pitch(self.conn, 'demo', 'old', '老功能', session_budget='3000万')
+        self.conn.execute('INSERT INTO cameras(role, film_id, seq_key, name, stage_no, state, updated) VALUES(?,?,?,?,?,?,?)',
+                          ('crew', f['id'], key, '后来者', 1, 'queued', time.time()))
+        self.conn.commit()
+        later = studio.one(self.conn, 'SELECT * FROM cameras WHERE name="后来者"')
+        self._enable()
+        studio.prepare_worktree(self.conn, later)
+        self.assertNotIn('worktree', studio.seq_state(f, key))
+
+    def test_full_cycle_prepare_finish_land_sweep(self):
+        self._enable()
+        f, key, cam = studio.pitch(self.conn, 'demo', 'iso', '隔离功能', touches=['src/**'], session_budget='3000万')
+        studio.prepare_worktree(self.conn, cam)
+        w = studio.feature_worktree(studio.seq_state(f, key))
+        self.assertIsNotNone(w)
+        wt = Path(w['path'])
+        self.assertEqual(studio.set_dir(f, key), wt)
+        self.assertTrue(str(wt).startswith(str(self.home / 'worktrees')))
+        self.assertIn('隔离工作区', studio.status_text(f, key))
+
+        tag = studio.feature_tag(f, key)
+        _commit(wt, 'src/a.py', 'a = 1\n', f'{tag} feat a')
+        (self.repo / 'other.txt').write_text('别的功能还没提交的改动\n')       # 主检出里别人的脏文件不挡这个功能
+        self.assertFalse((self.repo / 'src' / 'a.py').exists())
+
+        st = studio.seq_state(f, key)
+        st['stages'][0]['status'] = '已完成'
+        st['handoff']['docs'] = '无需回写：单测'
+        studio.save_state(f, key, st)
+        self.conn.execute('UPDATE cameras SET started_at=? WHERE id=?', (time.time() - 300, cam['id']))
+        self.conn.commit()
+        ok, msg = studio.finish_checks(self.conn, studio.camera(self.conn, cam['id']))
+        self.assertTrue(ok, msg)
+        self.assertIn('合回 main', msg)
+        self.assertTrue((self.repo / 'src' / 'a.py').exists())
+        w = studio.feature_worktree(studio.seq_state(f, key))
+        self.assertTrue(w.get('landed_at'))
+
+        # 有存活执行者时不清理；会话结束后清理
+        self.conn.execute('UPDATE cameras SET state="running" WHERE id=?', (cam['id'],))
+        self.conn.commit()
+        studio.worktree_tick(self.conn, now=time.time())
+        self.assertTrue(wt.exists())
+        self.conn.execute('UPDATE cameras SET state="ended" WHERE id=?', (cam['id'],))
+        self.conn.commit()
+        studio._WT_SWEEP['at'] = 0.0
+        studio.worktree_tick(self.conn, now=time.time())
+        self.assertFalse(wt.exists())
+
+    def test_finish_blocked_on_conflict(self):
+        self._enable()
+        f, key, cam = studio.pitch(self.conn, 'demo', 'clash', '冲突功能', session_budget='3000万')
+        studio.prepare_worktree(self.conn, cam)
+        wt = Path(studio.feature_worktree(studio.seq_state(f, key))['path'])
+        tag = studio.feature_tag(f, key)
+        _commit(wt, 'README.md', '# mine\n', f'{tag} readme')
+        _commit(self.repo, 'README.md', '# theirs\n', 'theirs')
+        st = studio.seq_state(f, key)
+        st['stages'][0]['status'] = '已完成'
+        st['handoff']['docs'] = '无需回写：单测'
+        studio.save_state(f, key, st)
+        ok, msg = studio.finish_checks(self.conn, studio.camera(self.conn, cam['id']))
+        self.assertFalse(ok)
+        self.assertIn('git rebase main', msg)
+        self.assertIn('README.md', msg)
+        self.assertFalse(studio.feature_worktree(studio.seq_state(f, key)).get('landed_at'))
+
+    def test_recreate_when_dir_deleted(self):
+        self._enable()
+        f, key, cam = studio.pitch(self.conn, 'demo', 'gone', '目录被删', session_budget='3000万')
+        studio.prepare_worktree(self.conn, cam)
+        wt = Path(studio.feature_worktree(studio.seq_state(f, key))['path'])
+        _commit(wt, 'x.txt', 'x\n', f'{studio.feature_tag(f, key)} x')
+        subprocess.run(['rm', '-rf', str(wt)], check=True)
+        studio.prepare_worktree(self.conn, cam)
+        self.assertTrue((wt / 'x.txt').exists())          # 按原分支重建，提交还在
+
+
+if __name__ == '__main__':
+    unittest.main()

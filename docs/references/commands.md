@@ -4,7 +4,7 @@ km_type: reference
 domain: mashu
 status: active
 owner: mashu
-last_verified: 2026-11-29
+last_verified: 2026-11-30
 source_of_truth:
   - mashu/studio.py
   - mashu/server.py
@@ -102,6 +102,8 @@ related:
 `mashu me` 查看身份与可发对象；`mashu inbox` 查看待办与点对点消息；`mashu send @crew "进展"`（旧 `sync`）发布项目进展；`mashu send #<编号> "消息" --type ask|fyi`（旧 `peer`）发给在线同项目执行者并抄送子脑（`ask` 记为等待对方回复，`fyi` 只通知不等回复）；`mashu codex` 显示法典和当前分工，子脑可用 `mashu codex note "约定"` 追加。
 
 见 [功能状态文件](../workflows/feature-state.md)（feature / ac / claim）。
+
+工程开了功能 worktree（`.mashu/worktree.json`，见 [项目资料制作规范](../workflows/project-assets.md)）时：`mashu worktree status` 查看自己的 worktree（分支、比 main 多 / 落后几个提交、未提交文件）；功能完成时 `mashu finish` 会自动合回，失败时按提示处理后再 finish，`mashu worktree land` 可以手动合回（子脑带 `--feature <key>`）。
 
 ## 网页聊天里的图片、文件和打断
 
