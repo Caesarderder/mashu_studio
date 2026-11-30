@@ -41,7 +41,7 @@ mashu feature set <阶段号> <未开始|进行中|待确认|已完成|跳过> [
 mashu handoff --now "做到哪" --next "下一步" [--open "未决事项"] [--files "改了哪些文件、提交"] [--evidence "命令和结果"] [--risk "…"] [--docs "回写节点或无需修改的理由"]
 mashu feature handoff --progress … --next …      # 旧写法，效果同上
 mashu feature block --text "阻塞原因"            # 解除：mashu feature block --clear
-mashu feature budget --budget 4000万 --session-budget 3000万 [--confirm-over]
+mashu feature budget --budget 4000万 --session-budget 8000万 [--confirm-over]
 mashu ac add "WHEN … THE system SHALL …"         # 任何阶段都能加
 mashu ac pass AC-1 --evidence "命令和结果"  /  mashu ac fail AC-1 --evidence "…"  /  mashu ac list
 mashu claim "src/export/**" "tests/export/**" [--add]

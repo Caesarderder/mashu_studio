@@ -113,7 +113,7 @@ DEFAULTS = dict(
     stuck_minutes=15,             # 忙碌中的会话这么久屏幕和记录都没变化：标「可能卡住」并提醒用户
     api_retry_max=3,              # 屏幕出现 API 报错时自动发“继续”的最多次数
     preset_fallback_pct=95,       # 备选预设自动切换阈值：已知额度任一窗口已用 ≥ 该百分比时切到备选预设
-    default_session_budget=30_000_000,   # 单会话默认 token 预算（含缓存读写）；到线提醒带 handoff 换会话
+    default_session_budget=80_000_000,   # 单会话默认 token 预算（含缓存读写）；到线提醒带 handoff 换会话（11-29 用户定 3000 万→8000 万）
     auto_archive_hours=24,        # 已完成且通报已结、无未结卡、无阻塞且这么久无新用户消息的功能自动归档
     trust_streak=20,              # 某类审批连续原样批准多少次后，提议交给麻薯                    # {"claude-opus-5-5": {"input": 每百万 token 单价, "output":…, "cache_read":…, "cache_write":…}}
 )
@@ -1555,7 +1555,7 @@ def parse_plan_budget(plan_text):
 
 
 def normalize_budget(raw=None, plan=None, budget=None, session_budget=None):
-    """归一化功能 token 预算结构：{total: int|None, session: int}。CLI 参数 > 显式 raw > 方案解析 > 默认单会话 3000 万。"""
+    """归一化功能 token 预算结构：{total: int|None, session: int}。CLI 参数 > 显式 raw > 方案解析 > 默认单会话 8000 万。"""
     parsed = parse_plan_budget(plan) if plan else {'total': None, 'session': None}
     raw = raw if isinstance(raw, dict) else {}
     total = parse_token_amount(budget) if budget not in (None, '') else (
@@ -1565,7 +1565,7 @@ def normalize_budget(raw=None, plan=None, budget=None, session_budget=None):
         parse_token_amount(raw.get('session')) if raw.get('session') not in (None, '') else parsed['session']
     )
     if not sess:
-        sess = int(cfg('default_session_budget') or 30_000_000)
+        sess = int(cfg('default_session_budget') or 80_000_000)
     out = dict(total=total, session=sess)
     if raw.get('confirmed_over_at'):
         out['confirmed_over_at'] = raw['confirmed_over_at']
@@ -1578,7 +1578,7 @@ def budget_label(b):
     if not isinstance(b, dict):
         return '未设置'
     tot = fmt_tokens(b.get('total')) if b.get('total') else '不限'
-    ses = fmt_tokens(b.get('session') or cfg('default_session_budget') or 30_000_000)
+    ses = fmt_tokens(b.get('session') or cfg('default_session_budget') or 80_000_000)
     return f'合计 {tot} / 单会话 {ses}（含缓存读写）'
 
 
@@ -1616,7 +1616,7 @@ def notify_budget_missing(conn, f, key):
     dk = f'budget-missing:{f["id"]}/{key}'
     text = (f'存量功能 {seq_label(f, key)} 尚未设置结构化 token 预算（累计已用 {fmt_tokens(used)}），'
             f'调度器已暂缓拉起执行者。\n请补写预算（若已超额加 `--confirm-over`）：\n'
-            f'`mashu feature budget --ref {ref} --budget <合计> --session-budget 3000万`')
+            f'`mashu feature budget --ref {ref} --budget <合计> --session-budget 8000万`')
     return create_report(conn, 'ask', None, f['id'], key, text,
                          summary=f'{seq_label(f, key)} 缺少 token 预算，拉起前请补写',
                          options=['已补写预算', '暂不拉起'], holder='producer', dedupe_key=dk)
@@ -1647,9 +1647,9 @@ def set_feature_budget(conn, f, key, budget=None, session_budget=None, confirm_o
 def budget_guard(conn):
     """会话与功能 token 预算巡检（含缓存读写）：
     - 执行者达单会话预算：发一次系统消息提醒写 handoff 并 finish；
-    - 子脑 / 主脑达单会话默认预算（3000 万）：提示带 handoff 换会话（不看上下文比例）；
+    - 子脑 / 主脑达单会话默认预算（8000 万）：提示带 handoff 换会话（不看上下文比例）；
     - 执行者达 1.5 倍单会话预算，或功能合计超预算：给子脑发一张卡（每档只发一次，不强杀）。"""
-    default_sess = int(cfg('default_session_budget') or 30_000_000)
+    default_sess = int(cfg('default_session_budget') or 80_000_000)
     for c in rows(conn, f'SELECT * FROM cameras WHERE state IN {LIVE} AND wrap_reason IS NULL'):
         tok = camera_tokens(c)
         if tok <= 0:
@@ -2074,7 +2074,7 @@ def request_crew(conn, f, key, prompt, resume_sid=None, last_from=None):
         notify_budget_missing(conn, f, key)
         ref = f'{f["id"]}/{seq_num(key) if seq_num(key) is not None else key}'
         raise ValueError(f'{seq_label(f, key)} 尚未设置结构化 token 预算（存量功能），拉起执行者前请先补写预算：'
-                         f'mashu feature budget --ref {ref} --budget <合计> --session-budget 3000万')
+                         f'mashu feature budget --ref {ref} --budget <合计> --session-budget 8000万')
     return create_camera(conn, 'crew', f['id'], key, prompt, resume_sid, last_from), True
 
 
@@ -11924,7 +11924,7 @@ def cmd_seq(args):
                                    confirm_over=bool(getattr(args, 'confirm_over', False)),
                                    actor=actor_label(who_c))
         except ValueError as exc:
-            fail('usage_error', str(exc), fix=f'mashu feature budget --ref {f["id"]}/{seq_num(s["key"])} --budget 4000万 --session-budget 3000万', exit_code=EXIT_USAGE)
+            fail('usage_error', str(exc), fix=f'mashu feature budget --ref {f["id"]}/{seq_num(s["key"])} --budget 4000万 --session-budget 8000万', exit_code=EXIT_USAGE)
         txt = status_text(f, s['key'])
         out_ok(dict(film=f['id'], key=s['key'], budget=b, text=txt), txt, as_json=as_json)
         return
@@ -12451,7 +12451,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('--model', help='执行者的模型（该 CLI 的模型名，mashu platforms 可查；不写 = 默认）')
     s.add_argument('--effort', choices=EFFORTS, help='执行者的思考程度（不写 = 默认）')
     s.add_argument('--budget', help='功能合计 token 预算（含缓存读写，支持 4000万 / 40M / 40000000；不写从方案自动解析）')
-    s.add_argument('--session-budget', help='单会话 token 预算（含缓存读写，默认 3000 万）')
+    s.add_argument('--session-budget', help='单会话 token 预算（含缓存读写，默认 8000 万）')
     s = add('playbook', aliases=['workflow'], help='工作流（可复用流程）')
     s.add_argument('action', choices=['list', 'show', 'check', 'commit', 'apply', 'restore'])
     s.add_argument('target', nargs='?', help='template:<id> 或 film:<id>'); s.add_argument('--note'); s.add_argument('--template')
@@ -12502,7 +12502,7 @@ def build_parser(include_selfiter=True):
         s.add_argument(f'--{k}')
     s.add_argument('--text'); s.add_argument('--clear', action='store_true')
     s.add_argument('--budget', help='功能合计 token 预算（如 4000万 / 40M）')
-    s.add_argument('--session-budget', help='单会话 token 预算（默认 3000万）')
+    s.add_argument('--session-budget', help='单会话 token 预算（默认 8000万）')
     s.add_argument('--confirm-over', action='store_true', help='存量功能累计已超预算时确认继续')
     s = add('ac', help='验收标准'); s.add_argument('action', choices=['add', 'pass', 'fail', 'list'])
     s.add_argument('arg', nargs='?', help='add：内容；pass/fail：AC 编号'); s.add_argument('--evidence'); s.add_argument('--ref')
