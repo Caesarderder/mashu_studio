@@ -46,6 +46,26 @@ class Base(unittest.TestCase):
         self.saved_memory = studio.MEMORY
         studio.MEMORY = self.tmp / 'memory'
         self.addCleanup(setattr, studio, 'MEMORY', self.saved_memory)
+        self.saved_agy_hooks = studio.AGY_HOOKS
+        studio.AGY_HOOKS = self.tmp / 'gemini-config' / 'hooks.json'
+        self.addCleanup(setattr, studio, 'AGY_HOOKS', self.saved_agy_hooks)
+        self.saved_gemini_home = studio.GEMINI_HOME
+        studio.GEMINI_HOME = self.tmp / 'gemini-cli'
+        self.addCleanup(setattr, studio, 'GEMINI_HOME', self.saved_gemini_home)
+        prev_agy_hooks = os.environ.get('MASHU_AGY_HOOKS')
+        prev_gemini_home = os.environ.get('MASHU_GEMINI_HOME')
+        os.environ['MASHU_AGY_HOOKS'] = str(studio.AGY_HOOKS)
+        os.environ['MASHU_GEMINI_HOME'] = str(studio.GEMINI_HOME)
+        self.addCleanup(
+            lambda: os.environ.pop('MASHU_AGY_HOOKS', None) if prev_agy_hooks is None else os.environ.__setitem__('MASHU_AGY_HOOKS', prev_agy_hooks)
+        )
+        self.addCleanup(
+            lambda: os.environ.pop('MASHU_GEMINI_HOME', None) if prev_gemini_home is None else os.environ.__setitem__('MASHU_GEMINI_HOME', prev_gemini_home)
+        )
+        studio._adapter_idle_checked.clear()
+        studio._adapter_idle_hold.clear()
+        self.addCleanup(studio._adapter_idle_checked.clear)
+        self.addCleanup(studio._adapter_idle_hold.clear)
         self.socket = f'mashu-test-{os.getpid()}-{id(self)}'
         self.log = self.tmp / 'log'
         self.log.mkdir()

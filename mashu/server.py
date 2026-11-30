@@ -880,6 +880,7 @@ def main():
     except Exception:
         pass
     conn = studio.db()
+    studio.ensure_agy_hooks(conn)
     for f in studio.films(conn):
         studio.ensure_film_docs(f)
     if not args.no_scheduler:

@@ -1287,10 +1287,13 @@ def save_state(f, key, data):
 #   on_idle(ctx, feature, session) -> None | dict(action='continue'|'stop'|'done', note=, prompt=)    执行者本轮结束、空闲时
 #   cron(ctx)                                        随 sync 一起调用，给每周体检这类定时任务用（是否到点由适配器用 ctx.get/set 判断）
 ADAPTER_SYNC_SECONDS = 20
+ADAPTER_IDLE_HOLD_SECONDS = 15   # 刚空闲还没跑过 on_idle 的执行者：投递最多暂缓这么久，避免交班前唤醒旧会话
 ADAPTER_THREADED = True          # 测试里设 False：同步跑完再落地
 ADAPTER_HOOKS = ('on_new', 'launch_env', 'launch_prompt', 'pretool', 'sync', 'answer', 'on_idle', 'cron')
 _adapter_mods = {}       # film_id -> (签名, 模块)
 _adapter_jobs = {}       # film_id -> dict(thread, result, at)
+_adapter_idle_checked = {}       # camera_id -> on_idle 最近一次判「未交班」时的 last_stop
+_adapter_idle_hold = {}          # camera_id -> (last_stop, 首次因未过 on_idle 暂缓投递的时间戳)
 
 
 class AdapterError(Exception):
@@ -1484,12 +1487,12 @@ def adapter_snapshot(conn, f):
     return dict(idle=idle, known=known)
 
 
-def adapter_work(f, snap):
+def adapter_work(f, snap, *, idle_only=False):
     """后台线程：sync + 每个空闲执行者的 on_idle + cron。只读外部系统、写适配器自己的键值，结果交回调度线程落地。"""
     conn = db()
     try:
-        out = dict(sync=None, idle=[], at=time.time())
-        if has_adapter_hook(f, 'sync'):
+        out = dict(sync=None, idle=[], checked=[], at=time.time())
+        if not idle_only and has_adapter_hook(f, 'sync'):
             out['sync'] = adapter_call(conn, f, 'sync', snap['known']) or {}
         if has_adapter_hook(f, 'on_idle'):
             for c in snap['idle']:
@@ -1498,10 +1501,28 @@ def adapter_work(f, snap):
                 act = adapter_call(conn, f, 'on_idle', feature_view(conn, f, c['seq_key']), session_view(conn, c))
                 if isinstance(act, dict) and act.get('action') in ('continue', 'stop', 'done'):
                     out['idle'].append((c, act))
-        adapter_call(conn, f, 'cron')
+                else:
+                    out['checked'].append((c['id'], c['last_stop']))
+        if not idle_only:
+            adapter_call(conn, f, 'cron')
         return out
     finally:
         conn.close()
+
+
+def _apply_pending_adapter_handoffs(conn, f):
+    """on_idle 已经判过交班 / 收工、但当时会话临时变忙未落地的机位：一空闲立刻落地，不再等下一轮 sync。"""
+    alive = alive_panes()
+    for c in rows(conn, f'SELECT * FROM cameras WHERE role="crew" AND film_id=? AND state IN {LIVE} AND wrap_reason IS NULL', f['id']):
+        raw = meta_get(conn, f'adapter-handoff:{c["id"]}')
+        if not raw or c['pane'] not in alive or c['last_stop'] < c['last_active']:
+            continue
+        try:
+            act = json.loads(raw)
+        except ValueError:
+            act = None
+        if isinstance(act, dict) and act.get('action') in ('continue', 'stop', 'done'):
+            apply_idle_action(conn, f, c, act)
 
 
 def adapters_tick(conn, threaded=True):
@@ -1516,6 +1537,7 @@ def adapters_tick(conn, threaded=True):
                 apply_adapter_result(conn, f, res)
             except Exception as exc:
                 log_event(conn, 'adapter-error', level='error', film=f['id'], where='apply', err=f'{type(exc).__name__}: {exc}'[:500])
+        _apply_pending_adapter_handoffs(conn, f)
         th = job.get('thread')
         if th and th.is_alive():
             continue
@@ -1527,20 +1549,37 @@ def adapters_tick(conn, threaded=True):
                 log_event(conn, 'adapter-error', level='error', film=f['id'], where='load', err=str(exc)[:500])
             continue
         every = getattr(mod, 'SYNC_SECONDS', ADAPTER_SYNC_SECONDS)
-        if time.time() - job.get('at', 0) < every:
-            continue
-        job['at'] = time.time()
-        snap = adapter_snapshot(conn, f)
+        due = time.time() - job.get('at', 0) >= every
+        idle_only = False
+        if due:
+            job['at'] = time.time()
+            snap = adapter_snapshot(conn, f)
+        else:
+            if not has_adapter_hook(f, 'on_idle'):
+                continue
+            pending_targets = {
+                r['target'] for r in rows(conn, 'SELECT DISTINCT target FROM messages WHERE delivered=0 AND target LIKE ?',
+                                          f'crew:{f["id"]}/%')
+            }
+            if not pending_targets:
+                continue
+            snap0 = adapter_snapshot(conn, f)
+            need = [c for c in snap0['idle']
+                    if target_of(c) in pending_targets and _adapter_idle_checked.get(c['id']) != c['last_stop']]
+            if not need:
+                continue
+            idle_only = True
+            snap = dict(idle=need, known=[])
         if not threaded:
-            apply_adapter_result(conn, f, adapter_work(f, snap))
+            apply_adapter_result(conn, f, adapter_work(f, snap, idle_only=idle_only))
             continue
         import threading
 
-        def run(f=f, snap=snap, job=job):
+        def run(f=f, snap=snap, job=job, idle_only=idle_only):
             try:
-                job['result'] = adapter_work(f, snap)
+                job['result'] = adapter_work(f, snap, idle_only=idle_only)
             except Exception as exc:
-                job['result'] = dict(sync=None, idle=[], error=str(exc))
+                job['result'] = dict(sync=None, idle=[], checked=[], error=str(exc))
         job['thread'] = threading.Thread(target=run, name=f'adapter-{f["id"]}', daemon=True)
         job['thread'].start()
 
@@ -1583,7 +1622,15 @@ def apply_adapter_result(conn, f, res):
             post(conn, 'system', f'{f["id"]}/{key}', 'notice', m['text'], target=f'crew:{f["id"]}/{key}')
         elif m.get('text'):
             notice(conn, f['id'], m['text'])
+    for cid, lstop in res.get('checked') or []:
+        _adapter_idle_checked[cid] = lstop
+        _adapter_idle_hold.pop(cid, None)
     for c, act in res.get('idle') or []:
+        _adapter_idle_checked.pop(c['id'], None)
+        _adapter_idle_hold.pop(c['id'], None)
+        cur = camera(conn, c['id'])
+        if cur and cur['state'] in LIVE:
+            meta_set(conn, f'adapter-handoff:{c["id"]}', json.dumps(act, ensure_ascii=False))
         apply_idle_action(conn, f, c, act)
 
 
@@ -1595,6 +1642,8 @@ def apply_idle_action(conn, f, c0, act):
     channel = f'{f["id"]}/{key}'
     if act['action'] == 'continue':
         end_camera(conn, c['id'], 'wrap', f'适配器：{note}' if note else '适配器：换会话')
+        conn.execute('DELETE FROM meta WHERE k=?', (f'adapter-handoff:{c["id"]}',))
+        conn.commit()
         if active_crew(conn, f['id'], key):
             return
         # 交班空转保护：cysj #11 曾 30 分钟内连开 14 个 2 分钟的复审会话，每个修一点又交班，不收敛
@@ -1613,6 +1662,8 @@ def apply_idle_action(conn, f, c0, act):
         notice(conn, channel, f'「{c["name"]}」交班' + (f'：{note}' if note else '') + f'；由新会话「{name}」接手')
         return
     end_camera(conn, c['id'], 'wrap', f'适配器：{note}' if note else '适配器：收工')
+    conn.execute('DELETE FROM meta WHERE k=?', (f'adapter-handoff:{c["id"]}',))
+    conn.commit()
     if act['action'] == 'done':
         data = seq_state(f, key)
         if data and not seq_done(data):
@@ -2585,8 +2636,10 @@ def end_camera(conn, cid, reason, detail=None):
     conn.execute('UPDATE cameras SET state="ended", ended_reason=?, wrap_reason=NULL, updated=? WHERE id=?',
                  (reason, time.time(), cid))
     conn.execute('UPDATE peer_waits SET cleared_at=? WHERE from_camera=? AND cleared_at IS NULL', (time.time(), cid))
-    conn.execute('DELETE FROM meta WHERE k=?', (f'qreason:{cid}',))
+    conn.execute('DELETE FROM meta WHERE k IN (?, ?)', (f'qreason:{cid}', f'adapter-handoff:{cid}'))
     conn.commit()
+    _adapter_idle_checked.pop(cid, None)
+    _adapter_idle_hold.pop(cid, None)
     log_session_end(conn, cid, reason, detail)
     return c
 
@@ -2862,8 +2915,8 @@ def advance_crew(conn, c):
 CLAUDE_PROJECTS = Path(os.environ.get('CLAUDE_CONFIG_DIR') or Path.home() / '.claude') / 'projects'
 
 
-GEMINI_HOME = Path.home() / '.gemini' / 'antigravity-cli'     # agy 的数据目录：brain/<会话 ID>/ 下是对话记录
-AGY_HOOKS = Path.home() / '.gemini' / 'config' / 'hooks.json'   # agy 只从这里（或工作区 .agents/hooks.json）读 hooks
+GEMINI_HOME = Path(os.environ.get('MASHU_GEMINI_HOME') or Path.home() / '.gemini' / 'antigravity-cli')     # agy 的数据目录：brain/<会话 ID>/ 下是对话记录
+AGY_HOOKS = Path(os.environ.get('MASHU_AGY_HOOKS') or Path.home() / '.gemini' / 'config' / 'hooks.json')   # agy 只从这里（或工作区 .agents/hooks.json）读 hooks
 
 
 CODEX_USER_HOME = Path(os.environ.get('MASHU_CODEX_USER_HOME') or Path.home() / '.codex')   # 用户自己的 Codex 配置（只读）
@@ -3491,11 +3544,30 @@ def hooks_settings():
     return path
 
 
+def _is_temp_path(p):
+    """路径是否在系统临时目录下（发布校验临时 worktree、单测临时仓库等，绝不该覆写用户全局配置）。"""
+    import tempfile
+    try:
+        rp = str(Path(p).resolve())
+    except OSError:
+        rp = str(p)
+    roots = {str(Path(tempfile.gettempdir()).resolve()), '/tmp', '/private/tmp'}
+    return any(rp == r or rp.startswith(r + os.sep) for r in roots if r)
+
+
 def agy_hooks():
     """Gemini（agy）会话的 hooks：agy 不认 --settings 里的 hooks，只读全局 ~/.gemini/config/hooks.json。
     在里面放一个名为 mashu 的 hook（只改这一项，用户自己的 hook 不动）；命令开头判断 $MASHU_SESSION，
     用户手开的 agy 原样放行（PreToolUse / Stop 必须回 decision，所以没 MASHU_SESSION 时也回一个放行）。"""
-    exe = shlex.quote(str(BIN / 'mashu'))
+    real_hooks = Path.home() / '.gemini' / 'config' / 'hooks.json'
+    try:
+        touching_real = AGY_HOOKS.resolve() == real_hooks.resolve()
+    except OSError:
+        touching_real = str(AGY_HOOKS) == str(real_hooks)
+    bin_mashu = BIN / 'mashu'
+    if touching_real and (os.environ.get('MASHU_TEST_LOG') or _is_temp_path(bin_mashu) or not bin_mashu.is_file()):
+        return None             # 保护用户全局 hooks.json：临时 worktree / 单测 / 无效路径绝不覆写
+    exe = shlex.quote(str(bin_mashu))
     def h(name, t, fallback=None):
         if fallback:
             fb = shlex.quote(fallback)
@@ -3522,6 +3594,20 @@ def agy_hooks():
         tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n')
         tmp.replace(AGY_HOOKS)
     return AGY_HOOKS
+
+
+def ensure_agy_hooks(conn=None):
+    """服务启动或自愈时同步 ~/.gemini/config/hooks.json（只在已安装 / 用过 Gemini 时写，不平白建目录）。"""
+    has_live = False
+    if conn is not None:
+        try:
+            has_live = bool(one(conn, f'SELECT 1 x FROM cameras c JOIN meta m ON m.k="camprov:" || c.id '
+                                      f'WHERE c.state IN {LIVE} AND m.v="gemini" LIMIT 1'))
+        except Exception:
+            has_live = False
+    if AGY_HOOKS.exists() or GEMINI_HOME.is_dir() or has_live:
+        return agy_hooks()
+    return None
 
 
 def agy_settings(cid, dirs):
@@ -3962,8 +4048,10 @@ def launch(conn, cid, pane=None, no_prompt=False):
                                                json.dumps(pref, sort_keys=True), cid))
     if prov in ('codex', 'opencode') and eff_for_record:     # 这两家不回报思考档位：记下实际传的那档，网页显示「现在：…」
         conn.execute('UPDATE cameras SET effort=? WHERE id=?', (platform_effort(prov, model_for_record, eff_for_record) or None, cid))
-    conn.execute('DELETE FROM meta WHERE k=?', (f'qreason:{cid}',))
+    conn.execute('DELETE FROM meta WHERE k IN (?, ?)', (f'qreason:{cid}', f'adapter-handoff:{cid}'))
     conn.commit()
+    _adapter_idle_checked.pop(cid, None)
+    _adapter_idle_hold.pop(cid, None)
     c = camera(conn, cid)
     if c['role'] == 'crew' and not respawn:
         f = film(conn, c['film_id'])
@@ -6678,6 +6766,80 @@ def bg_done_wake(conn, alive=None):
         log_event(conn, 'bg-wake', c, ended=len(ended), running=len(running))
 
 
+AGY_STOP_IDLE_SECONDS = 30
+_AGY_BUSY_RE = re.compile(r'[\u2800-\u28ff]|esc to interrupt|Running command|Thinking\b', re.I)
+
+
+def _agy_last_entry(path, tail=262_144):
+    try:
+        p = Path(path)
+        st = p.stat()
+        with p.open('rb') as fh:
+            if st.st_size > tail:
+                fh.seek(st.st_size - tail)
+                fh.readline()
+            raw = fh.read().decode(errors='ignore')
+    except OSError:
+        return None
+    for line in reversed(raw.splitlines()):
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            continue
+    return None
+
+
+def reconcile_agy_stops(conn, alive=None, now=None):
+    """Gemini（agy）兜底：若某个 agy 会话因 hooks.json 漂移或 hook 异常漏记了 Stop，一直卡在 running
+    （last_active > last_stop），但 transcript 末尾已是无工具调用的 DONE 最终回复且静默满 AGY_STOP_IDLE_SECONDS、
+    终端无忙碌转圈，则自动补记 idle/last_stop、自愈 hooks.json 并补发漏掉的回复。"""
+    alive = alive_panes() if alive is None else alive
+    now = time.time() if now is None else float(now)
+    healed = False
+    for c in rows(conn, f'SELECT * FROM cameras WHERE state IN {LIVE} AND last_active>last_stop'):
+        if c['pane'] not in alive or not c['claude_sid'] or cam_provider(conn, c) != 'gemini':
+            continue
+        if now - (c['last_active'] or 0) < AGY_STOP_IDLE_SECONDS:
+            continue
+        p = transcript_file(conn, c)
+        if not p:
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_mtime < (c['last_active'] or 0) - 2 or now - st.st_mtime < AGY_STOP_IDLE_SECONDS:
+            continue
+        last = _agy_last_entry(p)
+        if not last or last.get('type') != 'PLANNER_RESPONSE' or str(last.get('status') or '').upper() != 'DONE':
+            continue
+        if last.get('tool_calls'):
+            continue
+        created_ts = lp.parse_ts(last.get('created_at'))
+        if created_ts is not None and max(created_ts, st.st_mtime) < (c['last_active'] or 0) - 2:
+            continue
+        tail_lines = [l for l in screen(c['pane']).splitlines() if l.strip()][-8:]
+        if any(_AGY_BUSY_RE.search(l) for l in tail_lines):
+            continue
+        stop_ts = max(st.st_mtime, c['last_active'] or 0)
+        conn.execute('UPDATE cameras SET state="idle", last_stop=? WHERE id=?', (stop_ts, c['id']))
+        conn.commit()
+        if not healed:
+            ensure_agy_hooks(conn)
+            healed = True
+        log_event(conn, 'agy-stop-recovered', c, level='warn', mtime=round(st.st_mtime, 1), step=last.get('step_index'))
+        text = (agy_last_reply(p) or '').strip()
+        if text and text not in SKIP_REPLY:
+            prev = one(conn, 'SELECT text FROM messages WHERE camera_id=? AND kind="reply" ORDER BY id DESC LIMIT 1', c['id'])
+            if not prev or (prev['text'] or '').strip() != text:
+                _post_camera_reply(conn, camera(conn, c['id']), text)
+
+
 def report_timeouts(conn):
     for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder IN ("producer","assistant")'):
         minutes = cfg('urgent_timeout_minutes') if (r['gate'] or r['kind'] == 'confirm') else cfg('report_timeout_minutes')
@@ -6724,6 +6886,30 @@ def low_priority(conn, m):
     return False
 
 
+def _defer_delivery(conn, c):
+    """会话正在收尾 / 交接、或已被适配器 on_idle 判过交班 / 刚空闲尚未经过 on_idle 判定时，暂缓向旧会话投递。"""
+    if c['wrap_reason']:
+        return True
+    if meta_get(conn, f'adapter-handoff:{c["id"]}'):
+        return True
+    if c['role'] == 'crew' and c['last_stop'] >= c['last_active'] and c['last_stop']:
+        if _adapter_idle_checked.get(c['id']) != c['last_stop']:
+            f = film(conn, c['film_id']) if c['film_id'] else None
+            if f and has_adapter_hook(f, 'on_idle'):
+                try:
+                    if bg_tasks_of(conn, c):
+                        return False
+                except Exception:
+                    pass
+                now = time.time()
+                held = _adapter_idle_hold.get(c['id'])
+                if not held or held[0] != c['last_stop']:
+                    _adapter_idle_hold[c['id']] = (c['last_stop'], now)
+                    return True
+                return now - held[1] < ADAPTER_IDLE_HOLD_SECONDS
+    return False
+
+
 def deliver(conn):
     """投递：同一个收件会话的消息合成一次投（一轮处理完）；低优先级的攒 batch_seconds、等对方空闲再投，少打断。"""
     alive = alive_panes()
@@ -6739,7 +6925,7 @@ def deliver(conn):
             film_id, _, key = t.split(':', 1)[1].partition('/')
             c = active_crew(conn, film_id, key)
         if c and c['state'] in LIVE and c['pane'] in alive:
-            if time.time() - c['started_at'] < WARMUP_SECONDS:
+            if time.time() - c['started_at'] < WARMUP_SECONDS or _defer_delivery(conn, c):
                 continue
             live.setdefault(c['id'], (c, []))[1].append(m)
         elif not c:
@@ -6981,6 +7167,7 @@ def _tick(conn):
     health_guard(conn)
     watch_stages(conn)
     context_guard(conn)
+    reconcile_agy_stops(conn, alive)
     for c in rows(conn, 'SELECT * FROM cameras WHERE wrap_reason IS NOT NULL AND state IN ("running","idle")'):
         if c['last_stop'] >= c['last_active']:
             handle_wrap(conn, c)
@@ -9614,6 +9801,24 @@ def cmd_hook_stop(args):
     _hook_stop(read_payload(), False, hook_fmt(args))
 
 
+def _post_camera_reply(conn, c, text):
+    if text in SKIP_REPLY:
+        return
+    post(conn, c['role'], channel_of(c), 'reply', text, camera=c)
+    if ACK_ONLY.match(text):
+        return          # “收到 / 好的”不往上转，省一次唤醒
+    # 上级递来的话，回复也送回上级（只往上送一层，不会循环）
+    if c['role'] == 'crew' and c['last_from'] in ('producer', 'assistant'):
+        f = film(conn, c['film_id'])
+        up = 'assistant' if c['last_from'] == 'assistant' else f'producer:{c["film_id"]}'
+        post(conn, 'crew', c['film_id'], 'forward', f'[{seq_label(f, c["seq_key"])} · {c["crew_role"]}「{c["name"]}」回复]\n{text}',
+             target=up, camera=c)
+    elif c['role'] == 'producer' and c['last_from'] == 'assistant':
+        f = film(conn, c['film_id'])
+        post(conn, 'producer', c['film_id'], 'forward', f'[{f["title"]} 子脑回复]\n{text}',
+             target='assistant', camera=c)
+
+
 def _hook_stop(payload, agy, fmt='claude'):
     conn = db()
     c = hook_camera(conn, 'agy' if agy else fmt)
@@ -9642,6 +9847,7 @@ def _hook_stop(payload, agy, fmt='claude'):
             log_event(conn, f'{fmt}-reply-missing', c, level='warn')
             return
     elif agy:
+        was_idle = c['state'] == 'idle' and c['last_stop'] >= c['last_active'] and bool(c['last_stop'])
         conv = agy_note(conn, c, payload)
         conn.execute('UPDATE cameras SET state="idle", last_stop=? WHERE id=?', (time.time(), c['id']))
         conn.commit()
@@ -9653,6 +9859,10 @@ def _hook_stop(payload, agy, fmt='claude'):
         if not text:
             log_event(conn, 'agy-reply-missing', c, level='warn', path=str(path or ''))
             return
+        if was_idle:
+            prev = one(conn, 'SELECT text FROM messages WHERE camera_id=? AND kind="reply" ORDER BY id DESC LIMIT 1', c['id'])
+            if prev and (prev['text'] or '').strip() == text.strip():
+                return
     else:
         conn.execute('UPDATE cameras SET state="idle", last_stop=?, claude_sid=COALESCE(?, claude_sid) WHERE id=?',
                      (time.time(), payload.get('session_id'), c['id']))
@@ -9663,21 +9873,7 @@ def _hook_stop(payload, agy, fmt='claude'):
         except Exception:  # 预算统计失败不影响回复
             pass
         text = (payload.get('last_assistant_message') or last_turn_text(entries) or '').strip()
-    if text in SKIP_REPLY:
-        return
-    post(conn, c['role'], channel_of(c), 'reply', text, camera=c)
-    if ACK_ONLY.match(text):
-        return          # “收到 / 好的”不往上转，省一次唤醒
-    # 上级递来的话，回复也送回上级（只往上送一层，不会循环）
-    if c['role'] == 'crew' and c['last_from'] in ('producer', 'assistant'):
-        f = film(conn, c['film_id'])
-        up = 'assistant' if c['last_from'] == 'assistant' else f'producer:{c["film_id"]}'
-        post(conn, 'crew', c['film_id'], 'forward', f'[{seq_label(f, c["seq_key"])} · {c["crew_role"]}「{c["name"]}」回复]\n{text}',
-             target=up, camera=c)
-    elif c['role'] == 'producer' and c['last_from'] == 'assistant':
-        f = film(conn, c['film_id'])
-        post(conn, 'producer', c['film_id'], 'forward', f'[{f["title"]} 子脑回复]\n{text}',
-             target='assistant', camera=c)
+    _post_camera_reply(conn, c, text)
 
 
 def cmd_hook_notify(args):
@@ -11533,6 +11729,8 @@ def _run_release_check(repo, target_sha, cur_sha=None):
             env = {k: v for k, v in os.environ.items()
                    if k not in _PROBE_ENV_DROP + ('MASHU_TMUX', 'MASHU_TMUX_SOCKET')}
             env['MASHU_STATE_PROBE'] = 'skip'   # 测速由下面的门禁用真实数据跑，check.sh 里不重复
+            env['MASHU_AGY_HOOKS'] = str(wt.parent / 'agy-hooks.json')
+            env['MASHU_GEMINI_HOME'] = str(wt.parent / 'gemini-cli')
             timeout_s = max(60, int(cfg('check_timeout_minutes') * 60))
             try:
                 proc = subprocess.run(['bash', str(check_sh)], cwd=str(wt), env=env,

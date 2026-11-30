@@ -278,8 +278,9 @@ class TestStudioLiveSyncIntegration(Base):
         studio.meta_set(self.conn, f'camprov:{crew["id"]}', prov)
         if sid:
             studio.meta_set(self.conn, f'provider:{sid}', prov)
-        self.conn.execute('UPDATE cameras SET claude_sid=?, state="running", last_active=?, last_stop=0 WHERE id=?',
-                          (sid, time.time(), crew['id']))
+        pref_applied = json.dumps(studio.session_pref(self.conn, crew, prov), sort_keys=True)
+        self.conn.execute('UPDATE cameras SET claude_sid=?, state="running", last_active=?, last_stop=0, pref_applied=? WHERE id=?',
+                          (sid, time.time(), pref_applied, crew['id']))
         self.conn.commit()
         return key, studio.camera(self.conn, crew['id'])
 

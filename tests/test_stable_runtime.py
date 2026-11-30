@@ -84,6 +84,8 @@ class StableRuntimeBase(unittest.TestCase):
             'KMAP': studio.KMAP,
             'MEMORY': studio.MEMORY,
             'MEMORY_INDEX': studio.MEMORY_INDEX,
+            'AGY_HOOKS': studio.AGY_HOOKS,
+            'GEMINI_HOME': studio.GEMINI_HOME,
         }
         studio.HOME = self.home
         studio.CONTENT = self.repo
@@ -92,7 +94,19 @@ class StableRuntimeBase(unittest.TestCase):
         studio.KMAP = self.repo / 'docs'
         studio.MEMORY = self.repo / 'docs' / 'memory'
         studio.MEMORY_INDEX = studio.MEMORY / 'index.md'
+        studio.AGY_HOOKS = self.tmp / 'gemini-config' / 'hooks.json'
+        studio.GEMINI_HOME = self.tmp / 'gemini-cli'
         self.addCleanup(self._restore_studio)
+        prev_agy_hooks = os.environ.get('MASHU_AGY_HOOKS')
+        prev_gemini_home = os.environ.get('MASHU_GEMINI_HOME')
+        os.environ['MASHU_AGY_HOOKS'] = str(studio.AGY_HOOKS)
+        os.environ['MASHU_GEMINI_HOME'] = str(studio.GEMINI_HOME)
+        self.addCleanup(
+            lambda: os.environ.pop('MASHU_AGY_HOOKS', None) if prev_agy_hooks is None else os.environ.__setitem__('MASHU_AGY_HOOKS', prev_agy_hooks)
+        )
+        self.addCleanup(
+            lambda: os.environ.pop('MASHU_GEMINI_HOME', None) if prev_gemini_home is None else os.environ.__setitem__('MASHU_GEMINI_HOME', prev_gemini_home)
+        )
         # 发布门禁的状态接口测速：单测按模块并行时机器忙，小数据也可能超过默认 5s；要测超限的用例自己 patch 成更小的值
         studio.CONFIG_OVERRIDES['release_status_max_seconds'] = 60
         self.addCleanup(studio.CONFIG_OVERRIDES.pop, 'release_status_max_seconds', None)
@@ -115,6 +129,8 @@ class StableRuntimeBase(unittest.TestCase):
             env.pop(k, None)
         env['MASHU_HOME'] = str(self.home)
         env['MASHU_CONTENT'] = str(self.repo)
+        env['MASHU_AGY_HOOKS'] = str(self.tmp / 'gemini-config' / 'hooks.json')
+        env['MASHU_GEMINI_HOME'] = str(self.tmp / 'gemini-cli')
         env.setdefault('MASHU_NO_BG_REFRESH', '1')
         if extra:
             env.update(extra)

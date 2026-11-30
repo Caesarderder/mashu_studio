@@ -27,6 +27,14 @@ cd "$(dirname "$0")/.."
 # 默认并发上限 min(4, 核数/2)，可用 MASHU_TEST_JOBS 覆盖；MASHU_TEST_SERIAL=1 退回串行。
 # 禁止单测触发后台 opencode/gemini 模型刷新（否则每个临时目录残留 62 MB .opencode/node_modules）。
 export MASHU_NO_BG_REFRESH=1
+# 隔离单测对用户全局 ~/.gemini 的写入（避免临时 worktree 里的 check.sh 覆盖正式 ~/.gemini/config/hooks.json）。
+_MASHU_CHECK_GEMINI_TMP=""
+if [[ -z "${MASHU_AGY_HOOKS:-}" || -z "${MASHU_GEMINI_HOME:-}" ]]; then
+  _MASHU_CHECK_GEMINI_TMP="$(mktemp -d "${TMPDIR:-/tmp}/mashu-check-gemini.XXXXXX")"
+  trap '[[ -n "${_MASHU_CHECK_GEMINI_TMP:-}" ]] && rm -rf "$_MASHU_CHECK_GEMINI_TMP"' EXIT
+  export MASHU_AGY_HOOKS="${MASHU_AGY_HOOKS:-$_MASHU_CHECK_GEMINI_TMP/hooks.json}"
+  export MASHU_GEMINI_HOME="${MASHU_GEMINI_HOME:-$_MASHU_CHECK_GEMINI_TMP/antigravity-cli}"
+fi
 if [[ "${MASHU_TEST_SERIAL:-}" == 1 ]]; then
   nice -n 10 python3 -m unittest discover -s tests || { echo 'ERROR 麻薯单测失败'; exit 1; }
 else
