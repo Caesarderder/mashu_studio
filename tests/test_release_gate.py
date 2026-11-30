@@ -8,6 +8,7 @@ import http.server
 import json
 import os
 import subprocess
+import sys
 import threading
 import time
 import unittest
@@ -104,6 +105,24 @@ class TestReleaseGate(StableRuntimeBase):
         self.assertIn('来源不明', msg)
         self.assertIn('.mashu/check.sh', msg)
 
+    def test_provenance_counts_lines_by_enclosing_function(self):
+        """检查逻辑的增删行按实际所在函数算：紧跟在 _assert_compiles 后面新增的函数不能算到它头上。"""
+        src = (self.repo / 'mashu' / 'studio.py').read_text()
+        anchor = 'def release_runtime('
+        self.assertIn(anchor, src)
+        block = 'def zz_new_helper():\n' + ''.join(f'    x{i} = {i}\n' for i in range(20)) + '    return 1\n\n\n'
+        src = src.replace(anchor, block + anchor, 1)
+        (self.repo / 'mashu' / 'studio.py').write_text(src)
+        v2 = _commit_all(self.repo, 'add helper before release_runtime')
+        prov = studio.release_provenance(self.repo, self.v1, v2)
+        self.assertEqual(prov['check_changes'], [])
+
+        src = src.replace('    """发布已提交快照到 state/runtime/', '    _probe_marker = 1\n    """发布已提交快照到 state/runtime/', 1)
+        (self.repo / 'mashu' / 'studio.py').write_text(src)
+        v3 = _commit_all(self.repo, 'touch release_runtime')
+        prov = studio.release_provenance(self.repo, v2, v3)
+        self.assertEqual(prov['check_changes'], ['release_runtime +1/-0'])
+
     def test_state_probe_unverified_without_real_data(self):
         """#69：拿不到真实数据标「未验证」，CLI 不算通过。"""
         empty = self.tmp / 'empty-home'
@@ -133,11 +152,21 @@ class TestReleaseGate(StableRuntimeBase):
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
+    """可编排的假实例：script 里每个请求取一个动作；取完就重复最后一个。
+    ('ok', started, delay) 以 sha 应答；('drop',) 不回任何内容直接断开（客户端看到 Remote end closed）。"""
     state = {}
 
     def do_GET(self):
-        time.sleep(self.state.get('delay', 0))
-        body = json.dumps(dict(runtime=dict(sha=self.state['sha']), films=[1, 2], presets=[1])).encode()
+        st = self.state
+        act = st['script'].pop(0) if len(st['script']) > 1 else st['script'][0]
+        st.setdefault('seen', []).append(act[0])
+        if act[0] == 'drop':
+            self.close_connection = True
+            return
+        _, started, delay = act
+        time.sleep(delay)
+        body = json.dumps(dict(runtime=dict(sha=st['sha']), server=dict(started=started, pid=4242),
+                               films=[1, 2], presets=[1])).encode()
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.end_headers()
@@ -148,21 +177,22 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
 
 class TestReleaseHealth(StableRuntimeBase):
-    def _serve(self, sha, delay):
-        _Handler.state = dict(sha=sha, delay=delay)
+    SW = 1_000_000.0
+
+    def _serve(self, sha, script):
+        _Handler.state = dict(sha=sha, script=list(script))
         srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
-        return f'http://127.0.0.1:{srv.server_address[1]}/api/state'
+        return srv.server_address[1]
 
-    def _cfg(self, url, new, prev, limit):
-        return dict(url=url, token='t', new_sha=new, prev_sha=prev, before=dict(films=2, presets=1), limit=limit,
-                    wait_up=10, wait_back=5, home=str(self.home), content=str(self.repo),
-                    runtime_dir=str(self.home / 'runtime'), restart_cmd=['true'])
+    def _cfg(self, port, new, prev, limit, **kw):
+        return dict(dict(port=port, token='t', new_sha=new, prev_sha=prev, before=dict(films=2, presets=1), limit=limit,
+                         wait_up=10, wait_back=5, switched_at=self.SW, home=str(self.home), content=str(self.repo),
+                         runtime_dir=str(self.home / 'runtime'), restart_cmd=['true']), **kw)
 
-    def test_slow_new_instance_rolls_back(self):
-        """#64：新实例状态接口故意放慢 → 快照切回旧版、runtime.json 改回、记 error（where=release-health）并在主对话提示。"""
+    def _switch_to_v2(self):
         studio.release_runtime(self.conn, restart=False)
         (self.repo / 'mashu' / 'm2.txt').write_text('2\n')
         v2 = _commit_all(self.repo, 'v2')
@@ -171,32 +201,122 @@ class TestReleaseHealth(StableRuntimeBase):
                                health_fn=lambda n, p, b: health.append((n, p, b)) or True)
         self.assertEqual(health[0][:2], (v2, self.v1))
         self.assertEqual(_git(self.home / 'runtime', 'rev-parse', 'HEAD'), v2)
+        return v2
 
-        url = self._serve(v2, 1.5)
-        res = release_health.run(self._cfg(url, v2, self.v1, 1.0))
+    def test_slow_new_instance_rolls_back_with_record_and_quarantine(self):
+        """#64/#71/#73：新实例状态接口故意放慢 → 写结构化记录、新版本进隔离清单、快照切回、记 error（where=release-health）、
+        主对话提示附记录路径；之后网页按钮保持当前版本，release 拒发。"""
+        v2 = self._switch_to_v2()
+        port = self._serve(v2, [('ok', self.SW + 1, 1.5)])
+        res = release_health.run(self._cfg(port, v2, self.v1, 1.0))
         self.assertFalse(res['ok'])
         self.assertTrue(res['rolled_back'])
         self.assertEqual(_git(self.home / 'runtime', 'rev-parse', 'HEAD'), self.v1)
-        self.assertEqual(studio.read_runtime_meta()['sha'], self.v1)
+        meta = studio.read_runtime_meta()
+        self.assertEqual(meta['sha'], self.v1)
+        self.assertIn(v2, meta['quarantine'])
+        rec = json.loads(Path(res['record']).read_text())
+        for k in ('new_sha', 'prev_sha', 'rollback_to', 'step', 'reason', 'attempts', 'old_pid', 'new_pid',
+                  'new_started', 'listen_pid'):
+            self.assertIn(k, rec)
+        self.assertEqual((rec['new_sha'], rec['step'], rec['new_pid'], rec['new_started']), (v2, '冷启动', 4242, self.SW + 1))
+        self.assertTrue(all({'start', 'secs'} <= set(a) for a in rec['attempts']))
         ev = self.conn.execute('SELECT detail FROM events WHERE kind="error" ORDER BY id DESC').fetchone()
         self.assertEqual(json.loads(ev[0])['where'], 'release-health')
         msg = self.conn.execute('SELECT text FROM messages WHERE channel="assistant" ORDER BY id DESC').fetchone()[0]
         self.assertIn('已回到旧版', msg)
         self.assertIn('数据未动', msg)
+        self.assertIn(res['record'], msg)
 
-    def test_healthy_instance_passes_cold_and_cached(self):
-        url = self._serve('abc', 0)
-        notes = []
-        res = release_health.run(self._cfg(url, 'abc', 'old', 2.0), do_rollback=lambda c: self.fail('不该回滚'),
-                                 do_notify=lambda c, r: notes.append(r))
-        self.assertTrue(res['ok'])
-        self.assertIsNotNone(res['cold'])
+        res = studio.restart_auto(self.conn, entry='web', restart_fn=lambda: None)          # 网页按钮：保持当前版本并说明
+        self.assertEqual((res['mode'], res['quarantined']), ('same', v2))
+        self.assertIn('隔离', res['note'])
+        with self.assertRaises(studio.MashuError) as ctx:                                    # release：拒发
+            studio.release_runtime(self.conn, restart=False)
+        self.assertEqual(ctx.exception.code, 'quarantined')
+        self.assertEqual(_git(self.home / 'runtime', 'rev-parse', 'HEAD'), self.v1)
+
+    def test_rollback_goes_to_last_healthy_sha(self):
+        """#73：回滚目标取 last_healthy_sha，不是上一个切换前版本。"""
+        meta = dict(studio.read_runtime_meta())
+        studio.write_runtime_meta(dict(meta, last_healthy_sha='h' * 40))
+        v2 = self._switch_to_v2()
+        self.assertEqual(studio.read_runtime_meta()['last_healthy_sha'], 'h' * 40)   # 切换时保留
+        seen = []
+        res = release_health.run(self._cfg(self._serve(v2, [('ok', self.SW + 1, 1.5)]), v2, self.v1, 1.0,
+                                           rollback_to='h' * 40),
+                                 do_rollback=lambda c: seen.append(release_health.rollback_target(c)),
+                                 do_notify=lambda c, r: None)
+        self.assertEqual(seen, ['h' * 40])
+        self.assertTrue(res['rolled_back'])
+
+    def test_old_instance_answers_new_sha_then_disconnects(self):
+        """#72 集成：旧进程被杀前以新 sha 应答随后断开，新进程再起来：不判失败，并记 last_healthy_sha。"""
+        v2 = self._switch_to_v2()
+        port = self._serve(v2, [('ok', self.SW - 3600, 0), ('drop',), ('drop',), ('ok', self.SW + 1, 0.2), ('ok', self.SW + 1, 0)])
+        res = release_health.run(self._cfg(port, v2, self.v1, 2.0), do_rollback=lambda c: self.fail('不该回滚'),
+                                 do_notify=lambda c, r: None)
+        self.assertTrue(res['ok'], res)
+        self.assertEqual(_Handler.state['seen'][:4], ['ok', 'drop', 'drop', 'ok'])
+        self.assertGreaterEqual(res['cold'], 0.2)
+        self.assertEqual(studio.read_runtime_meta()['last_healthy_sha'], v2)
+
+    def test_cached_request_disconnect_is_retried(self):
+        """#72 集成：缓存后那次请求断连，在 wait_up 内重试，不判失败。"""
+        port = self._serve('abc', [('ok', self.SW + 1, 0), ('drop',), ('ok', self.SW + 1, 0)])
+        res = release_health.run(self._cfg(port, 'abc', 'old', 2.0), do_rollback=lambda c: self.fail('不该回滚'),
+                                 do_notify=lambda c, r: None)
+        self.assertTrue(res['ok'], res)
         self.assertIsNotNone(res['cached'])
-        self.assertEqual(len(notes), 1)
+        self.assertIn('ConnectionError', [a.get('error') for a in res['attempts']])
+
+    def test_guard_refuses_official_port_with_other_home(self):
+        """#72：目标是正式端口、数据目录不是 <仓库>/state → 直接报错，不请求、不回滚。"""
+        cfg = self._cfg(release_health.OFFICIAL_PORT, 'abc', 'old', 2.0)
+        with self.assertRaises(release_health.GuardError):
+            release_health.run(cfg, fetch=lambda *a: self.fail('不该请求'), do_rollback=lambda c: self.fail('不该回滚'),
+                               do_notify=lambda c, r: self.fail('不该通知'))
+        with self.assertRaises(release_health.GuardError):
+            release_health.rollback(cfg)
+        r = subprocess.run([sys.executable, '-c', studio._HEALTH_SRC, json.dumps(cfg)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('拒绝', r.stderr)
+
+    def test_old_instance_answers_new_sha_unit(self):
+        sw = 1000.0
+        old = dict(runtime=dict(sha='new'), server=dict(started=sw - 3600), films=[1, 2], presets=[1])
+        new = dict(runtime=dict(sha='new'), server=dict(started=sw + 1), films=[1, 2], presets=[1])
+        seq = [(200, old, 0.17), ConnectionError('Remote end closed'), ConnectionError('refused'),
+               (200, new, 2.0), ConnectionError('Remote end closed'), (200, new, 0.3)]
+
+        def fetch(url, token, timeout):
+            x = seq.pop(0)
+            if isinstance(x, Exception):
+                raise x
+            return x
+        cfg = dict(url='u', token='t', new_sha='new', prev_sha='old', before=dict(films=2, presets=1), limit=5,
+                   wait_up=90, switched_at=sw)
+        res = release_health.check(cfg, fetch=fetch, sleep=lambda s: None)
+        self.assertTrue(res['ok'], res)
+        self.assertEqual((res['cold'], res['cached']), (2.0, 0.3))
+        self.assertEqual(seq, [])
+
+    def test_only_old_instance_until_deadline_fails(self):
+        sw = 1000.0
+        old = dict(runtime=dict(sha='new'), server=dict(started=sw - 1), films=[1, 2], presets=[1])
+        t = [0.0]
+
+        def clock():
+            t[0] += 1
+            return t[0]
+        cfg = dict(url='u', token='t', new_sha='new', prev_sha='old', before={}, limit=5, wait_up=10, switched_at=sw)
+        res = release_health.check(cfg, fetch=lambda *a: (200, old, 0.1), sleep=lambda s: None, clock=clock)
+        self.assertFalse(res['ok'])
+        self.assertIn('旧实例', res['reason'])
 
     def test_fewer_films_fails(self):
-        url = self._serve('abc', 0)
-        cfg = dict(self._cfg(url, 'abc', 'old', 2.0), before=dict(films=5, presets=1))
+        port = self._serve('abc', [('ok', self.SW + 1, 0)])
+        cfg = dict(self._cfg(port, 'abc', 'old', 2.0), before=dict(films=5, presets=1))
         res = release_health.check(cfg)
         self.assertFalse(res['ok'])
         self.assertIn('项目数', res['reason'])

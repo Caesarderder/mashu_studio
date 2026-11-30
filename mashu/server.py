@@ -9,6 +9,7 @@ import argparse
 import html
 import json
 import mimetypes
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
@@ -188,7 +189,7 @@ class Handler(BaseHTTPRequestHandler):
             got = self.lock.acquire(timeout=STATE_LOCK_WAIT if LAST_STATE else -1)
             if not got:
                 d = dict(LAST_STATE['data'])
-                d['server'] = dict(started=STARTED, stale=code_stale(), snapshot_age=round(time.time() - LAST_STATE['at'], 1))
+                d['server'] = dict(started=STARTED, pid=os.getpid(), stale=code_stale(), snapshot_age=round(time.time() - LAST_STATE['at'], 1))
                 return self.send_json(d)
             try:
                 d = studio.timed_status_data(conn, source='api')
@@ -199,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
                 r['msg_type_label'] = studio.MSG_TYPE_LABEL.get(r['msg_type'], r['msg_type'])
                 r['superseded_by'] = studio.report_superseded_by(conn, r)
                 r['stale_reason'] = studio.evaluate_stale(conn, r)
-            d['server'] = dict(started=STARTED, stale=code_stale())
+            d['server'] = dict(started=STARTED, pid=os.getpid(), stale=code_stale())
             add_behaviors(d, conn)
             LAST_STATE.update(data=d, at=time.time())
             return self.send_json(d)

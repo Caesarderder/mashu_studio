@@ -10789,7 +10789,8 @@ CHECK_LOGIC_FILES = ('.mashu/check.sh', 'mashu/release_health.py')
 CHECK_LOGIC_FUNCS = {'release_runtime', 'release_logged', 'restart_auto', 'release_gate', '_run_release_check', '_probe_gate',
                      'state_probe', '_temp_worktree', '_assert_compiles', '_assert_runtime_compatible', 'cmd_release',
                      'cmd_restart_server', 'cmd_state_probe', 'spawn_release_health', 'release_provenance',
-                     'ensure_commit_trailer_hook', 'timed_status_data', 'record_state_timing'}
+                     'ensure_commit_trailer_hook', 'timed_status_data', 'record_state_timing', 'quarantined',
+                     '_keep_runtime_meta'}
 SESSION_TRAILER = 'Mashu-Session'
 _TRAILER_HOOK = '''#!/bin/sh
 # mashu-session-trailer：麻薯会话里的提交自动带会话编号（调度器安装，见 studio.ensure_commit_trailer_hook）
@@ -10824,8 +10825,35 @@ def ensure_commit_trailer_hook(repo=None):
     return 'installed'
 
 
+def _func_spans(repo, sha, path):
+    """某版本文件里顶层函数的行范围 [(起, 止, 名)]，含装饰器行。解析失败返回空。"""
+    import ast
+    rc, src, _ = _git_output(repo, 'show', f'{sha}:{path}')
+    if rc != 0:
+        return []
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return []
+    spans = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            start = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            spans.append((start, node.end_lineno, node.name))
+    return spans
+
+
+def _func_at(spans, line):
+    for a, b, name in spans:
+        if a <= line <= b:
+            return name
+    return None
+
+
 def release_provenance(repo, old_sha, new_sha):
-    """#68：发布区间里没有会话 trailer 的提交（来源不明），以及改到发布 / 重启检查逻辑的地方（按文件、函数统计增删行）。只做提示。"""
+    """#68：发布区间里没有会话 trailer 的提交（来源不明），以及改到发布 / 重启检查逻辑的地方（按文件、函数统计增删行）。只做提示。
+    增删行按 ast 归到所在的顶层函数（新增行看新版本、删除行看旧版本），不看 hunk 头的函数名：
+    hunk 头给的是 hunk 之前最近的函数，整段新增函数会被算到上一个函数头上（a539d94 通知里 _assert_compiles +147 就是这么来的）。"""
     out = dict(unknown=[], check_changes=[])
     if not old_sha or not new_sha or old_sha == new_sha:
         return out
@@ -10840,20 +10868,30 @@ def release_provenance(repo, old_sha, new_sha):
     for line in (ns.splitlines() if rc == 0 else []):
         a, d, name = (line.split('\t') + ['', '', ''])[:3]
         out['check_changes'].append(f'{name} +{a}/-{d}')
-    rc, diff, _ = _git_output(repo, 'diff', '-U0', old_sha, new_sha, '--', 'mashu/studio.py', 'mashu/server.py')
-    counts, cur = {}, None
-    for line in (diff.splitlines() if rc == 0 else []):
-        if line.startswith('@@'):
-            m = re.search(r'@@.*@@\s*(?:async\s+)?def\s+(\w+)', line)
-            cur = m.group(1) if m else None
+    counts = {}
+    for path in ('mashu/studio.py', 'mashu/server.py'):
+        rc, diff, _ = _git_output(repo, 'diff', '-U0', old_sha, new_sha, '--', path)
+        if rc != 0 or not diff:
             continue
-        if line.startswith(('+++', '---')) or not line[:1] in ('+', '-'):
-            continue
-        m = re.match(r'[+-]\s*def\s+(\w+)', line)
-        name = m.group(1) if m else cur
-        if name in CHECK_LOGIC_FUNCS:
-            c = counts.setdefault(name, [0, 0])
-            c[0 if line[0] == '+' else 1] += 1
+        old_map, new_map = _func_spans(repo, old_sha, path), _func_spans(repo, new_sha, path)
+        o = n = 0
+        for line in diff.splitlines():
+            m = re.match(r'@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@', line)
+            if m:
+                o, n = int(m.group(1)), int(m.group(2))
+                continue
+            if line.startswith(('+++', '---')):
+                continue
+            if line.startswith('+'):
+                name = _func_at(new_map, n)
+                n += 1
+                if name in CHECK_LOGIC_FUNCS:
+                    counts.setdefault(name, [0, 0])[0] += 1
+            elif line.startswith('-'):
+                name = _func_at(old_map, o)
+                o += 1
+                if name in CHECK_LOGIC_FUNCS:
+                    counts.setdefault(name, [0, 0])[1] += 1
     out['check_changes'] += [f'{n} +{a}/-{d}' for n, (a, d) in sorted(counts.items())]
     return out
 
@@ -10906,14 +10944,44 @@ def spawn_release_health(new_sha, prev_sha, before):
         token = cfgfile.ensure_web_token(HOME / 'studio.json')
     except Exception:
         token = ''
-    hc = dict(url=f'http://127.0.0.1:{cfg("port")}/api/state', token=token, new_sha=new_sha, prev_sha=prev_sha,
+    port = int(cfg('port'))
+    meta = read_runtime_meta()
+    hc = dict(port=port, official_port=int(DEFAULTS['port']), token=token, new_sha=new_sha, prev_sha=prev_sha,
+              rollback_to=meta.get('last_healthy_sha') or prev_sha, old_pid=_listen_pid(port),
               before=before, limit=float(cfg('release_status_max_seconds') or 5) or 5, wait_up=90, wait_back=60,
+              switched_at=time.time(),
               home=str(HOME), content=str(CONTENT), runtime_dir=str(runtime_dir()),
               restart_cmd=['bash', '-c', './start.sh restart'], python=sys.executable)
     env = {k: v for k, v in os.environ.items() if k not in ('MASHU_SESSION', 'MASHU_DEV')}
     subprocess.Popen([sys.executable, '-c', _HEALTH_SRC, json.dumps(hc, ensure_ascii=False)], cwd=str(CONTENT), env=env,
                      start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return True
+
+
+def _listen_pid(port):
+    try:
+        r = subprocess.run(['lsof', '-nP', f'-iTCP:{int(port)}', '-sTCP:LISTEN', '-t'], capture_output=True, text=True, timeout=10)
+        pids = [int(x) for x in r.stdout.split() if x.strip().isdigit()]
+        return pids[0] if pids else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+RUNTIME_KEEP_KEYS = ('last_healthy_sha', 'last_healthy_at', 'quarantine')
+
+
+def _keep_runtime_meta(meta, rec):
+    """切换快照重写 runtime.json 时保留健康版本和隔离清单（#73）。"""
+    for k in RUNTIME_KEEP_KEYS:
+        if meta.get(k):
+            rec.setdefault(k, meta[k])
+    return rec
+
+
+def quarantined(sha, meta=None):
+    """被上线后检查回滚过的版本（#73）：网页按钮和 release 遇到就保持当前版本。"""
+    meta = read_runtime_meta() if meta is None else meta
+    return bool(sha) and sha in (meta.get('quarantine') or [])
 
 
 def _state_counts(conn):
@@ -10986,9 +11054,9 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                                 check_skipped=True, restarting=False, reason=reason or '')
                 _checkout_runtime(repo, rdir, target_sha)
                 ts = now_iso()
-                rec = dict(sha=target_sha, released_at=ts, released_by=actor,
-                           prev_sha=cur_sha if cur_sha and cur_sha != target_sha else '',
-                           reason=reason or '回滚到上一版本')
+                rec = _keep_runtime_meta(meta, dict(sha=target_sha, released_at=ts, released_by=actor,
+                                                    prev_sha=cur_sha if cur_sha and cur_sha != target_sha else '',
+                                                    reason=reason or '回滚到上一版本'))
                 write_runtime_meta(rec)
                 audit(conn, actor, 'release-rollback', None, None,
                       _release_detail(ident, cur_sha, target_sha, dict(ran=[], skipped=['全部（回滚）']), reason=reason))
@@ -11004,6 +11072,10 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 fail('invalid_sha', f'找不到提交：{ref}' + (f'（{err}）' if err else ''),
                      fix='检查提交号后重试，例如 git log -n 5 --oneline', exit_code=EXIT_NOT_FOUND)
             _assert_runtime_compatible(repo, target_sha)
+            if target_sha != cur_sha and quarantined(target_sha, meta):
+                fail('quarantined', f'提交 {target_sha[:7]} 上次没通过上线后检查、被自动回滚，已隔离；保持当前版本 {cur_sha[:7]}',
+                     fix='查清原因、提交修复后的新版本再发布（隔离只针对这个提交号）；检查记录见 state/logs/release-health-*.json',
+                     exit_code=EXIT_RULE, data={'sha': target_sha, 'current': cur_sha})
             gate = release_gate(repo, target_sha, cur_sha, full=bool(check))
             if dry_run:
                 return dict(mode='release', dry_run=True, sha=target_sha, prev_sha=cur_sha,
@@ -11015,7 +11087,8 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
             _checkout_runtime(repo, rdir, target_sha)
             ts = now_iso()
             new_prev = cur_sha if (cur_sha and cur_sha != target_sha) else (meta.get('prev_sha') or '')
-            rec = dict(sha=target_sha, released_at=ts, released_by=actor, prev_sha=new_prev, reason=reason or '')
+            rec = _keep_runtime_meta(meta, dict(sha=target_sha, released_at=ts, released_by=actor, prev_sha=new_prev,
+                                                reason=reason or ''))
             write_runtime_meta(rec)
             audit(conn, actor, 'release', None, None, _release_detail(ident, cur_sha, target_sha, gate, prov, reason))
             _release_notice(conn, ident, cur_sha, target_sha, prov)
@@ -11052,6 +11125,12 @@ def restart_auto(conn, **kw):
     for k in ('same', 'sha', 'rollback'):
         kw.pop(k, None)
     kw['check'] = False
+    head = git_head(CONTENT) or ''
+    if ahead > 0 and quarantined(head):
+        # 最新提交被上线后检查回滚过（#73）：保持当前版本重启，并说明原因
+        res = release_logged(conn, same=True, **dict(kw, reason=f'最新提交 {head[:7]} 已隔离，保持当前版本重启'))
+        return dict(res, ahead_before=ahead, quarantined=head,
+                    note=f'最新提交 {head[:7]} 上次没通过上线后检查、被自动回滚，已隔离；这次保持当前版本重启。')
     res = release_logged(conn, **kw) if ahead > 0 else release_logged(conn, same=True, **kw)
     return dict(res, ahead_before=ahead)
 

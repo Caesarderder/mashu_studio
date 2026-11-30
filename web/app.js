@@ -3920,7 +3920,7 @@ async function restartServer(opts = {}) {
     return showReleaseFailure(data, res.statusText);
   }
   const shortSha = data.sha ? String(data.sha).slice(0, 7) : '';
-  toast(data.mode === 'same' ? '正在重启网页服务，马上自动刷新…' : `已切到最新代码${shortSha ? `（${shortSha}）` : ''}，正在重启网页服务…`);
+  toast(data.quarantined ? `${data.note || '最新提交已隔离'}正在重启网页服务…` : data.mode === 'same' ? '正在重启网页服务，马上自动刷新…' : `已切到最新代码${shortSha ? `（${shortSha}）` : ''}，正在重启网页服务…`);
   const t0 = Date.now();
   const poll = async () => {      // 新进程（启动时间变了）能取到状态就刷新；刷新前旧页面一直保留数据，不会出现空白
     try {
