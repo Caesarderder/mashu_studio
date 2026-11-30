@@ -688,9 +688,13 @@ def viewable(conn, p):
     roots = [studio.HOME / 'uploads', studio.CONTENT, studio.CODE, Path(tempfile.gettempdir()), Path('/tmp'), Path('/private/tmp'),
              home / 'Desktop', home / 'Downloads', home / 'Pictures']
     roots += [Path(f['path']).expanduser() for f in studio.films(conn) if f.get('path')]
-    if any(part.startswith('.') and part not in ('.mashu', '.claude-shots') for part in p.parts[:-1]) and \
+    shots = home / '.gemini' / 'antigravity-cli' / 'brain'     # 其他 agent 的截图草稿：只给图片
+    if p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.gif', '.webp') and shots.exists() and shots.resolve() in p.parents:
+        return True
+    # 项目里的构建缓存（.cache/builda/*.png 之类）要能看；.ssh / .git / .env 之类照样不给
+    if any(part.startswith('.') and part not in ('.mashu', '.claude-shots', '.cache') for part in p.parts[:-1]) and \
             (studio.HOME / 'uploads').resolve() not in p.parents:
-        return False      # 不给 .ssh / .git / .env 目录之类
+        return False
     if p.name.startswith('.env') or p.suffix in ('.pem', '.key'):
         return False
     return any(r.resolve() in p.parents for r in roots if r.exists())
