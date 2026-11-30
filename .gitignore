@@ -3,6 +3,8 @@ state/
 backups/
 # 麻薯管理自己时的功能资料
 .mashu/
+# 用户个人笔记（Obsidian 兼容，不同步到仓库）
+notes/
 __pycache__/
 *.pyc
 *.bak*
