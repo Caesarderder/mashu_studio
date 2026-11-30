@@ -1724,3 +1724,29 @@ details.sd-sec summary { cursor: pointer; }
 
 /* 状态接口没到 / 卡住时的顶部提示（refresh 里显示，取到状态就移除） */
 .load-banner { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 70; background: var(--card); color: var(--text); border: 1px solid var(--line); box-shadow: var(--shadow-lg); border-radius: 10px; padding: 8px 16px; font-size: 13px; pointer-events: none; }
+
+/* #23 改动审阅：功能 diff + 按行批注 */
+.diff-body { display: flex; flex-direction: column; gap: 14px; margin-top: 10px; }
+.diff-sec-h { display: flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; margin-bottom: 6px; }
+.diff-file { background: var(--card); border: 1px solid var(--line); border-radius: 10px; margin-bottom: 8px; overflow: hidden; }
+.diff-file > summary { cursor: pointer; padding: 7px 12px; display: flex; align-items: center; gap: 10px; background: var(--panel); border-bottom: 1px solid var(--line); }
+.diff-file > summary code { background: none; padding: 0; }
+.diff-stat { margin-left: auto; font-family: var(--mono); font-size: 12px; }
+.diff-stat .a { color: var(--green); font-weight: 600; }
+.diff-stat .d { color: var(--red); font-weight: 600; }
+.diff-tb { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12px; line-height: 1.55; }
+.diff-tb td { padding: 0 8px; vertical-align: top; }
+.diff-tb td.ln { width: 1%; min-width: 34px; text-align: right; color: var(--faint); user-select: none; border-right: 1px solid var(--line); }
+.diff-tb td.code { white-space: pre-wrap; word-break: break-all; }
+.diff-tb tr.dl { cursor: pointer; }
+.diff-tb tr.dl:hover td { background: var(--accent-soft); }
+.diff-tb tr.dl-add td.code { background: rgba(91, 138, 91, .12); }
+.diff-tb tr.dl-del td.code { background: rgba(196, 72, 58, .1); }
+.diff-tb tr.dh td { background: var(--panel); color: var(--muted); padding: 2px 8px; }
+.diff-tb tr.dnote-row td, .diff-tb tr.dnote-edit td { padding: 6px 10px 8px 84px; background: var(--main); font-family: inherit; }
+.dnote { display: flex; align-items: flex-start; gap: 8px; border-left: 3px solid var(--accent); background: var(--card); border-radius: 6px; padding: 6px 10px; font-size: 13px; white-space: pre-wrap; }
+.dnote > span:first-of-type { flex: 1; }
+.dnote.sent { border-left-color: var(--faint); color: var(--muted); }
+.dnote .btn { padding: 1px 8px; font-size: 12px; }
+.dnote-edit textarea { width: 100%; box-sizing: border-box; font: inherit; font-size: 13px; border: 1px solid var(--line-strong); border-radius: 8px; padding: 6px 8px; background: var(--card); color: var(--text); resize: vertical; }
+.dnote-acts { display: flex; gap: 8px; margin-top: 6px; }

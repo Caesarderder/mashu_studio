@@ -237,6 +237,9 @@ class Handler(BaseHTTPRequestHandler):
             if 'path' in q:
                 return self.send_json({'path': q['path'][0], 'text': studio.read_seq_doc(f, s['key'], q['path'][0])})
             return self.send_json({'docs': studio.seq_docs(f, s['key'])})
+        if url.path == '/api/feature-diff':     # #23 改动审阅：按需算，不进 /api/state
+            f, s = studio.resolve_ref(conn, q.get('ref', [''])[0])
+            return self.send_json(studio.feature_diff(f, s['key']))
         if url.path == '/api/library':
             return self.send_json(library(conn))
         if url.path == '/api/file':

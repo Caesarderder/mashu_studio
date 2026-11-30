@@ -5631,6 +5631,51 @@ def feature_commit_entries(f, key, since=None, deep=True):
     return entries
 
 
+FEATURE_DIFF_MAX = 400_000
+
+
+def feature_diff(f, key, max_bytes=FEATURE_DIFF_MAX):
+    """#23 改动审阅：这个功能改了什么（只在网页打开「改动」时算，不进 /api/state）。
+    有 worktree（还在）：开工点 → worktree 当前（含未提交）一段 diff，外加未跟踪的新文件。
+    否则：按功能标签找到的提交，逐个 git show。返回 dict(mode, sections=[{title, repo, sha?, diff}], untracked, truncated)。"""
+    data = seq_state(f, key) or {}
+    w = feature_worktree(data)
+    sections, untracked, used = [], [], 0
+    truncated = False
+
+    def add(title, repo, diff, sha=''):
+        nonlocal used, truncated
+        if not diff.strip():
+            return
+        room = max_bytes - used
+        if room <= 0:
+            truncated = True
+            return
+        if len(diff) > room:
+            diff, truncated = diff[:room], True
+        used += len(diff)
+        sections.append(dict(title=title, repo=str(repo), sha=sha, diff=diff))
+
+    if w and wtree.is_worktree(w['path']):
+        wt = Path(w['path'])
+        base = w.get('base_sha') or git(wt, 'merge-base', w.get('base') or 'main', 'HEAD', check=False)
+        diff = git(wt, 'diff', '--no-color', '--no-ext-diff', base, check=False) if base else ''
+        add(f'分支 {w["branch"]} 相对开工点 {base[:8]}（含未提交）', wt, diff)
+        untracked = [p for p in git(wt, 'ls-files', '--others', '--exclude-standard', check=False).splitlines()
+                     if p and not p.startswith('.mashu/')][:200]
+        return dict(mode='worktree', branch=w['branch'], base=base, sections=sections, untracked=untracked, truncated=truncated)
+    entries = feature_commit_entries(f, key, deep=False)
+    root = Path(f['path']).resolve()
+    for repo, sha, subj in reversed(entries):       # git log 新的在前：倒过来按时间顺序
+        diff = git(repo, 'show', '--no-color', '--no-ext-diff', '--format=', '--patch', sha, check=False)
+        try:
+            rel = repo.relative_to(root)
+        except ValueError:
+            rel = Path('.')
+        add(f'{sha[:8]} {subj}', '' if str(rel) == '.' else rel, diff, sha)
+    return dict(mode='commits', sections=sections, untracked=[], truncated=truncated)
+
+
 def feature_commits(f, key, since=None, deep=True):
     return [[sha, subj] for _, sha, subj in feature_commit_entries(f, key, since=since, deep=deep)]
 
@@ -10423,7 +10468,7 @@ def status_data(conn):
                 waits=s_waits, waited_by=s_waited_by,
                 crew=crew, last=last, reports=ro, priority=s.get('priority') or 0,
                 blocker=(data or {}).get('blocker', ''), handoff=(data or {}).get('handoff') or {},
-                branch=s.get('branch') or '', set_dir=str(set_dir(f, s['key'])), summary=(data or {}).get('summary', ''),
+                branch=s.get('branch') or '', set_dir=str(set_dir(f, s['key'])), worktree=feature_worktree(data), summary=(data or {}).get('summary', ''),
                 done=seq_done(data), updated=(data or {}).get('updated_at', ''),
                 seen=seq_flag(conn, f, s['key'], 'seen', data),
                 archived_at=float(meta_get(conn, f'archived_at:{f["id"]}/{s["key"]}') or 0),

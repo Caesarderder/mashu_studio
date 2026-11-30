@@ -2395,7 +2395,8 @@ function panelInto(p) {
     ${s.check_review && s.check_review.status === 'pending' ? `<div class="kv"><span class="ck bad">⚠ 自动检查失败，待子脑复核</span></div>` : ''}
     ${s.check_review && s.check_review.status === 'approved' ? `<div class="kv"><span class="k">检查放行</span><div class="v">${esc(s.check_review.by || '子脑')}：${esc(s.check_review.reason || '')}</div></div>` : ''}
     <h3>资料</h3>${docsHtml(current)}
-    <h3>工作目录</h3><div class="kv"><span class="k">与本项目其他功能共用</span><div class="v path">${esc(s.set_dir)}</div></div>
+    <h3>改动</h3><div class="kv"><button class="btn" data-diff="${esc(current)}">${icon('doc', 12)}查看改动 · 按行批注</button>${((diffNotes[current] || []).filter((x) => !x.sent).length) ? ` <span class="k">${(diffNotes[current] || []).filter((x) => !x.sent).length} 条批注还没发</span>` : ''}</div>
+    <h3>工作目录</h3><div class="kv"><span class="k">${s.worktree ? `独立 worktree · 分支 ${esc(s.worktree.branch)}${s.worktree.landed_at ? ' · 已合回' : ''}` : '与本项目其他功能共用'}</span><div class="v path">${esc(s.set_dir)}</div></div>
     <div class="kv"><span class="k">排队优先级 ${s.priority}</span><div><button class="btn" data-prio="${esc(current)}" data-v="${s.priority + 1}">提前</button>
       <button class="btn" data-prio="${esc(current)}" data-v="${s.priority - 1}">靠后</button></div></div>
     ${s.summary ? `<h3>需求</h3><div class="kv">${md(s.summary)}</div>` : ''}`;
@@ -3590,6 +3591,133 @@ async function openDoc(ref, path) {
   };
   show(path || (list[0] && list[0].path) || '');
 }
+// ---------- #23 改动审阅（借鉴 Orca Annotate AI Diff）：看功能的 diff，按行批注，攒一批发回执行者 ----------
+let diffNotes = loadJSON('mashu.diffnotes', {});   // {ref: [{id, sec, file, ln, side, code, text, sha, sent}]}
+let diffRef = '';
+let diffData = null;
+function parseDiff(text) {
+  const files = [];
+  let cur = null; let hunk = null; let o = 0; let n = 0;
+  for (const raw of (text || '').split('\n')) {
+    if (raw.startsWith('diff --git ')) {
+      const m = raw.match(/ b\/(.*)$/);
+      cur = { name: m ? m[1] : raw.slice(11), hunks: [], bin: false, add: 0, del: 0 }; files.push(cur); hunk = null; continue;
+    }
+    if (!cur) continue;
+    if (!hunk && raw.startsWith('+++ ')) { const p = raw.slice(4); if (p !== '/dev/null') cur.name = p.replace(/^b\//, ''); continue; }
+    if (!hunk && (raw.startsWith('--- ') || raw.startsWith('index ') || /^(new|deleted) file mode|^similarity|^rename /.test(raw))) continue;
+    if (raw.startsWith('Binary files')) { cur.bin = true; continue; }
+    const h = raw.match(/^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/);
+    if (h) { o = +h[1]; n = +h[2]; hunk = { head: raw, lines: [] }; cur.hunks.push(hunk); continue; }
+    if (!hunk || raw === '' || raw[0] === '\\') continue;
+    if (raw[0] === '+') { hunk.lines.push({ t: 'add', o: '', n: n++, s: raw.slice(1) }); cur.add++; }
+    else if (raw[0] === '-') { hunk.lines.push({ t: 'del', o: o++, n: '', s: raw.slice(1) }); cur.del++; }
+    else hunk.lines.push({ t: 'ctx', o: o++, n: n++, s: raw.slice(1) });
+  }
+  return files;
+}
+const lnKey = (l) => (l.n !== '' ? `n${l.n}` : `o${l.o}`);
+function saveDiffNotes() { save('mashu.diffnotes', diffNotes); }
+function renderDiff() {
+  const box = $('#modalBox');
+  const keep = box && !$('#modal').hidden ? box.scrollTop : 0;
+  const d = diffData;
+  const [f, s] = seqOf(diffRef);
+  const notes = diffNotes[diffRef] || [];
+  const pending = notes.filter((x) => !x.sent).length;
+  const MAXL = 3000;
+  const secs = (d.sections || []).map((sec, si) => {
+    const files = parseDiff(sec.diff).map((fl) => {
+      let count = 0;
+      const rows = fl.hunks.map((hk) => `<tr class="dh"><td colspan="3">${esc(hk.head)}</td></tr>` + hk.lines.map((l) => {
+        if (++count > MAXL) return '';
+        const k = lnKey(l);
+        const mine = notes.filter((x) => x.sec === si && x.file === fl.name && x.ln === k);
+        return `<tr class="dl dl-${l.t}" data-dline data-sec="${si}" data-file="${esc(fl.name)}" data-ln="${k}" data-side="${l.t}"><td class="ln">${l.o}</td><td class="ln">${l.n}</td><td class="code">${esc(l.s) || ' '}</td></tr>`
+          + mine.map((x) => `<tr class="dnote-row"><td colspan="3"><div class="dnote${x.sent ? ' sent' : ''}">${icon('notebook', 12)}<span>${esc(x.text)}</span>${x.sent ? '<span class="tag">已发送</span>' : ''}<button class="btn" data-diff-del="${esc(x.id)}">删除</button></div></td></tr>`).join('');
+      }).join('')).join('');
+      return `<details class="diff-file" open><summary><code>${esc(fl.name)}</code><span class="diff-stat"><b class="a">+${fl.add}</b> <b class="d">−${fl.del}</b></span></summary>
+        ${fl.bin ? '<div class="k">二进制文件，不显示内容</div>' : `<table class="diff-tb">${rows}</table>`}${count > MAXL ? `<div class="k">这个文件太长，只显示前 ${MAXL} 行</div>` : ''}</details>`;
+    }).join('');
+    return `<div class="diff-sec"><div class="diff-sec-h">${icon('file', 12)}${esc(sec.title)}${sec.repo ? ` <span class="k">${esc(sec.repo)}</span>` : ''}</div>${files || '<div class="k">没有文本改动</div>'}</div>`;
+  }).join('');
+  const empty = !(d.sections || []).length;
+  openModal(`<div class="doc-head"><b>${f && s ? esc(seqLabel(f, s)) : ''} · 改动</b>
+      <span class="k">${d.mode === 'worktree' ? `独立 worktree · 分支 ${esc(d.branch)}` : `带功能标签的提交 ${(d.sections || []).length} 个`}</span>
+      <span style="flex:1"></span>
+      <button class="btn primary" data-diff-send ${pending ? '' : 'disabled'}>发给执行者${pending ? `（${pending} 条批注）` : ''}</button>
+      ${notes.some((x) => x.sent) ? '<button class="btn" data-diff-clear>清除已发送</button>' : ''}
+      <button class="btn" data-diff-reload>刷新</button><button class="btn" data-close>关闭</button></div>
+    <div class="hint">点任意一行写批注，攒好后一次发给执行者（一批发过去，比一条条发更不容易来回改）。批注存在这个浏览器里。</div>
+    ${(d.untracked || []).length ? `<div class="kv warn-box">${icon('alert', 13)}还没 git add 的新文件：${d.untracked.map((x) => `<code>${esc(x)}</code>`).join(' ')}</div>` : ''}
+    ${d.truncated ? `<div class="kv warn-box">${icon('alert', 13)}改动太大，只显示了前一部分</div>` : ''}
+    <div class="diff-body">${empty ? '<div class="kv"><span class="k">还没有改动：执行者还没提交带功能标签的提交（没开 worktree 的功能只认已提交的改动）</span></div>' : secs}</div>`);
+  if (keep) $('#modalBox').scrollTop = keep;
+}
+async function openDiff(ref) {
+  diffRef = ref;
+  try { diffData = await api(`/api/feature-diff?ref=${encodeURIComponent(ref)}`); } catch (e) { return toast(e.message); }
+  renderDiff();
+}
+function diffMessage(notes) {
+  const multi = diffData && diffData.mode === 'commits';
+  const side = { add: '新增行', del: '删除的行', ctx: '' };
+  return `【代码批注】我在网页上看了你的改动，下面 ${notes.length} 条意见请一起处理，改完提交后逐条回一句怎么改的：\n`
+    + notes.map((x, i) => `${i + 1}. \`${x.file}:${x.ln.slice(1)}\`${x.side === 'del' ? '（原文件行号）' : ''}${multi && x.sha ? `（提交 ${x.sha.slice(0, 8)}）` : ''}`
+      + `${side[x.side] ? ` ${side[x.side]}` : ''}：\`${x.code.trim().slice(0, 120)}\`\n   ${x.text.replace(/\n/g, '\n   ')}`).join('\n');
+}
+document.addEventListener('click', async (ev) => {
+  const open = ev.target.closest('[data-diff]');
+  if (open) { openDiff(open.dataset.diff); return; }
+  if (!diffData || $('#modal').hidden || !ev.target.closest('#modalBox')) return;
+  const row = ev.target.closest('tr[data-dline]');
+  if (row) {
+    if (row.nextElementSibling && row.nextElementSibling.classList.contains('dnote-edit')) return;
+    document.querySelectorAll('#modalBox tr.dnote-edit').forEach((x) => x.remove());
+    const tr = document.createElement('tr');
+    tr.className = 'dnote-edit';
+    tr.innerHTML = `<td colspan="3"><textarea rows="3" placeholder="对这一行的意见（⌘Enter 保存，Esc 取消）"></textarea>
+      <div class="dnote-acts"><button class="btn primary" data-diff-save>保存批注</button><button class="btn" data-diff-cancel>取消</button></div></td>`;
+    tr.dataset.sec = row.dataset.sec; tr.dataset.file = row.dataset.file; tr.dataset.ln = row.dataset.ln; tr.dataset.side = row.dataset.side;
+    tr.dataset.code = row.querySelector('.code').textContent;
+    row.after(tr);
+    tr.querySelector('textarea').focus();
+    return;
+  }
+  if (ev.target.closest('[data-diff-cancel]')) { ev.target.closest('tr.dnote-edit').remove(); return; }
+  if (ev.target.closest('[data-diff-save]')) {
+    const tr = ev.target.closest('tr.dnote-edit');
+    const text = tr.querySelector('textarea').value.trim();
+    if (!text) return toast('批注是空的');
+    const sec = +tr.dataset.sec;
+    (diffNotes[diffRef] = diffNotes[diffRef] || []).push({ id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, sec, file: tr.dataset.file,
+      ln: tr.dataset.ln, side: tr.dataset.side, code: tr.dataset.code, text, sha: ((diffData.sections || [])[sec] || {}).sha || '', sent: false });
+    saveDiffNotes(); renderDiff(); return;
+  }
+  const del = ev.target.closest('[data-diff-del]');
+  if (del) { diffNotes[diffRef] = (diffNotes[diffRef] || []).filter((x) => x.id !== del.dataset.diffDel); saveDiffNotes(); renderDiff(); return; }
+  if (ev.target.closest('[data-diff-clear]')) { diffNotes[diffRef] = (diffNotes[diffRef] || []).filter((x) => !x.sent); saveDiffNotes(); renderDiff(); return; }
+  if (ev.target.closest('[data-diff-reload]')) { openDiff(diffRef); return; }
+  const send = ev.target.closest('[data-diff-send]');
+  if (send) {
+    const notes = (diffNotes[diffRef] || []).filter((x) => !x.sent);
+    if (!notes.length) return;
+    send.disabled = true;
+    try {
+      await api('/api/send', { channel: diffRef, text: diffMessage(notes) });
+      notes.forEach((x) => { x.sent = true; });
+      saveDiffNotes(); renderDiff();
+      toast(`已把 ${notes.length} 条批注发给执行者`);
+      if (typeof refresh === 'function') refresh();
+    } catch (e) { send.disabled = false; toast(e.message); }
+  }
+});
+document.addEventListener('keydown', (ev) => {
+  const ta = ev.target.closest && ev.target.closest('tr.dnote-edit textarea');
+  if (!ta) return;
+  if (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey)) { ev.preventDefault(); ta.closest('tr').querySelector('[data-diff-save]').click(); }
+  if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); ta.closest('tr').remove(); }
+}, true);
 async function camAction(btn) {
   btn.disabled = true;
   try {
