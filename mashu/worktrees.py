@@ -1,7 +1,8 @@
 """执行者按功能开的 git worktree（#23，借鉴 Orca）。
 
-工程根目录放 `.mashu/worktree.json` 打开：
-    {"enabled": true, "share": ["node_modules"], "copy": [".env"], "setup": "pnpm install"}
+开不开由子脑按功能决定（mashu new-feature --worktree、mashu worktree on|off --feature）；
+工程可放 `.mashu/worktree.json` 写配置和默认值：
+    {"enabled": false, "share": ["node_modules"], "copy": [".env"], "setup": "pnpm install"}
 worktree 放在工程目录外（`<MASHU_HOME>/worktrees/<项目>/<功能>`），分支 `mashu/<功能key>`。
 本模块只做 git 与文件操作，不碰数据库；状态文件的读写由 studio.py 负责。
 """
@@ -35,12 +36,14 @@ def _git(cwd, *args, timeout=120):
 
 
 def load_conf(root):
-    """读 `<root>/.mashu/worktree.json`；没有、写坏或 enabled 不为 true 时返回 None。"""
+    """读 `<root>/.mashu/worktree.json`：项目的 worktree 配置（share / copy / setup）和默认值（enabled = 新功能默认隔离）。
+    开不开由子脑按功能决定（mashu worktree on|off、new-feature --worktree），这里的 enabled 只是没决定时的默认。
+    没有或写坏返回 None。"""
     try:
         raw = json.loads((Path(root) / '.mashu' / CONF_NAME).read_text())
     except (OSError, ValueError):
         return None
-    if not isinstance(raw, dict) or raw.get('enabled') is not True:
+    if not isinstance(raw, dict):
         return None
 
     def paths(k):
@@ -48,7 +51,7 @@ def load_conf(root):
         return [str(x).strip().strip('/') for x in v if isinstance(x, str) and str(x).strip().strip('/')
                 and not os.path.isabs(str(x)) and '..' not in Path(str(x)).parts][:100]
     setup = raw.get('setup')
-    return dict(share=paths('share'), copy=paths('copy'),
+    return dict(enabled=raw.get('enabled') is True, share=paths('share'), copy=paths('copy'),
                 setup=setup.strip() if isinstance(setup, str) and setup.strip() else '')
 
 

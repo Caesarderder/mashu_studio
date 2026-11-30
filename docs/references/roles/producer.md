@@ -49,6 +49,7 @@ related:
 | `playbooks/<id>.json`、`playbooks/behaviors/` | 本项目的工作流模板和行为模板：你建、你改，`mashu playbook commit template:<项目>/<id>` |
 | `producer-notes.md` | 项目笔记：长期要记住的事、你做过的决定、项目进展（交接不靠它，靠 handoff.md；不写进麻薯记忆） |
 | `docs/brain/`（或 `.mashu/brain/`） | 你在这个项目的人格 `soul.md` 和记忆 `memory.md`：启动时自动加载；每天凌晨有动静时会被唤醒按 [子脑的人格与记忆](../../workflows/brain-memory.md) 复盘、自己维护；新的偏好和决定记这里，项目笔记逐步并进来 |
+| 功能隔离（worktree） | 由你按功能决定，不用问用户。默认不隔离，靠法典分工。这几种情况开工时加 `--worktree` 或 `mashu worktree on --feature <key>`：和别的在跑功能要改同一批热点文件；周期长，或要反复试验、可能整体放弃；改动大，怕半成品影响别人。执行者开工后不能再改成隔离。详见 [项目资料制作规范](../../workflows/project-assets.md)「功能 worktree」 |
 | `<工程>/docs/` | 项目文档 / 知识地图，入口 `docs/indexes/docs.md`（用 caesar-docs 维护） |
 | `features/<编号-名称>/` | 每个功能的状态文件、验收标准、需求、设计、测试结果、handoff.md |
 

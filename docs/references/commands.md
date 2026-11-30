@@ -104,7 +104,7 @@ related:
 
 见 [功能状态文件](../workflows/feature-state.md)（feature / ac / claim）。
 
-工程开了功能 worktree（`.mashu/worktree.json`，见 [项目资料制作规范](../workflows/project-assets.md)）时：`mashu worktree status` 查看自己的 worktree（分支、比 main 多 / 落后几个提交、未提交文件）；功能完成时 `mashu finish` 会自动合回，失败时按提示处理后再 finish，`mashu worktree land` 可以手动合回（子脑带 `--feature <key>`）。
+功能 worktree（见 [项目资料制作规范](../workflows/project-assets.md)「功能 worktree」）：子脑决定隔离的功能，执行者在独立 worktree 里做。`mashu worktree status` 查看自己的 worktree（分支、比 main 多 / 落后几个提交、未提交文件）；功能完成时 `mashu finish` 会自动合回，失败时按提示处理后再 finish。执行者不能自己开关，需要隔离就 `mashu send up` 说明理由。
 
 ## 网页聊天里的图片、文件和打断
 

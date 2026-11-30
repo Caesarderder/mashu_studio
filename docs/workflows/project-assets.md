@@ -36,7 +36,7 @@ related:
 | 行为模板 | `<工程>/.mashu/playbooks/behaviors/<id>.md` + `README.md` 对照表 | `mashu_studio/playbooks/behaviors/`（目前没有） |
 | 工作流面板配置 | `<工程>/.mashu/playbooks/dashboards/<工作流id>.json` | `mashu_studio/playbooks/dashboards/<id>.json`（目前有 direct） |
 | 按账号分组（一个项目运营几个账号） | `<工程>/.mashu/accounts.json` | — |
-| 并行功能各开 git worktree（可选） | `<工程>/.mashu/worktree.json`（见下文「功能 worktree」） | — |
+| 功能 worktree 的配置与默认值（隔离与否由子脑按功能决定） | `<工程>/.mashu/worktree.json`（可选，见下文「功能 worktree」） | — |
 | 接外部系统（工单系统等）的调度扩展 | `<工程>/.mashu/adapter.py` + `adapter/`（见下文「项目适配器」） | — |
 | 子脑的人格与记忆（每日复盘维护） | `<工程>/docs/brain/`（没有知识地图时 `.mashu/brain/`），见 [子脑的人格与记忆](brain-memory.md) | — |
 | 长期记住的事、做过的决定 | `<工程>/.mashu/producer-notes.md` | 麻薯记忆 `docs/memory/`（只放跨项目的用户偏好和守则，主脑维护） |
@@ -212,17 +212,24 @@ related:
 
 外部卡片：`cards` 每项 `{ref, key, title, text, summary, options, url, web_only, source}`。麻薯建成直接到用户手上的上报（`meta.external=1`），**只有用户能在网页回答**，子脑 / 主脑不能代答；按 `ref` 去重，用户静默过的不再出；`key` 对不上功能的进项目频道；`web_only` 的只显示「去外部网页处理」。`close` 每项 `{ref, answer, deliver}`：外部那边已处理，麻薯关卡片，`deliver` 投给该功能的执行者（没在跑就带着消息拉起一个）。`messages` 每项 `{key, text}`：有 `key` 投给执行者，没有就发到项目频道。
 
-## 功能 worktree（.mashu/worktree.json，可选，#23）
+## 功能 worktree（子脑按功能决定，#23）
 
-工程放 `{"enabled": true, "share": ["node_modules"], "copy": [".env"], "setup": "pnpm install"}` 后，**新开的功能**各开一个 git worktree，执行者都在自己的 worktree 里改代码、提交，不再共用暂存区。没有这个文件，或 `enabled` 不为 true，行为不变。
+**隔不隔离由子脑决定，不需要用户拍板。** 默认不隔离：执行者在工程目录里做，靠子脑在法典里分好工。子脑判断某个功能该隔离时，执行者就在独立的 git worktree 里做，做完自动合回。
 
-- 位置：`<麻薯数据目录>/worktrees/<项目>/<功能>`，在工程目录外；分支 `mashu/<功能key>`，从主检出当前分支的 HEAD 开出。记录写在状态文件的 `worktree` 字段，`set_dir` 和状态摘要里的「工作目录」都指向它。
-- 哪些功能不开：开启前就开工的老功能（中途切过去会把未提交的改动留在主检出），以及适配器给了 `workdir` 的功能。工程根目录不是 git 顶层、或当前在游离 HEAD 时也不开：这种情况功能记为 `worktree: false`，在工程目录里直接做，并发通知。
-- `share`：被 gitignore 的目录，在 worktree 里软链到主检出。`copy`：被 gitignore 的文件或目录，复制一份。没被 gitignore 或不存在的项跳过，跳过的会发提醒。`setup`：worktree 新建后在里面跑一次（600 秒超时，日志 `features/<功能>/worktree-setup.log`），失败只提醒，不挡开工。`.mashu/check.sh` 没进 git 的会复制进去，检查跑的是 worktree 里的代码。
-- 合回：功能**全部完成**时，`mashu finish` 先检查 worktree 里有没有未提交的改动，然后 rebase 到开工时的分支，再在主检出 `git merge --ff-only`；main 期间又前进了就重试，最多 3 次。出冲突（rebase 已中止）、主检出里有会被覆盖的改动、或 worktree 没提交干净时，finish 会被挡住，并给出解法。子脑可以 `mashu worktree land --feature <key>` 手动合回。
-- 清理：调度器每 10 分钟扫一次。已合回（或功能已完成且没有多出的提交）、并且没有存活执行者的 worktree，干净才删（不加 `--force`），合入了的分支用 `-d` 删。
-- 查看：`mashu worktree status [--feature <key>] [--json]`。
-- 关闭：删掉或改 `worktree.json` 只影响之后新开的功能；已有的 worktree 照常合回、清理。
+- **怎么定**：
+  - 开功能时 `mashu new-feature … --worktree`；
+  - 或者在执行者开工前 `mashu worktree on|off --feature <key>`。
+  - 已经在工程目录开工的功能不能中途改成隔离；worktree 里还有没合回的提交时不能直接 `off`，先 `mashu worktree land`。
+  - 执行者不能自己改，需要的话 `mashu send up` 说明理由。
+- **`.mashu/worktree.json`（可选）**：`{"enabled": false, "share": ["node_modules"], "copy": [".env"], "setup": "pnpm install"}`。`enabled` 只是子脑没表态时的默认值。
+  - `share`：被 gitignore 的目录，在 worktree 里软链到主检出。
+  - `copy`：被 gitignore 的文件或目录，复制一份。没被 gitignore 或不存在的项跳过，并发提醒。
+  - `setup`：worktree 新建后在里面跑一次（600 秒超时，日志 `features/<功能>/worktree-setup.log`），失败只提醒，不挡开工。
+- **位置**：`<麻薯数据目录>/worktrees/<项目>/<功能>`，在工程目录外；分支 `mashu/<功能key>`，从主检出当前分支的 HEAD 开出。记录写在状态文件的 `worktree` 字段，子脑的决定写在 `worktree_mode`。`set_dir` 和状态摘要里的「工作目录」都指向它。`.mashu/check.sh` 没进 git 的会复制进去，检查跑的是 worktree 里的代码。
+- **建不了时**：带 `workdir` 的功能（适配器另有安排）不建；工程根目录不是 git 顶层、或当前在游离 HEAD，也建不了。建不了就记为 `worktree: false`，在工程目录里直接做，并发通知。
+- **合回**：功能**全部完成**时，`mashu finish` 先检查有没有未提交的改动，然后 rebase 到开工时的分支，再在主检出 `git merge --ff-only`；main 期间又前进了就重试，最多 3 次。出冲突（rebase 已中止）、主检出里有会被覆盖的改动、或没提交干净时，finish 会被挡住，并给出解法。子脑可以 `mashu worktree land --feature <key>` 手动合回。
+- **清理**：调度器每 10 分钟扫一次。已合回（或功能已完成且没有多出的提交）、并且没有存活执行者的 worktree，干净才删（不加 `--force`），合入了的分支用 `-d` 删。
+- **查看**：`mashu worktree status [--feature <key>] [--json]`。
 
 ## 项目笔记（.mashu/producer-notes.md）
 

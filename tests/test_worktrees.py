@@ -54,11 +54,11 @@ class WorktreeModuleTest(unittest.TestCase):
 
     def test_load_conf(self):
         self.assertIsNone(wtree.load_conf(self.repo))
-        (self.repo / '.mashu' / 'worktree.json').write_text(json.dumps(dict(enabled=False)))
-        self.assertIsNone(wtree.load_conf(self.repo))
+        (self.repo / '.mashu' / 'worktree.json').write_text(json.dumps(dict(share=['node_modules'])))
+        self.assertEqual(wtree.load_conf(self.repo)['enabled'], False)      # 只写配置不写 enabled：默认不隔离
         (self.repo / '.mashu' / 'worktree.json').write_text(json.dumps(
             dict(enabled=True, share=['node_modules', '../etc', '/abs'], copy=['.env'], setup=' echo hi ')))
-        self.assertEqual(wtree.load_conf(self.repo), dict(share=['node_modules'], copy=['.env'], setup='echo hi'))
+        self.assertEqual(wtree.load_conf(self.repo), dict(enabled=True, share=['node_modules'], copy=['.env'], setup='echo hi'))
         (self.repo / '.mashu' / 'worktree.json').write_text('{bad')
         self.assertIsNone(wtree.load_conf(self.repo))
 
@@ -231,6 +231,37 @@ class WorktreeStudioTest(unittest.TestCase):
         self.assertIn('git rebase main', msg)
         self.assertIn('README.md', msg)
         self.assertFalse(studio.feature_worktree(studio.seq_state(f, key)).get('landed_at'))
+
+    def test_producer_decides_per_feature(self):
+        # 工程没有 worktree.json：子脑开功能时 --worktree 就隔离
+        f, key, cam = studio.pitch(self.conn, 'demo', 'iso2', '要隔离', session_budget='3000万', worktree=True)
+        self.assertEqual(studio.seq_state(f, key)['worktree_mode'], 'on')
+        studio.prepare_worktree(self.conn, cam)
+        self.assertIsNotNone(studio.feature_worktree(studio.seq_state(f, key)))
+        # 工程默认隔离，子脑对某个小功能 off：不隔离
+        self._enable()
+        f, key2, cam2 = studio.pitch(self.conn, 'demo', 'small', '小改动', session_budget='3000万')
+        self.conn.execute('DELETE FROM cameras WHERE id=?', (cam2['id'],))
+        self.conn.commit()
+        studio.set_worktree_mode(self.conn, f, key2, studio.seq_state(f, key2), 'off')
+        cam2b = self.conn.execute('INSERT INTO cameras(role, film_id, seq_key, name, stage_no, state, updated) VALUES("crew",?,?,"x",1,"queued",?)',
+                                  (f['id'], key2, time.time())).lastrowid
+        self.conn.commit()
+        studio.prepare_worktree(self.conn, studio.camera(self.conn, cam2b))
+        self.assertNotIn('worktree', studio.seq_state(f, key2))
+        # 已经在工程目录开工的功能，不能中途改成隔离
+        with self.assertRaises(studio.MashuError) as cm:
+            studio.set_worktree_mode(self.conn, f, key2, studio.seq_state(f, key2), 'on')
+        self.assertEqual(cm.exception.code, 'already_started')
+
+    def test_off_refused_with_unlanded_work(self):
+        f, key, cam = studio.pitch(self.conn, 'demo', 'busy', '有活', session_budget='3000万', worktree=True)
+        studio.prepare_worktree(self.conn, cam)
+        wt = Path(studio.feature_worktree(studio.seq_state(f, key))['path'])
+        _commit(wt, 'w.txt', 'w\n', f'{studio.feature_tag(f, key)} w')
+        with self.assertRaises(studio.MashuError) as cm:
+            studio.set_worktree_mode(self.conn, f, key, studio.seq_state(f, key), 'off')
+        self.assertEqual(cm.exception.code, 'worktree_busy')
 
     def test_recreate_when_dir_deleted(self):
         self._enable()

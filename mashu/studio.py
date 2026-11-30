@@ -893,7 +893,8 @@ def worktree_home(f, key):
 
 
 def prepare_worktree(conn, c):
-    """执行者启动前：工程打开了 worktree 就给新功能建好（老功能、带 workdir 的功能不碰）；目录被删了就按分支重建。
+    """执行者启动前：子脑决定隔离的功能（worktree_mode=on；没决定时看工程 worktree.json 的 enabled 默认）建好 worktree，
+    老功能、带 workdir 的功能不碰；目录被删了就按分支重建。
     建 worktree 失败时：新功能退回主检出并记 worktree=false；已在用的 worktree 重建失败则抛 RuntimeError 不让启动。"""
     f = film(conn, c['film_id'])
     key = c['seq_key']
@@ -905,7 +906,7 @@ def prepare_worktree(conn, c):
         return
     conf = wtree.load_conf(f['path'])
     if not w:
-        if not conf:
+        if not wants_worktree(data, conf):
             return
         prior = one(conn, 'SELECT 1 x FROM cameras WHERE role="crew" AND film_id=? AND seq_key=? AND id<? LIMIT 1',
                     f['id'], key, c['id'])
@@ -934,6 +935,14 @@ def prepare_worktree(conn, c):
     log_event(conn, 'worktree-ready', c, path=res['path'], branch=res['branch'], created=res['created'])
     if res['notes']:
         notice(conn, f'{f["id"]}/{key}', f'{seq_label(f, key)} 的 worktree 已建好，有几点提醒：' + '；'.join(res['notes']))
+
+
+def wants_worktree(data, conf=None):
+    """这个功能要不要隔离：子脑的决定（worktree_mode on/off）优先，没决定看工程默认（worktree.json 的 enabled，默认不隔离）。"""
+    mode = (data or {}).get('worktree_mode')
+    if mode in ('on', 'off'):
+        return mode == 'on'
+    return bool(conf and conf.get('enabled'))
 
 
 def land_feature_worktree(f, key, data):
@@ -2188,7 +2197,7 @@ def sync_all_feature_dirs(conn, force=False):
 
 
 def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workflow=False, touches=None, plan=None, account=None,
-          workdir=None, exec_cfg=None, budget=None, session_budget=None):
+          workdir=None, exec_cfg=None, budget=None, session_budget=None, worktree=False):
     """新建一个功能：默认直接做（不分阶段）；workflow=True 用项目的专门工作流，playbook=<模板id> 用指定模板。
     by=麻薯（主脑 / 子脑）开的功能先不派执行者：带着方案（plan，需求 + 技术方案）申请用户批准开工，批准后才启动。"""
     f = require_film(conn, film_id)
@@ -2219,6 +2228,8 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
         data['account'] = account
     if workdir:
         data['workdir'] = workdir
+    if worktree:       # #23：子脑决定这个功能隔离
+        data['worktree_mode'] = 'on'
     if exec_cfg:       # 开功能时指定的执行配置（--cli / --model / --effort）；开工审批卡上可以再改
         data['exec'] = exec_cfg
     save_state(f, key, data)
@@ -12119,7 +12130,8 @@ def cmd_pitch(args):
     try:
         f, key, cam = pitch(conn, args.film, args.slug, args.brief, args.title, by=c, playbook=args.playbook, workflow=args.workflow,
                             touches=args.touches, plan=plan, account=args.account, workdir=args.workdir, exec_cfg=ex or None,
-                            budget=getattr(args, 'budget', None), session_budget=getattr(args, 'session_budget', None))
+                            budget=getattr(args, 'budget', None), session_budget=getattr(args, 'session_budget', None),
+                            worktree=getattr(args, 'worktree', False))
     except ValueError as exc:
         fail('pitch_failed', str(exc), fix='mashu help new-feature', exit_code=EXIT_ERR)
     if c:
@@ -12559,11 +12571,20 @@ def cmd_worktree(args):
     if data is None:
         fail('not_found', f'找不到功能 {key}', fix='mashu status', exit_code=EXIT_NOT_FOUND)
     w = feature_worktree(data)
-    conf_on = bool(wtree.load_conf(f['path']))
+    if args.action in ('on', 'off'):
+        if c and c['role'] == 'crew':
+            fail('permission_denied', '隔离不隔离由子脑决定；需要的话 mashu send up 说明理由', fix='mashu send up "…"', exit_code=EXIT_RULE)
+        set_worktree_mode(conn, f, key, data, args.action)
+        out_ok(dict(feature=key, worktree_mode=args.action),
+               f'{seq_label(f, key)}：' + ('执行者启动时会在独立 worktree 里做，完成时自动合回' if args.action == 'on'
+                                           else '执行者在工程目录里直接做'), as_json=as_json)
+        return
+    conf_on = wants_worktree(data, wtree.load_conf(f['path']))
     if not w:
-        out_ok(dict(feature=key, worktree=None, enabled=conf_on),
-               f'{seq_label(f, key)} 没有 worktree，' + ('工程已开启 worktree，但这个功能是开启前就开工的，或者建失败了，仍在工程目录里做'
-                                                 if conf_on else '工程没开启（.mashu/worktree.json）'), as_json=as_json)
+        out_ok(dict(feature=key, worktree=None, wants=conf_on, worktree_mode=data.get('worktree_mode')),
+               f'{seq_label(f, key)} 没有 worktree，' + ('已决定隔离：执行者下次启动时建（已在工程目录开工的不会中途切换；建失败会退回工程目录）'
+                                                 if conf_on else '在工程目录里直接做（子脑可在执行者开工前 mashu worktree on --feature 这个功能）'),
+               as_json=as_json)
         return
     if args.action == 'land':
         ok, info = land_feature_worktree(f, key, data)
@@ -12646,6 +12667,25 @@ def cmd_brain(args):
             + (f'每日复盘：{sv["id"]} {"启用" if sv["enabled"] else "停用"}，下次 {sv["next"] or "—"}，上次 {sv["last_status"] or "—"}'
                if sv else '每日复盘：还没建（调度器每小时会自动补建）'))
     out_ok(data, text, as_json=as_json)
+
+
+def set_worktree_mode(conn, f, key, data, mode):
+    """子脑按功能决定隔离（on）或不隔离（off）。已在工程目录开工的不能改成隔离；已有未合回的 worktree 不能直接关。"""
+    w = feature_worktree(data)
+    if mode == 'on' and not w:
+        if one(conn, 'SELECT 1 x FROM cameras WHERE role="crew" AND film_id=? AND seq_key=? LIMIT 1', f['id'], key):
+            fail('already_started', f'{seq_label(f, key)} 的执行者已经在工程目录里开工，中途切到 worktree 会把未提交的改动留在原地',
+                 fix='让它在原地做完；下一个功能开的时候再加 --worktree', exit_code=EXIT_CONFLICT)
+    if mode == 'off' and w and not w.get('landed_at') and wtree.is_worktree(w['path']):
+        st = wtree.status(f['path'], w['path'], w['branch'], w.get('base') or 'main')
+        if st['ahead'] or st['dirty']:
+            fail('worktree_busy', f'{seq_label(f, key)} 的 worktree 里还有没合回的提交或改动', fix=f'mashu worktree land --feature {key}',
+                 exit_code=EXIT_CONFLICT)
+    data['worktree_mode'] = mode
+    if mode == 'on' and data.get('worktree') is False:
+        data.pop('worktree')
+    save_state(f, key, data)
+    audit(conn, 'producer', 'worktree-mode', f['id'], key, mode)
 
 
 def cmd_handoff(args):
@@ -13263,7 +13303,8 @@ CMD_EXAMPLES = {
     'schedule': ['mashu schedule list',
                  'mashu schedule add --id triage --name "工作日早上分拣" --when "weekdays 09:00" --to mashu --prompt "看一遍收件箱和过时卡片" --precheck "git log --since=1.day --oneline | grep -q ."',
                  'mashu schedule enable triage', 'mashu schedule run triage', 'mashu schedule rm triage'],
-    'worktree': ['mashu worktree status', 'mashu worktree land', 'mashu worktree status --feature 23-film --json'],
+    'worktree': ['mashu worktree on --feature 24', 'mashu worktree off --feature 24', 'mashu worktree status',
+                 'mashu worktree land', 'mashu worktree status --feature 23-film --json'],
     'ac': ['mashu ac list', 'mashu ac add "WHEN … THE system SHALL …"', 'mashu ac pass AC-1 --evidence "测试通过"'],
     'note': ['mashu note mashu/16 "补充一条说明"'],
     'release': [
@@ -13412,6 +13453,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('--plan', help='方案文件（需求 + 技术方案 + 验收标准，已和用户谈清楚）；麻薯开功能必填，开好后等用户批准开工')
     s.add_argument('--account', help='归哪个账号（项目有 .mashu/accounts.json 时；不写按 accounts.json 的 features / 改动范围推）')
     s.add_argument('--workdir', help='执行者的工作目录：工程文件夹里已存在的子目录（相对路径）；不写就是工程根目录。项目适配器开功能时也可能自己设')
+    s.add_argument('--worktree', action='store_true', help='子脑判断这个功能要隔离（和别的功能同时改热点文件、周期长、要反复试验）：执行者在独立 git worktree 里做，完成时自动合回')
     s.add_argument('--preset', help='执行者用哪个模型池预设（名或 id，mashu preset list 可查；不能与 --cli / --cli-account 同时用）')
     s.add_argument('--cli', choices=PROVIDERS, help='执行者用哪家 CLI（不写 = 执行者默认）；开工审批卡上用户可以再改')
     s.add_argument('--cli-account', help='执行者用模型池里哪个 Codex 号（cx-2…；要配 --cli codex，不写 = 自动选号）')
@@ -13473,8 +13515,8 @@ def build_parser(include_selfiter=True):
     s.add_argument('--confirm-over', action='store_true', help='存量功能累计已超预算时确认继续')
     s = add('ac', help='验收标准'); s.add_argument('action', choices=['add', 'pass', 'fail', 'list'])
     s.add_argument('arg', nargs='?', help='add：内容；pass/fail：AC 编号'); s.add_argument('--evidence'); s.add_argument('--ref')
-    s = add('worktree', help='功能的隔离 worktree：查看 / 手动合回（#23）')
-    s.add_argument('action', nargs='?', default='status', choices=['status', 'land'])
+    s = add('worktree', help='功能的隔离 worktree：子脑决定 on / off，查看 status，手动合回 land（#23）')
+    s.add_argument('action', nargs='?', default='status', choices=['status', 'land', 'on', 'off'])
     s.add_argument('--feature'); s.add_argument('--project')
     s = add('brain', help='子脑的人格与记忆：status / active / init（#23）')
     s.add_argument('action', nargs='?', default='status', choices=['status', 'active', 'init'])
