@@ -17,6 +17,7 @@
 麻薯与子脑：add-project / new-feature / start / stop / restart / note / memo / report / decide / say / playbook / retro
 """
 import argparse
+import contextlib
 import datetime
 import difflib
 import fcntl
@@ -7001,6 +7002,8 @@ _MODEL_REFRESH_ATTEMPT = {}
 
 def maybe_refresh_models_async(prov):
     """如果 OpenCode 或 Gemini 缓存不存在或超过 1 天，后台异步刷新（加锁，失败只记日志，不阻塞当前请求）。"""
+    if os.environ.get('MASHU_NO_BG_REFRESH'):   # 状态接口测速（state_probe）里不起后台刷新：临时数据目录用完就删
+        return
     f = HOME / ('opencode-models.json' if prov == 'opencode' else 'gemini-models.json')
     now = time.time()
     last_attempt = _MODEL_REFRESH_ATTEMPT.get(prov, 0)
@@ -10006,6 +10009,73 @@ def archive_all_done(conn, film_id):
     return f'已归档 {len(archived)} 个已完成功能' if archived else '没有可归档的已完成功能'
 
 
+SLOW_STATE_SECONDS = 5
+_SLOW_STATE = {'run': 0}
+_SLOW_STATE_LOCK = threading.Lock()
+
+
+def _slow_state_notify(conn, text):
+    """状态接口变慢通知主脑（走调度器内部消息）：同一线上版本每小时最多一次。返回是否发出。"""
+    sha = (runtime_info().get('sha') or '')[:7] or 'unknown'
+    with _SLOW_STATE_LOCK:
+        last = meta_get(conn, f'slow_state_notified:{sha}')
+        if last and time.time() - float(last) < 3600:
+            return False
+        meta_set(conn, f'slow_state_notified:{sha}', time.time())
+    post(conn, 'system', 'assistant', 'report',
+         f'[系统] 状态接口变慢（线上 {sha}）：{text}。网页可能长时间拿不到状态；请查 state/logs 里的 slow-state 事件，'
+         '必要时 mashu-dev release --rollback。', target='assistant')
+    conn.commit()
+    return True
+
+
+def record_state_timing(conn, secs, source, features=None):
+    """#67：/api/state 等生成状态数据的耗时。单次超过 5 秒记 slow-state（warn）；连续 2 次超阈值通知主脑。"""
+    if secs <= SLOW_STATE_SECONDS:
+        _SLOW_STATE['run'] = 0
+        return
+    _SLOW_STATE['run'] += 1
+    sha = runtime_info().get('sha') or ''
+    log_event(conn, 'slow-state', level='warn', value=round(secs, 2), sha=sha[:12], features=features, source=source,
+              run=_SLOW_STATE['run'])
+    if _SLOW_STATE['run'] >= 2:
+        _slow_state_notify(conn, f'连续 {_SLOW_STATE["run"]} 次超过 {SLOW_STATE_SECONDS} 秒，最近一次 {secs:.1f}s（{source}）')
+
+
+def timed_status_data(conn, source='api', fn=None, conn_factory=None):
+    """status_data 加计时（#67）：网页 /api/state、CLI status 都走这里，其中的缓存刷新（嵌套仓库扫描等）一并计入。
+    超过 5 秒还没返回时看门线程先通知主脑（不等它返回），返回后按耗时记 slow-state。"""
+    fn = fn or status_data
+    done = threading.Event()
+    limit = SLOW_STATE_SECONDS
+
+    def watchdog():
+        if done.wait(limit):
+            return
+        try:
+            c2 = (conn_factory or db)()
+            try:
+                _slow_state_notify(c2, f'{limit} 秒还没返回（{source}）')
+            finally:
+                c2.close()
+        except Exception:
+            pass
+
+    threading.Thread(target=watchdog, daemon=True, name='state-watchdog').start()
+    t0 = time.time()
+    try:
+        d = fn(conn)
+    finally:
+        done.set()
+    secs = time.time() - t0
+    try:
+        n = sum(len(f.get('seqs') or f.get('sequences') or []) for f in (d.get('films') or []))
+    except Exception:
+        n = None
+    record_state_timing(conn, secs, source, features=n)
+    return d
+
+
 def status_data(conn):
     alive = alive_panes()
     out_films = []
@@ -10324,7 +10394,7 @@ def cmd_playbook(args):
 
 def cmd_callsheet(args):
     conn = db()
-    data = status_data(conn)
+    data = timed_status_data(conn, source='cli')
     if args.film and not any(f['id'] == args.film for f in data['films']):
         fail('not_found', f'项目列表里没有项目 {args.film}', fix='mashu status 查看已登记项目', exit_code=EXIT_NOT_FOUND)
     if getattr(args, 'json', False):
@@ -10506,55 +10576,91 @@ studio.status_data(conn)
 print('MASHU_STATUS_SECONDS=' + json.dumps(round(time.time() - t, 3)))
 '''
 
+_PROBE_ENV_DROP = ('MASHU_SESSION', 'MASHU_ROLE', 'MASHU_NAME', 'MASHU_FILM', 'MASHU_SEQ', 'MASHU_SEQ_DIR',
+                   'MASHU_HOME', 'MASHU_CONTENT', 'MASHU_MEMORY', 'MASHU_DEV')
 
-def _probe_status_latency(wt, env, tmp_root, target_sha):
-    """发布前用目标提交的代码、真实数据的副本跑一次 status_data，超过 release_status_max_seconds 就拒发。
-    11-29 #21 上线后 /api/state 每次遍历嵌套仓库要 40 秒，网页拿不到状态像配置全没了；单测用小数据测不出来。
-    只复制库和小配置到临时目录，项目工程按真实路径只读扫描，不写真实 state/。"""
-    limit = float(cfg('release_status_max_seconds') or 0)
-    src_db = HOME / 'studio.db'
-    if limit <= 0 or not src_db.is_file():
-        return None
-    home = tmp_root / 'probe-home'
-    home.mkdir()
-    src = sqlite3.connect(f'file:{src_db}?mode=ro', uri=True, timeout=15)
-    dst = sqlite3.connect(home / 'studio.db')
+
+def state_probe(code_dir, *, home=None, limit=None):
+    """状态接口测速（#69，发布门禁、mashu state-probe、check.sh 共用）：用 code_dir 的代码、真实数据的只读副本跑一次 status_data。
+    副本只含 studio.db 的只读备份和几份小配置，放在 0700 临时目录，用完就删；项目工程按真实路径只读扫描。
+    返回 dict(status, seconds, limit, error)：status 为 pass / slow / error / unverified（拿不到真实数据）/ off（上限为 0）。
+    报错内容只给末尾几行并去掉密钥。11-29 #21：/api/state 每次遍历嵌套仓库要 40 秒，单测用小数据测不出来。"""
+    import tempfile
+    home = Path(home or HOME)
+    limit = float(cfg('release_status_max_seconds') if limit is None else limit)
+    res = dict(status='off', seconds=None, limit=limit, error='', code=str(code_dir))
+    if limit <= 0:
+        return res
+    src_db = home / 'studio.db'
+    if not src_db.is_file():
+        return dict(res, status='unverified', error=f'没有真实数据（{src_db} 不存在）')
+    tmp = Path(tempfile.mkdtemp(prefix='mashu-state-probe-')).resolve()
     try:
-        src.backup(dst)
+        os.chmod(tmp, 0o700)
+        ph = tmp / 'home'
+        ph.mkdir()
+        try:
+            src = sqlite3.connect(f'file:{src_db}?mode=ro', uri=True, timeout=15)
+            dst = sqlite3.connect(ph / 'studio.db')
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+                src.close()
+        except sqlite3.Error as exc:
+            return dict(res, status='unverified', error=f'读不了真实数据：{exc}')
+        for p in home.glob('*.json'):
+            if p.is_file():
+                shutil.copy2(p, ph / p.name)
+        for d in ('films', 'statusline', 'live'):
+            if (home / d).is_dir():
+                shutil.copytree(home / d, ph / d, symlinks=True)
+        env = {k: v for k, v in os.environ.items() if k not in _PROBE_ENV_DROP}
+        env['MASHU_HOME'] = str(ph)
+        env['MASHU_NO_BG_REFRESH'] = '1'
+        cap = max(30, int(limit * 6))
+        try:
+            proc = subprocess.run([sys.executable, '-c', _STATUS_PROBE], cwd=str(code_dir), env=env,
+                                  capture_output=True, text=True, timeout=cap)
+        except subprocess.TimeoutExpired:
+            return dict(res, status='slow', error=f'超过 {cap}s 没返回')
+        m = re.search(r'MASHU_STATUS_SECONDS=([0-9.]+)', proc.stdout or '')
+        if proc.returncode != 0 or not m:
+            tail = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-1200:]
+            return dict(res, status='error', error=acct.redact(tail))
+        secs = float(m.group(1))
+        return dict(res, status='pass' if secs <= limit else 'slow', seconds=secs)
     finally:
-        dst.close()
-        src.close()
-    for p in HOME.glob('*.json'):
-        if p.is_file():
-            shutil.copy2(p, home / p.name)
-    for d in ('films', 'statusline', 'live'):
-        if (HOME / d).is_dir():
-            shutil.copytree(HOME / d, home / d, symlinks=True)
-    penv = dict(env, MASHU_HOME=str(home))
-    cap = max(30, int(limit * 6))
-    try:
-        proc = subprocess.run([sys.executable, '-c', _STATUS_PROBE], cwd=str(wt), env=penv,
-                              capture_output=True, text=True, timeout=cap)
-    except subprocess.TimeoutExpired:
-        fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data 超过 {cap}s 没返回（上限 {limit:g}s）',
-             fix='状态页不要在每次请求里做全量扫描或大量 git 调用（加缓存或只看必要仓库），提交后再发布',
-             exit_code=EXIT_RULE, data={'sha': target_sha, 'status_seconds': None, 'limit': limit})
-    m = re.search(r'MASHU_STATUS_SECONDS=([0-9.]+)', proc.stdout or '')
-    if proc.returncode != 0 or not m:
-        tail = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-2000:]
-        fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：用真实数据副本跑状态接口出错：\n{tail}',
-             fix='修复 status_data 的报错并提交后再发布', exit_code=EXIT_RULE,
-             data={'sha': target_sha, 'check_output': tail, 'returncode': proc.returncode})
-    secs = float(m.group(1))
-    if secs > limit:
-        fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data 用真实数据耗时 {secs:.1f}s，超过上限 {limit:g}s',
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _probe_text(r):
+    if r['status'] == 'pass':
+        return f'状态接口 {r["seconds"]:.1f}s（上限 {r["limit"]:g}s）'
+    if r['status'] == 'slow':
+        return (f'状态接口用真实数据耗时 {r["seconds"]:.1f}s，超过上限 {r["limit"]:g}s' if r['seconds'] is not None
+                else f'状态接口{r["error"]}（上限 {r["limit"]:g}s）')
+    if r['status'] == 'unverified':
+        return f'状态接口测速未验证：{r["error"]}'
+    if r['status'] == 'off':
+        return '状态接口测速已关闭（release_status_max_seconds=0）'
+    return f'用真实数据副本跑状态接口出错：\n{r["error"]}'
+
+
+def _probe_gate(code_dir, target_sha):
+    """发布门禁里的测速：slow / error 拒发（check_failed）；unverified / off 放行但记进跳过的检查。返回 state_probe 结果。"""
+    r = state_probe(code_dir)
+    if r['status'] in ('slow', 'error'):
+        fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data {_probe_text(r)}',
              fix='状态页不要在每次请求里做全量扫描或大量 git 调用（加缓存或只看必要仓库），提交后再发布；'
                  '确需放宽改 studio.json 的 release_status_max_seconds',
-             exit_code=EXIT_RULE, data={'sha': target_sha, 'status_seconds': secs, 'limit': limit})
-    return secs
+             exit_code=EXIT_RULE, data={'sha': target_sha, 'status_seconds': r['seconds'], 'limit': r['limit'],
+                                        'check_output': r['error']})
+    return r
 
 
-def _run_release_check(repo, target_sha):
+@contextlib.contextmanager
+def _temp_worktree(repo, target_sha):
     import tempfile
     tmp_root = Path(tempfile.mkdtemp(prefix='mashu-release-check-')).resolve()
     wt = tmp_root / 'wt'
@@ -10563,35 +10669,83 @@ def _run_release_check(repo, target_sha):
         if rc != 0:
             fail('worktree_failed', f'创建发布校验 worktree 失败（{target_sha[:7]}）：{err}',
                  fix='确认目标提交存在且仓库健康后重试', exit_code=EXIT_ERR)
-        check_sh = wt / '.mashu' / 'check.sh'
-        if not check_sh.is_file():
-            return dict(checked=False, skipped=True, output='')
-        env = dict(os.environ)
-        for k in ('MASHU_SESSION', 'MASHU_ROLE', 'MASHU_NAME', 'MASHU_FILM', 'MASHU_SEQ',
-                  'MASHU_SEQ_DIR', 'MASHU_HOME', 'MASHU_CONTENT', 'MASHU_MEMORY', 'MASHU_DEV',
-                  'MASHU_TMUX', 'MASHU_TMUX_SOCKET'):
-            env.pop(k, None)
-        timeout_s = max(60, int(cfg('check_timeout_minutes') * 60))
-        try:
-            proc = subprocess.run(['bash', str(check_sh)], cwd=str(wt), env=env,
-                                  capture_output=True, text=True, timeout=timeout_s)
-        except subprocess.TimeoutExpired as exc:
-            out = ((exc.stdout or '') + '\n' + (exc.stderr or '')).strip()[-2000:]
-            fail('check_failed', f'发布前检查超时（{target_sha[:7]}，超过 {timeout_s}s）',
-                 fix='修复耗时或卡住的检查项并提交后再试', exit_code=EXIT_RULE,
-                 data={'sha': target_sha, 'check_output': out, 'returncode': -1})
-        combined = '\n'.join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x).strip()
-        if proc.returncode != 0:
-            summary = combined[-2000:] if combined else f'退出码 {proc.returncode}'
-            fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：\n{summary}',
-                 fix='修复失败项并提交后再运行 mashu release', exit_code=EXIT_RULE,
-                 data={'sha': target_sha, 'check_output': summary, 'returncode': proc.returncode})
-        probe = _probe_status_latency(wt, env, tmp_root, target_sha)
-        return dict(checked=True, skipped=False, output=combined[-2000:], status_seconds=probe)
+        yield wt
     finally:
         _git_output(repo, 'worktree', 'remove', '--force', str(wt))
         shutil.rmtree(tmp_root, ignore_errors=True)
         _git_output(repo, 'worktree', 'prune')
+
+
+def _run_release_check(repo, target_sha):
+    """完整检查（mashu release）：目标提交的 .mashu/check.sh（单测 + 知识地图）+ 状态接口测速。"""
+    with _temp_worktree(repo, target_sha) as wt:
+        check_sh = wt / '.mashu' / 'check.sh'
+        combined, skipped = '', True
+        if check_sh.is_file():
+            skipped = False
+            env = {k: v for k, v in os.environ.items()
+                   if k not in _PROBE_ENV_DROP + ('MASHU_TMUX', 'MASHU_TMUX_SOCKET')}
+            env['MASHU_STATE_PROBE'] = 'skip'   # 测速由下面的门禁用真实数据跑，check.sh 里不重复
+            timeout_s = max(60, int(cfg('check_timeout_minutes') * 60))
+            try:
+                proc = subprocess.run(['bash', str(check_sh)], cwd=str(wt), env=env,
+                                      capture_output=True, text=True, timeout=timeout_s)
+            except subprocess.TimeoutExpired as exc:
+                out = ((exc.stdout or '') + '\n' + (exc.stderr or '')).strip()[-2000:]
+                fail('check_failed', f'发布前检查超时（{target_sha[:7]}，超过 {timeout_s}s）',
+                     fix='修复耗时或卡住的检查项并提交后再试', exit_code=EXIT_RULE,
+                     data={'sha': target_sha, 'check_output': out, 'returncode': -1})
+            combined = '\n'.join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x).strip()
+            if proc.returncode != 0:
+                summary = combined[-2000:] if combined else f'退出码 {proc.returncode}'
+                fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：\n{summary}',
+                     fix='修复失败项并提交后再运行 mashu release', exit_code=EXIT_RULE,
+                     data={'sha': target_sha, 'check_output': summary, 'returncode': proc.returncode})
+        probe = _probe_gate(wt, target_sha)
+        return dict(checked=not skipped, skipped=skipped, output=combined[-2000:], probe=probe,
+                    status_seconds=probe['seconds'])
+
+
+def release_gate(repo, target_sha, cur_sha, *, full):
+    """发布门禁（#63）：网页「重启服务」、mashu restart-server、mashu release 共用。
+    full（mashu release）：check.sh 单测 + 知识地图 + 状态接口测速。
+    快速（网页按钮、restart-server，用户要求重启要快）：换版本时查语法 + 状态接口测速（约 2 秒），不跑单测；同一版本重启全免。
+    返回 dict(ran, skipped, status_seconds)。"""
+    if not full and target_sha == cur_sha:
+        return dict(ran=[], skipped=['全部（同版本重启）'], status_seconds=None, check_skipped=True)
+    ran, skipped = [], []
+    if full:
+        chk = _run_release_check(repo, target_sha)
+        (skipped if chk['skipped'] else ran).append('check.sh（单测、知识地图）')
+        probe = chk['probe']
+    else:
+        _assert_compiles(repo, target_sha)
+        ran.append('语法')
+        skipped.append('单测')
+        with _temp_worktree(repo, target_sha) as wt:
+            probe = _probe_gate(wt, target_sha)
+    if probe['status'] == 'pass':
+        ran.append(f'状态接口测速 {probe["seconds"]:.1f}s')
+    else:
+        skipped.append(_probe_text(probe))
+    return dict(ran=ran, skipped=skipped, status_seconds=probe['seconds'], check_skipped=not full)
+
+
+def cmd_state_probe(args):
+    """mashu state-probe：用指定代码（默认工作区）和真实数据只读副本测一次状态接口耗时。超限、出错、未验证都返回非 0。"""
+    code = Path(getattr(args, 'code', None) or CONTENT).resolve()
+    if not (code / 'mashu' / 'studio.py').is_file():
+        fail('not_found', f'{code} 下没有 mashu/studio.py', fix='--code 指向麻薯仓库根目录或运行快照目录', exit_code=EXIT_NOT_FOUND)
+    lim = getattr(args, 'limit', None)
+    r = state_probe(code, limit=lim)
+    as_json = getattr(args, 'json', False)
+    if r['status'] in ('pass', 'off'):
+        return out_ok(r, _probe_text(r), as_json=as_json)
+    code_name = {'slow': 'state_slow', 'error': 'state_error', 'unverified': 'unverified'}[r['status']]
+    fail(code_name, _probe_text(r) + ('（未验证不算通过）' if r['status'] == 'unverified' else ''),
+         fix='在有真实数据（state/studio.db）的本机运行' if r['status'] == 'unverified'
+         else '状态页不要在每次请求里做全量扫描或大量 git 调用（加缓存或只看必要仓库）',
+         exit_code=EXIT_RULE, data=r)
 
 
 def schedule_server_restart():
@@ -10615,14 +10769,173 @@ def _assert_compiles(repo, target_sha):
                  fix='修好语法错误并提交后再重启', exit_code=EXIT_RULE, data={'sha': target_sha, 'file': name})
 
 
+def release_identity(conn=None, entry='cli'):
+    """发布 / 重启是谁做的（#65）：网页点击记 executive（用户本人）；CLI 记麻薯会话编号 cam#N，
+    不在麻薯会话里记 external，带着 MASHU_SESSION 却对不上会话的记 unknown。CLI 不再记成 executive。"""
+    if entry == 'web':
+        return dict(entry='web', session='external', actor='executive')
+    sid = os.environ.get('MASHU_SESSION') or ''
+    c = env_camera(conn) if conn is not None else None
+    if c:
+        s = f'cam#{c["id"]}'
+    elif sid:
+        s = 'unknown'
+    else:
+        s = 'external'
+    return dict(entry='cli', session=s, actor=s)
+
+
+CHECK_LOGIC_FILES = ('.mashu/check.sh', 'mashu/release_health.py')
+CHECK_LOGIC_FUNCS = {'release_runtime', 'release_logged', 'restart_auto', 'release_gate', '_run_release_check', '_probe_gate',
+                     'state_probe', '_temp_worktree', '_assert_compiles', '_assert_runtime_compatible', 'cmd_release',
+                     'cmd_restart_server', 'cmd_state_probe', 'spawn_release_health', 'release_provenance',
+                     'ensure_commit_trailer_hook', 'timed_status_data', 'record_state_timing'}
+SESSION_TRAILER = 'Mashu-Session'
+_TRAILER_HOOK = '''#!/bin/sh
+# mashu-session-trailer：麻薯会话里的提交自动带会话编号（调度器安装，见 studio.ensure_commit_trailer_hook）
+case "$MASHU_SESSION" in ''|*[!0-9]*) exit 0;; esac
+git interpret-trailers --in-place --if-exists doNothing --trailer "Mashu-Session: cam#$MASHU_SESSION" "$1" 2>/dev/null || true
+'''
+
+
+def ensure_commit_trailer_hook(repo=None):
+    """#68：给麻薯仓库装 prepare-commit-msg 钩子，会话里的提交自动带 `Mashu-Session: cam#N` trailer，不靠提示词自觉。
+    只装麻薯自己的仓库；已有别人写的钩子就不覆盖。返回 installed / present / foreign / skip。"""
+    repo = Path(repo or CONTENT)
+    if not is_git(repo):
+        return 'skip'
+    rc, out, _ = _git_output(repo, 'rev-parse', '--git-path', 'hooks')
+    if rc != 0 or not out:
+        return 'skip'
+    hooks = Path(out) if Path(out).is_absolute() else repo / out
+    hook = hooks / 'prepare-commit-msg'
+    if hook.exists():
+        try:
+            cur = hook.read_text()
+        except OSError:
+            return 'foreign'
+        if 'mashu-session-trailer' not in cur:
+            return 'foreign'
+        if cur == _TRAILER_HOOK:
+            return 'present'
+    hooks.mkdir(parents=True, exist_ok=True)
+    hook.write_text(_TRAILER_HOOK)
+    hook.chmod(0o755)
+    return 'installed'
+
+
+def release_provenance(repo, old_sha, new_sha):
+    """#68：发布区间里没有会话 trailer 的提交（来源不明），以及改到发布 / 重启检查逻辑的地方（按文件、函数统计增删行）。只做提示。"""
+    out = dict(unknown=[], check_changes=[])
+    if not old_sha or not new_sha or old_sha == new_sha:
+        return out
+    rc, log, _ = _git_output(repo, 'log', f'--format=%H%x1f%s%x1f%(trailers:key={SESSION_TRAILER},valueonly,separator=%x2c)%x1e',
+                             f'{old_sha}..{new_sha}')
+    if rc == 0:
+        for rec in log.split('\x1e'):
+            parts = rec.strip().split('\x1f')
+            if len(parts) >= 2 and parts[0] and not (parts[2].strip() if len(parts) > 2 else ''):
+                out['unknown'].append(f'{parts[0][:7]} {parts[1][:60]}')
+    rc, ns, _ = _git_output(repo, 'diff', '--numstat', old_sha, new_sha, '--', *CHECK_LOGIC_FILES)
+    for line in (ns.splitlines() if rc == 0 else []):
+        a, d, name = (line.split('\t') + ['', '', ''])[:3]
+        out['check_changes'].append(f'{name} +{a}/-{d}')
+    rc, diff, _ = _git_output(repo, 'diff', '-U0', old_sha, new_sha, '--', 'mashu/studio.py', 'mashu/server.py')
+    counts, cur = {}, None
+    for line in (diff.splitlines() if rc == 0 else []):
+        if line.startswith('@@'):
+            m = re.search(r'@@.*@@\s*(?:async\s+)?def\s+(\w+)', line)
+            cur = m.group(1) if m else None
+            continue
+        if line.startswith(('+++', '---')) or not line[:1] in ('+', '-'):
+            continue
+        m = re.match(r'[+-]\s*def\s+(\w+)', line)
+        name = m.group(1) if m else cur
+        if name in CHECK_LOGIC_FUNCS:
+            c = counts.setdefault(name, [0, 0])
+            c[0 if line[0] == '+' else 1] += 1
+    out['check_changes'] += [f'{n} +{a}/-{d}' for n, (a, d) in sorted(counts.items())]
+    return out
+
+
+def _release_detail(ident, old_sha, new_sha, gate=None, prov=None, reason=''):
+    parts = [f'入口={ident["entry"]}', f'会话={ident["session"]}',
+             f'{(old_sha or "")[:7] or "无"} -> {(new_sha or "")[:7]}']
+    if gate is not None:
+        parts.append('已跑=' + ('、'.join(gate.get('ran') or []) or '无'))
+        parts.append('跳过=' + ('、'.join(gate.get('skipped') or []) or '无'))
+    if prov and prov.get('unknown'):
+        parts.append(f'来源不明提交 {len(prov["unknown"])} 个')
+    if prov and prov.get('check_changes'):
+        parts.append('改到检查逻辑：' + '、'.join(prov['check_changes']))
+    return ' '.join(parts) + (f'：{reason}' if reason else '')
+
+
+def _release_notice(conn, ident, old_sha, new_sha, prov):
+    """发布区间有来源不明的提交或改到检查逻辑时提示主脑（只提示，不审批）。"""
+    if not (prov.get('unknown') or prov.get('check_changes')):
+        return
+    lines = [f'[系统] 发布 {old_sha[:7]} -> {new_sha[:7]}（入口 {ident["entry"]}，会话 {ident["session"]}）请留意：']
+    if prov.get('unknown'):
+        lines.append(f'· 没有会话 trailer 的提交 {len(prov["unknown"])} 个（来源不明）：' + '；'.join(prov['unknown'][:8])
+                     + ('…' if len(prov['unknown']) > 8 else ''))
+    if prov.get('check_changes'):
+        lines.append('· 改到发布 / 重启检查逻辑（增删行）：' + '、'.join(prov['check_changes']))
+    post(conn, 'system', 'assistant', 'report', '\n'.join(lines), target='assistant')
+    conn.commit()
+
+
+try:
+    _HEALTH_SRC = (Path(__file__).resolve().parent / 'release_health.py').read_text()
+except OSError:   # 发布进程在内存里留一份：切换快照后磁盘上的文件就是新版的了
+    _HEALTH_SRC = ''
+
+
+def spawn_release_health(new_sha, prev_sha, before):
+    """#64：起一个脱离的子进程，等新实例起来后请求 /api/state（冷启动、缓存后各一次），不过就切回 prev_sha。
+    只给正式部署用（数据目录就是 <仓库>/state）：它会请求固定端口、不过时重启服务，
+    在单测等临时目录里起来会把正在运行的正式服务换掉（11-29 22:12 实测发生过），所以别的目录一律不起。"""
+    if not _HEALTH_SRC:
+        return False
+    try:
+        if HOME.resolve() != (CONTENT / 'state').resolve():
+            return False
+    except OSError:
+        return False
+    try:
+        token = cfgfile.ensure_web_token(HOME / 'studio.json')
+    except Exception:
+        token = ''
+    hc = dict(url=f'http://127.0.0.1:{cfg("port")}/api/state', token=token, new_sha=new_sha, prev_sha=prev_sha,
+              before=before, limit=float(cfg('release_status_max_seconds') or 5) or 5, wait_up=90, wait_back=60,
+              home=str(HOME), content=str(CONTENT), runtime_dir=str(runtime_dir()),
+              restart_cmd=['bash', '-c', './start.sh restart'], python=sys.executable)
+    env = {k: v for k, v in os.environ.items() if k not in ('MASHU_SESSION', 'MASHU_DEV')}
+    subprocess.Popen([sys.executable, '-c', _HEALTH_SRC, json.dumps(hc, ensure_ascii=False)], cwd=str(CONTENT), env=env,
+                     start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return True
+
+
+def _state_counts(conn):
+    try:
+        return dict(films=len(films(conn)), presets=len(presets_state()[0]))
+    except Exception:
+        return {}
+
+
 def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False,
-                    actor='executive', reason='', restart=True, restart_fn=None, check=True):
+                    actor=None, reason='', restart=True, restart_fn=None, check=True, entry='cli', health_fn=None):
     """发布已提交快照到 state/runtime/ 并重启服务（或 --rollback / --same / --dry-run）。
-    check=False（网页「重启服务」、mashu restart-server）：不跑单测和状态接口测速，只做毫秒级的快照兼容和语法检查，几秒内重启；
-    测试放在开发迭代时（执行者收尾检查、mashu release）跑。"""
+    check=True（mashu release）跑完整门禁；check=False（网页「重启服务」、mashu restart-server）跑快速门禁：
+    换版本查语法和状态接口测速，同版本全免（见 release_gate）。entry=web/cli 决定审计里的入口和会话。
+    换版本并重启后由 health_fn（网页和 CLI 入口传 spawn_release_health；不传就不做）做上线后健康检查，不过自动切回。"""
     if sum(bool(x) for x in (rollback, same, sha)) > 1:
         fail('usage_error', '--rollback、--same 和 --sha 不能同时使用',
              fix='只传其中一个选项，例如 mashu release --rollback 或 mashu release --same', exit_code=EXIT_USAGE)
+    ident = release_identity(conn, entry)
+    if actor and entry != 'web':
+        ident = dict(ident, actor=actor, session=actor if actor not in ('executive', 'assistant') else ident['session'])
+    actor = ident['actor']
     repo = CONTENT
     HOME.mkdir(parents=True, exist_ok=True)
     lock_path = HOME / '.release.lock'
@@ -10646,7 +10959,9 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 if dry_run:
                     return dict(mode='same', dry_run=True, sha=info['sha'], prev_sha=meta.get('prev_sha') or '',
                                 restarting=False, reason=reason or '')
-                audit(conn, actor, 'restart-server', None, None, reason or '保持当前版本重启服务')
+                audit(conn, actor, 'restart-server', None, None,
+                      _release_detail(ident, info['sha'], info['sha'], dict(ran=[], skipped=['全部（同版本重启）']),
+                                      reason=reason or '保持当前版本重启服务'))
                 if restart:
                     (restart_fn or schedule_server_restart)()
                 return dict(mode='same', dry_run=False, sha=info['sha'], prev_sha=meta.get('prev_sha') or '',
@@ -10676,7 +10991,7 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                            reason=reason or '回滚到上一版本')
                 write_runtime_meta(rec)
                 audit(conn, actor, 'release-rollback', None, None,
-                      f'{(cur_sha[:7] + " -> ") if cur_sha else ""}{target_sha[:7]}' + (f'：{reason}' if reason else ''))
+                      _release_detail(ident, cur_sha, target_sha, dict(ran=[], skipped=['全部（回滚）']), reason=reason))
                 if restart:
                     (restart_fn or schedule_server_restart)()
                 return dict(mode='rollback', dry_run=False, sha=target_sha, prev_sha=rec['prev_sha'],
@@ -10689,27 +11004,32 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 fail('invalid_sha', f'找不到提交：{ref}' + (f'（{err}）' if err else ''),
                      fix='检查提交号后重试，例如 git log -n 5 --oneline', exit_code=EXIT_NOT_FOUND)
             _assert_runtime_compatible(repo, target_sha)
-            if check:
-                chk = _run_release_check(repo, target_sha)
-            else:
-                _assert_compiles(repo, target_sha)
-                chk = dict(skipped=True)
+            gate = release_gate(repo, target_sha, cur_sha, full=bool(check))
             if dry_run:
                 return dict(mode='release', dry_run=True, sha=target_sha, prev_sha=cur_sha,
-                            check_passed=bool(check), check_skipped=bool(chk.get('skipped')),
-                            restarting=False, reason=reason or '')
+                            check_passed=True, check_skipped=bool(gate.get('check_skipped')),
+                            checks_ran=gate['ran'], checks_skipped=gate['skipped'],
+                            status_seconds=gate.get('status_seconds'), restarting=False, reason=reason or '')
+            prov = release_provenance(repo, cur_sha, target_sha)
+            before = _state_counts(conn)
             _checkout_runtime(repo, rdir, target_sha)
             ts = now_iso()
             new_prev = cur_sha if (cur_sha and cur_sha != target_sha) else (meta.get('prev_sha') or '')
             rec = dict(sha=target_sha, released_at=ts, released_by=actor, prev_sha=new_prev, reason=reason or '')
             write_runtime_meta(rec)
-            audit(conn, actor, 'release', None, None,
-                  f'{(cur_sha[:7] + " -> ") if cur_sha else ""}{target_sha[:7]}' + (f'：{reason}' if reason else ''))
+            audit(conn, actor, 'release', None, None, _release_detail(ident, cur_sha, target_sha, gate, prov, reason))
+            _release_notice(conn, ident, cur_sha, target_sha, prov)
+            health = False
             if restart:
                 (restart_fn or schedule_server_restart)()
+                if cur_sha and cur_sha != target_sha:
+                    health = bool(health_fn(target_sha, cur_sha, before)) if health_fn else False
             return dict(mode='release', dry_run=False, sha=target_sha, prev_sha=new_prev,
-                        released_at=ts, released_by=actor, check_passed=bool(check),
-                        check_skipped=bool(chk.get('skipped')), restarting=bool(restart), reason=reason or '')
+                        released_at=ts, released_by=actor, check_passed=True,
+                        check_skipped=bool(gate.get('check_skipped')), checks_ran=gate['ran'],
+                        checks_skipped=gate['skipped'], status_seconds=gate.get('status_seconds'),
+                        unknown_commits=prov['unknown'], check_changes=prov['check_changes'],
+                        health_check=health, restarting=bool(restart), reason=reason or '')
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
 
@@ -10721,13 +11041,13 @@ def release_logged(conn, **kw):
     except MashuError as exc:
         if exc.code != 'usage_error' and not kw.get('dry_run'):
             log_event(conn, 'release-fail', level='warn', code=exc.code, err=str(exc.message)[:500], actor=kw.get('actor'),
-                      sha=kw.get('sha'), rollback=bool(kw.get('rollback')) or None)
+                      entry=kw.get('entry'), sha=kw.get('sha'), rollback=bool(kw.get('rollback')) or None)
         raise
 
 
 def restart_auto(conn, **kw):
     """网页「重启服务」按钮：线上快照落后已提交代码（ahead>0）时切到 HEAD 并重启，不落后时只重启。
-    不跑单测（用户要求重启要快，测试放在开发迭代时跑），只拦快照不兼容和语法错误。"""
+    用户要求重启要快：不跑单测，但换版本必须过语法和状态接口测速（约 2 秒，release_gate 快速档），同版本重启全免。"""
     ahead = int(runtime_info().get('ahead') or 0)
     for k in ('same', 'sha', 'rollback'):
         kw.pop(k, None)
@@ -10739,9 +11059,9 @@ def restart_auto(conn, **kw):
 def _require_release_actor(conn):
     c = caller(conn)
     if c and c['role'] != 'assistant':
-        fail('permission_denied', '只有主脑和用户能发布或重启服务；子脑和执行者请让用户点网页右上角「重启服务」',
-             fix='在回复里提醒用户点网页右上角「重启服务」按钮', exit_code=EXIT_RULE)
-    return c, ('assistant' if c else 'executive')
+        fail('permission_denied', '只有主脑和用户能发布或重启服务；子脑和执行者交付后请主脑发布',
+             fix='mashu report 请主脑执行 mashu-dev release；自测状态接口耗时用 mashu state-probe', exit_code=EXIT_RULE)
+    return c, release_identity(conn, 'cli')['actor']
 
 
 def _release_summary(res):
@@ -10779,6 +11099,7 @@ def cmd_release(args):
         actor=actor,
         reason=getattr(args, 'reason', None) or '',
         restart=not bool(getattr(args, 'no_restart', False)),
+        health_fn=spawn_release_health,
     )
     out_ok(res, _release_summary(res), as_json=getattr(args, 'json', False))
 
@@ -10798,7 +11119,7 @@ def cmd_restart_server(args):
             cfm_cmd += f' --sha {shlex.quote(sha)}'
         if args.reason:
             cfm_cmd += f' --reason {shlex.quote(args.reason)}'
-        changes = ['保持当前版本重启网页服务与调度器进程'] if same else ['更新 state/runtime/ 快照到目标提交（不跑单测，只查语法）并重启网页服务与调度器']
+        changes = ['保持当前版本重启网页服务与调度器进程'] if same else ['更新 state/runtime/ 快照到目标提交（不跑单测；换版本查语法和状态接口测速）并重启网页服务与调度器，上线后自动健康检查，不过切回旧版']
         confirm_or_fail(args, 'confirm_required', '重启网页服务与调度器会断开网页连接数秒（各受管会话不受影响），请确认',
                         cfm_cmd, changes=changes)
     res = release_logged(
@@ -10809,6 +11130,7 @@ def cmd_restart_server(args):
         actor=actor,
         reason=args.reason or '',
         check=False,
+        health_fn=spawn_release_health,
     )
     out_ok(res, _release_summary(res), as_json=getattr(args, 'json', False))
 
@@ -11900,6 +12222,10 @@ CMD_EXAMPLES = {
         'mashu release --rollback',
         'mashu release --same',
     ],
+    'state-probe': [
+        'mashu state-probe',
+        'mashu state-probe --code state/runtime --json',
+    ],
     'restart-server': [
         'mashu restart-server --reason "新代码已提交" --confirm',
         'mashu restart-server --same --reason "仅重启服务" --confirm',
@@ -12122,6 +12448,9 @@ def build_parser(include_selfiter=True):
     s.add_argument('--same', action='store_true', help='不换版本，仅重启服务')
     s.add_argument('--sha', help='指定发布的提交（默认 HEAD）')
     s.add_argument('--dry-run', action='store_true', help='只跑检查并预览结果，不切换快照也不重启')
+    s = add('state-probe', help='状态接口测速：用指定代码和真实数据只读副本跑一次 status_data，超限 / 出错 / 未验证返回非 0')
+    s.add_argument('--code', help='代码目录（默认工作区；可指运行快照 state/runtime）')
+    s.add_argument('--limit', type=float, help='耗时上限秒数（默认 release_status_max_seconds=5）')
     add('tick')
     s = add('init', help='首次安装：检查依赖、建 state/、写默认配置（可重复跑）')
     s.add_argument('--scan-root', action='append', help='扫描未登记工程的根目录（可多次；默认 ~/workspace）')
@@ -12262,7 +12591,7 @@ def main(argv=None):
         'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills,
         'statusline': cmd_statusline, 'hook-prompt': cmd_hook_prompt, 'hook-stop': cmd_hook_stop, 'hook-notify': cmd_hook_notify,
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,
-        'release': cmd_release, 'restart-server': cmd_restart_server, 'gemini-models': cmd_gemini_models, 'platforms': cmd_platforms,
+        'release': cmd_release, 'restart-server': cmd_restart_server, 'state-probe': cmd_state_probe, 'gemini-models': cmd_gemini_models, 'platforms': cmd_platforms,
         'opencode-models': cmd_opencode_models, 'init': cmd_init, 'account': cmd_account, 'preset': cmd_preset, 'config': cmd_config,
         'self-iterate': lambda a: __import__('selfiter').cmd(a)}[cmd]
     try:

@@ -93,6 +93,9 @@ class StableRuntimeBase(unittest.TestCase):
         studio.MEMORY = self.repo / 'docs' / 'memory'
         studio.MEMORY_INDEX = studio.MEMORY / 'index.md'
         self.addCleanup(self._restore_studio)
+        # 发布门禁的状态接口测速：单测按模块并行时机器忙，小数据也可能超过默认 5s；要测超限的用例自己 patch 成更小的值
+        studio.CONFIG_OVERRIDES['release_status_max_seconds'] = 60
+        self.addCleanup(studio.CONFIG_OVERRIDES.pop, 'release_status_max_seconds', None)
         self.conn = studio.db()
         self.addCleanup(self.conn.close)
 

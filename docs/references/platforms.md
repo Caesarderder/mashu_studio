@@ -226,6 +226,10 @@ Codex 也支持兼容 OpenAI Responses 的 API 号：在模型池点「加 API �
   - `mashu release [--sha <提交>] [--dry-run] [--no-restart] [--json]`：默认发布工作区 `HEAD`（只发布已提交内容，忽略未提交改动）。先在临时 worktree 里对目标提交跑 `.mashu/check.sh`（单测 + docs 校验），再用目标代码和真实数据副本（`studio.db` 只读备份 + 小配置，项目工程只读扫描）跑一次 `status_data`，耗时超过 `release_status_max_seconds`（默认 5 秒，0 关闭）也算不过；失败则拒绝发布并返回 `code=check_failed`、线上 sha 不变；通过后将 `state/runtime/` 切到目标 sha、原子写入 `state/runtime.json`（记 `sha`、`released_at`、`released_by`、`prev_sha`），随后调用 `start.sh restart` 重启网页服务与调度器（加 `--no-restart` 时仅更新快照不重启）。
   - `mashu release --rollback`：切回 `state/runtime.json` 中的 `prev_sha` 并重启，跳过检查，用于救火。
   - `mashu release --same` / `mashu restart-server --same --confirm`：不换版本，仅重启服务。
+  - 发布门禁（`release_gate`，网页按钮、`restart-server`、`release` 共用）：`release` 跑完整检查；网页按钮和 `restart-server` 换版本时只查语法和状态接口测速，不跑单测；同一版本重启全免。
+  - 上线后健康检查（`mashu/release_health.py`）：网页按钮和 CLI 换版本并重启后，脱离的子进程请求新实例 `/api/state`，冷启动和缓存后各请求一次。要求 HTTP 200、`runtime.sha` 是新版本、耗时不超过上限、项目数和预设数不少于切换前；任一不过就切回 `prev_sha` 并重启，记 `error` 事件（`where=release-health`），并在主对话提示「新版本没通过检查，已回到旧版，数据未动」。只在数据目录是 `<仓库>/state` 时启用。
+  - 发布审计：`detail` 以「入口=web|cli 会话=cam#N|external|unknown 旧 -> 新 已跑=… 跳过=…」开头。网页点击的 actor 是 `executive`；CLI 的 actor 记会话编号，不记成 `executive`。麻薯仓库装有 `prepare-commit-msg` 钩子，麻薯会话里的提交会自动带 `Mashu-Session: cam#N` trailer。发布区间里有没带这个 trailer 的提交（来源不明），或改到了发布 / 重启检查逻辑时，会在审计和主脑通知里列出（只提示，不审批）。
+  - 状态接口计时：每次生成状态数据都计时，单次超过 5 秒记 `slow-state`（warn）；连续 2 次超时或 5 秒还没返回，通知主脑，同一线上版本每小时最多通知一次。
   - 权限与 `restart-server` 一致：仅主脑和终端用户可用，子脑和执行者不可发布；网页右上角显示「线上版本 `<短 sha>` · 工作区已领先 N 个提交」与「有 N 个提交待发布」按钮，点击等价于发布并重启，失败时弹窗展示完整失败原因且不卡住。
 - **回滚本特性**：`git revert` 对应提交后删除 `state/runtime/`，`bin/mashu` 与 `start.sh` 在快照不存在时自动回到旧行为。
 

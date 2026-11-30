@@ -36,7 +36,7 @@ class V2Base(SelfIterBase):
                           (ts, kind, level, json.dumps(detail, ensure_ascii=False)))
         self.conn.commit()
 
-    def audit_at(self, ts, action, actor='executive', detail='网页按钮重启服务'):
+    def audit_at(self, ts, action, actor='executive', detail='入口=web 会话=external a1 -> a1：网页按钮重启服务'):
         self.conn.execute('INSERT INTO audit(ts, actor, action, detail) VALUES(?,?,?,?)', (iso_at(ts), actor, action, detail))
         self.conn.commit()
 

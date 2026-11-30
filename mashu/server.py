@@ -191,7 +191,7 @@ class Handler(BaseHTTPRequestHandler):
                 d['server'] = dict(started=STARTED, stale=code_stale(), snapshot_age=round(time.time() - LAST_STATE['at'], 1))
                 return self.send_json(d)
             try:
-                d = studio.status_data(conn)
+                d = studio.timed_status_data(conn, source='api')
             finally:
                 self.lock.release()
             for r in d.get('inbox') or []:
@@ -412,7 +412,7 @@ class Handler(BaseHTTPRequestHandler):
                 studio.log_event(studio.db(), 'error', level='error', where=f'POST {url.path}',
                                  err=studio.acct.redact(f'{type(exc).__name__}: {exc}')[:500])
                 return self.send_json({'error': studio.acct.redact(f'{type(exc).__name__}: {exc}')}, 500)
-        if url.path == '/api/restart-server':   # 发布快照并重启服务：网页按钮（auto）不跑单测，几秒重启；不占全局锁
+        if url.path == '/api/restart-server':   # 发布快照并重启服务：网页按钮（auto）不跑单测，换版本过语法和状态接口测速；不占全局锁
             try:
                 data = self.body() or {}
                 # 都走 studio.release_runtime（release_logged 失败时记事件；auto：网页按钮用，落后已提交代码就发布并重启，不落后只重启）
@@ -423,9 +423,10 @@ class Handler(BaseHTTPRequestHandler):
                     rollback=bool(data.get('rollback')),
                     same=bool(data.get('same')),
                     dry_run=bool(data.get('dry_run')),
-                    actor='executive',
+                    entry='web',
                     reason=(data.get('reason') or '').strip() or '网页按钮重启服务',
                     restart_fn=restart_later,
+                    health_fn=studio.spawn_release_health,
                 )
                 return self.send_json({'ok': True, **res})
             except studio.MashuError as exc:
@@ -862,6 +863,10 @@ def main():
     Handler.token, Handler.port = load_token(), port
     studio.hooks_settings()
     studio.ensure_memory()
+    try:
+        studio.ensure_commit_trailer_hook()   # 麻薯会话里的提交自动带会话 trailer（#68）
+    except Exception:
+        pass
     conn = studio.db()
     for f in studio.films(conn):
         studio.ensure_film_docs(f)

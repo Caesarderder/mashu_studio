@@ -211,8 +211,9 @@ def incident_candidates(conn, now):
         pass
     for a in rows(conn, 'SELECT * FROM audit WHERE action="release-rollback" AND ts>? ORDER BY id', hour_iso)[-1:]:
         out.append(('release-rollback', 'release', '线上快照回滚', short(f'{a["actor"]}：{a["detail"]}', 300), ts_of(a['ts'])))
-    clicks = rows(conn, 'SELECT * FROM audit WHERE actor="executive" AND action IN ("restart-server","release") AND ts>? ORDER BY id',
-                  hour_iso)
+    # 只数网页点击（#65）：CLI 的发布记会话编号，网页点击的审计带「入口=web」
+    clicks = rows(conn, 'SELECT * FROM audit WHERE actor="executive" AND action IN ("restart-server","release") AND ts>? '
+                        'AND detail LIKE "入口=web%" ORDER BY id', hour_iso)
     if len(clicks) >= RESTART_CLICKS:
         out.append(('restart-clicks', 'user', f'用户 1 小时内点了 {len(clicks)} 次重启 / 发布',
                     '；'.join(f'{c["ts"][11:16]} {c["action"]} {short(c["detail"], 60)}' for c in clicks[-6:]), ts_of(clicks[-1]['ts'])))

@@ -31,6 +31,19 @@ else
   echo "Ran $total tests（${#pids[@]} 个模块并行）"
   echo OK
 fi
+# 状态接口测速（#69）：改到 mashu/studio.py 或 mashu/server.py（相对线上版本或工作区未提交）时，
+# 用工作区代码和真实数据只读副本跑一次 status_data，超 5 秒、出错、拿不到真实数据（未验证）都不算通过。
+# mashu release 自己在门禁里测，会传 MASHU_STATE_PROBE=skip。
+if [[ "${MASHU_STATE_PROBE:-}" != skip ]]; then
+  STATE_DIR="${MASHU_HOME:-state}"
+  base="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("sha",""))' "$STATE_DIR/runtime.json" 2>/dev/null || true)"
+  changed="$( { [[ -n "$base" ]] && git diff --name-only "$base" HEAD 2>/dev/null; git diff --name-only HEAD 2>/dev/null; } | sort -u || true)"
+  if [[ -z "$base" ]] || grep -qxE 'mashu/(studio|server)\.py' <<<"$changed"; then
+    MASHU_HOME="$STATE_DIR" bin/mashu-dev state-probe || { echo 'ERROR 状态接口测速未通过（见上一行；未验证也不算通过）'; exit 1; }
+  else
+    echo '状态接口测速：未改 studio.py / server.py，跳过'
+  fi
+fi
 if [[ "${MASHU_DOCS_MANAGED:-}" != 1 ]]; then
   python3 skills/caesar-docs/scripts/caesar_docs.py validate
 fi
