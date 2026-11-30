@@ -223,7 +223,7 @@ Codex 也支持兼容 OpenAI Responses 的 API 号：在模型池点「加 API �
   - `bin/mashu-dev`：固定设置 `MASHU_DEV=1` 运行当前工作区代码，供开发手测使用；手测时须配合独立的临时 `MASHU_HOME`（如 `MASHU_HOME=/tmp/mashu-dev bin/mashu-dev status`），不要碰正式 `state/`。
   - `start.sh`：存在支持 `MASHU_CONTENT` 与 `release_runtime` 的快照时，启动快照里的 `mashu/server.py`。在 `./start.sh restart` 模式下，若检测到 `state/runtime/` 是不支持 `MASHU_CONTENT` 或 `release_runtime` 的旧快照，会先调用工作区 `studio.py release --no-restart` 自动从 `HEAD` 校验并升级快照，再重启服务（检查失败则在停服前中止）；也可直接由主脑/用户执行 `bin/mashu-dev release` 完成旧快照升级。
 - **发布即重启**：
-  - `mashu release [--sha <提交>] [--dry-run] [--no-restart] [--json]`：默认发布工作区 `HEAD`（只发布已提交内容，忽略未提交改动）。先在临时 worktree 里对目标提交跑 `.mashu/check.sh`（单测 + docs 校验），失败则拒绝发布并返回 `code=check_failed`、线上 sha 不变；通过后将 `state/runtime/` 切到目标 sha、原子写入 `state/runtime.json`（记 `sha`、`released_at`、`released_by`、`prev_sha`），随后调用 `start.sh restart` 重启网页服务与调度器（加 `--no-restart` 时仅更新快照不重启）。
+  - `mashu release [--sha <提交>] [--dry-run] [--no-restart] [--json]`：默认发布工作区 `HEAD`（只发布已提交内容，忽略未提交改动）。先在临时 worktree 里对目标提交跑 `.mashu/check.sh`（单测 + docs 校验），再用目标代码和真实数据副本（`studio.db` 只读备份 + 小配置，项目工程只读扫描）跑一次 `status_data`，耗时超过 `release_status_max_seconds`（默认 5 秒，0 关闭）也算不过；失败则拒绝发布并返回 `code=check_failed`、线上 sha 不变；通过后将 `state/runtime/` 切到目标 sha、原子写入 `state/runtime.json`（记 `sha`、`released_at`、`released_by`、`prev_sha`），随后调用 `start.sh restart` 重启网页服务与调度器（加 `--no-restart` 时仅更新快照不重启）。
   - `mashu release --rollback`：切回 `state/runtime.json` 中的 `prev_sha` 并重启，跳过检查，用于救火。
   - `mashu release --same` / `mashu restart-server --same --confirm`：不换版本，仅重启服务。
   - 权限与 `restart-server` 一致：仅主脑和终端用户可用，子脑和执行者不可发布；网页右上角显示「线上版本 `<短 sha>` · 工作区已领先 N 个提交」与「有 N 个提交待发布」按钮，点击等价于发布并重启，失败时弹窗展示完整失败原因且不卡住。

@@ -97,6 +97,7 @@ DEFAULTS = dict(
     prices={},
     read_slots=3,                 # 只读阶段（方案）的并发上限，和写代码的并发槽分开
     check_timeout_minutes=20,
+    release_status_max_seconds=5,  # 发布前用真实数据副本跑一次状态接口，超过这个秒数拒发（0 = 不查）
     digest_times=['09:00', '18:00'],
     user_gates=['irreversible'],  # 只有这些要用户审批（闸门名，或 'stage-entry' = 工作流里标为用户批准的阶段进入）；其余由麻薯批
     strict_checks=False,          # True：自动检查、验收标准、未提交改动、范围冲突不过就打回；False：只提醒，交给子脑判断
@@ -10495,6 +10496,64 @@ def _assert_runtime_compatible(repo, target_sha):
              fix='发布 HEAD 或 #17 stable-runtime（59d21ba）之后的提交', exit_code=EXIT_RULE)
 
 
+_STATUS_PROBE = r'''
+import json, sys, time
+sys.path.insert(0, 'mashu')
+import studio
+conn = studio.db()
+t = time.time()
+studio.status_data(conn)
+print('MASHU_STATUS_SECONDS=' + json.dumps(round(time.time() - t, 3)))
+'''
+
+
+def _probe_status_latency(wt, env, tmp_root, target_sha):
+    """发布前用目标提交的代码、真实数据的副本跑一次 status_data，超过 release_status_max_seconds 就拒发。
+    11-29 #21 上线后 /api/state 每次遍历嵌套仓库要 40 秒，网页拿不到状态像配置全没了；单测用小数据测不出来。
+    只复制库和小配置到临时目录，项目工程按真实路径只读扫描，不写真实 state/。"""
+    limit = float(cfg('release_status_max_seconds') or 0)
+    src_db = HOME / 'studio.db'
+    if limit <= 0 or not src_db.is_file():
+        return None
+    home = tmp_root / 'probe-home'
+    home.mkdir()
+    src = sqlite3.connect(f'file:{src_db}?mode=ro', uri=True, timeout=15)
+    dst = sqlite3.connect(home / 'studio.db')
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    for p in HOME.glob('*.json'):
+        if p.is_file():
+            shutil.copy2(p, home / p.name)
+    for d in ('films', 'statusline', 'live'):
+        if (HOME / d).is_dir():
+            shutil.copytree(HOME / d, home / d, symlinks=True)
+    penv = dict(env, MASHU_HOME=str(home))
+    cap = max(30, int(limit * 6))
+    try:
+        proc = subprocess.run([sys.executable, '-c', _STATUS_PROBE], cwd=str(wt), env=penv,
+                              capture_output=True, text=True, timeout=cap)
+    except subprocess.TimeoutExpired:
+        fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data 超过 {cap}s 没返回（上限 {limit:g}s）',
+             fix='状态页不要在每次请求里做全量扫描或大量 git 调用（加缓存或只看必要仓库），提交后再发布',
+             exit_code=EXIT_RULE, data={'sha': target_sha, 'status_seconds': None, 'limit': limit})
+    m = re.search(r'MASHU_STATUS_SECONDS=([0-9.]+)', proc.stdout or '')
+    if proc.returncode != 0 or not m:
+        tail = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-2000:]
+        fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：用真实数据副本跑状态接口出错：\n{tail}',
+             fix='修复 status_data 的报错并提交后再发布', exit_code=EXIT_RULE,
+             data={'sha': target_sha, 'check_output': tail, 'returncode': proc.returncode})
+    secs = float(m.group(1))
+    if secs > limit:
+        fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data 用真实数据耗时 {secs:.1f}s，超过上限 {limit:g}s',
+             fix='状态页不要在每次请求里做全量扫描或大量 git 调用（加缓存或只看必要仓库），提交后再发布；'
+                 '确需放宽改 studio.json 的 release_status_max_seconds',
+             exit_code=EXIT_RULE, data={'sha': target_sha, 'status_seconds': secs, 'limit': limit})
+    return secs
+
+
 def _run_release_check(repo, target_sha):
     import tempfile
     tmp_root = Path(tempfile.mkdtemp(prefix='mashu-release-check-')).resolve()
@@ -10527,7 +10586,8 @@ def _run_release_check(repo, target_sha):
             fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：\n{summary}',
                  fix='修复失败项并提交后再运行 mashu release', exit_code=EXIT_RULE,
                  data={'sha': target_sha, 'check_output': summary, 'returncode': proc.returncode})
-        return dict(checked=True, skipped=False, output=combined[-2000:])
+        probe = _probe_status_latency(wt, env, tmp_root, target_sha)
+        return dict(checked=True, skipped=False, output=combined[-2000:], status_seconds=probe)
     finally:
         _git_output(repo, 'worktree', 'remove', '--force', str(wt))
         shutil.rmtree(tmp_root, ignore_errors=True)
