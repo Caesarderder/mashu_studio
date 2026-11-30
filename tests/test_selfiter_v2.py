@@ -395,7 +395,7 @@ class TestRestartAuto(unittest.TestCase):
                 with inner.assertRaises(studio.MashuError):                          # mashu release 照旧跑检查
                     (inner.repo / '.mashu' / 'check.sh').write_text('#!/usr/bin/env bash\nexit 1\n')
                     studio.release_runtime(inner.conn, actor='executive', sha=_commit_all(inner.repo, 'dev'), restart=False)
-                inner.assertIn('restartServer({ auto: true })', (Path(studio.__file__).parent.parent / 'web' / 'app.js').read_text())
+                inner.assertIn('restartServer({ same: true })', (Path(studio.__file__).parent.parent / 'web' / 'app.js').read_text())
 
         r = unittest.TestResult()
         T().run(r)
