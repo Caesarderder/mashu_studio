@@ -343,9 +343,11 @@ class TestMaterialV2(V2Base):
     def test_user_ops_counts_and_cues(self):
         f, key, cam = self.seed()
         now = time.time()
+        day_start = time.mktime(datetime.date.today().timetuple())
+        base = max(now - 3600, day_start + 1)
         for k in range(11):
-            self.audit_at(now - 3600 + k * 60, 'restart-server')
-        self.audit_at(now - 60, 'sign', detail='#1 kickoff：批准开工')
+            self.audit_at(min(base + k, now), 'restart-server')
+        self.audit_at(min(max(now - 60, day_start + 1), now), 'sign', detail='#1 kickoff：批准开工')
         studio.post(self.conn, 'producer', 'builda', 'reply', '做完了，请点右上角「重启服务」生效')
         rep = studio.create_report(self.conn, 'ask', cam, 'builda', key, '推不推？', summary='推送', options=['推', '不推'])
         rid = rep['id'] if isinstance(rep, dict) else rep
