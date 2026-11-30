@@ -11212,27 +11212,176 @@ def _assert_runtime_compatible(repo, target_sha):
 
 _STATUS_PROBE = r'''
 import json, sys, time
+t_imp = time.time()
 sys.path.insert(0, 'mashu')
 import studio
+imp_s = round(time.time() - t_imp, 3)
+t_db = time.time()
 conn = studio.db()
+db_s = round(time.time() - t_db, 3)
+phases = {'import': imp_s, 'db': db_s}
+_depth = [0]
+for _name in ('alive_panes', 'live_replies', 'seq_state', 'all_feature_commits', 'platforms_view', 'cli_accounts', 'runtime_info'):
+    _orig = getattr(studio, _name, None)
+    if callable(_orig):
+        def _make(_n, _fn):
+            def _w(*a, **kw):
+                _depth[0] += 1
+                _t0 = time.time()
+                try:
+                    return _fn(*a, **kw)
+                finally:
+                    _dt = time.time() - _t0
+                    _depth[0] -= 1
+                    if _depth[0] == 0:
+                        phases[_n] = round(phases.get(_n, 0.0) + _dt, 3)
+            return _w
+        setattr(studio, _name, _make(_name, _orig))
 t = time.time()
 studio.status_data(conn)
-print('MASHU_STATUS_SECONDS=' + json.dumps(round(time.time() - t, 3)))
+st_s = round(time.time() - t, 3)
+inner = sum(v for k, v in phases.items() if k not in ('import', 'db'))
+phases['other'] = round(max(0.0, st_s - inner), 3)
+print('MASHU_STATUS_SECONDS=' + json.dumps(st_s))
+print('MASHU_STATUS_PHASES=' + json.dumps(phases, ensure_ascii=False))
 '''
 
 _PROBE_ENV_DROP = ('MASHU_SESSION', 'MASHU_ROLE', 'MASHU_NAME', 'MASHU_FILM', 'MASHU_SEQ', 'MASHU_SEQ_DIR',
                    'MASHU_HOME', 'MASHU_CONTENT', 'MASHU_MEMORY', 'MASHU_DEV')
 
 
-def state_probe(code_dir, *, home=None, limit=None):
-    """状态接口测速（#69，发布门禁、mashu state-probe、check.sh 共用）：用 code_dir 的代码、真实数据的只读副本跑一次 status_data。
+def _system_load():
+    """返回 (load1, load5, load15, ncpu)；拿不到系统负载时前三项为 None。"""
+    ncpu = os.cpu_count() or 1
+    try:
+        l1, l5, l15 = os.getloadavg()
+        return round(l1, 2), round(l5, 2), round(l15, 2), ncpu
+    except (OSError, AttributeError):
+        return None, None, None, ncpu
+
+
+def _format_load(load, ncpu=None):
+    if not load or load[0] is None:
+        return ''
+    s = f'{load[0]:.2f}/{load[1]:.2f}/{load[2]:.2f}'
+    return f'{s}（{ncpu} 核）' if ncpu else s
+
+
+def _format_phases(phases, top=5):
+    if not isinstance(phases, dict) or not phases:
+        return ''
+    items = [(k, float(v)) for k, v in phases.items() if isinstance(v, (int, float)) and v >= 0.01]
+    items.sort(key=lambda kv: -kv[1])
+    return ', '.join(f'{k} {v:.2f}s' for k, v in items[:top])
+
+
+def _run_probe_once(code_dir, ph, limit):
+    """在已准备好的只读数据副本 ph 上跑一次 status_data，返回耗时、系统负载和分段耗时。"""
+    env = {k: v for k, v in os.environ.items() if k not in _PROBE_ENV_DROP}
+    env['MASHU_HOME'] = str(ph)
+    env['MASHU_NO_BG_REFRESH'] = '1'
+    cap = max(30, int(limit * 6))
+    try:
+        proc = subprocess.run([sys.executable, '-c', _STATUS_PROBE], cwd=str(code_dir), env=env,
+                              capture_output=True, text=True, timeout=cap)
+    except subprocess.TimeoutExpired:
+        l1, l5, l15, ncpu = _system_load()
+        return dict(status='slow', seconds=None, error=f'超过 {cap}s 没返回',
+                    load=[l1, l5, l15] if l1 is not None else None, load1=l1, ncpu=ncpu, phases={})
+    l1, l5, l15, ncpu = _system_load()
+    load = [l1, l5, l15] if l1 is not None else None
+    m = re.search(r'MASHU_STATUS_SECONDS=([0-9.]+)', proc.stdout or '')
+    if proc.returncode != 0 or not m:
+        tail = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-1200:]
+        return dict(status='error', seconds=None, error=acct.redact(tail), load=load, load1=l1, ncpu=ncpu, phases={})
+    secs = float(m.group(1))
+    phases = {}
+    pm = re.search(r'MASHU_STATUS_PHASES=(\{[^\n]*\})', proc.stdout or '')
+    if pm:
+        try:
+            got = json.loads(pm.group(1))
+            if isinstance(got, dict):
+                phases = got
+        except ValueError:
+            pass
+    return dict(status='pass' if secs <= limit else 'slow', seconds=secs, error='',
+                load=load, load1=l1, ncpu=ncpu, phases=phases)
+
+
+def _record_state_probe(home, sha, run, limit, *, verdict=None, baseline=None, retest=None):
+    """#75：每次测速记 sha、耗时、负载；仅在负载 < 核数、耗时 > 2s 且 > 历史基线 2 倍时打 WARN。返回 (hist_baseline, warn)。"""
+    import statistics
+    dbp = Path(home) / 'studio.db'
+    secs = run.get('seconds')
+    l1 = run.get('load1')
+    ncpu = run.get('ncpu') or 1
+    hist_baseline = None
+    warn = False
+    if not dbp.is_file():
+        return hist_baseline, warn
+    try:
+        conn = sqlite3.connect(dbp, timeout=15)
+        try:
+            conn.executescript(EVENTS_SCHEMA)
+            prev = conn.execute('SELECT value, detail FROM events WHERE kind="state-probe" ORDER BY id DESC LIMIT 30').fetchall()
+            low_samples, any_samples = [], []
+            for val, raw in prev:
+                if val is None:
+                    continue
+                try:
+                    d = json.loads(raw or '{}')
+                except ValueError:
+                    d = {}
+                if d.get('status') != 'pass':
+                    continue
+                v = float(val)
+                any_samples.append(v)
+                pl1, pncpu = d.get('load1'), d.get('ncpu') or ncpu
+                if pl1 is None or (pncpu and pl1 < pncpu):
+                    low_samples.append(v)
+            samples = low_samples or any_samples
+            if samples:
+                hist_baseline = round(float(statistics.median(samples)), 3)
+            low_load = l1 is not None and ncpu > 0 and l1 < ncpu
+            warn = bool(low_load and secs is not None and secs > 2.0
+                        and hist_baseline is not None and hist_baseline > 0 and secs > hist_baseline * 2.0)
+            detail = {k: v for k, v in dict(
+                sha=(sha or '')[:12], status=run['status'], seconds=secs, limit=limit,
+                load=run.get('load'), load1=l1, ncpu=ncpu, phases=run.get('phases') or None,
+                baseline_seconds=hist_baseline, warn=warn,
+                verdict=verdict or None, baseline=baseline, retest=retest,
+            ).items() if v is not None}
+            level = 'warn' if warn else 'info'
+            conn.execute('INSERT INTO events(ts, kind, level, value, detail) VALUES(?,?,?,?,?)',
+                         (time.time(), 'state-probe', level, round(secs, 3) if secs is not None else None,
+                          json.dumps(detail, ensure_ascii=False, default=str)))
+            conn.commit()
+        finally:
+            conn.close()
+        logs = Path(home) / 'logs'
+        logs.mkdir(exist_ok=True)
+        with open(logs / f'events-{time.strftime("%Y-%m")}.jsonl', 'a') as fh:
+            fh.write(json.dumps(dict(ts=now_iso(), kind='state-probe', level='warn' if warn else 'info',
+                                     value=round(secs, 3) if secs is not None else None, **detail),
+                                ensure_ascii=False, default=str) + '\n')
+    except Exception:
+        pass
+    return hist_baseline, warn
+
+
+def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None, baseline_sha=None, record=True):
+    """状态接口测速（#69/#74/#75，发布门禁、mashu state-probe、check.sh 共用）：用 code_dir 的代码、真实数据的只读副本跑一次 status_data。
     副本只含 studio.db 的只读备份和几份小配置，放在 0700 临时目录，用完就删；项目工程按真实路径只读扫描。
-    返回 dict(status, seconds, limit, error)：status 为 pass / slow / error / unverified（拿不到真实数据）/ off（上限为 0）。
-    报错内容只给末尾几行并去掉密钥。11-29 #21：/api/state 每次遍历嵌套仓库要 40 秒，单测用小数据测不出来。"""
+    #74：超限时记 load average 和分段耗时，用同一份数据测线上版本作基线再复测一次，产出 verdict（新版独慢 / 新旧都慢），5s 线不放宽。
+    #75：每次测速记 sha、耗时、负载到 events(state-probe)，只在负载 < 核数、耗时 > 2s 且 > 基线 2 倍时打 WARN。"""
     import tempfile
     home = Path(home or HOME)
+    code_dir = Path(code_dir)
     limit = float(cfg('release_status_max_seconds') if limit is None else limit)
-    res = dict(status='off', seconds=None, limit=limit, error='', code=str(code_dir))
+    target_sha = sha or git_head(code_dir) or ''
+    res = dict(status='off', seconds=None, limit=limit, error='', code=str(code_dir), sha=target_sha[:12],
+               load=None, load1=None, ncpu=os.cpu_count() or 1, phases={},
+               verdict='', baseline=None, retest=None, baseline_seconds=None, warn=False)
     if limit <= 0:
         return res
     src_db = home / 'studio.db'
@@ -11243,6 +11392,7 @@ def state_probe(code_dir, *, home=None, limit=None):
         os.chmod(tmp, 0o700)
         ph = tmp / 'home'
         ph.mkdir()
+        t_copy = time.time()
         try:
             src = sqlite3.connect(f'file:{src_db}?mode=ro', uri=True, timeout=15)
             dst = sqlite3.connect(ph / 'studio.db')
@@ -11259,31 +11409,79 @@ def state_probe(code_dir, *, home=None, limit=None):
         for d in ('films', 'statusline', 'live'):
             if (home / d).is_dir():
                 shutil.copytree(home / d, ph / d, symlinks=True)
-        env = {k: v for k, v in os.environ.items() if k not in _PROBE_ENV_DROP}
-        env['MASHU_HOME'] = str(ph)
-        env['MASHU_NO_BG_REFRESH'] = '1'
-        cap = max(30, int(limit * 6))
-        try:
-            proc = subprocess.run([sys.executable, '-c', _STATUS_PROBE], cwd=str(code_dir), env=env,
-                                  capture_output=True, text=True, timeout=cap)
-        except subprocess.TimeoutExpired:
-            return dict(res, status='slow', error=f'超过 {cap}s 没返回')
-        m = re.search(r'MASHU_STATUS_SECONDS=([0-9.]+)', proc.stdout or '')
-        if proc.returncode != 0 or not m:
-            tail = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-1200:]
-            return dict(res, status='error', error=acct.redact(tail))
-        secs = float(m.group(1))
-        return dict(res, status='pass' if secs <= limit else 'slow', seconds=secs)
+        copy_s = round(time.time() - t_copy, 3)
+
+        r1 = _run_probe_once(code_dir, ph, limit)
+        r1['phases']['copy'] = copy_s
+        res.update(status=r1['status'], seconds=r1['seconds'], error=r1['error'],
+                   load=r1['load'], load1=r1['load1'], ncpu=r1['ncpu'], phases=r1['phases'])
+
+        # #74：测速超限时，用同一份只读数据副本测线上版本作基线，再复测目标版本一次；5s 线不放宽
+        if r1['status'] == 'slow':
+            b_code = Path(baseline_code) if baseline_code else (home / 'runtime')
+            same_dir = False
+            try:
+                same_dir = b_code.resolve() == code_dir.resolve()
+            except OSError:
+                pass
+            if not same_dir and (b_code / 'mashu' / 'studio.py').is_file():
+                b_sha = baseline_sha or git_head(b_code) or (read_runtime_meta().get('sha') or '')
+                b1 = _run_probe_once(b_code, ph, limit)
+                r2 = _run_probe_once(code_dir, ph, limit)
+                res['baseline'] = dict(sha=b_sha[:12], status=b1['status'], seconds=b1['seconds'],
+                                       load=b1['load'], phases=b1['phases'], error=b1['error'])
+                res['retest'] = dict(status=r2['status'], seconds=r2['seconds'],
+                                     load=r2['load'], phases=r2['phases'], error=r2['error'])
+                if b1['status'] == 'slow':
+                    res['verdict'] = '新旧都慢'
+                elif b1['status'] == 'pass' and r2['status'] == 'slow':
+                    res['verdict'] = '新版独慢'
+                elif b1['status'] == 'pass' and r2['status'] == 'pass':
+                    if (r2['seconds'] is not None and b1['seconds'] is not None
+                            and r2['seconds'] > max(b1['seconds'] * 2.0, 2.0)):
+                        res['verdict'] = '新版独慢（复测回落仍偏慢）'
+                    else:
+                        res['verdict'] = '新旧都慢（偶发波动，复测已回落）'
+                else:
+                    res['verdict'] = '基线出错'
+            else:
+                res['verdict'] = '无线上基线'
+
+        if record and r1['status'] in ('pass', 'slow'):
+            hist_b, warn = _record_state_probe(home, target_sha, r1, limit,
+                                               verdict=res['verdict'], baseline=res['baseline'], retest=res['retest'])
+            res['baseline_seconds'] = hist_b
+            res['warn'] = warn
+        return res
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _probe_text(r):
+    ld = _format_load(r.get('load'), r.get('ncpu'))
+    ph = _format_phases(r.get('phases'))
     if r['status'] == 'pass':
-        return f'状态接口 {r["seconds"]:.1f}s（上限 {r["limit"]:g}s）'
+        base = f'状态接口 {r["seconds"]:.1f}s（上限 {r["limit"]:g}s' + (f'，load {ld}' if ld else '') + '）'
+        if r.get('warn'):
+            b = r.get('baseline_seconds')
+            base += f' WARN：低负载下超过 2s 且超过基线 {b:.2f}s 的 2 倍' + (f'（分段：{ph}）' if ph else '')
+        return base
     if r['status'] == 'slow':
-        return (f'状态接口用真实数据耗时 {r["seconds"]:.1f}s，超过上限 {r["limit"]:g}s' if r['seconds'] is not None
-                else f'状态接口{r["error"]}（上限 {r["limit"]:g}s）')
+        v = f'【{r["verdict"]}】' if r.get('verdict') else ''
+        head = (f'{v}状态接口用真实数据耗时 {r["seconds"]:.1f}s，超过上限 {r["limit"]:g}s' if r['seconds'] is not None
+                else f'{v}状态接口{r["error"]}（上限 {r["limit"]:g}s）')
+        parts = [head]
+        if ld:
+            parts.append(f'load {ld}')
+        b, rt = r.get('baseline'), r.get('retest')
+        if isinstance(b, dict) and isinstance(rt, dict):
+            b_s = f'{b["seconds"]:.1f}s' if b.get('seconds') is not None else (b.get('error') or b.get('status') or '?')
+            r_s = f'{rt["seconds"]:.1f}s' if rt.get('seconds') is not None else (rt.get('error') or rt.get('status') or '?')
+            b_tag = f'({b["sha"][:7]})' if b.get('sha') else ''
+            parts.append(f'同数据对照：线上基线{b_tag} {b_s} / 复测 {r_s}')
+        if ph:
+            parts.append(f'分段：{ph}')
+        return '；'.join(parts)
     if r['status'] == 'unverified':
         return f'状态接口测速未验证：{r["error"]}'
     if r['status'] == 'off':
@@ -11291,15 +11489,18 @@ def _probe_text(r):
     return f'用真实数据副本跑状态接口出错：\n{r["error"]}'
 
 
-def _probe_gate(code_dir, target_sha):
+def _probe_gate(code_dir, target_sha, cur_sha=None):
     """发布门禁里的测速：slow / error 拒发（check_failed）；unverified / off 放行但记进跳过的检查。返回 state_probe 结果。"""
-    r = state_probe(code_dir)
+    b_code = runtime_dir() if (cur_sha != target_sha and (runtime_dir() / 'mashu' / 'studio.py').is_file()) else None
+    r = state_probe(code_dir, sha=target_sha, baseline_code=b_code, baseline_sha=cur_sha)
     if r['status'] in ('slow', 'error'):
         fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data {_probe_text(r)}',
              fix='状态页不要在每次请求里做全量扫描或大量 git 调用（加缓存或只看必要仓库），提交后再发布；'
                  '确需放宽改 studio.json 的 release_status_max_seconds',
              exit_code=EXIT_RULE, data={'sha': target_sha, 'status_seconds': r['seconds'], 'limit': r['limit'],
-                                        'check_output': r['error']})
+                                        'check_output': r['error'], 'verdict': r.get('verdict'),
+                                        'load': r.get('load'), 'ncpu': r.get('ncpu'), 'phases': r.get('phases'),
+                                        'baseline': r.get('baseline'), 'retest': r.get('retest')})
     return r
 
 
@@ -11320,7 +11521,7 @@ def _temp_worktree(repo, target_sha):
         _git_output(repo, 'worktree', 'prune')
 
 
-def _run_release_check(repo, target_sha):
+def _run_release_check(repo, target_sha, cur_sha=None):
     """完整检查（mashu release）：目标提交的 .mashu/check.sh（单测 + 知识地图）+ 状态接口测速。"""
     with _temp_worktree(repo, target_sha) as wt:
         check_sh = wt / '.mashu' / 'check.sh'
@@ -11345,7 +11546,7 @@ def _run_release_check(repo, target_sha):
                 fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：\n{summary}',
                      fix='修复失败项并提交后再运行 mashu release', exit_code=EXIT_RULE,
                      data={'sha': target_sha, 'check_output': summary, 'returncode': proc.returncode})
-        probe = _probe_gate(wt, target_sha)
+        probe = _probe_gate(wt, target_sha, cur_sha=cur_sha)
         return dict(checked=not skipped, skipped=skipped, output=combined[-2000:], probe=probe,
                     status_seconds=probe['seconds'])
 
@@ -11359,7 +11560,7 @@ def release_gate(repo, target_sha, cur_sha, *, full):
         return dict(ran=[], skipped=['全部（同版本重启）'], status_seconds=None, check_skipped=True)
     ran, skipped = [], []
     if full:
-        chk = _run_release_check(repo, target_sha)
+        chk = _run_release_check(repo, target_sha, cur_sha=cur_sha)
         (skipped if chk['skipped'] else ran).append('check.sh（单测、知识地图）')
         probe = chk['probe']
     else:
@@ -11367,9 +11568,9 @@ def release_gate(repo, target_sha, cur_sha, *, full):
         ran.append('语法')
         skipped.append('单测')
         with _temp_worktree(repo, target_sha) as wt:
-            probe = _probe_gate(wt, target_sha)
+            probe = _probe_gate(wt, target_sha, cur_sha=cur_sha)
     if probe['status'] == 'pass':
-        ran.append(f'状态接口测速 {probe["seconds"]:.1f}s')
+        ran.append(f'状态接口测速 {probe["seconds"]:.1f}s' + ('（WARN）' if probe.get('warn') else ''))
     else:
         skipped.append(_probe_text(probe))
     return dict(ran=ran, skipped=skipped, status_seconds=probe['seconds'], check_skipped=not full)
@@ -11431,10 +11632,10 @@ def release_identity(conn=None, entry='cli'):
 
 CHECK_LOGIC_FILES = ('.mashu/check.sh', 'mashu/release_health.py')
 CHECK_LOGIC_FUNCS = {'release_runtime', 'release_logged', 'restart_auto', 'release_gate', '_run_release_check', '_probe_gate',
-                     'state_probe', '_temp_worktree', '_assert_compiles', '_assert_runtime_compatible', 'cmd_release',
-                     'cmd_restart_server', 'cmd_state_probe', 'spawn_release_health', 'release_provenance',
-                     'ensure_commit_trailer_hook', 'timed_status_data', 'record_state_timing', 'quarantined',
-                     '_keep_runtime_meta'}
+                     'state_probe', '_run_probe_once', '_record_state_probe', '_temp_worktree', '_assert_compiles',
+                     '_assert_runtime_compatible', 'cmd_release', 'cmd_restart_server', 'cmd_state_probe',
+                     'spawn_release_health', 'release_provenance', 'ensure_commit_trailer_hook', 'timed_status_data',
+                     'record_state_timing', 'quarantined', '_keep_runtime_meta'}
 SESSION_TRAILER = 'Mashu-Session'
 _TRAILER_HOOK = '''#!/bin/sh
 # mashu-session-trailer：麻薯会话里的提交自动带会话编号（调度器安装，见 studio.ensure_commit_trailer_hook）
@@ -11758,8 +11959,12 @@ def release_logged(conn, **kw):
         return release_runtime(conn, **kw)
     except MashuError as exc:
         if exc.code != 'usage_error' and not kw.get('dry_run'):
+            d = exc.data if isinstance(exc.data, dict) else {}
             log_event(conn, 'release-fail', level='warn', code=exc.code, err=str(exc.message)[:500], actor=kw.get('actor'),
-                      entry=kw.get('entry'), sha=kw.get('sha'), rollback=bool(kw.get('rollback')) or None)
+                      entry=kw.get('entry'), sha=d.get('sha') or kw.get('sha'), rollback=bool(kw.get('rollback')) or None,
+                      verdict=d.get('verdict') or None, status_seconds=d.get('status_seconds'),
+                      load=d.get('load'), ncpu=d.get('ncpu'), phases=d.get('phases') or None,
+                      baseline=d.get('baseline'), retest=d.get('retest'))
         raise
 
 
