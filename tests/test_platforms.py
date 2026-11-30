@@ -541,6 +541,7 @@ class TestQuotaStudio(PlatBase):
             done.set()
 
         orig_fn = studio.refresh_opencode_models
+        prev_no_bg = os.environ.pop('MASHU_NO_BG_REFRESH', None)
         studio.refresh_opencode_models = fake_refresh
         try:
             studio._MODEL_REFRESH_ATTEMPT.clear()
@@ -569,6 +570,8 @@ class TestQuotaStudio(PlatBase):
             self.assertEqual(called, ['opencode'])
         finally:
             studio.refresh_opencode_models = orig_fn
+            if prev_no_bg is not None:
+                os.environ['MASHU_NO_BG_REFRESH'] = prev_no_bg
 
 
 if __name__ == '__main__':

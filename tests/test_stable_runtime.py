@@ -96,6 +96,11 @@ class StableRuntimeBase(unittest.TestCase):
         # 发布门禁的状态接口测速：单测按模块并行时机器忙，小数据也可能超过默认 5s；要测超限的用例自己 patch 成更小的值
         studio.CONFIG_OVERRIDES['release_status_max_seconds'] = 60
         self.addCleanup(studio.CONFIG_OVERRIDES.pop, 'release_status_max_seconds', None)
+        prev_no_bg = os.environ.get('MASHU_NO_BG_REFRESH')
+        os.environ['MASHU_NO_BG_REFRESH'] = '1'
+        self.addCleanup(
+            lambda: os.environ.pop('MASHU_NO_BG_REFRESH', None) if prev_no_bg is None else os.environ.__setitem__('MASHU_NO_BG_REFRESH', prev_no_bg)
+        )
         self.conn = studio.db()
         self.addCleanup(self.conn.close)
 
@@ -110,6 +115,7 @@ class StableRuntimeBase(unittest.TestCase):
             env.pop(k, None)
         env['MASHU_HOME'] = str(self.home)
         env['MASHU_CONTENT'] = str(self.repo)
+        env.setdefault('MASHU_NO_BG_REFRESH', '1')
         if extra:
             env.update(extra)
         return env

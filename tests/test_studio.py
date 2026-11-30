@@ -58,6 +58,11 @@ class Base(unittest.TestCase):
         self.addCleanup(studio.CONFIG_OVERRIDES.clear)
         self.addCleanup(lambda: subprocess.run(['tmux', '-L', self.socket, 'kill-server'], capture_output=True))
         os.environ['MASHU_TEST_LOG'] = str(self.log)
+        prev_no_bg = os.environ.get('MASHU_NO_BG_REFRESH')
+        os.environ['MASHU_NO_BG_REFRESH'] = '1'
+        self.addCleanup(
+            lambda: os.environ.pop('MASHU_NO_BG_REFRESH', None) if prev_no_bg is None else os.environ.__setitem__('MASHU_NO_BG_REFRESH', prev_no_bg)
+        )
         self.saved_warm = studio.WARMUP_SECONDS
         studio.WARMUP_SECONDS = 0
         self.addCleanup(setattr, studio, 'WARMUP_SECONDS', self.saved_warm)

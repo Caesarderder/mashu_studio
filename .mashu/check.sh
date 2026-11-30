@@ -3,6 +3,8 @@ set -eu
 cd "$(dirname "$0")/.."
 # 单测按模块并行跑（各模块用独立临时目录和 tmux socket，互不干扰）：串行约 2.5 分钟，并行约 45 秒，
 # 网页「重启服务」发布前要跑它，越快重启越快。MASHU_TEST_SERIAL=1 退回串行。
+# 禁止单测触发后台 opencode/gemini 模型刷新（否则每个临时目录残留 62 MB .opencode/node_modules）。
+export MASHU_NO_BG_REFRESH=1
 if [[ "${MASHU_TEST_SERIAL:-}" == 1 ]]; then
   python3 -m unittest discover -s tests || { echo 'ERROR 麻薯单测失败'; exit 1; }
 else
