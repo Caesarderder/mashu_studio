@@ -69,7 +69,7 @@ ACTIVE = ('queued', 'running', 'idle')
 LIVE = ('running', 'idle')
 
 DEFAULTS = dict(
-    brain_review_enabled=True,    # #23：每个项目自动建「子脑每日复盘」定时任务（有活动才唤醒子脑整理自己的人格与记忆）
+    brain_review_enabled=False,   # #23：默认关闭（验收后再开）；打开后给每个项目建「子脑每日复盘」定时任务（建出默认停用，确认后再启用）
     brain_review_time='03:30',
     stages=3,                     # 并发槽：每个账号（Claude、Codex 每个号、Gemini、OpenCode 各算一个）同时跑的写代码执行者上限；总数不封顶
     producer_desks=3,             # 子脑并发：同时运行中的子脑上限
@@ -1238,7 +1238,7 @@ def ensure_brain_schedules(conn, now=None):
             try:
                 schedule_action(conn, dict(
                     action='add', id=sid, name=f'{f["title"]} 子脑每日复盘', when=f'daily {cfg("brain_review_time")}', to=f['id'],
-                    prompt=brain_review_prompt(f), grace_minutes=180, enabled=True,
+                    prompt=brain_review_prompt(f), grace_minutes=180, enabled=False,
                     precheck=f'{shlex.quote(str(BIN / "mashu"))} brain active {shlex.quote(f["id"])} --hours 24'))
             except (ValueError, LookupError, PermissionError) as e:
                 log_event(conn, 'brain-schedule-fail', level='warn', film=f['id'], err=str(e))

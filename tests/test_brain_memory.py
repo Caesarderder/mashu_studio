@@ -105,11 +105,17 @@ class BrainStudioTest(unittest.TestCase):
         self.assertEqual(studio.brain_active(self.conn, 'demo'), 1)
 
     def test_schedule_created_once(self):
+        # 默认关闭：不自动建定时任务
+        studio.ensure_brain_schedules(self.conn, now=time.time())
+        self.assertEqual(studio.schedules_all(), [])
+        # 显式打开后建一次，且新建默认停用（等确认后再启用）
+        studio.CONFIG_OVERRIDES['brain_review_enabled'] = True
+        studio._BRAIN_SCHED['at'] = 0.0
         studio.ensure_brain_schedules(self.conn, now=time.time())
         items = studio.schedules_all()
         self.assertEqual([x['id'] for x in items], ['brain-demo'])
         it = items[0]
-        self.assertTrue(it['enabled'])
+        self.assertFalse(it['enabled'])
         self.assertEqual(it['to'], 'demo')
         self.assertIn('brain active demo', it['precheck'])
         self.assertIn('caesar-docs', it['prompt'])
