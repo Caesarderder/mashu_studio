@@ -2195,7 +2195,9 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
         create_report(conn, 'gate', by, f['id'], key, text, summary=f'批准开工 #{num}：{title or slug}',
                       options=['批准开工', '先别'], gate='kickoff', meta=dict(exec=ex, budget=budget_cfg))
         return f, key, None
-    cam, _ = request_crew(conn, f, key, continue_prompt(f, key, f'新功能的需求（来自{by["name"] if by else "用户"}）：\n{brief}'))
+    need = (brief or '').strip() or (f'（没写需求，只有标题「{title or slug}」。先看标题、项目资料和最近的对话推断；'
+                                     '推断不了就 mashu send up 问一句，别凭空开工）')
+    cam, _ = request_crew(conn, f, key, continue_prompt(f, key, f'新功能的需求（来自{by["name"] if by else "用户"}）：\n{need}'))
     return f, key, cam
 
 
@@ -5066,7 +5068,7 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
                  f'确实要取代旧卡加 --supersedes {prev["id"]}，紧急且无关加 --urgent。',
                  fix=f'mashu inbox 或 mashu send {to} "…" --supersedes {prev["id"]}', exit_code=EXIT_RULE,
                  data=dict(pending_id=prev['id'], pending_summary=prev['summary']))
-    q = text or ''
+    q = re.sub(r'!?\[([^\]]*)\]\([^)]*\)', r'\1', text or '')     # 截图 / 文件链接只算说明文字（#23：界面确认卡带几张图就超 400 字）
     if kind == 'ask' and mt == 'ask' and not human and (len(q) > ASK_MAX_CHARS or q.count('？') + q.count('?') > 2):
         fail('ask_too_long',
              f'这条请示 {len(q)} 字、{q.count("？") + q.count("?")} 个问号：一条请示只问一件事，正文一两句（≤{ASK_MAX_CHARS}字、≤2个问号）。',
@@ -6623,6 +6625,12 @@ def delivery_text(conn, m):
 ACK_ONLY = re.compile(r'^\W*(收到|好的|好|明白|了解|知道了|ok|okay|嗯|行|没问题|已收到|收到了)[。.!！~\s]*$', re.I)
 
 
+def piggyback_only(m):
+    """只捎带、不唤醒的消息：执行者之间点对点的抄送（借鉴 Orca「状态不唤醒」）。
+    子脑在线时等有正事要送才一起送，不在线时不为它拉起会话。"""
+    return m['kind'] == 'notice' and (m['text'] or '').startswith('[点对点 ')
+
+
 def low_priority(conn, m):
     """可以攒着一起投的消息：转呈回复、通报类上报。批复、请示、指示、用户的话都立即投。"""
     if m['kind'] == 'forward':
@@ -6661,7 +6669,9 @@ def deliver(conn):
         except (TypeError, ValueError):
             return 1e9
     for c, msgs in live.values():
-        urgent = [m for m in msgs if not low_priority(conn, m)]
+        if all(piggyback_only(m) for m in msgs):
+            continue            # 只有点对点抄送：不打断，等有正事时捎带
+        urgent = [m for m in msgs if not low_priority(conn, m) and not piggyback_only(m)]
         idle = c['last_stop'] >= c['last_active']
         if not urgent and not (idle and any(age(m) >= cfg('batch_seconds') for m in msgs)):
             continue            # 只有低优先级的：攒够时间、对方空闲时再一起投
@@ -6675,6 +6685,8 @@ def deliver(conn):
         conn.commit()
     # 收件人不运行中：带着消息开机位
     for t, msgs in held.items():
+        if all(piggyback_only(m) for m in msgs):
+            continue            # 只有点对点抄送：不为它拉起会话
         extra = '\n\n'.join(delivery_text(conn, m) for m in msgs)
         last_from = msgs[-1]['sender']
         if t == 'assistant':
@@ -9615,6 +9627,17 @@ GIT_FORBIDDEN = [
     (re.compile(r'\bgit\s+commit\s+(?:[^\n;&|]*\s)?(?:-[a-zA-Z]*a[a-zA-Z]*|--all)' + _GIT_STOP), 'git commit -a'),
 ]
 PROTECTED_STATE = re.compile(r'\.mashu/[^\s]*(?:acceptance|state)\.json')
+_STATE_REDIRECT = re.compile(r'>>?\s*["\']?[^\s;|&<>]*(?:acceptance|state)\.json')
+_STATE_WRITE_CMD = re.compile(r'\bsed\s+(?:-\S+\s+)*-i|\btee\b|\bmv\b|\bcp\b|\brm\b|\btruncate\b|\bdd\b|\bperl\s+-p?i')
+_SCRIPT_WRITE = re.compile(r'\b(?:python3?|perl|ruby|node)\b[\s\S]*(?:write|json\.dump\(|open\([^)]*["\'][wax]|os\.replace|\.replace\(\s*[\'"/]|unlink|rename|truncate)')
+
+
+def writes_protected_state(cmd):
+    """命令会不会写 state.json / acceptance.json：只拦真写（重定向到它、sed -i、tee、mv/cp/rm、脚本里写文件），
+    cat / jq / python 读一下、带 2>/dev/null 都放行（#23：只读也被拦，执行者绕路浪费轮次）。"""
+    if not cmd or not PROTECTED_STATE.search(cmd):
+        return False
+    return bool(_STATE_REDIRECT.search(cmd) or _STATE_WRITE_CMD.search(cmd) or _SCRIPT_WRITE.search(cmd))
 
 
 def forbidden_git(cmd):
@@ -9894,7 +9917,7 @@ def _pretool(tool, ti):
     if c['role'] == 'crew' and f:
         if tool == 'Bash':
             cmd = ti.get('command', '')
-            if PROTECTED_STATE.search(cmd) and re.search(r'>|\bsed\s+-i|\btee\b|\bmv\b|\bcp\b|\brm\b|python|perl|ruby|node', cmd):
+            if writes_protected_state(cmd):
                 return deny('acceptance.json 和 state.json 只能用 mashu ac / mashu feature 修改')
         elif tool in ('Edit', 'Write', 'MultiEdit', 'NotebookEdit'):
             why = edit_guard(conn, c, f, ti.get('file_path') or ti.get('notebook_path') or '')
