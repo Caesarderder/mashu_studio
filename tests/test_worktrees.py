@@ -98,6 +98,7 @@ class WorktreeModuleTest(unittest.TestCase):
         with self.assertRaises(wtree.WorktreeError) as cm:
             wtree.land(self.repo, self.wt, 'mashu/1-a', 'main')
         self.assertEqual(cm.exception.code, 'dirty')
+        self.assertEqual(cm.exception.files, ['app.txt'])          # porcelain 首行开头的空格不能被吃掉
         _run(self.wt, 'git', 'commit', '-am', '[demo#1] mine')
         _commit(self.repo, 'app.txt', 'theirs\n', 'theirs')
         with self.assertRaises(wtree.WorktreeError) as cm:

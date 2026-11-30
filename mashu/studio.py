@@ -45,6 +45,7 @@ import accounts as acct  # noqa: E402   账号池：Codex / Gemini 多账号（#
 import docs_governance as docs  # noqa: E402
 import skill_sync as skills_dist  # noqa: E402
 import worktrees as wtree  # noqa: E402   执行者按功能开的 git worktree（#23）
+import schedules as sched  # noqa: E402   定时任务（#23）
 
 CODE = Path(__file__).resolve().parent.parent
 CONTENT = Path(os.environ.get('MASHU_CONTENT') or (
@@ -968,6 +969,215 @@ def worktree_tick(conn, now=None):
                     continue
             ok, why = wtree.remove(f['path'], w['path'], w['branch'])
             log_event(conn, 'worktree-sweep', level='info' if ok else 'warn', film=f['id'], seq=s['key'], msg=why)
+
+
+# ---------- 定时任务（#23，借鉴 Orca automations）----------
+# 定义在主配置 settings.schedules；运行记录在 meta 的 schedule:<id>（{last_slot, history}）。
+
+_SCHED = {'at': 0.0, 'pending': {}}
+
+
+def schedules_all():
+    raw = ((_studio_cfg().get('settings') or {}).get('schedules')) or []
+    out = []
+    for it in raw if isinstance(raw, list) else []:
+        try:
+            out.append(sched.normalize(it))
+        except ValueError:
+            continue
+    return out
+
+
+def schedules_save(fn):
+    def apply(cur):
+        lst = (cur.get('settings') or {}).get('schedules')
+        cur.setdefault('settings', {})['schedules'] = fn(list(lst) if isinstance(lst, list) else [])
+        return cur
+    cfgfile.update_config(HOME / 'studio.json', apply)
+    _cfg_cache['mtime'] = None
+
+
+def schedule_state(conn, sid):
+    try:
+        return json.loads(meta_get(conn, f'schedule:{sid}') or '{}')
+    except ValueError:
+        return {}
+
+
+def schedule_state_set(conn, sid, st):
+    meta_set(conn, f'schedule:{sid}', json.dumps(st, ensure_ascii=False))
+
+
+def schedule_target(conn, to):
+    """to → (频道, 投递目标, 项目)。boss=主脑，<项目>=子脑，<项目>/<功能>=执行者。找不到抛 ValueError。"""
+    to = (to or '').strip()
+    if to in ('boss', 'assistant'):
+        return 'assistant', 'assistant', None
+    fid, _, key = to.partition('/')
+    f = film(conn, fid)
+    if not f:
+        raise ValueError(f'没有项目 {fid}')
+    if key:
+        key = find_seq(conn, f, key)['key']
+        return f'{f["id"]}/{key}', f'crew:{f["id"]}/{key}', f
+    return f['id'], f'producer:{f["id"]}', f
+
+
+def _sched_record(conn, sid, status, slot='', detail=''):
+    st = schedule_state(conn, sid)
+    sched.add_history(st, dict(at=now_iso(), slot=slot, status=status, detail=detail[-300:]))
+    st['last_status'] = status
+    schedule_state_set(conn, sid, st)
+
+
+def schedule_fire(conn, item, slot='', note=''):
+    """投递一次：和用户发话走同一条路（没在跑的会自动拉起）。"""
+    try:
+        channel, target, _ = schedule_target(conn, item['to'])
+    except ValueError as e:
+        _sched_record(conn, item['id'], 'error', slot, str(e))
+        return False
+    post(conn, 'system', channel, 'chat', f'【定时任务 · {item["name"]}】{item["prompt"]}', target=target)
+    _sched_record(conn, item['id'], 'sent', slot, note)
+    log_event(conn, 'schedule-fire', level='info', film=channel.split('/')[0] if channel != 'assistant' else None,
+              sid=item['id'], to=item['to'])
+    return True
+
+
+def _sched_precheck(item, cwd, box):
+    try:
+        r = subprocess.run(['bash', '-lc', item['precheck']], cwd=str(cwd), capture_output=True, text=True, timeout=60)
+        box.update(ok=r.returncode == 0, detail=f'precheck 退出码 {r.returncode}：' + ((r.stdout or '') + (r.stderr or '')).strip()[-200:])
+    except subprocess.TimeoutExpired:
+        box.update(ok=False, detail='precheck 超时（60 秒）')
+    except OSError as e:
+        box.update(ok=False, detail=f'precheck 跑不起来：{e}')
+    box['done'] = True
+
+
+def _iso_local(v):
+    try:
+        d = datetime.datetime.fromisoformat(str(v))
+    except (TypeError, ValueError):
+        return None
+    return d.astimezone().replace(tzinfo=None) if d.tzinfo else d
+
+
+def schedules_tick(conn, now=None, wait_precheck=False):
+    """每 20 秒：到点的任务先跑 precheck（后台线程，不卡调度），通过才投递；超出宽限的记为 missed。"""
+    now_ts = now or time.time()
+    for sid, box in list(_SCHED['pending'].items()):
+        if not box.get('done'):
+            continue
+        _SCHED['pending'].pop(sid, None)
+        item = next((x for x in schedules_all() if x['id'] == sid), None)
+        if not item:
+            continue
+        if box['ok']:
+            schedule_fire(conn, item, box['slot'], box.get('detail', ''))
+        else:
+            _sched_record(conn, sid, 'skipped_precheck', box['slot'], box.get('detail', ''))
+    if now_ts - _SCHED['at'] < 20:
+        return
+    _SCHED['at'] = now_ts
+    now_dt = datetime.datetime.fromtimestamp(now_ts)
+    for item in schedules_all():
+        if not item['enabled'] or item['id'] in _SCHED['pending']:
+            continue
+        st = schedule_state(conn, item['id'])
+        floors = [x for x in (_iso_local(st.get('last_slot')), _iso_local(item.get('enabled_at'))) if x]
+        since = max(floors) if floors else now_dt - datetime.timedelta(minutes=1)
+        slot = sched.latest_due(sched.parse_cron(item['cron']), now_dt, since)
+        if not slot:
+            continue
+        st['last_slot'] = slot.isoformat(timespec='minutes')
+        schedule_state_set(conn, item['id'], st)
+        slot_s = st['last_slot']
+        if (now_dt - slot).total_seconds() > item['grace_minutes'] * 60:
+            _sched_record(conn, item['id'], 'missed', slot_s, f'错过 {slot_s}，超过宽限 {item["grace_minutes"]} 分钟')
+            continue
+        if item['precheck']:
+            try:
+                _, _, f = schedule_target(conn, item['to'])
+            except ValueError as e:
+                _sched_record(conn, item['id'], 'error', slot_s, str(e))
+                continue
+            box = dict(slot=slot_s, done=False)
+            _SCHED['pending'][item['id']] = box
+            th = threading.Thread(target=_sched_precheck, args=(item, Path(f['path']) if f else HOME, box), daemon=True)
+            th.start()
+            if wait_precheck:
+                th.join()
+            continue
+        schedule_fire(conn, item, slot_s)
+
+
+def schedule_view(conn, item):
+    st = schedule_state(conn, item['id'])
+    nxt = sched.next_due(sched.parse_cron(item['cron']), datetime.datetime.now()) if item['enabled'] else None
+    return dict(item, next=nxt.isoformat(timespec='minutes') if nxt else '', last_status=st.get('last_status', ''),
+                last_slot=st.get('last_slot', ''), history=st.get('history') or [],
+                running=item['id'] in _SCHED['pending'])
+
+
+def schedule_action(conn, data, cam=None):
+    """CLI 与网页共用：list / add / rm / enable / disable / run。cam=None 表示用户本人。返回 dict。"""
+    action = (data.get('action') or 'list').strip()
+    role = cam['role'] if cam else None
+    if role == 'crew':
+        raise PermissionError('执行者不能管定时任务')
+
+    def allowed(to):
+        if role != 'producer':
+            return True
+        return to.split('/', 1)[0] == cam['film_id']
+
+    items = schedules_all()
+    if action == 'list':
+        return dict(schedules=[schedule_view(conn, x) for x in items if allowed(x['to'])])
+    sid = str(data.get('id') or '').strip()
+    if action == 'add':
+        item = sched.normalize(dict(data, enabled=bool(data.get('enabled')), created_at=now_iso(),
+                                    enabled_at=now_iso() if data.get('enabled') else ''))
+        if not allowed(item['to']):
+            raise PermissionError('子脑只能给自己项目建定时任务')
+        schedule_target(conn, item['to'])
+        if any(x['id'] == item['id'] for x in items):
+            raise ValueError(f'已有定时任务 {item["id"]}')
+        stored = {k: item[k] for k in ('id', 'name', 'when', 'to', 'prompt', 'precheck', 'enabled', 'grace_minutes',
+                                       'created_at', 'enabled_at')}
+        schedules_save(lambda lst: lst + [stored])
+        audit(conn, 'executive' if not cam else role, 'schedule-add', None, None, f'{item["id"]} {item["when"]} → {item["to"]}')
+        return dict(schedule=schedule_view(conn, item),
+                    result=f'已建定时任务 {item["id"]}' + ('' if item['enabled'] else '（停用中，确认无误后 enable）'))
+    item = next((x for x in items if x['id'] == sid), None)
+    if not item or not allowed(item['to']):
+        raise LookupError(f'没有定时任务 {sid}')
+    if action == 'rm':
+        schedules_save(lambda lst: [x for x in lst if not (isinstance(x, dict) and x.get('id') == sid)])
+        conn.execute('DELETE FROM meta WHERE k=?', (f'schedule:{sid}',))
+        conn.commit()
+        audit(conn, 'executive' if not cam else role, 'schedule-rm', None, None, sid)
+        return dict(result=f'已删除定时任务 {sid}')
+    if action in ('enable', 'disable'):
+        on = action == 'enable'
+
+        def flip(lst):
+            for x in lst:
+                if isinstance(x, dict) and x.get('id') == sid:
+                    x['enabled'] = on
+                    if on:
+                        x['enabled_at'] = now_iso()        # 从现在起算，不补停用期间的
+            return lst
+        schedules_save(flip)
+        item = next(x for x in schedules_all() if x['id'] == sid)
+        return dict(schedule=schedule_view(conn, item), result=f'已{"启用" if on else "停用"} {sid}')
+    if action == 'run':
+        ok = schedule_fire(conn, item, '', '手动运行（不跑 precheck）')
+        if not ok:
+            raise ValueError(f'投递失败：{schedule_state(conn, sid).get("history", [{}])[0].get("detail", "")}')
+        return dict(schedule=schedule_view(conn, item), result=f'已投递 {sid}')
+    raise ValueError(f'不认识的动作 {action}')
 
 
 def state_path(f, key):
@@ -5711,7 +5921,12 @@ def own_dirty(f, key):
             rel_base = repo.relative_to(root)
         except ValueError:
             rel_base = Path('.')
-        for line in git(repo, 'status', '--porcelain', '-uall', check=False).splitlines():
+        try:      # 不能用 git()：它整体 strip 会吃掉第一行 porcelain 开头的空格，路径就少一个字
+            porcelain = subprocess.run(['git', '-C', str(repo), 'status', '--porcelain', '-uall'],
+                                       capture_output=True, text=True).stdout
+        except OSError:
+            porcelain = ''
+        for line in porcelain.splitlines():
             if len(line) < 4:
                 continue
             p_raw = line[3:].split(' -> ')[-1].strip('"')
@@ -6694,6 +6909,7 @@ def _tick(conn):
     peer_wait_tick(conn)
     auto_archive_tick(conn)
     worktree_tick(conn)
+    schedules_tick(conn)
     maybe_digest(conn)
     selfiter_call('maybe_run', conn)
     deliver(conn)
@@ -12065,6 +12281,37 @@ def cmd_worktree(args):
     out_ok(dict(feature=key, worktree=st), text, as_json=as_json)
 
 
+def cmd_schedule(args):
+    """#23 定时任务：list / add / rm / enable / disable / run。新建默认停用。"""
+    conn = db()
+    cam = caller(conn)
+    as_json = getattr(args, 'json', False)
+    data = dict(action=args.action, id=args.id or args.id_opt, name=args.name, when=args.when, to=args.to, prompt=args.prompt,
+                precheck=args.precheck, grace_minutes=args.grace if args.grace is not None else sched.DEFAULT_GRACE,
+                enabled=args.enable)
+    if args.action == 'add' and args.prompt == '-':
+        data['prompt'] = sys.stdin.read()
+    try:
+        res = schedule_action(conn, data, cam)
+    except PermissionError as e:
+        fail('permission_denied', str(e), fix='mashu schedule list', exit_code=EXIT_RULE)
+    except LookupError as e:
+        fail('not_found', str(e), fix='mashu schedule list', exit_code=EXIT_NOT_FOUND)
+    except ValueError as e:
+        fail('usage_error', str(e), fix=SCHEDULE_FIX, exit_code=EXIT_USAGE)
+    if args.action == 'list':
+        rows_ = res['schedules']
+        text = '\n'.join(f'{"●" if x["enabled"] else "○"} {x["id"]}「{x["name"]}」{x["when"]} → {x["to"]}'
+                         + (f'；下次 {x["next"]}' if x['next'] else '') + (f'；上次 {x["last_status"]}' if x['last_status'] else '')
+                         + ('；有 precheck' if x['precheck'] else '') for x in rows_) or '还没有定时任务。' + SCHEDULE_FIX
+        out_ok(res, text, as_json=as_json)
+        return
+    out_ok(res, res['result'], as_json=as_json)
+
+
+SCHEDULE_FIX = 'mashu schedule add --id daily-check --when "weekdays 09:00" --to boss --prompt "…" [--precheck "命令"]'
+
+
 def cmd_handoff(args):
     conn = db()
     c = my_camera(conn)
@@ -12676,6 +12923,9 @@ CMD_EXAMPLES = {
     'feature': ['mashu feature status', 'mashu feature set 1 已完成', 'mashu feature block --text "等外部审批"'],
     'handoff': ['mashu handoff --now "完成了什么" --next "下一步或无" --files "改了哪些文件" --docs "无文档变更"'],
     'finish': ['mashu finish --reason "完成"', 'mashu finish --reason "上下文交接"'],
+    'schedule': ['mashu schedule list',
+                 'mashu schedule add --id triage --name "工作日早上分拣" --when "weekdays 09:00" --to mashu --prompt "看一遍收件箱和过时卡片" --precheck "git log --since=1.day --oneline | grep -q ."',
+                 'mashu schedule enable triage', 'mashu schedule run triage', 'mashu schedule rm triage'],
     'worktree': ['mashu worktree status', 'mashu worktree land', 'mashu worktree status --feature 23-film --json'],
     'ac': ['mashu ac list', 'mashu ac add "WHEN … THE system SHALL …"', 'mashu ac pass AC-1 --evidence "测试通过"'],
     'note': ['mashu note mashu/16 "补充一条说明"'],
@@ -12889,6 +13139,12 @@ def build_parser(include_selfiter=True):
     s = add('worktree', help='功能的隔离 worktree：查看 / 手动合回（#23）')
     s.add_argument('action', nargs='?', default='status', choices=['status', 'land'])
     s.add_argument('--feature'); s.add_argument('--project')
+    s = add('schedule', help='定时任务：到点给主脑 / 子脑 / 执行者发一段话，可带 precheck（#23）')
+    s.add_argument('action', nargs='?', default='list', choices=['list', 'add', 'rm', 'enable', 'disable', 'run'])
+    s.add_argument('id', nargs='?')
+    s.add_argument('--id', dest='id_opt'); s.add_argument('--name'); s.add_argument('--when'); s.add_argument('--to')
+    s.add_argument('--prompt'); s.add_argument('--precheck'); s.add_argument('--grace', type=int)
+    s.add_argument('--enable', action='store_true', help='建好就启用（默认停用）')
     s = add('claim', help='声明改动范围'); s.add_argument('globs', nargs='+'); s.add_argument('--add', action='store_true')
     s = add('sync', help='查看或更新项目协作板（兼容别名，发布等价于 send @crew）'); s.add_argument('text', nargs='?')
     sk = add('skills', help='检查或同步 caesar-docs').add_subparsers(dest='action', required=True)
@@ -13054,7 +13310,7 @@ def main(argv=None):
         'stop': cmd_cut, 'restart': cmd_retake, 'note': cmd_note, 'memo': cmd_memo, 'say': cmd_say, 'ask': cmd_ask,
         'tell': cmd_tell, 'report': cmd_report, 'pass': cmd_pass, 'answer': cmd_answer, 'decide': cmd_decide, 'browser': cmd_browser,
         'finish': cmd_finish, 'handoff': cmd_handoff, 'reports': cmd_reports, 'priority': cmd_priority, 'feature': cmd_seq, 'tick': cmd_tick,
-        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'waive': cmd_waive, 'digest': cmd_digest,
+        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'schedule': cmd_schedule, 'waive': cmd_waive, 'digest': cmd_digest,
         'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills,
         'statusline': cmd_statusline, 'hook-prompt': cmd_hook_prompt, 'hook-stop': cmd_hook_stop, 'hook-notify': cmd_hook_notify,
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,

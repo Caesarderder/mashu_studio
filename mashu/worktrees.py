@@ -31,7 +31,7 @@ def _git(cwd, *args, timeout=120):
                            env={**os.environ, 'GIT_TERMINAL_PROMPT': '0', 'GIT_EDITOR': 'true'})
     except (OSError, subprocess.TimeoutExpired) as e:
         return 1, '', str(e)
-    return r.returncode, r.stdout.strip(), r.stderr.strip()
+    return r.returncode, r.stdout.rstrip(), r.stderr.strip()      # 只去尾部：porcelain 行首的空格有意义
 
 
 def load_conf(root):

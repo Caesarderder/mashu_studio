@@ -240,6 +240,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/api/feature-diff':     # #23 改动审阅：按需算，不进 /api/state
             f, s = studio.resolve_ref(conn, q.get('ref', [''])[0])
             return self.send_json(studio.feature_diff(f, s['key']))
+        if url.path == '/api/schedules':        # #23 定时任务
+            return self.send_json(studio.schedule_action(conn, {'action': 'list'}))
         if url.path == '/api/library':
             return self.send_json(library(conn))
         if url.path == '/api/file':
@@ -477,6 +479,8 @@ class Handler(BaseHTTPRequestHandler):
                 studio.otp_guard(conn, channel, text)
                 return {'id': studio.post(conn, 'executive', channel, 'chat', text, target=target)}
             return {'id': studio.user_chat(conn, channel, text, target)}
+        if path == '/api/schedule':          # #23 定时任务：add / rm / enable / disable / run（网页 = 用户本人）
+            return studio.schedule_action(conn, data)
         if path == '/api/mute':        # 静默：不处理这件上报，维持现状
             r = studio.mute_report(conn, int(data['report_id']))
             return {'ok': True, 'status': r['status']}

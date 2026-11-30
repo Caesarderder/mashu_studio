@@ -96,6 +96,7 @@ related:
 | `mashu send boss "…"`（旧 `report`） | 跨项目的事交给主脑 |
 | `mashu decide "…" [--seq <编号-名称>]` / `mashu priority …` | 记决定 / 本项目优先级 |
 | `mashu playbook show film:<项目>` / `mashu retro <项目>` | 看工作流 / 复盘数据 |
+| `mashu schedule [list\|add\|enable\|disable\|run\|rm]` | 定时任务（#23）：到点把一段话投给主脑（`--to boss`）、本项目子脑（`--to <项目>`）或执行者（`--to <项目>/<功能>`）。`--when` 写 `hourly` / `daily HH:MM` / `weekdays HH:MM` / `weekly mon HH:MM` / 5 段 cron；`--precheck "命令"` 在项目目录里先跑，退出码不是 0 就跳过（记为 skipped_precheck，不唤醒 agent）；新建默认停用，`--enable` 或 `enable <id>` 才开；停机错过的一次在 `--grace` 分钟（默认 30）内补跑，超过记为 missed。子脑只能管本项目的，执行者不能用。定义存在主配置 `settings.schedules`，运行记录在数据库 meta 的 `schedule:<id>`；网页在主脑右栏「管理定时任务」 |
 
 ## 执行者
 

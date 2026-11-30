@@ -479,6 +479,7 @@ function setView(v, noHash) {
   if (v === 'budget') renderBudget();
   if (v === 'library') renderLibrary();
   if (v === 'selfiter') renderSelfIter();
+  if (v === 'schedules') renderSchedules();
 }
 
 // ---------- 标签页角标 ----------
@@ -2334,6 +2335,8 @@ function panelInto(p) {
         ${['index.md', '用户.md', '方针.md', '在办.md', '复盘.md', '守则.md'].map((x) => `<button class="chip link" data-open-lib="memory" data-path="${x}">${icon('brain', 12)}${x === 'index.md' ? '索引' : x.replace('.md', '')}</button>`).join('')}</div>
       <h3>决策记录</h3><div class="kv">主脑和子脑先斩后奏的决定：<b>${state.decisions_pending || 0}</b> 条待追认
       <div style="margin-top:6px"><button class="btn" data-view-go="decisions">去看看</button></div></div>
+      <h3>定时任务</h3><div class="kv">到点给主脑 / 子脑 / 执行者发一段话，可以先跑一条检查命令，没新情况就不唤醒。
+      <div style="margin-top:6px"><button class="btn" data-view-go="schedules">${icon('clock', 12)}管理定时任务</button></div></div>
       <h3>简报</h3><div class="kv">每天 9:00、18:00 麻薯会发简报；阶段完成这类例行通报都汇进去，不单独打扰您。
         <div style="margin-top:6px"><button class="btn" data-cam="digest-now">现在就要一份</button></div></div>
       <h3>今天</h3>
@@ -3368,6 +3371,71 @@ async function renderBudget() {
 
 // ---------- 自迭代 ----------
 let siDay = '';
+// ---------- #23 定时任务（借鉴 Orca automations）----------
+let schDelArm = '';
+function schTargets() {
+  const out = [['boss', '主脑']];
+  for (const f of state.films || []) {
+    out.push([f.id, `${f.title} · 子脑`]);
+    for (const s of f.sequences || []) if (!s.done) out.push([`${f.id}/${s.key}`, `${f.title} #${s.num} ${s.title || ''} · 执行者`]);
+  }
+  return out;
+}
+function schToLabel(to) { const t = schTargets().find(([v]) => v === to); return t ? t[1] : to; }
+async function renderSchedules() {
+  const el = $('#view-schedules');
+  let d;
+  try { d = await api('/api/schedules'); } catch (e) { toast(e.message); return; }
+  const ST = { sent: ['已投递', 'si-ok'], skipped_precheck: ['检查没过，跳过', ''], missed: ['错过', 'gold'], error: ['出错', 'gold'] };
+  const when = (x) => x.replace(/^weekdays /, '工作日 ').replace(/^daily /, '每天 ').replace(/^weekly /, '每周 ').replace(/^hourly$/, '每小时整点');
+  const card = (x) => `<div class="dec sch ${x.enabled ? '' : 'off'}"><div class="dh">
+      <span class="tag ${x.enabled ? 'si-ok' : ''}">${x.enabled ? '启用中' : '停用'}</span><b>${esc(x.name)}</b><code>${esc(x.id)}</code>
+      <span class="tag">${icon('clock', 11)}${esc(when(x.when))}</span><span>→ ${esc(schToLabel(x.to))}</span>
+      ${x.next ? `<span class="k">下次 ${esc(x.next.replace('T', ' '))}</span>` : ''}
+      ${x.last_status ? `<span class="tag ${(ST[x.last_status] || [])[1] || ''}">上次：${esc((ST[x.last_status] || [x.last_status])[0])}</span>` : ''}
+      ${x.running ? '<span class="tag gold">检查中…</span>' : ''}
+      <span class="si-target"><button class="btn" data-sch-act="${x.enabled ? 'disable' : 'enable'}" data-id="${esc(x.id)}">${x.enabled ? '停用' : '启用'}</button>
+        <button class="btn" data-sch-act="run" data-id="${esc(x.id)}">立即运行</button>
+        <button class="btn${schDelArm === x.id ? ' danger' : ''}" data-sch-act="rm" data-id="${esc(x.id)}">${schDelArm === x.id ? '再点一次删除' : '删除'}</button></span></div>
+      <div class="dt">${md(x.prompt)}</div>
+      ${x.precheck ? `<div class="si-row"><span>先检查</span><div><code>${esc(x.precheck)}</code> <span class="k">退出码 0 才投递；在${x.to === 'boss' ? '麻薯数据目录' : '项目目录'}里跑，60 秒超时</span></div></div>` : ''}
+      ${(x.history || []).length ? `<details class="sch-hist"><summary>最近 ${x.history.length} 次</summary>${x.history.map((h) => `<div class="hint">${esc((h.at || '').slice(0, 16).replace('T', ' '))} · ${esc((ST[h.status] || [h.status])[0])}${h.slot ? ` · 计划 ${esc(h.slot.replace('T', ' '))}` : ''}${h.detail ? ` · ${esc(h.detail)}` : ''}</div>`).join('')}</details>` : ''}
+    </div>`;
+  el.innerHTML = `<h2>定时任务</h2>
+    <p class="hint">到点按写好的话投给主脑、某个项目的子脑或某个功能的执行者（没在跑的会自动拉起）。可以先跑一条检查命令（precheck），退出码不是 0 就跳过、不花 token。新建默认停用，看清楚再启用；服务停着错过的那次，在宽限分钟内补跑，超过就记为「错过」。命令行：<code>mashu schedule</code>。</p>
+    ${(d.schedules || []).map(card).join('') || '<div class="kv"><span class="k">还没有定时任务</span></div>'}
+    <h3>新建</h3>
+    <div class="sch-form">
+      <label>编号<input id="schId" placeholder="小写字母数字和 -，如 morning-triage"></label>
+      <label>名称<input id="schName" placeholder="工作日早上分拣"></label>
+      <label>时间<input id="schWhen" placeholder="weekdays 09:00">
+        <span class="chips">${['hourly', 'daily 09:00', 'weekdays 09:00', 'weekly mon 10:00', '*/30 9-18 * * 1-5'].map((w) => `<button class="chip" data-sch-when="${esc(w)}">${esc(w)}</button>`).join('')}</span></label>
+      <label>发给<select id="schTo">${schTargets().map(([v, t]) => `<option value="${esc(v)}">${esc(t)}</option>`).join('')}</select></label>
+      <label class="wide">要说的话<textarea id="schPrompt" rows="3" placeholder="看一遍收件箱，把过时的卡片结掉，有要用户拍板的汇总成一条"></textarea></label>
+      <label class="wide">先检查（可选）<input id="schPre" placeholder="git log --since=1.day --oneline | grep -q ."></label>
+      <label>宽限分钟<input id="schGrace" type="number" min="1" max="1440" value="30"></label>
+      <label class="chk"><input id="schOn" type="checkbox"> 建好就启用</label>
+      <div class="wide"><button class="btn primary" id="schAdd">新建定时任务</button></div>
+    </div>`;
+}
+document.addEventListener('click', async (ev) => {
+  const w = ev.target.closest('[data-sch-when]');
+  if (w) { $('#schWhen').value = w.dataset.schWhen; return; }
+  const b = ev.target.closest('[data-sch-act],#schAdd');
+  if (!b) return;
+  let body;
+  if (b.id === 'schAdd') {
+    body = { action: 'add', id: $('#schId').value.trim(), name: $('#schName').value.trim(), when: $('#schWhen').value.trim(), to: $('#schTo').value,
+      prompt: $('#schPrompt').value.trim(), precheck: $('#schPre').value.trim(), grace_minutes: Number($('#schGrace').value) || 30, enabled: $('#schOn').checked };
+  } else {
+    const act = b.dataset.schAct;
+    if (act === 'rm' && schDelArm !== b.dataset.id) { schDelArm = b.dataset.id; renderSchedules(); return; }
+    schDelArm = '';
+    body = { action: act, id: b.dataset.id };
+  }
+  b.disabled = true;
+  try { const r = await api('/api/schedule', body); toast(r.result || '好了'); renderSchedules(); } catch (e) { toast(e.message); b.disabled = false; }
+});
 async function renderSelfIter() {
   const el = $('#view-selfiter');
   let d;
@@ -4271,6 +4339,7 @@ function paletteItems() {
     for (const x of f.sequences) out.push({ sec: '功能', ic: 'hash', t: `${f.title} #${x.num} ${x.title}`, s: statusName(x), run: () => go(`${f.id}/${x.key}`) });
   }
   VIEWS.forEach(([v, ic, t], i) => out.push({ sec: '页面', ic, t, s: `⌥${i + 1}`, run: () => setView(v) }));
+  out.push({ sec: '页面', ic: 'clock', t: '定时任务', s: '', run: () => setView('schedules') });
   for (const f of state.films) out.push({ sec: '操作', ic: 'plus', t: `给 ${f.title} 开新功能`, s: '', run: () => pitchModal(f.id) });
   out.push({ sec: '操作', ic: 'plus', t: '登记一个项目', s: '', run: () => greenlightModal() });
   if (inbox.length) out.push({ sec: '操作', ic: 'arrow-d', t: '逐件处理等你的事', s: '⌘J', run: () => nextPending(0) });
