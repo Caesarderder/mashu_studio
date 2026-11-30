@@ -5269,6 +5269,52 @@ _GIT_REPOS_CACHE = {}
 _GIT_REPOS_TTL = 300
 _FEATURE_COMMITS_CACHE = {}
 _FEATURE_COMMITS_TTL = 120
+_GIT_DISK = {'loaded': False}
+
+
+def _git_cache_file():
+    return HOME / 'cache' / 'feature-git.json'
+
+
+def _git_disk_load():
+    """状态页用的 git 缓存落盘（state/cache/feature-git.json）：CLI 每次是新进程、内存缓存是空的，
+    冷启动 mashu status 要 2～3 秒、负载高时超过 5 秒（11-29 slow-state 两次都是 cli）。只存 deep=False 的结果，TTL 与内存一致。"""
+    if _GIT_DISK['loaded']:
+        return
+    _GIT_DISK['loaded'] = True
+    try:
+        d = json.loads(_git_cache_file().read_text())
+        if not isinstance(d, dict):
+            return
+    except (OSError, ValueError):
+        return
+    now = time.time()
+    for name, cache, ttl in (('repos', _GIT_REPOS_CACHE, _GIT_REPOS_TTL), ('commits', _FEATURE_COMMITS_CACHE, _FEATURE_COMMITS_TTL)):
+        for k, item in ((d.get(name) or {}).items()):
+            try:
+                ts, val = item
+                key = tuple(tuple(x) if isinstance(x, list) else x for x in json.loads(k))
+            except (ValueError, TypeError):
+                continue
+            if now - float(ts) < ttl and (key not in cache or cache[key][0] < ts):
+                cache[key] = (float(ts), [Path(x) for x in val] if name == 'repos' else list(val))
+
+
+def _git_disk_save():
+    """写缓存失败只是少了缓存，绝不能让状态接口跟着报错。仓库列表是 Path，存成字符串。"""
+    try:
+        now = time.time()
+        out = {}
+        for name, cache, ttl in (('repos', _GIT_REPOS_CACHE, _GIT_REPOS_TTL), ('commits', _FEATURE_COMMITS_CACHE, _FEATURE_COMMITS_TTL)):
+            out[name] = {json.dumps(list(k), ensure_ascii=False): [ts, [str(x) for x in v]] for k, (ts, v) in list(cache.items())
+                         if k[-1] is False and now - ts < ttl}
+        f = _git_cache_file()
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f'.feature-git.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(out, ensure_ascii=False))
+        os.replace(tmp, f)
+    except Exception:
+        pass
 
 
 def feature_git_repos(f, key, deep=True):
@@ -5279,11 +5325,15 @@ def feature_git_repos(f, key, deep=True):
     work = set_dir(f, key).resolve()
     touches = tuple(claims_of(f, key) if key else [])
     ck = (str(root), str(work), touches, deep)
+    if not deep:
+        _git_disk_load()
     hit = _GIT_REPOS_CACHE.get(ck)
     if hit and time.time() - hit[0] < _GIT_REPOS_TTL:
         return list(hit[1])
     found = _feature_git_repos(root, work, touches, deep)
     _GIT_REPOS_CACHE[ck] = (time.time(), list(found))
+    if not deep:
+        _git_disk_save()
     return found
 
 
@@ -5425,12 +5475,17 @@ def all_feature_commits(f, key, deep=True):
     for st in data.get('stages', []):
         shas += [x for x in st.get('commits') or [] if x not in shas]
     if not shas:
+        if deep:
+            # 全量版给会话上下文、卡片证据用，要最新的提交，不缓存
+            return [x[0] for x in feature_commits(f, key, deep=True)]
+        _git_disk_load()
         ck = (f['id'], key, deep)
         hit = _FEATURE_COMMITS_CACHE.get(ck)
         if hit and time.time() - hit[0] < _FEATURE_COMMITS_TTL:
             return list(hit[1])
         shas = [x[0] for x in feature_commits(f, key, deep=deep)]
         _FEATURE_COMMITS_CACHE[ck] = (time.time(), list(shas))
+        _git_disk_save()
     return shas
 
 
@@ -10012,6 +10067,7 @@ def archive_all_done(conn, film_id):
 SLOW_STATE_SECONDS = 5
 _SLOW_STATE = {'run': 0}
 _SLOW_STATE_LOCK = threading.Lock()
+NOTIFY_STATE_SOURCES = ('api',)   # 只有网页 /api/state（含其中的缓存刷新）变慢才通知主脑；CLI 是新进程冷缓存，慢了只记日志
 
 
 def _slow_state_notify(conn, text):
@@ -10023,34 +10079,39 @@ def _slow_state_notify(conn, text):
             return False
         meta_set(conn, f'slow_state_notified:{sha}', time.time())
     post(conn, 'system', 'assistant', 'report',
-         f'[系统] 状态接口变慢（线上 {sha}）：{text}。网页可能长时间拿不到状态；请查 state/logs 里的 slow-state 事件，'
-         '必要时 mashu-dev release --rollback。', target='assistant')
+         f'[系统] 网页状态接口变慢（线上 {sha}）：{text}。网页可能一时拿不到最新状态。'
+         '先看机器负载（uptime）和 state/logs 里的 slow-state 事件；负载高时常见、会自己恢复。'
+         '机器空闲时也慢，才说明是代码问题，再考虑 mashu-dev release --rollback。', target='assistant')
     conn.commit()
     return True
 
 
 def record_state_timing(conn, secs, source, features=None):
-    """#67：/api/state 等生成状态数据的耗时。单次超过 5 秒记 slow-state（warn）；连续 2 次超阈值通知主脑。"""
+    """#67：生成状态数据的耗时。单次超过 5 秒记 slow-state（warn）；网页来源连续 2 次超阈值通知主脑。
+    CLI 来源（mashu status，每次新进程、缓存冷）只记日志不通知，也不计入连续次数。"""
+    notify = source in NOTIFY_STATE_SOURCES
     if secs <= SLOW_STATE_SECONDS:
-        _SLOW_STATE['run'] = 0
+        if notify:
+            _SLOW_STATE['run'] = 0
         return
-    _SLOW_STATE['run'] += 1
+    if notify:
+        _SLOW_STATE['run'] += 1
     sha = runtime_info().get('sha') or ''
-    log_event(conn, 'slow-state', level='warn', value=round(secs, 2), sha=sha[:12], features=features, source=source,
-              run=_SLOW_STATE['run'])
-    if _SLOW_STATE['run'] >= 2:
+    log_event(conn, 'slow-state', level='warn' if notify else 'info', value=round(secs, 2), sha=sha[:12], features=features,
+              source=source, run=_SLOW_STATE['run'] if notify else None, notify=notify)
+    if notify and _SLOW_STATE['run'] >= 2:
         _slow_state_notify(conn, f'连续 {_SLOW_STATE["run"]} 次超过 {SLOW_STATE_SECONDS} 秒，最近一次 {secs:.1f}s（{source}）')
 
 
 def timed_status_data(conn, source='api', fn=None, conn_factory=None):
     """status_data 加计时（#67）：网页 /api/state、CLI status 都走这里，其中的缓存刷新（嵌套仓库扫描等）一并计入。
-    超过 5 秒还没返回时看门线程先通知主脑（不等它返回），返回后按耗时记 slow-state。"""
+    网页来源超过 5 秒还没返回时看门线程先通知主脑（不等它返回），返回后按耗时记 slow-state；CLI 来源只记日志。"""
     fn = fn or status_data
     done = threading.Event()
     limit = SLOW_STATE_SECONDS
 
     def watchdog():
-        if done.wait(limit):
+        if done.wait(limit) or source not in NOTIFY_STATE_SOURCES:
             return
         try:
             c2 = (conn_factory or db)()

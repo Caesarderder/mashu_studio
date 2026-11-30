@@ -229,7 +229,7 @@ Codex 也支持兼容 OpenAI Responses 的 API 号：在模型池点「加 API �
   - 发布门禁（`release_gate`，网页按钮、`restart-server`、`release` 共用）：`release` 跑完整检查；网页按钮和 `restart-server` 换版本时只查语法和状态接口测速，不跑单测；同一版本重启全免。
   - 上线后健康检查（`mashu/release_health.py`）：网页按钮和 CLI 换版本并重启后，脱离的子进程请求新实例 `/api/state`，冷启动和缓存后各请求一次。要求 HTTP 200、`runtime.sha` 是新版本、耗时不超过上限、项目数和预设数不少于切换前；任一不过就切回 `prev_sha` 并重启，记 `error` 事件（`where=release-health`），并在主对话提示「新版本没通过检查，已回到旧版，数据未动」。只认 `server.started` 晚于切换时刻的新实例；连不上或旧实例应答，都在等待时限内重试。参数显式传端口和数据目录：目标是正式端口、数据目录却不是 `<仓库>/state` 时，直接报错退出。通过的版本记为 `runtime.json` 的 `last_healthy_sha`。不通过时：先写 `state/logs/release-health-*.json`（新旧 sha、失败步骤、每次请求的开始时间 / 耗时 / 异常类型、新旧进程 pid 和 `server.started`、监听端口的 pid），把新版本加入 `quarantine` 隔离清单，再回滚到 `last_healthy_sha`（没有就回到上一版）。被隔离的版本，网页按钮遇到会保持当前版本重启并说明原因，`release` 遇到会拒发（`code=quarantined`）。
   - 发布审计：`detail` 以「入口=web|cli 会话=cam#N|external|unknown 旧 -> 新 已跑=… 跳过=…」开头。网页点击的 actor 是 `executive`；CLI 的 actor 记会话编号，不记成 `executive`。麻薯仓库装有 `prepare-commit-msg` 钩子，麻薯会话里的提交会自动带 `Mashu-Session: cam#N` trailer。发布区间里有没带这个 trailer 的提交（来源不明），或改到了发布 / 重启检查逻辑时，会在审计和主脑通知里列出（只提示，不审批）。
-  - 状态接口计时：每次生成状态数据都计时，单次超过 5 秒记 `slow-state`（warn）；连续 2 次超时或 5 秒还没返回，通知主脑，同一线上版本每小时最多通知一次。
+  - 状态接口计时：每次生成状态数据都计时，单次超过 5 秒记 `slow-state`。只有网页来源（`source=api`，含其中的缓存刷新）会在连续 2 次超时、或 5 秒还没返回时通知主脑，同一线上版本每小时最多通知一次。CLI 来源（`mashu status`，每次新进程）只记日志（level=info，notify=false），不通知。状态页用的嵌套仓库列表和提交列表缓存落盘到 `state/cache/feature-git.json`（TTL 分别为 5 分钟和 2 分钟），CLI 冷启动也能用上。会话上下文、卡片证据用的全量提交列表每次现查，不缓存。
   - 权限与 `restart-server` 一致：仅主脑和终端用户可用，子脑和执行者不可发布；网页右上角显示「线上版本 `<短 sha>` · 工作区已领先 N 个提交」与「有 N 个提交待发布」按钮，点击等价于发布并重启，失败时弹窗展示完整失败原因且不卡住。
 - **回滚本特性**：`git revert` 对应提交后删除 `state/runtime/`，`bin/mashu` 与 `start.sh` 在快照不存在时自动回到旧行为。
 

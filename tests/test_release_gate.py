@@ -346,25 +346,95 @@ class TestSlowState(StableRuntimeBase):
 
     def _counts(self):
         ev = self.conn.execute('SELECT COUNT(*) FROM events WHERE kind="slow-state"').fetchone()[0]
-        msg = self.conn.execute('SELECT COUNT(*) FROM messages WHERE text LIKE "[系统] 状态接口变慢%"').fetchone()[0]
+        msg = self.conn.execute('SELECT COUNT(*) FROM messages WHERE text LIKE "[系统] 网页状态接口变慢%"').fetchone()[0]
         return ev, msg
 
     def test_slow_state_logs_and_notifies_once(self):
-        """#67：注入慢函数：超时未返回先通知一次，返回后记一次 slow-state；同一版本一小时内不重复通知。"""
+        """#67：网页来源注入慢函数：超时未返回先通知一次，返回后记一次 slow-state；同一版本一小时内不重复通知。"""
         slow = lambda conn: (time.sleep(0.5), dict(films=[dict(sequences=[1, 2])]))[1]
-        studio.timed_status_data(self.conn, source='test', fn=slow)
+        studio.timed_status_data(self.conn, source='api', fn=slow)
         self.assertEqual(self._counts(), (1, 1))
         ev = json.loads(self.conn.execute('SELECT detail FROM events WHERE kind="slow-state"').fetchone()[0])
-        self.assertEqual((ev['source'], ev['features']), ('test', 2))
+        self.assertEqual((ev['source'], ev['features']), ('api', 2))
         self.assertIn('sha', ev)
-        studio.timed_status_data(self.conn, source='test', fn=slow)   # 连续第 2 次：仍只通知一次（每小时限一次）
+        studio.timed_status_data(self.conn, source='api', fn=slow)   # 连续第 2 次：仍只通知一次（每小时限一次）
         self.assertEqual(self._counts(), (2, 1))
+        msg = self.conn.execute('SELECT text FROM messages WHERE text LIKE "[系统] 网页状态接口变慢%"').fetchone()[0]
+        self.assertIn('负载', msg)
+
+    def test_cli_slow_state_only_logs(self):
+        """CLI 来源（新进程、缓存冷）慢了只记日志：不通知、不计连续次数、看门线程也不报。"""
+        slow = lambda conn: (time.sleep(0.5), dict(films=[]))[1]
+        for _ in range(3):
+            studio.timed_status_data(self.conn, source='cli', fn=slow)
+        self.assertEqual(self._counts(), (3, 0))
+        self.assertEqual(studio._SLOW_STATE['run'], 0)
+        ev = json.loads(self.conn.execute('SELECT detail FROM events WHERE kind="slow-state"').fetchone()[0])
+        self.assertEqual((ev['source'], ev['notify']), ('cli', False))
 
     def test_fast_state_resets_run(self):
         studio._SLOW_STATE['run'] = 1
-        studio.timed_status_data(self.conn, source='test', fn=lambda conn: dict(films=[]))
+        studio.timed_status_data(self.conn, source='api', fn=lambda conn: dict(films=[]))
         self.assertEqual(studio._SLOW_STATE['run'], 0)
         self.assertEqual(self._counts(), (0, 0))
+
+
+class TestGitDiskCache(StableRuntimeBase):
+    def setUp(self):
+        super().setUp()
+        for c in (studio._GIT_REPOS_CACHE, studio._FEATURE_COMMITS_CACHE):
+            c.clear()
+        studio._GIT_DISK['loaded'] = False
+        self.addCleanup(studio._GIT_REPOS_CACHE.clear)
+        self.addCleanup(studio._FEATURE_COMMITS_CACHE.clear)
+        self.addCleanup(studio._GIT_DISK.update, loaded=False)
+
+    def test_status_cache_persists_for_new_process_but_deep_is_fresh(self):
+        f = dict(id='demo', path=str(self.repo))
+        with mock.patch.object(studio, 'seq_state', return_value={}), \
+                mock.patch.object(studio, 'set_dir', return_value=self.repo), \
+                mock.patch.object(studio, 'claims_of', return_value=[]), \
+                mock.patch.object(studio, 'feature_commits', return_value=[['a' * 40, 'x']]) as fc:
+            self.assertEqual(studio.all_feature_commits(f, 'k', deep=False), ['a' * 40])
+            self.assertTrue(studio._git_cache_file().is_file())
+            # 模拟新进程：清空内存缓存，从磁盘读
+            studio._FEATURE_COMMITS_CACHE.clear()
+            studio._GIT_REPOS_CACHE.clear()
+            studio._GIT_DISK['loaded'] = False
+            self.assertEqual(studio.all_feature_commits(f, 'k', deep=False), ['a' * 40])
+            self.assertEqual(fc.call_count, 1)
+            # 全量版每次都现查，不吃缓存
+            studio.all_feature_commits(f, 'k', deep=True)
+            studio.all_feature_commits(f, 'k', deep=True)
+            self.assertEqual(fc.call_count, 3)
+        disk = json.loads(studio._git_cache_file().read_text())
+        self.assertTrue(all(json.loads(k)[-1] is False for k in disk['commits']))
+        # 仓库列表（Path）也能存、能读回成 Path，且新进程不再重新扫描
+        studio._GIT_REPOS_CACHE.clear()
+        studio._GIT_DISK['loaded'] = False
+        with mock.patch.object(studio, 'set_dir', return_value=self.repo), \
+                mock.patch.object(studio, 'claims_of', return_value=[]):
+            repos = studio.feature_git_repos(f, 'k', deep=False)
+            self.assertTrue(repos and all(isinstance(x, Path) for x in repos))
+            studio._GIT_REPOS_CACHE.clear()
+            studio._GIT_DISK['loaded'] = False
+            with mock.patch.object(studio, '_feature_git_repos', side_effect=AssertionError('该吃磁盘缓存')):
+                again = studio.feature_git_repos(f, 'k', deep=False)
+            self.assertEqual(again, repos)
+            self.assertTrue(all(isinstance(x, Path) for x in again))
+        disk = json.loads(studio._git_cache_file().read_text())
+        # 坏文件不影响
+        studio._git_cache_file().write_text('{bad json')
+        studio._GIT_DISK['loaded'] = False
+        studio._git_disk_load()
+        studio._git_cache_file().write_text(json.dumps(disk))
+        # 过期的不读
+        disk['commits'] = {k: [time.time() - 3600, v] for k, (ts, v) in disk['commits'].items()}
+        studio._git_cache_file().write_text(json.dumps(disk))
+        studio._FEATURE_COMMITS_CACHE.clear()
+        studio._GIT_DISK['loaded'] = False
+        studio._git_disk_load()
+        self.assertEqual(studio._FEATURE_COMMITS_CACHE, {})
 
 
 if __name__ == '__main__':
