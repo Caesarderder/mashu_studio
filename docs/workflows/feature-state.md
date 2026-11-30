@@ -23,6 +23,8 @@ related:
 
 每个功能的事实都落在 `.mashu/features/<编号-名称>/`，换哪个会话都能接上。
 
+编号跨设备不撞：`new-feature` 取号用「本机数据库和 `.mashu/features/` 文件夹两边的最大编号 + 1」。另一台机器开的功能随 git 拉过来后，调度器（features 目录有变化时）和 `mashu status` 会按它的 `state.json` 登记进本机（key、编号、slug、标题、摘要），不派执行者，并通知主脑；同一编号对应多个 key 时记 `seq-num-conflict` 并告警。
+
 ## 输入
 
 - `state.json`：状态文件，记录各阶段状态和交接镜像，是**事实来源**。只能用 `mashu feature …` 改。带 `workdir`（相对工程根目录的子目录）时，执行者在那个子目录里启动，这个子目录也自动算进改动范围；带 `adapter` 的是项目适配器自己的字段。

@@ -1709,6 +1709,96 @@ def budget_guard(conn):
                         )
 
 
+_FEATURE_DIR_RE = re.compile(r'^(\d+)-([A-Za-z0-9][\w.-]*)$')
+_FEATURE_DIR_SEEN = {}   # 项目 id → features 目录 mtime：没变就不重扫（调度器每拍都调）
+
+
+def feature_dir_entries(f):
+    """工程 .mashu/features/ 下的功能文件夹：[(编号, key, 有没有 state.json)]。"""
+    d = film_docs(f) / 'features'
+    out = []
+    try:
+        for p in d.iterdir():
+            m = _FEATURE_DIR_RE.match(p.name)
+            if m and p.is_dir():
+                out.append((int(m.group(1)), p.name, (p / 'state.json').is_file()))
+    except OSError:
+        pass
+    return sorted(out)
+
+
+def next_feature_num(conn, f):
+    """新功能编号 = max(数据库里的编号, .mashu/features/ 下文件夹的编号) + 1。
+    只看数据库会和另一台机器开、随 git 拉过来的功能撞号（11-29 caesar-games #495：本机又开了一个 #21）。"""
+    nums = [r['num'] or 0 for r in rows(conn, 'SELECT num FROM sequences WHERE film_id=?', f['id'])]
+    nums += [n for n, _, _ in feature_dir_entries(f)]
+    return max(nums + [0]) + 1
+
+
+def sync_feature_dirs(conn, f, force=False):
+    """把 .mashu/features/ 里有、本机数据库没有的功能按 state.json 登记进来（key/num/slug/title/summary），
+    给主脑发一条通知；同一编号对应多个 key 时告警（每组只报一次）。不派执行者、不改功能文件。返回新登记的 key 列表。"""
+    d = film_docs(f) / 'features'
+    try:
+        mt = d.stat().st_mtime
+    except OSError:
+        return []
+    if not force and _FEATURE_DIR_SEEN.get(f['id']) == mt:
+        return []
+    _FEATURE_DIR_SEEN[f['id']] = mt
+    known = {r['key']: r['num'] for r in rows(conn, 'SELECT key, num FROM sequences WHERE film_id=?', f['id'])}
+    entries = feature_dir_entries(f)
+    added = []
+    for num, key, has_state in entries:
+        if key in known or not has_state:
+            continue
+        st = seq_state(f, key) or {}
+        if st.get('key') and st['key'] != key:
+            continue
+        slug = key.split('-', 1)[1]
+        created = st.get('created_at') or (st.get('stages') or [{}])[0].get('updated_at') or st.get('updated_at') or now_iso()
+        conn.execute('INSERT OR IGNORE INTO sequences(film_id, key, num, slug, title, brief, branch, created_at) VALUES(?,?,?,?,?,?,?,?)',
+                     (f['id'], key, num, slug, st.get('title') or slug, st.get('summary') or '', '', created))
+        known[key] = num
+        added.append((num, key, st.get('title') or slug))
+    if added:
+        conn.commit()
+        log_event(conn, 'feature-import', film=f['id'], keys=[k for _, k, _ in added])
+        post(conn, 'system', 'assistant', 'report',
+             f'[系统] {f["title"]}（{f["id"]}）的工作区里有 {len(added)} 个本机数据库没有的功能，多半是另一台机器开的、随 git 拉过来的，'
+             '已按 state.json 登记到本机（不会自动派执行者）：' + '；'.join(f'#{n} {t}' for n, _, t in added[:10])
+             + ('…' if len(added) > 10 else ''), target='assistant')
+        conn.commit()
+    by_num = {}
+    for key, num in known.items():
+        if num:
+            by_num.setdefault(int(num), set()).add(key)
+    for num, key, _ in entries:
+        by_num.setdefault(num, set()).add(key)
+    for num, keys in sorted(by_num.items()):
+        if len(keys) < 2:
+            continue
+        mk = f'seq_num_conflict:{f["id"]}:{num}:' + '|'.join(sorted(keys))
+        if meta_get(conn, mk):
+            continue
+        meta_set(conn, mk, time.time())
+        log_event(conn, 'seq-num-conflict', level='warn', film=f['id'], num=num, keys=sorted(keys))
+        post(conn, 'system', 'assistant', 'report',
+             f'[系统] ⚠ {f["title"]}（{f["id"]}）有 {len(keys)} 个功能都是 #{num}：' + '、'.join(sorted(keys))
+             + f'。提交标签 [{f["id"]}#{num}] 会混在一起，请子脑确认后把其中一个改号（改文件夹名、state.json 的 key 和数据库登记）。',
+             target='assistant')
+        conn.commit()
+    return [k for _, k, _ in added]
+
+
+def sync_all_feature_dirs(conn, force=False):
+    for f in films(conn):
+        try:
+            sync_feature_dirs(conn, f, force=force)
+        except Exception as exc:
+            log_event(conn, 'error', level='error', where='sync_feature_dirs', film=f['id'], err=f'{type(exc).__name__}: {exc}')
+
+
 def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workflow=False, touches=None, plan=None, account=None,
           workdir=None, exec_cfg=None, budget=None, session_budget=None):
     """新建一个功能：默认直接做（不分阶段）；workflow=True 用项目的专门工作流，playbook=<模板id> 用指定模板。
@@ -1724,8 +1814,8 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     budget_cfg = normalize_budget(plan=plan, budget=budget, session_budget=session_budget)
     pb = load_template(playbook.rpartition('/')[2], f) if playbook else (film_playbook(f) if workflow else load_template(DEFAULT_PLAYBOOK))
     slug = slugify(slug)
-    nums = [r['num'] or 0 for r in rows(conn, 'SELECT num FROM sequences WHERE film_id=?', f['id'])]
-    num = max(nums + [0]) + 1
+    sync_feature_dirs(conn, f, force=True)
+    num = next_feature_num(conn, f)
     key = f'{num}-{slug}'
     d = seq_dir(f, key)
     d.mkdir(parents=True, exist_ok=True)
@@ -6387,6 +6477,7 @@ def tick(conn):
 
 def _tick(conn):
     ensure_tmux()
+    sync_all_feature_dirs(conn)   # 另一台机器开的功能随 git 拉过来：登记进本机，免得重号（features 目录没变就不扫）
     alive = alive_panes()
     lost_busy = []
     for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("running","idle")'):
@@ -10455,6 +10546,7 @@ def cmd_playbook(args):
 
 def cmd_callsheet(args):
     conn = db()
+    sync_all_feature_dirs(conn)
     data = timed_status_data(conn, source='cli')
     if args.film and not any(f['id'] == args.film for f in data['films']):
         fail('not_found', f'项目列表里没有项目 {args.film}', fix='mashu status 查看已登记项目', exit_code=EXIT_NOT_FOUND)
