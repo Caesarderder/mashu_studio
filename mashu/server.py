@@ -37,6 +37,8 @@ def code_stale():
 def restart_later():
     """网页上的「重启服务」按钮：先回应页面，1 秒后在独立进程组里跑 start.sh restart（会关掉本进程所在的 office 窗口再重开）。"""
     studio.schedule_server_restart()
+
+
 DASH_CACHE = {}           # 项目 id → (时间, 工作流面板数据)
 LAST_STATE = {}           # 上一份 /api/state 结果：全局锁被长时间占用时先回它（data / at）
 STATE_LOCK_WAIT = 5.0     # /api/state 等全局锁的最长秒数
@@ -435,6 +437,8 @@ class Handler(BaseHTTPRequestHandler):
                     health_fn=studio.spawn_release_health,
                 )
                 return self.send_json({'ok': True, **res})
+            except (BrokenPipeError, ConnectionResetError):     # 页面等不及先断开了：发布照常，不再回写
+                return None
             except studio.MashuError as exc:
                 payload = {'ok': False, 'code': exc.code, 'error': exc.message, 'fix': exc.fix}
                 if exc.data:
@@ -683,6 +687,9 @@ def quote_name(name):
     return quote(name)
 
 
+SECRET_DIRS = {'.ssh', '.git', '.gnupg', '.aws', '.docker', '.kube', '.config', '.password-store', '.env', '.secrets'}
+
+
 def viewable(conn, p):
     home = Path.home()
     roots = [studio.HOME / 'uploads', studio.CONTENT, studio.CODE, Path(tempfile.gettempdir()), Path('/tmp'), Path('/private/tmp'),
@@ -691,10 +698,11 @@ def viewable(conn, p):
     shots = home / '.gemini' / 'antigravity-cli' / 'brain'     # 其他 agent 的截图草稿：只给图片
     if p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.gif', '.webp') and shots.exists() and shots.resolve() in p.parents:
         return True
-    # 项目里的构建缓存（.cache/builda/*.png 之类）要能看；.ssh / .git / .env 之类照样不给
-    if any(part.startswith('.') and part not in ('.mashu', '.claude-shots', '.cache') for part in p.parts[:-1]) and \
-            (studio.HOME / 'uploads').resolve() not in p.parents:
-        return False
+    dots = [part for part in p.parts[:-1] if part.startswith('.') and part not in ('.mashu', '.claude-shots')]
+    if dots and (studio.HOME / 'uploads').resolve() not in p.parents:
+        media = (mimetypes.guess_type(p.name)[0] or '').startswith(('image/', 'video/'))
+        if not media or any(d in SECRET_DIRS for d in dots):
+            return False      # 点开头目录只给图片 / 视频（项目的 .cache、.local 截图），.ssh / .git 之类一律不给
     if p.name.startswith('.env') or p.suffix in ('.pem', '.key'):
         return False
     return any(r.resolve() in p.parents for r in roots if r.exists())

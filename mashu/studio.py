@@ -81,6 +81,7 @@ DEFAULTS = dict(
     report_timeout_minutes=10,    # 上报在某一级停留超时后自动上交
     urgent_timeout_minutes=3,     # 闸门审批、阶段确认的超时
     user_ask_remind_minutes=120,  # 发给用户的 ask 挂了这么久没人回：回到发卡子脑 inbox 提醒，不再重复推用户
+    user_ask_nudge_hours=6,       # 同一批挂满 2 小时的用户卡，微信「还有 N 张卡在等你」最多隔这么久再推一次（#156）
     approval_ttl_hours=2,
     context_window=200000,
     context_window_large=1000000,
@@ -467,8 +468,33 @@ def split_channel(channel):
     return film, (seq or None)
 
 
+TEMP_DIRS = ('/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/')
+IMG_EXT = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.mp4', '.webm', '.mov')
+
+
+def keep_temp_images(text):
+    """消息里引用的临时目录图片（会话草稿区、浏览器截图）会话一结束就被清掉，入库前复制进 uploads 并改写路径。"""
+    def one(m):
+        p = m.group(2)
+        if not p.startswith(TEMP_DIRS) or not p.lower().endswith(IMG_EXT):
+            return m.group(0)
+        try:
+            src = Path(p)
+            if not src.is_file() or src.stat().st_size > 30 << 20:
+                return m.group(0)
+            d = HOME / 'uploads' / today() / 'kept'
+            d.mkdir(parents=True, exist_ok=True)
+            dst = d / f'{uuid.uuid5(uuid.NAMESPACE_URL, p).hex[:8]}-{src.name}'
+            shutil.copy2(src, dst)
+            return f'![{m.group(1)}]({dst})'
+        except OSError:
+            return m.group(0)
+    return re.sub(r'!\[([^\]]*)\]\(([^)\s]+)\)', one, text or '') if text and '](' in text else text
+
+
 def post(conn, sender, channel, kind, text, target='web', camera=None, report_id=None):
     film, seq = split_channel(channel)
+    text = keep_temp_images(text)
     cur = conn.execute(
         'INSERT INTO messages(ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id, delivered) '
         'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
@@ -3074,6 +3100,7 @@ def accounts_check(force=False, only=None):
                 res.append((b['id'], f'ok（本机 agy 换成了 {b.get("email")}，已跟上）'))
         except acct.AccountError as exc:
             res.append(('gemini', f'同步本机登录失败：{exc}'))
+    gm_gap = 180 if acct.agy_running() else 600     # 有 agy 会话在跑时额度变得快：3 分钟查一次（/quota 不耗 token）
     for a in p.list():
         if only and a['id'] != only:
             continue
@@ -3086,7 +3113,7 @@ def accounts_check(force=False, only=None):
         if a.get('disabled') and not force:
             continue
         if (not force and not (a.get('kind') == 'api' and a['id'] not in _API_MODELS)
-                and time.time() - (a.get('last_check') or 0) < (600 if a['platform'] == 'gemini' else 1800)):
+                and time.time() - (a.get('last_check') or 0) < (gm_gap if a['platform'] == 'gemini' else 1800)):
             continue
         try:
             if a.get('kind') == 'api':
@@ -4549,7 +4576,33 @@ def triage_reports(conn, notify_remind=True, now=None):
         conn.commit()
     if notify_remind:
         notified_ids = notify_stale_blocking_cards(conn, now=now)
+        user_ask_nudge(conn, now)
     return dict(updated=changed, reminded=reminded, auto_stopped=auto_stopped, notified=notified_ids)
+
+
+def user_ask_nudge(conn, now=None):
+    """发给用户的 ask / approve 挂满 2 小时：主对话发一句（微信 ClawBot 会转发）「还有 N 张卡在等你」。
+    同一批卡每 6 小时最多推一次，有新卡挂满 2 小时算新一批；北京时间 23:00–08:00 不推（自迭代 #156）。"""
+    now = now or time.time()
+    if not 8 <= datetime.datetime.fromtimestamp(now, datetime.timezone(datetime.timedelta(hours=8))).hour < 23:
+        return None
+    wait = (cfg('user_ask_remind_minutes') or 120) * 60
+    due = [r for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" ORDER BY id')
+           if infer_msg_type(r) in ('ask', 'approve') and now - (r['holder_since'] or r['created_at'] or now) >= wait]
+    if not due:
+        return None
+    try:
+        last = json.loads(meta_get(conn, 'user_ask_nudge') or '{}')
+    except ValueError:
+        last = {}
+    ids = [r['id'] for r in due]
+    if not set(ids) - set(last.get('ids') or []) and now - (last.get('at') or 0) < (cfg('user_ask_nudge_hours') or 6) * 3600:
+        return None
+    items = '；'.join(f'#{r["id"]} {(r["summary"] or "").strip()[:40]}' for r in due[:8]) + ('……' if len(due) > 8 else '')
+    text = f'还有 {len(due)} 张卡在等你：{items}'
+    post(conn, 'assistant', 'assistant', 'reply', text)
+    meta_set(conn, 'user_ask_nudge', json.dumps(dict(at=now, ids=ids)))
+    return text
 
 
 def next_level(level):
@@ -4694,6 +4747,7 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
         meta['recommend'] = resolve_recommend(options, meta['recommend'])
     mt = msg_type if msg_type in MSG_TYPES else infer_msg_type(dict(kind=kind, gate=gate, confirm_stage=confirm_stage))
     summary = summary or text.strip().splitlines()[0][:80]
+    text = keep_temp_images(text)
     cur = conn.execute(
         'INSERT INTO reports(kind, film_id, seq_key, source_camera, source_role, source_name, text, summary, options, gate, '
         'confirm_stage, need, holder, holder_since, route, created_at, meta, msg_type, to_addr, supersedes, re_id, dedupe_key) '
@@ -5160,6 +5214,16 @@ def resolve_address(conn, cam, raw_addr):
     fail('not_found', f'找不到发送对象「{addr}」', fix='mashu me 查看可用对象地址', exit_code=EXIT_NOT_FOUND)
 
 
+TELL_TODO_RE = re.compile(r'请(你|用户)?(打开|登录|截|充值|付款|发我|提供|扫码|授权)|麻烦(你|用户)|截一张|发我|'
+                          r'需要(你|用户)(去|来|帮|提供|登录|截图|充值|付款)')
+
+
+def tell_todo(text):
+    """通报里写了要对方去做的事（截图、登录、充值…）：通报会被一键关掉，这类事要发成 ask 待办卡（自迭代 #136）。"""
+    m = TELL_TODO_RE.search(text or '')
+    return m.group(0) if m else ''
+
+
 def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=None, why=None, summary=None,
                  gate=None, confirm_stage=None, impact=None, reversible=None, human=False, urgent=False,
                  ref=None, re_id=None, supersedes=None, dedupe_key=None, legacy_kind=None):
@@ -5223,6 +5287,11 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
         kind = 'report'
     else:
         kind = 'tell'
+    hit = tell_todo(text) if kind == 'tell' else ''
+    if hit:
+        fail('tell_has_todo', f'通报里有要对方去做的事（「{hit}」）：通报会被直接关掉，没人跟进',
+             fix=f'mashu send {to} "…" --type ask --human --options "已做好|做不了" --recommend A；只是告知就把这句改成陈述再发',
+             exit_code=EXIT_RULE)
     if re_id is not None:
         re_id = int(str(re_id).lstrip('#'))
         report(conn, re_id)
@@ -6227,6 +6296,28 @@ def _create_check_review_card(conn, f, key, stage_no, code, evidence, tail):
     )
 
 
+SHORTFALL_RE = re.compile(r'未达标|没达标|没到目标|超目标|超出目标|略超|未验证|没验证|没有验证')
+
+
+def shortfall_block(conn, f, key, c, data):
+    """功能最后一个阶段完成时：本会话写的交接里出现「未达标 / 超目标 / 未验证」，且没批过「部分完成」，就不让收工（自迭代 #125）。"""
+    if not seq_done(data) or not wrote_handoff(c):
+        return ''
+    try:
+        text = handoff_path(conn, c).read_text()
+    except OSError:
+        return ''
+    hits = sorted(set(SHORTFALL_RE.findall(text)))
+    if not hits:
+        return ''
+    ok = conn.execute('SELECT 1 FROM reports WHERE film_id=? AND seq_key=? AND status!="open" AND answer LIKE "%部分完成%" '
+                      'AND created_at>=? LIMIT 1', (f['id'], key, (data or {}).get('created_ts') or 0)).fetchone()
+    if ok:
+        return ''
+    return (f'交接里写了「{"、".join(hits)}」：有指标没达标或没验证。先 `mashu send up "…" --type ask --options "接受部分完成|补做到达标" '
+            '--recommend …` 请子脑定；批了「部分完成」再 finish。已经补到达标、核实过，就把交接里的这些说法改掉再 finish。')
+
+
 def finish_checks(conn, c):
     """执行者结束本阶段前的确定性检查。返回 (能否交接, 说明)。"""
     f = film(conn, c['film_id'])
@@ -6238,6 +6329,9 @@ def finish_checks(conn, c):
         return True, '本阶段未标记完成：按交接处理，不做完成检查'
     notes, warns = [], []
     strict = cfg('strict_checks')
+    short = shortfall_block(conn, f, key, c, data)
+    if short:
+        return False, short
     tag = feature_tag(f, key)
     repos = docs.feature_repos(f['path'], set_dir(f, key), tag)
     handoff_docs = (data.get('handoff') or {}).get('docs') or ''
@@ -10087,6 +10181,8 @@ def edit_guard(conn, c, f, fp):
     owner = path_owner(conn, f, rel, key)
     if owner:
         board_post(f, '写入提醒', f'#{seq_num(key)} 正在编辑 {rel}，与 #{seq_num(owner)} 的范围重叠。请按法典分区编辑。')
+    if '.local' in Path(rel).parts:      # 被 git 忽略的本机产物（评测输出等）不算改动范围（自迭代 #131）
+        return None
     if not any(claim_match(rel, x) for x in claims_of(f, key)):
         data = seq_state(f, key)
         if data is not None:
@@ -11702,6 +11798,58 @@ def _probe_gate(code_dir, target_sha, cur_sha=None):
     return r
 
 
+UNITTEST_FAIL_RE = re.compile(r'^(FAIL|ERROR): (\S+) \((.+?)\)\s*$')
+
+
+def release_failures(out):
+    """从检查输出里挑失败项：unittest 的「测试 id：首行断言」，没有就取带 ERROR 的行（#146）。"""
+    lines = (out or '').splitlines()
+    items = []
+    for i, ln in enumerate(lines):
+        m = UNITTEST_FAIL_RE.match(ln)
+        if not m:
+            continue
+        name, where = m.group(2), m.group(3)
+        tid = where if where.endswith('.' + name) else f'{where}.{name}'
+        first, body = '', False          # 跳过测试的说明行，从 ---- 分隔线后的 Traceback 之后取首个异常行
+        for x in lines[i + 1:]:
+            if x.startswith('=' * 20) or UNITTEST_FAIL_RE.match(x):
+                break
+            if x.startswith('-' * 20):
+                body = True
+                continue
+            if body and x and not x.startswith((' ', 'Traceback')):
+                first = x.strip()
+                break
+        items.append(f'{tid}：{first[:200]}' if first else tid)
+    if not items:
+        items = [x.strip()[:200] for x in lines if 'ERROR' in x][:5]
+    return items
+
+
+def save_release_log(sha, out):
+    """完整检查输出落盘 state/release-logs/<sha>.log，返回路径（写不了返回空串）。"""
+    try:
+        d = HOME / 'release-logs'
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f'{sha}.log'
+        p.write_text(out or '')
+        return str(p)
+    except OSError:
+        return ''
+
+
+def release_fail_detail(sha, out, head):
+    """发布检查失败的说明：先失败项，再完整日志路径，再输出末尾约 40 行；提示词原文之类的长段落不放开头。"""
+    fails = release_failures(out)
+    log = save_release_log(sha, out)
+    tail = '\n'.join((out or '').splitlines()[-40:])
+    text = f'{head}\n失败项：' + ('；'.join(fails) if fails else '（没认出失败项，见日志）')
+    if log:
+        text += f'\n完整输出：{log}'
+    return text + ('\n\n' + tail if tail else ''), fails, log, tail
+
+
 @contextlib.contextmanager
 def _temp_worktree(repo, target_sha):
     import tempfile
@@ -11736,16 +11884,18 @@ def _run_release_check(repo, target_sha, cur_sha=None):
                 proc = subprocess.run(['bash', str(check_sh)], cwd=str(wt), env=env,
                                       capture_output=True, text=True, timeout=timeout_s)
             except subprocess.TimeoutExpired as exc:
-                out = ((exc.stdout or '') + '\n' + (exc.stderr or '')).strip()[-2000:]
-                fail('check_failed', f'发布前检查超时（{target_sha[:7]}，超过 {timeout_s}s）',
-                     fix='修复耗时或卡住的检查项并提交后再试', exit_code=EXIT_RULE,
-                     data={'sha': target_sha, 'check_output': out, 'returncode': -1})
+                out = '\n'.join(x if isinstance(x, str) else (x or b'').decode('utf-8', 'replace')
+                                for x in (exc.stdout, exc.stderr)).strip()
+                msg, fails, log, tail = release_fail_detail(target_sha, out, f'发布前检查超时（{target_sha[:7]}，超过 {timeout_s}s）')
+                fail('check_failed', msg, fix='修复耗时或卡住的检查项并提交后再试', exit_code=EXIT_RULE,
+                     data={'sha': target_sha, 'check_output': tail, 'failures': fails, 'log_path': log, 'returncode': -1})
             combined = '\n'.join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x).strip()
             if proc.returncode != 0:
-                summary = combined[-2000:] if combined else f'退出码 {proc.returncode}'
-                fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：\n{summary}',
-                     fix='修复失败项并提交后再运行 mashu release', exit_code=EXIT_RULE,
-                     data={'sha': target_sha, 'check_output': summary, 'returncode': proc.returncode})
+                msg, fails, log, tail = release_fail_detail(target_sha, combined or f'退出码 {proc.returncode}',
+                                                            f'发布前检查未通过（{target_sha[:7]}）')
+                fail('check_failed', msg, fix='修复失败项并提交后再运行 mashu release', exit_code=EXIT_RULE,
+                     data={'sha': target_sha, 'check_output': tail, 'failures': fails, 'log_path': log,
+                           'returncode': proc.returncode})
         probe = _probe_gate(wt, target_sha, cur_sha=cur_sha)
         return dict(checked=not skipped, skipped=skipped, output=combined[-2000:], probe=probe,
                     status_seconds=probe['seconds'])
@@ -12153,10 +12303,42 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
             fcntl.flock(lf, fcntl.LOCK_UN)
 
 
-def release_logged(conn, **kw):
-    """release_runtime 的包装：发布失败（检查没过、快照切换失败等）记一条 release-fail 事件，自迭代据此做事故小复盘。"""
+def release_requester(conn, sha):
+    """最近一次把这个提交交给主脑请求发布的子脑汇报（正文或摘要里写了 sha 前 7 位）。"""
+    short = (sha or '')[:7]
+    if len(short) < 7:
+        return None
+    return one(conn, 'SELECT * FROM reports WHERE source_role="producer" AND film_id IS NOT NULL AND created_at>=? '
+                     'AND (text LIKE ? OR summary LIKE ?) ORDER BY id DESC LIMIT 1',
+               time.time() - 7 * 86400, f'%{short}%', f'%{short}%')
+
+
+def notify_release(conn, sha, ok, line):
+    """发布成功 / 失败后告诉请求发布的子脑，并在那张汇报卡末尾加一行结果（#145 #148）。出错不影响发布本身。"""
     try:
-        return release_runtime(conn, **kw)
+        r = release_requester(conn, sha)
+        if not r:
+            return None
+        stamp = datetime.datetime.now().strftime('%m-%d %H:%M')
+        conn.execute('UPDATE reports SET text=COALESCE(text, "") || ? WHERE id=?',
+                     (f'\n\n[{stamp} 发布结果] {line}', r['id']))
+        conn.commit()
+        text = f'[发布结果 #{r["id"]}] {line}'
+        if active_producer(conn, r['film_id']):
+            post(conn, 'system', r['film_id'], 'notice', text, target=f'producer:{r["film_id"]}', report_id=r['id'])
+        else:       # 子脑不在线：只进项目频道，不为一条通知拉起会话
+            notice(conn, r['film_id'], text)
+        return r['id']
+    except Exception as exc:
+        log_event(conn, 'error', level='warn', where='notify_release', err=f'{type(exc).__name__}: {exc}'[:300])
+        return None
+
+
+def release_logged(conn, **kw):
+    """release_runtime 的包装：发布失败（检查没过、快照切换失败等）记一条 release-fail 事件，自迭代据此做事故小复盘；
+    发布（非演练）成功或失败后通知请求发布该提交的子脑。"""
+    try:
+        res = release_runtime(conn, **kw)
     except MashuError as exc:
         if exc.code != 'usage_error' and not kw.get('dry_run'):
             d = exc.data if isinstance(exc.data, dict) else {}
@@ -12164,8 +12346,22 @@ def release_logged(conn, **kw):
                       entry=kw.get('entry'), sha=d.get('sha') or kw.get('sha'), rollback=bool(kw.get('rollback')) or None,
                       verdict=d.get('verdict') or None, status_seconds=d.get('status_seconds'),
                       load=d.get('load'), ncpu=d.get('ncpu'), phases=d.get('phases') or None,
-                      baseline=d.get('baseline'), retest=d.get('retest'))
+                      baseline=d.get('baseline'), retest=d.get('retest'),
+                      failures=d.get('failures') or None, log=d.get('log_path') or None)
+            target = d.get('sha') or ''
+            if not target and not kw.get('rollback') and is_git(CONTENT):
+                rc, out, _ = _git_output(CONTENT, 'rev-parse', '--verify', f'{(kw.get("sha") or "HEAD").strip()}^{{commit}}')
+                target = out if rc == 0 else ''
+            if target:
+                fails = d.get('failures') or []
+                why = ('失败项：' + '；'.join(fails)) if fails else str(exc.message).splitlines()[0][:200]
+                log = f'（完整输出 {d["log_path"]}）' if d.get('log_path') else ''
+                online = (runtime_info().get('sha') or '')[:7] or '未知'
+                notify_release(conn, target, False, f'发布 {target[:7]} 失败：{why}{log}；线上仍是 {online}。')
         raise
+    if not res.get('dry_run') and res.get('mode') == 'release':
+        notify_release(conn, res.get('sha'), True, f'{(res.get("sha") or "")[:7]} 已发布上线（线上 sha {res.get("sha")}）。')
+    return res
 
 
 def restart_auto(conn, **kw):
@@ -12185,11 +12381,11 @@ def restart_auto(conn, **kw):
     return dict(res, ahead_before=ahead)
 
 
-def _require_release_actor(conn):
+def _require_release_actor(conn, dry_run=False):
     c = caller(conn)
-    if c and c['role'] != 'assistant':
-        fail('permission_denied', '只有主脑和用户能发布或重启服务；子脑和执行者交付后请主脑发布',
-             fix='mashu report 请主脑执行 mashu-dev release；自测状态接口耗时用 mashu state-probe', exit_code=EXIT_RULE)
+    if c and c['role'] != 'assistant' and not dry_run:      # 演练（--dry-run）谁都能跑：只检查、不切换不重启
+        fail('permission_denied', '只有主脑和用户能发布或重启服务；子脑和执行者交付后请主脑发布，自己可以先跑 --dry-run 演练',
+             fix='mashu-dev release --dry-run 通过后 mashu report 请主脑发布；自测状态接口耗时用 mashu state-probe', exit_code=EXIT_RULE)
     return c, release_identity(conn, 'cli')['actor']
 
 
@@ -12222,7 +12418,7 @@ def _release_summary(res):
 def cmd_release(args):
     """发布已提交版本到 state/runtime/ 快照并重启服务（支持 --sha / --rollback / --same / --dry-run / --no-restart）。"""
     conn = db()
-    _, actor = _require_release_actor(conn)
+    _, actor = _require_release_actor(conn, dry_run=bool(getattr(args, 'dry_run', False)))
     res = release_logged(
         conn,
         sha=getattr(args, 'sha', None),
@@ -12240,7 +12436,7 @@ def cmd_release(args):
 def cmd_restart_server(args):
     """主脑（或终端里的用户）发布并重启网页服务与调度器，和网页「重启服务」按钮同一做法；--same 只重启不换版本。"""
     conn = db()
-    _, actor = _require_release_actor(conn)
+    _, actor = _require_release_actor(conn, dry_run=bool(getattr(args, 'dry_run', False)))
     same = bool(getattr(args, 'same', False))
     dry_run = bool(getattr(args, 'dry_run', False))
     sha = getattr(args, 'sha', None)
