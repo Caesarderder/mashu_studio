@@ -1710,3 +1710,6 @@ details.sd-sec summary { cursor: pointer; }
 .need-stale-fold { margin-top: 10px; border: 1px dashed var(--line); border-radius: 10px; padding: 6px 10px; background: var(--card-2); }
 .need-stale-fold > summary { cursor: pointer; font-size: 12px; color: var(--muted); user-select: none; }
 .need-stale-fold .need-item.is-stale { opacity: .82; margin-top: 6px; }
+
+/* 状态接口没到 / 卡住时的顶部提示（refresh 里显示，取到状态就移除） */
+.load-banner { position: fixed; top: 10px; left: 50%; transform: translateX(-50%); z-index: 70; background: var(--card); color: var(--text); border: 1px solid var(--line); box-shadow: var(--shadow-lg); border-radius: 10px; padding: 8px 16px; font-size: 13px; pointer-events: none; }

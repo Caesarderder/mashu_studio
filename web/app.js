@@ -31,12 +31,22 @@ function roleName(r) { return r || ''; }
 function statusName(s) { return (s.status === 'closed' && s.status_label) || ST[SEQ_ST[s.status]] || s.status_label || ''; }
 
 // ---------- api ----------
-async function api(path, body) {
-  const res = await fetch(path, {
-    method: body ? 'POST' : 'GET',
-    headers: { 'X-Mashu-Token': TOKEN, 'Content-Type': 'application/json' },
-    body: body ? JSON.stringify(body) : undefined,
-  });
+async function api(path, body, timeoutMs = 0) {
+  // timeoutMs：GET 轮询用，服务卡住时按时放弃，下一轮再取；不让一个挂住的请求堵死后面所有刷新
+  const ctl = timeoutMs ? new AbortController() : null;
+  const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
+  let res;
+  try {
+    res = await fetch(path, {
+      method: body ? 'POST' : 'GET',
+      headers: { 'X-Mashu-Token': TOKEN, 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined,
+      signal: ctl ? ctl.signal : undefined,
+    });
+  } catch (e) {
+    if (e.name === 'AbortError') throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
+    throw e;
+  } finally { clearTimeout(timer); }
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || res.statusText);
   return data;
@@ -3912,8 +3922,13 @@ async function restartServer(opts = {}) {
   const shortSha = data.sha ? String(data.sha).slice(0, 7) : '';
   toast(data.mode === 'same' ? '正在重启网页服务，几秒后自动刷新…' : `检查通过${shortSha ? `（${shortSha}）` : ''}，已发布，正在重启网页服务…`);
   const t0 = Date.now();
-  const poll = async () => {      // 等新服务起来再刷新
-    try { if (Date.now() - t0 > 2500 && (await fetch('/', { cache: 'no-store' })).ok) return location.reload(); } catch (e) {}
+  const poll = async () => {      // 等新服务起来、并且能取到状态数据再刷新：刷新前旧页面一直保留数据，不会出现空白
+    try {
+      if (Date.now() - t0 > 2500 && (await fetch('/', { cache: 'no-store' })).ok) {
+        try { await api('/api/state', undefined, 20000); } catch (e) { if (Date.now() - t0 < 45000) return setTimeout(poll, 1000); }
+        return location.reload();
+      }
+    } catch (e) {}
     if (Date.now() - t0 < 60000) setTimeout(poll, 1000);
     else { restartBusy = false; renderSide(); toast('重启超时，请手动刷新页面'); }
   };
@@ -4226,23 +4241,44 @@ function renderAll(stick) {
   }
   renderAll.ids = ids;
 }
+// 状态接口没到 / 卡住时的顶部提示：数据都在服务端，页面只是还没拿到，别让人以为数据丢了
+let stateLoaded = false;
+function loadBanner(text) {
+  let el = $('#loadBanner');
+  if (!text) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement('div'); el.id = 'loadBanner'; el.className = 'load-banner'; document.body.appendChild(el); }
+  el.textContent = text;
+}
 let refreshing = null;
 async function refresh() {
   if (refreshing) { refresh.again = true; return refreshing; }
   refreshing = (async () => {
     try {
-      const [m, s] = await Promise.all([
-        api(lastId ? `/api/messages?after=${lastId}` : '/api/messages?tail=3000'),
-        api('/api/state'),
+      // 消息和状态分开取：状态慢或失败时，对话照样显示
+      const slow = setTimeout(() => loadBanner(stateLoaded ? '服务响应慢，正在重试（数据都在，没有丢）…' : '正在从服务加载项目和配置（数据都在，没有丢）…'), 2500);
+      const [mr, sr] = await Promise.allSettled([
+        api(lastId ? `/api/messages?after=${lastId}` : '/api/messages?tail=3000', undefined, 30000),
+        api('/api/state', undefined, 60000),
       ]);
-      state = s;
-      live = s.live || {};
-      trackLive();
-      if (view === 'wall' && !renderWall.ready && state.platforms) renderWall();   // 第一次画时状态还没到（平台表、账号池是空的）：到了重画一次
-      if (view === 'accounts') {     // 账号池页跟着状态更新（额度、体检结果）；正在点按钮 / 展开时不重画
-        const ap = $('#view-accounts'), h = acctPageHtml();
-        if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('details[open]')) { ap.innerHTML = h; acctPageLast = h; }
+      clearTimeout(slow);
+      if (sr.status === 'fulfilled') {
+        const s = sr.value;
+        stateLoaded = true;
+        loadBanner('');
+        state = s;
+        live = s.live || {};
+        trackLive();
+        if (view === 'wall' && !renderWall.ready && state.platforms) renderWall();   // 第一次画时状态还没到（平台表、账号池是空的）：到了重画一次
+        if (view === 'accounts') {     // 账号池页跟着状态更新（额度、体检结果）；正在点按钮 / 展开时不重画
+          const ap = $('#view-accounts'), h = acctPageHtml();
+          if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('details[open]')) { ap.innerHTML = h; acctPageLast = h; }
+        }
+      } else {
+        console.error(sr.reason);
+        loadBanner(`${stateLoaded ? '服务暂时没响应' : '项目和配置还没加载出来'}（${sr.reason?.message || '连接失败'}），数据都在，正在自动重试…`);
       }
+      if (mr.status === 'rejected') throw mr.reason;
+      const m = mr.value;
       if (m.messages.length) { messages = messages.concat(m.messages); lastId = messages[messages.length - 1].id; }
       const newMsgs = m.messages;
       const need = new Set();

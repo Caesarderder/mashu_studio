@@ -37,6 +37,8 @@ def restart_later():
     """网页上的「重启服务」按钮：先回应页面，1 秒后在独立进程组里跑 start.sh restart（会关掉本进程所在的 office 窗口再重开）。"""
     studio.schedule_server_restart()
 DASH_CACHE = {}           # 项目 id → (时间, 工作流面板数据)
+LAST_STATE = {}           # 上一份 /api/state 结果：全局锁被长时间占用时先回它（data / at）
+STATE_LOCK_WAIT = 5.0     # /api/state 等全局锁的最长秒数
 MSG_COLS = 'id, ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id'
 
 
@@ -181,8 +183,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.events()
         conn = studio.db()
         if url.path == '/api/state':
-            with self.lock:
+            # 调度器一拍或别的写操作占着全局锁时最多等 STATE_LOCK_WAIT 秒，等不到就先回上一份状态（标 snapshot），
+            # 页面不会因为锁被长时间占用而整页空白；冷启动还没有快照时照常等锁
+            got = self.lock.acquire(timeout=STATE_LOCK_WAIT if LAST_STATE else -1)
+            if not got:
+                d = dict(LAST_STATE['data'])
+                d['server'] = dict(started=STARTED, stale=code_stale(), snapshot_age=round(time.time() - LAST_STATE['at'], 1))
+                return self.send_json(d)
+            try:
                 d = studio.status_data(conn)
+            finally:
+                self.lock.release()
             for r in d.get('inbox') or []:
                 r['msg_type'] = studio.infer_msg_type(r)
                 r['msg_type_label'] = studio.MSG_TYPE_LABEL.get(r['msg_type'], r['msg_type'])
@@ -190,6 +201,7 @@ class Handler(BaseHTTPRequestHandler):
                 r['stale_reason'] = studio.evaluate_stale(conn, r)
             d['server'] = dict(started=STARTED, stale=code_stale())
             add_behaviors(d, conn)
+            LAST_STATE.update(data=d, at=time.time())
             return self.send_json(d)
         if url.path == '/api/messages':
             if 'tail' in q:
