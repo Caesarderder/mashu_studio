@@ -29,10 +29,88 @@ import platforms as plat
 def empty_detail():
     return dict(
         text='', tool='', last_reply='',
-        tools=[], tools_total=0, thinking='', todos=[],
+        tools=[], tools_total=0, thinking='', thinking_preview='',
+        turn_input='', todos=[],
         agents=[], shells=[], turn_start=None, turn_out=0,
         model=None, context_pct=None, ctx_window=None,
     )
+
+
+_MD_INLINE_RE = re.compile(r'[*_`]+')
+_MD_LINE_PREFIX_RE = re.compile(r'^\s*(?:#{1,6}\s+|[-*•+]\s+|\d+[.)]\s+|>\s+)')
+_SENTENCE_SPLIT_RE = re.compile(r'(?<=[。！？!?])\s*|(?<=\.)\s+(?=[A-Z0-9\u4e00-\u9fff])')
+_LEADING_CD_RE = re.compile(r'^\s*cd\s+(?:"[^"]*"|\'[^\']*\'|[^\s;&|]+)\s*(?:&&|;)\s*')
+
+
+def _clean_md_line(s):
+    s = _MD_LINE_PREFIX_RE.sub('', str(s or '').strip())
+    s = _MD_INLINE_RE.sub('', s)
+    s = re.sub(r'\[([^\]]+)\]\([^)]+\)', r'\1', s)
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def thinking_preview_text(thinking, limit=180):
+    """提取思考片段里最新 1–2 句可读摘要，去换行与冗余 markdown，供网页实时气泡直接展示。"""
+    raw = str(thinking or '').strip()
+    if not raw:
+        return ''
+    # 去掉围栏代码块内容，保留自然语言思路
+    cleaned = re.sub(r'```[\s\S]*?```', ' ', raw)
+    # 按空行切段，清洗每段
+    paras = []
+    for block in re.split(r'\n\s*\n+', cleaned):
+        lines = [_clean_md_line(l) for l in block.splitlines()]
+        p = ' '.join(x for x in lines if x).strip()
+        if p:
+            paras.append(p)
+    if not paras:
+        return ''
+    # 取最新一段；若太短则顺带拼上倒数第二段末尾一句
+    latest = paras[-1]
+    if len(latest) < 50 and len(paras) >= 2:
+        prev_sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(paras[-2]) if s.strip()]
+        if prev_sents:
+            latest = f'{prev_sents[-1]} {latest}'.strip()
+    sents = [s.strip() for s in _SENTENCE_SPLIT_RE.split(latest) if s.strip()]
+    if len(sents) >= 2:
+        cand = f'{sents[0]} {sents[1]}' if not sents[0].endswith(('。', '！', '？')) else f'{sents[0]}{sents[1]}'
+        if len(cand) <= limit:
+            out = cand
+        elif len(sents[-1]) <= limit:
+            # 若最新一段有多个长句，优先保留最靠后的 1–2 句
+            tail = sents[-1]
+            if len(sents) >= 2:
+                joiner = '' if sents[-2].endswith(('。', '！', '？')) else ' '
+                pair = f'{sents[-2]}{joiner}{tail}'
+                out = pair if len(pair) <= limit else tail
+            else:
+                out = tail
+        else:
+            out = sents[-1]
+    else:
+        out = latest
+    out = re.sub(r'\s+', ' ', out).strip()
+    if len(out) > limit:
+        cut = out[:limit - 1].rstrip()
+        if ' ' in cut and limit - cut.rfind(' ') <= 20:
+            cut = cut[:cut.rfind(' ')].rstrip()
+        out = cut + '…'
+    return out
+
+
+def _strip_leading_cd(cmd):
+    """剥离 run_command 常见的前导 `cd <路径> && ` / `cd <路径>; `，避免摘要全是长目录路径。"""
+    s = str(cmd or '').strip()
+    orig = s
+    while True:
+        m = _LEADING_CD_RE.match(s)
+        if not m:
+            break
+        rest = s[m.end():].strip()
+        if not rest:
+            break
+        s = rest
+    return s or orig
 
 
 def parse_ts(val):
@@ -176,7 +254,10 @@ def agy_tool_info(tc):
         fp = str(low.get('path') or low.get('targetfile') or low.get('file_path') or '')
         return 'Write', Path(fp).name if fp else ''
     if ln == 'run_command':
-        cmd = str(low.get('commandline') or low.get('command') or low.get('toolsummary') or '')
+        summary = str(low.get('toolsummary') or '').strip()
+        if summary:
+            return 'Bash', first_line(summary, 60)
+        cmd = _strip_leading_cd(str(low.get('commandline') or low.get('command') or ''))
         return 'Bash', first_line(cmd, 60)
     if ln in ('search_web', 'web_search'):
         return 'WebSearch', first_line(low.get('query') or low.get('url') or '', 60)
@@ -238,6 +319,55 @@ def _parse_task_md(path):
     return out
 
 
+_AGY_USER_REQ_RE = re.compile(r'<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>', re.S)
+_AGY_TRAILING_TAG_RE = re.compile(r'<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)\b[\s\S]*$', re.S)
+_AGY_CONTINUE_LINE_RE = re.compile(r'^继续\s+#\d+\b.*$')
+_AGY_BATCH_HDR_RE = re.compile(r'^\[这次一起送达\s+\d+\s+条[^\]]*\]$')
+_AGY_PREFIX_TAG_RE = re.compile(
+    r'^\[(?:系统|用户(?:\s*·\s*[^]]+)?|麻薯(?:\s*·\s*[^]]+)?|主脑(?:\s*·\s*[^]]+)?|子脑(?:\s*·\s*[^]]+)?)\]\s*'
+)
+
+
+def _clean_agy_turn_input(raw, limit=100):
+    """提取 agy USER_INPUT 中精简可读的首行（去掉 <USER_REQUEST> 与 [系统] 等样板包装）。"""
+    s = str(raw or '').strip()
+    if not s:
+        return ''
+    m = _AGY_USER_REQ_RE.search(s)
+    if m:
+        s = m.group(1).strip()
+    else:
+        s = _AGY_TRAILING_TAG_RE.sub('', s).strip()
+    if not s:
+        return ''
+    lines = [l.strip() for l in s.splitlines() if l.strip()]
+    # 去掉纯批量投递头与末尾“方案见资料目录…”提示行
+    filtered = [l for l in lines if not _AGY_BATCH_HDR_RE.match(l) and not l.startswith('方案见资料目录')]
+    if filtered:
+        lines = filtered
+    if len(lines) >= 2 and _AGY_CONTINUE_LINE_RE.match(lines[0]):
+        lines = lines[1:]
+    chosen = ''
+    for line in lines:
+        cleaned = _AGY_PREFIX_TAG_RE.sub('', line).strip()
+        if cleaned:
+            # 若是“用户已批准开工。需求：”且下一行有正文，拼上或优先正文
+            if cleaned.endswith(('需求：', '需求:')) and len(lines) >= 2:
+                idx = lines.index(line)
+                if idx + 1 < len(lines):
+                    nxt = _AGY_PREFIX_TAG_RE.sub('', lines[idx + 1]).strip()
+                    if nxt:
+                        chosen = f'{cleaned} {nxt}'
+                        break
+            chosen = cleaned
+            break
+    chosen = chosen or (lines[0] if lines else '')
+    chosen = re.sub(r'\s+', ' ', chosen).strip()
+    if len(chosen) > limit:
+        chosen = chosen[:limit - 1].rstrip() + '…'
+    return chosen
+
+
 def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime=None):
     """解析 agy transcript.jsonl 条目列表 → 统一结构。"""
     now = time.time() if now is None else float(now)
@@ -248,6 +378,7 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
     tools = []
     pending_tcs = []        # [(tool_dict, raw_tc, agent_key_or_None)]
     thinking = ''
+    turn_input = ''
     todos = []
     turn_start = None
     turn_out = 0
@@ -271,6 +402,7 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
         if etype == 'USER_INPUT':
             texts, tools, pending_tcs = [], [], []
             thinking, turn_start, turn_out = '', ts, 0
+            turn_input = _clean_agy_turn_input(e.get('content') or '')
             last_reply_turn = ''
             last_reply_since_user = ''
             last_planner_had_tools = False
@@ -289,6 +421,7 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
                     # 重置当前轮进度，免得把上一轮已发出去的文字和工具重复算进这一轮
                     if not last_planner_had_tools and not pending_tcs:
                         texts, tools, thinking, turn_start, turn_out = [], [], '', ts, 0
+                        turn_input = ''
                         last_reply_turn = ''
             continue
 
@@ -436,6 +569,8 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
         tools=tools,
         tools_total=len(tools),
         thinking=thinking[-1500:],
+        thinking_preview=thinking_preview_text(thinking),
+        turn_input=turn_input,
         todos=todos,
         agents=agents,
         shells=shells,
@@ -886,6 +1021,7 @@ def parse_codex_entries(entries, now=None, mtime=None):
         tools=tools,
         tools_total=len(tools),
         thinking=thinking[-1500:],
+        thinking_preview=thinking_preview_text(thinking),
         todos=todos,
         agents=agents,
         shells=shells,
@@ -1005,6 +1141,7 @@ def parse_opencode(data, now=None, mtime=None):
         tools=tools,
         tools_total=tools_total,
         thinking=thinking,
+        thinking_preview=thinking_preview_text(thinking),
         todos=todos,
         agents=agents,
         shells=shells,

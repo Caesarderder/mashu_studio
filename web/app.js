@@ -2168,15 +2168,64 @@ function trackLive() {
     else if (!t && last && !last.done) last.done = true;
   }
 }
+function msgTsSec(m) {
+  if (!m || m.ts == null) return 0;
+  if (typeof m.ts === 'number') return m.ts > 1e12 ? m.ts / 1000 : m.ts;
+  const t = Date.parse(String(m.ts));
+  return Number.isFinite(t) ? t / 1000 : 0;
+}
+function liveGotText(l) {
+  if (!l) return '';
+  if (l.turn_trigger) return firstLine(l.turn_trigger, 80);
+  const all = channelMessages(current);
+  let cut = -1;
+  for (let i = all.length - 1; i >= 0; i -= 1) {
+    if (all[i].kind === 'handover') { cut = i; break; }
+  }
+  const slice = cut >= 0 ? all.slice(cut + 1) : all;
+  const turnStart = Number(l.turn_start) || 0;
+  const nowSec = Date.now() / 1000;
+  for (let i = slice.length - 1; i >= 0; i -= 1) {
+    const x = slice[i];
+    if (x.sender !== 'executive') continue;
+    const ts = msgTsSec(x);
+    if (turnStart > 0) {
+      if (ts >= turnStart - 15) return firstLine(x.text, 80);
+      break;
+    }
+    if (cut >= 0 && (l.waiting || (ts > 0 && nowSec - ts <= 900))) {
+      return firstLine(x.text, 80);
+    }
+    break;
+  }
+  return '';
+}
+function livePendingHtml(l) {
+  const list = Array.isArray(l?.pending_inputs) ? l.pending_inputs.filter((x) => x && x.text) : [];
+  if (!list.length) return '';
+  const last = list[list.length - 1];
+  const wait = Number(last.wait_sec) || 0;
+  const countTag = list.length > 1 ? `（${list.length} 条）` : '';
+  const waitTag = wait >= 20 ? ` · 已等 ${fmtDur(wait)}` : '';
+  return `<div class="lv-pending">${icon('loader', 13, 'spin')}<div class="lv-pending-body"><b>待下步读入${countTag}：</b><span class="lv-pending-msg">${esc(firstLine(last.text, 80))}</span><span class="lv-pending-hint">约几秒内看到${waitTag}，若在跑长命令且急需中断可点 Esc</span></div></div>`;
+}
+function liveThinkingHtml(l) {
+  const tp = String(l?.thinking_preview || '').trim();
+  if (!tp) return '';
+  if (!l.text) {
+    return `<div class="lv-think"><span class="lv-think-tag">当前思路</span><span class="lv-think-body">${esc(tp)}</span></div>`;
+  }
+  return `<div class="lv-think sub"><span class="lv-think-tag">思路</span><span class="lv-think-body">${esc(tp)}</span></div>`;
+}
 function liveHtml(l) {
   if (!l) return '';
   const m = { sender: l.role, film_id: l.film_id, camera_name: l.name };
   const [name] = l.role === 'crew' ? [`「${l.name || ''}」`] : whoOf(m);
   const st = liveText(current);
-  const mine = channelMessages(current).filter((x) => x.sender === 'executive');
-  const got = mine.length ? firstLine(mine[mine.length - 1].text, 80) : '';
+  const got = liveGotText(l);
   const hasServerTools = Array.isArray(l.tools) && l.tools.length > 0;
-  const shown = detailOn ? [] : (hasServerTools
+  const hasDetailPanel = !!(detailOn && detailData && camOfChannel(current)?.id === detailFor);
+  const shown = hasDetailPanel ? [] : (hasServerTools
     ? l.tools.slice(-8).map((t) => ({ name: toolName(t.name), detail: t.detail || '', state: t.state || 'done' }))
     : (liveTools[current] || []).slice(-8).map((t) => ({ name: t.name, detail: '', state: t.done ? 'done' : 'doing' })));
   const totalTools = hasServerTools ? Math.max(l.tools_total || 0, shown.length) : (liveTools[current] || []).length;
@@ -2189,8 +2238,10 @@ function liveHtml(l) {
       <div class="lv-title"><span>${esc(st)}</span><span class="dots"><i></i><i></i><i></i></span>
         ${l.waiting ? '' : `<button class="live-stop" data-interrupt title="打断这一轮，会话不关">${icon('stop', 11)}打断 <span class="kbd">Esc</span></button>`}</div>
       ${got ? `<div class="lv-got">收到：${esc(got)}</div>` : ''}
+      ${livePendingHtml(l)}
       ${shown.length ? `<div class="lv-tools">${totalTools > shown.length ? `<div class="lv-more">前面还用过 ${totalTools - shown.length} 次工具</div>` : ''}${shown.map((t) =>
         `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}
+      ${liveThinkingHtml(l)}
       ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
     </div></div></div>`;
 }

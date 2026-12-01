@@ -7658,8 +7658,26 @@ def _defer_delivery(conn, c):
     return False
 
 
+def _after_deliver_live(conn, c, msgs, urgent=None):
+    """消息投递（paste 或 PreInvocation 原位注入）到活跃机位后的联动处理：取消归档与完成后新活动提醒。"""
+    if c['role'] == 'crew' and c['film_id'] and c['seq_key']:
+        f_live = film(conn, c['film_id'])
+        d_live = seq_state(f_live, c['seq_key']) if f_live else None
+        was_arch = bool(f_live and seq_flag(conn, f_live, c['seq_key'], 'archive', d_live))
+        lead = (urgent or msgs)[-1]
+        if was_arch:
+            unarchive_feature(conn, f_live, c['seq_key'],
+                              reason=f'消息投递唤起（{lead["sender"]}）：{(lead["text"] or "")[:80]}',
+                              actor=lead['sender'], trigger=f'deliver:{lead["kind"]}')
+        if f_live and (was_arch or seq_done(d_live)):
+            notify_post_done_activity(conn, f_live, c['seq_key'],
+                                      reason=f'收到新消息（{lead["sender"]}）：{(lead["text"] or "")[:80]}',
+                                      actor=lead['sender'], cam=c, was_archived=was_arch)
+
+
 def deliver(conn):
-    """投递：同一个收件会话的消息合成一次投（一轮处理完）；低优先级的攒 batch_seconds、等对方空闲再投，少打断。"""
+    """投递：同一个收件会话的消息合成一次投（一轮处理完）；低优先级的攒 batch_seconds、等对方空闲再投，少打断。
+    运行中的 Gemini（agy）不直接 paste 进 TUI 输入框（会被压进队列直到整轮结束），留给 PreInvocation 原位注入；空闲后仍走 paste 兜底。"""
     alive = alive_panes()
     held = {}
     live = {}
@@ -7692,6 +7710,8 @@ def deliver(conn):
         idle = c['last_stop'] >= c['last_active']
         if not urgent and not (idle and any(age(m) >= cfg('batch_seconds') for m in msgs)):
             continue            # 只有低优先级的：攒够时间、对方空闲时再一起投
+        if not idle and cam_provider(conn, c) == 'gemini':
+            continue            # 运行中的 agy 留给 PreInvocation 原位注入（#26）；变 idle 后由此处 paste 兜底
         text = '\n\n'.join(delivery_text(conn, m) for m in msgs)
         if len(msgs) > 1:
             text = f'[这次一起送达 {len(msgs)} 条，一轮处理完]\n\n' + text
@@ -7700,18 +7720,7 @@ def deliver(conn):
         conn.execute('UPDATE cameras SET state="running", last_active=?, last_from=? WHERE id=?',
                      (time.time(), (urgent or msgs)[-1]['sender'], c['id']))
         conn.commit()
-        if c['role'] == 'crew' and c['film_id'] and c['seq_key']:
-            f_live = film(conn, c['film_id'])
-            d_live = seq_state(f_live, c['seq_key']) if f_live else None
-            was_arch = bool(f_live and seq_flag(conn, f_live, c['seq_key'], 'archive', d_live))
-            if was_arch:
-                unarchive_feature(conn, f_live, c['seq_key'],
-                                  reason=f'消息投递唤起（{(urgent or msgs)[-1]["sender"]}）：{((urgent or msgs)[-1]["text"] or "")[:80]}',
-                                  actor=(urgent or msgs)[-1]['sender'], trigger=f'deliver:{(urgent or msgs)[-1]["kind"]}')
-            if f_live and (was_arch or seq_done(d_live)):
-                notify_post_done_activity(conn, f_live, c['seq_key'],
-                                          reason=f'收到新消息（{(urgent or msgs)[-1]["sender"]}）：{((urgent or msgs)[-1]["text"] or "")[:80]}',
-                                          actor=(urgent or msgs)[-1]['sender'], cam=c, was_archived=was_arch)
+        _after_deliver_live(conn, c, msgs, urgent)
     # 收件人不运行中：带着消息开机位
     for t, msgs in held.items():
         if all(piggyback_only(m) for m in msgs):
@@ -8446,20 +8455,66 @@ def session_detail(conn, cam, tail=1_500_000):
     return dict(out, **res)
 
 
+def _preview_msg_text(text, limit=80):
+    """取消息里第一行有意义的纯文本摘要（去 markdown 前导符号与多余空白）。"""
+    for line in str(text or '').splitlines():
+        s = re.sub(r'^[#>*\-\s]+', '', line).strip()
+        if s:
+            s = re.sub(r'\s+', ' ', s)
+            return (s[:limit - 1].rstrip() + '…') if len(s) > limit else s
+    return ''
+
+
+def _turn_trigger_of(conn, c, turn_start, det_turn_input=''):
+    """计算本轮真实触发摘要：优先取本轮窗口内已送达给该机位的最新消息（覆盖工单答复、子脑指令、本轮新插话），
+    否则回退到 transcript 的 turn_input；绝不跨轮抓取陈年旧消息。"""
+    tgt = target_of(c)
+    ref_ts = turn_start or c['last_active'] or c['started_at'] or 0
+    floor_ts = max((c['last_stop'] or 0) - 5, (ref_ts - 180) if ref_ts else 0)
+    recent = rows(conn, 'SELECT id, ts, sender, kind, text FROM messages WHERE target=? AND delivered=1 ORDER BY id DESC LIMIT 6', tgt)
+    for m in recent:
+        if piggyback_only(m):
+            continue
+        mts = _iso_ts(m['ts'])
+        if mts is None:
+            continue
+        if floor_ts and mts < floor_ts:
+            break
+        txt = _preview_msg_text(m['text'], 80)
+        if txt:
+            return txt
+    return _preview_msg_text(det_turn_input, 80) if det_turn_input else ''
+
+
 def live_replies(conn):
-    """各频道正在进行的回复：{频道: {role, name, crew_role, film_id, text, tool, waiting}}。网页据此显示“…”和已写出的部分。"""
+    """各频道正在进行的回复：{频道: {role, name, crew_role, film_id, text, tool, waiting, ...}}。网页据此显示“…”和已写出的部分。"""
     out = {}
-    for m in rows(conn, 'SELECT channel, film_id FROM messages WHERE delivered=0 AND sender="executive" AND kind="chat" ORDER BY id'):
-        out[m['channel']] = dict(role='crew' if '/' in m['channel'] else ('assistant' if m['channel'] == 'assistant' else 'producer'),
-                                 name='', crew_role='', film_id=m['film_id'], text='', tool='', waiting=True)
+    now = time.time()
+    pending_by_target = {}
+    for m in rows(conn, 'SELECT id, ts, sender, channel, film_id, target, kind, text, report_id FROM messages WHERE delivered=0 ORDER BY id'):
+        if m['target']:
+            pending_by_target.setdefault(m['target'], []).append(m)
+        if m['sender'] == 'executive' and m['kind'] == 'chat':
+            out[m['channel']] = dict(
+                role='crew' if '/' in m['channel'] else ('assistant' if m['channel'] == 'assistant' else 'producer'),
+                name='', crew_role='', film_id=m['film_id'], text='', tool='', waiting=True,
+                turn_trigger=_preview_msg_text(m['text'], 80),
+                turn_start=_iso_ts(m['ts']),
+            )
     for c in rows(conn, f'SELECT * FROM cameras WHERE state IN {LIVE} AND last_active>last_stop'):
         prov = cam_provider(conn, c)
+        thinking_preview = ''
+        det_turn_start = None
+        det_turn_input = ''
         if prov in ('gemini', 'codex', 'opencode'):
             det = live_detail_of(conn, c)
             text, tool = det.get('text') or '', det.get('tool') or ''
             tl = det.get('tools') or []
             rtools = [dict(name=t['name'], detail=t.get('detail') or '', state=t.get('state') or 'done') for t in tl[-8:]]
             ttotal = det.get('tools_total', len(tl))
+            thinking_preview = det.get('thinking_preview') or lp.thinking_preview_text(det.get('thinking') or '')
+            det_turn_start = det.get('turn_start')
+            det_turn_input = det.get('turn_input') or ''
         else:
             text, tool = turn_progress_of(conn, c)
             rtools, ttotal = None, 0
@@ -8469,16 +8524,41 @@ def live_replies(conn):
                 if tl:
                     rtools = [dict(name=t['name'], detail=t.get('detail') or '', state=t.get('state') or 'done') for t in tl[-8:]]
                     ttotal = sd.get('tools_total', len(tl))
+                thinking_preview = lp.thinking_preview_text(sd.get('thinking') or '')
+                det_turn_start = sd.get('turn_start')
             except Exception:
                 pass
+        # 若 transcript 里的 turn_start 仍停留在上一轮结束前（新轮刚发还没落盘），以 last_active 为准
+        if det_turn_start and c['last_stop'] and det_turn_start < c['last_stop'] - 5:
+            turn_start = c['last_active'] or c['started_at'] or None
+            det_turn_input = ''
+        else:
+            turn_start = det_turn_start or c['last_active'] or c['started_at'] or None
+        turn_trigger = _turn_trigger_of(conn, c, turn_start, det_turn_input)
+        pend = []
+        for pm in pending_by_target.get(target_of(c)) or []:
+            if piggyback_only(pm) or low_priority(conn, pm):
+                continue
+            pts = _iso_ts(pm['ts'])
+            pend.append(dict(
+                id=pm['id'],
+                sender=pm['sender'],
+                text=_preview_msg_text(pm['text'], 80),
+                wait_sec=max(0, int(now - pts)) if pts else 0,
+            ))
         seen = _health_seen.get(c['id'])      # health_guard 记的「最近一次屏幕或记录有变化」的时间
         entry = dict(role=c['role'], name=c['name'], crew_role=c['crew_role'], film_id=c['film_id'],
-                     text=text, tool=tool, waiting=False,
+                     provider=prov, text=text, tool=tool, waiting=False,
+                     thinking_preview=thinking_preview,
+                     turn_trigger=turn_trigger,
+                     turn_start=turn_start,
                      health=c['health'] or '', health_note=c['health_note'] or '', health_at=c['health_at'],
-                     stalled_min=int((time.time() - max(seen[2], c['last_active'] or 0)) // 60) if seen else 0)   # 按分钟取整，免得每秒推一次
+                     stalled_min=int((now - max(seen[2], c['last_active'] or 0)) // 60) if seen else 0)   # 按分钟取整，免得每秒推一次
         if rtools:
             entry['tools'] = rtools
             entry['tools_total'] = ttotal
+        if pend:
+            entry['pending_inputs'] = pend
         out[channel_of(c)] = entry
     return out
 
@@ -10496,23 +10576,78 @@ def agy_tool_payload(payload):
     return name, a
 
 
+def _format_agy_injected_messages(conn, msgs):
+    """格式化要通过 agy PreInvocation injectSteps 原位注入的实时插话 / 消息。"""
+    body = '\n\n'.join(delivery_text(conn, m) for m in msgs)
+    if len(msgs) > 1:
+        body = f'[这次一起送达 {len(msgs)} 条实时消息]\n\n' + body
+    has_user = any(m['sender'] == 'executive' for m in msgs)
+    guide = (
+        '（用户正在实时关注并插话：请优先处理上述消息，先用 1–2 句简短中文直接回应用户的问题或确认调整方向，'
+        '再决定继续执行工具还是立刻停下等待回复。）'
+        if has_user else
+        '（你在执行中途收到了新的实时消息：请优先处理上述消息，必要时先用 1–2 句中文简要同步，再决定继续执行或调整方向。）'
+    )
+    return f'[麻薯 · 实时插话]\n{body}\n\n{guide}'
+
+
+def _consume_agy_pending(conn, c):
+    """在写事务内原子取出运行中 agy 机位待消费的实时消息（非 piggyback_only 且含紧急消息）并标 delivered=1。"""
+    if c['wrap_reason'] or meta_get(conn, f'adapter-handoff:{c["id"]}'):
+        return [], []
+    tgt = target_of(c)
+    if not one(conn, 'SELECT 1 FROM messages WHERE delivered=0 AND target=? LIMIT 1', tgt):
+        return [], []
+    if conn.in_transaction:
+        conn.commit()
+    try:
+        conn.execute('BEGIN IMMEDIATE')
+        msgs = rows(conn, 'SELECT * FROM messages WHERE delivered=0 AND target=? ORDER BY id', tgt)
+        if not msgs or all(piggyback_only(m) for m in msgs):
+            conn.rollback()
+            return [], []
+        urgent = [m for m in msgs if not low_priority(conn, m) and not piggyback_only(m)]
+        if not urgent:
+            conn.rollback()
+            return [], []
+        conn.executemany('UPDATE messages SET delivered=1 WHERE id=?', [(m['id'],) for m in msgs])
+        conn.execute('UPDATE cameras SET state="running", last_active=?, last_from=? WHERE id=?',
+                     (time.time(), urgent[-1]['sender'], c['id']))
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
+    _after_deliver_live(conn, c, msgs, urgent)
+    return msgs, urgent
+
+
 def cmd_hook_prompt(args):
     payload = read_payload()
     conn = db()
     c = hook_camera(conn, hook_fmt(args))
     if not c:
         return
-    if getattr(args, 'agy', False):          # agy 的 PreInvocation：每次调模型前都来，invocationNum=0 才是用户新发的一轮
+    if getattr(args, 'agy', False):          # agy 的 PreInvocation：每次调模型前都来；invocationNum=0 注入轮次上下文，每次均可原位消费运行中插话
         agy_note(conn, c, payload)
         conn.execute('UPDATE cameras SET state="running", last_active=? WHERE id=?', (time.time(), c['id']))
         conn.commit()
         prompt = payload.get('lastUserInput') or ''
+        steps = []
         if payload.get('invocationNum') in (0, None):
             out = [collaboration_context(conn, c), inbox_summary_line(conn, c)]
             if c['role'] == 'crew' and prompt.lstrip().startswith('继续'):
                 out.append('[麻薯电脑秘书 · 状态文件]\n' + status_text(film(conn, c['film_id']), c['seq_key']))
-            if any(out):
-                agy_out(agy_system('\n\n'.join(filter(None, out))))
+            ctx_text = '\n\n'.join(filter(None, out))
+            if ctx_text:
+                steps.append({'systemMessage': {'systemMessage': ctx_text}})
+        msgs, _ = _consume_agy_pending(conn, c)
+        if msgs:
+            steps.append({'systemMessage': {'systemMessage': _format_agy_injected_messages(conn, msgs)}})
+        if steps:
+            agy_out({'injectSteps': steps})
         return
     fmt = hook_fmt(args)
     if fmt in ('codex', 'opencode'):         # 格式和 Claude 一样（session_id / prompt）；会话 ID 要回写、记是哪家的

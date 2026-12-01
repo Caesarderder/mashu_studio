@@ -1183,6 +1183,20 @@ body.panel-off .pg-btn::before { content: "‹"; }
 .lv-tool code { font-family: var(--mono); font-size: 11.5px; color: var(--muted); flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lv-tool span { color: var(--faint); font-size: 11.5px; flex: none; margin-left: auto; }
 .lv-more { font-size: 11.5px; color: var(--faint); }
+.lv-pending { margin-top: 8px; display: flex; align-items: flex-start; gap: 7px; padding: 7px 10px; border-radius: 9px; font-size: 12.5px; line-height: 1.45;
+  background: color-mix(in srgb, var(--amber) 11%, var(--card)); border: 1px solid color-mix(in srgb, var(--amber) 34%, var(--line)); }
+.lv-pending > .ic { color: var(--amber); flex: none; margin-top: 2px; }
+.lv-pending-body { min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
+.lv-pending-body b { color: var(--amber); font-weight: 600; flex: none; }
+.lv-pending-msg { color: var(--text); word-break: break-word; }
+.lv-pending-hint { color: var(--muted); font-size: 11.5px; width: 100%; }
+.lv-think { margin-top: 8px; padding: 8px 10px; border-radius: 9px; border-left: 2.5px solid color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+  background: var(--card-2); font-size: 12.5px; line-height: 1.55; color: var(--text-2, var(--text)); display: flex; align-items: flex-start; gap: 8px; }
+.lv-think-tag { flex: none; font-size: 11px; font-weight: 600; color: var(--accent); background: var(--accent-soft); padding: 1px 6px; border-radius: 999px; margin-top: 1px; }
+.lv-think-body { min-width: 0; word-break: break-word; }
+.lv-think.sub { padding: 4px 8px; background: transparent; border-left-color: var(--line-strong); color: var(--muted); font-size: 12px; align-items: center; }
+.lv-think.sub .lv-think-tag { color: var(--muted); background: var(--card-2); margin-top: 0; }
+.lv-think.sub .lv-think-body { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lv-text { margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
 
 /* ---------- 输入区 ---------- */
