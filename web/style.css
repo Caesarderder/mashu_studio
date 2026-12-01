@@ -1313,9 +1313,13 @@ table { border-radius: var(--r-card); box-shadow: var(--shadow-card); border: 1p
 .film-head .fc .fl { color: var(--accent); }
 .runtime-ver { flex: 0 0 auto; font-family: var(--mono); font-size: 11px; color: var(--muted); padding: 2px 6px; border-radius: 999px; background: var(--card); border: 1px solid var(--line); white-space: nowrap; }
 .runtime-ver.ahead { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.runtime-res { flex: 0 1 auto; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--muted); }
+.runtime-res.ok { color: var(--ok, #2d8a4e); border-color: color-mix(in srgb, var(--ok, #2d8a4e) 35%, var(--line)); }
+.runtime-res.bad { color: var(--bad, #d14343); border-color: color-mix(in srgb, var(--bad, #d14343) 45%, var(--line)); background: color-mix(in srgb, var(--bad, #d14343) 8%, var(--card)); }
+.runtime-res.checking { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
 .restart-btn { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 3px; font-size: 11.5px; color: var(--muted); }
 .restart-btn.stale { color: var(--accent); border: 1px solid var(--accent); border-radius: 999px; padding: 2px 7px; background: var(--accent-soft); }
-.restart-btn.busy { opacity: .65; cursor: progress; }
+.restart-btn.busy, .restart-btn:disabled { opacity: .55; cursor: not-allowed; pointer-events: none; }
 @media (max-width: 1620px) { .tabs-right { gap: 5px; } .tabs-right .tmux-text { display: none; } }
 .release-err { margin: 10px 0 0; padding: 10px 12px; border-radius: 8px; background: var(--card-2); border: 1px solid var(--line); font-family: var(--mono); font-size: 12px; white-space: pre-wrap; max-height: 320px; overflow: auto; color: var(--text-2); }
 

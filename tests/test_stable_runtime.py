@@ -420,7 +420,7 @@ class TestStableRuntime(StableRuntimeBase):
         self.assertEqual(code, 200)
         self.assertIn('runtime', st)
         rt = st['runtime']
-        self.assertEqual(set(rt.keys()), {'sha', 'released_at', 'released_by', 'ahead', 'dirty'})
+        self.assertTrue({'sha', 'released_at', 'released_by', 'ahead', 'dirty'} <= set(rt.keys()))
         self.assertEqual(rt['sha'], self.v1)
         self.assertEqual(rt['ahead'], 0)
 

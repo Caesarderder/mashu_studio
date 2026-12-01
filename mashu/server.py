@@ -6,6 +6,7 @@
 防止其他网页借浏览器向 bypass 模式的会话注入指令（04-D18）。
 """
 import argparse
+import contextlib
 import html
 import json
 import mimetypes
@@ -42,8 +43,27 @@ def restart_later():
 
 DASH_CACHE = {}           # 项目 id → (时间, 工作流面板数据)
 LAST_STATE = {}           # 上一份 /api/state 结果：全局锁被长时间占用时先回它（data / at）
-STATE_LOCK_WAIT = 5.0     # /api/state 等全局锁的最长秒数
+STATE_LOCK_WAIT = 2.0     # /api/state 已有快照时等全局锁的最长秒数（低于 5 秒状态上限，防被慢拍拖超时）
+FIRST_STATE_READY = threading.Event()  # 冷启动首条 /api/state 完成信号：调度器等它或超时再跑首拍（#648）
+SCHEDULER_BOOT_WAIT = 5.0              # 没人请求 /api/state 时调度器最多等这么久就开始首拍
+SCHEDULER_AFTER_STATE_WAIT = 1.0       # 首条 /api/state 完成后留短暂窗口给紧接着的缓存后检查，再跑首拍
+LOCK_STATE = {'holder': None, 'acquired_at': None}     # #97：当前持有 Handler.lock 的入口与时间戳
+FIRST_TICK = {'start': None, 'end': None, 'secs': None}  # #97：进程启动后首拍 studio.tick() 起止时间
 MSG_COLS = 'id, ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id'
+
+
+@contextlib.contextmanager
+def _hold_lock(owner):
+    """持有 Handler.lock 时登记持有者，便于 /api/state 与 release-health 诊断撞锁（#97）。"""
+    Handler.lock.acquire()
+    LOCK_STATE['holder'] = owner
+    LOCK_STATE['acquired_at'] = time.time()
+    try:
+        yield
+    finally:
+        LOCK_STATE['holder'] = None
+        LOCK_STATE['acquired_at'] = None
+        Handler.lock.release()
 
 
 def load_token():
@@ -198,24 +218,40 @@ class Handler(BaseHTTPRequestHandler):
         conn = studio.db()
         if url.path == '/api/state':
             # 调度器一拍或别的写操作占着全局锁时最多等 STATE_LOCK_WAIT 秒，等不到就先回上一份状态（标 snapshot），
-            # 页面不会因为锁被长时间占用而整页空白；冷启动还没有快照时照常等锁
-            got = self.lock.acquire(timeout=STATE_LOCK_WAIT if LAST_STATE else -1)
+            # 页面不会因为锁被长时间占用而整页空白；冷启动还没有快照时照常等锁；同时记锁等待时长与持有者（#97）
+            t_lock = time.monotonic()
+            prev_holder = LOCK_STATE.get('holder')
+            timeout = STATE_LOCK_WAIT if LAST_STATE else -1
+            got = self.lock.acquire(timeout=timeout) if timeout >= 0 else self.lock.acquire()
+            lock_wait = round(time.monotonic() - t_lock, 4)
             if not got:
+                holder_now = LOCK_STATE.get('holder') or prev_holder
                 d = dict(LAST_STATE['data'])
-                d['server'] = dict(started=STARTED, pid=os.getpid(), stale=code_stale(), snapshot_age=round(time.time() - LAST_STATE['at'], 1))
+                d['server'] = dict(started=STARTED, pid=os.getpid(), stale=code_stale(),
+                                   snapshot_age=round(time.time() - LAST_STATE['at'], 1),
+                                   lock_wait=lock_wait, lock_holder=holder_now,
+                                   first_tick=dict(FIRST_TICK))
                 return self.send_json(d)
+            LOCK_STATE['holder'] = 'GET /api/state'
+            LOCK_STATE['acquired_at'] = time.time()
             try:
                 d = studio.timed_status_data(conn, source='api')
             finally:
+                LOCK_STATE['holder'] = None
+                LOCK_STATE['acquired_at'] = None
                 self.lock.release()
             for r in d.get('inbox') or []:
                 r['msg_type'] = studio.infer_msg_type(r)
                 r['msg_type_label'] = studio.MSG_TYPE_LABEL.get(r['msg_type'], r['msg_type'])
                 r['superseded_by'] = studio.report_superseded_by(conn, r)
                 r['stale_reason'] = studio.evaluate_stale(conn, r)
-            d['server'] = dict(started=STARTED, pid=os.getpid(), stale=code_stale())
+            d['server'] = dict(started=STARTED, pid=os.getpid(), stale=code_stale(),
+                               lock_wait=lock_wait,
+                               lock_holder=(prev_holder if lock_wait > 0.005 else None),
+                               first_tick=dict(FIRST_TICK))
             add_behaviors(d, conn)
             LAST_STATE.update(data=d, at=time.time())
+            FIRST_STATE_READY.set()
             return self.send_json(d)
         if url.path == '/api/messages':
             if 'tail' in q:
@@ -564,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             data = self.body()
             conn = studio.db()
-            with self.lock:
+            with _hold_lock(f'POST {url.path}'):
                 result = self.route(conn, url.path, data)
             if result is None:
                 return self.send_error(404)
@@ -1233,13 +1269,27 @@ def add_behaviors(d, conn):
         traceback.print_exc()
 
 
-def scheduler(interval):
+def scheduler(interval, boot_wait=None, after_state_wait=None):
+    # #648：先等冷启动首条 /api/state 暖好 LAST_STATE（或超时）再跑首拍，避免重启刚起来时首拍占 Handler.lock 与冷启动撞锁
+    bw = SCHEDULER_BOOT_WAIT if boot_wait is None else float(boot_wait)
+    aw = SCHEDULER_AFTER_STATE_WAIT if after_state_wait is None else float(after_state_wait)
+    if bw > 0:
+        if FIRST_STATE_READY.wait(timeout=bw) and aw > 0:
+            time.sleep(aw)
     while True:
+        is_first = FIRST_TICK['start'] is None
+        t_first = time.monotonic() if is_first else 0.0
+        if is_first:
+            FIRST_TICK['start'] = round(time.time(), 3)
         try:
-            with Handler.lock:
+            with _hold_lock('scheduler:first-tick' if is_first else 'scheduler:tick'):
                 studio.tick(studio.db())
         except Exception:
             traceback.print_exc()
+        finally:
+            if is_first and FIRST_TICK['end'] is None:
+                FIRST_TICK['end'] = round(time.time(), 3)
+                FIRST_TICK['secs'] = round(time.monotonic() - t_first, 3)
         time.sleep(interval)
 
 
@@ -1261,10 +1311,10 @@ def main():
     studio.ensure_agy_hooks(conn)
     for f in studio.films(conn):
         studio.ensure_film_docs(f)
-    if not args.no_scheduler:
-        threading.Thread(target=scheduler, args=(args.interval,), daemon=True).start()
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     server.daemon_threads = True
+    if not args.no_scheduler:
+        threading.Thread(target=scheduler, args=(args.interval,), daemon=True).start()
     print(f'麻薯电脑秘书：http://127.0.0.1:{port}/  （调度器{"关闭" if args.no_scheduler else "每 %.0fs 跑一轮" % args.interval}）', flush=True)
     server.serve_forever()
 

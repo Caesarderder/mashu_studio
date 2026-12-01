@@ -5723,9 +5723,50 @@ def tell_todo(text):
     return m.group(0) if m else ''
 
 
+_HEX_SHA_RX = re.compile(r'^[0-9a-fA-F]{7,40}$')
+_RELEASE_SHA_EXTRACT_RX = re.compile(
+    r'(?:请发布|发布|合并提交|目标提交|release(?:\s+--sha)?)[：:\s`（(]*([0-9a-f]{7,40})\b', re.I
+)
+
+
+def _normalize_release_sha(raw, repo=None, *, strict=False):
+    """规范化发布请求的目标提交 sha（#92）：git 仓库内可解析为 40 位全长；非严格模式解析失败返回空串。"""
+    s = (raw or '').strip()
+    if not s:
+        return ''
+    repo = repo or CONTENT
+    if is_git(repo):
+        rc, out, _ = _git_output(repo, 'rev-parse', '--verify', f'{s}^{{commit}}')
+        if rc == 0 and out:
+            return out.lower()
+    if _HEX_SHA_RX.match(s):
+        return s.lower()
+    if strict:
+        fail('usage_error', f'无效的 --release-sha：{s}（需要 7–40 位提交哈希或有效提交引用）',
+             fix='用 git rev-parse --short HEAD 查提交号后重试', exit_code=EXIT_USAGE)
+    return ''
+
+
+def _extract_release_sha(text, summary='', repo=None):
+    """子脑发给主脑的发布汇报未显式传 --release-sha 时，从摘要/正文提取明确的目标提交 sha（#92）。"""
+    repo = repo or CONTENT
+    combined = f'{summary or ""}\n{text or ""}'
+    if '发布' not in combined and 'release' not in combined.lower():
+        return ''
+    for m in _RELEASE_SHA_EXTRACT_RX.finditer(combined):
+        cand = m.group(1)
+        if is_git(repo):
+            rc, out, _ = _git_output(repo, 'rev-parse', '--verify', f'{cand}^{{commit}}')
+            if rc == 0 and out:
+                return out.lower()
+        elif _HEX_SHA_RX.match(cand):
+            return cand.lower()
+    return ''
+
+
 def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=None, why=None, summary=None,
                  gate=None, confirm_stage=None, impact=None, reversible=None, human=False, urgent=False,
-                 ref=None, re_id=None, supersedes=None, dedupe_key=None, legacy_kind=None):
+                 ref=None, re_id=None, supersedes=None, dedupe_key=None, legacy_kind=None, release_sha=None):
     """统一发送内核：send / ask / tell / report / note / memo / peer / sync 全部收敛于此。"""
     dest = resolve_address(conn, cam, to)
     route = dest['route']
@@ -5830,6 +5871,14 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
     ).items() if v is not None}
     if meta.get('recommend'):
         meta['recommend_by'] = actor_label(cam)
+    rsha = ''
+    if release_sha:
+        rsha = _normalize_release_sha(release_sha, strict=True)
+    elif dest['holder'] == 'assistant' and cam['role'] == 'producer' and kind == 'report':
+        rsha = _extract_release_sha(text, summary)
+    if rsha:
+        meta['release_sha'] = rsha
+        meta['release_request'] = True
     film_id, key = dest['film_id'], dest['seq_key']
     if ref:
         if cam['role'] not in ('producer', 'assistant'):
@@ -12185,8 +12234,30 @@ def _git_output(repo, *args):
         return 1, '', ''
 
 
+def _release_in_progress(meta=None):
+    """当前是否有发布 / 重启 / 上线自检在进行中（非阻塞检查 .release.lock 或 checking 状态，#91）。"""
+    lp = HOME / '.release.lock'
+    if lp.is_file():
+        try:
+            with open(lp, 'a') as lf:
+                try:
+                    fcntl.flock(lf, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(lf, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    return dict(kind='release', label='发布/重启进行中')
+        except OSError:
+            pass
+    meta = read_runtime_meta() if meta is None else meta
+    lr = meta.get('last_result') if isinstance(meta, dict) else None
+    if isinstance(lr, dict) and lr.get('status') == 'checking':
+        ts = float(lr.get('ts') or 0)
+        if ts and time.time() - ts < 120:
+            return dict(kind='checking', label='检查中', sha=lr.get('sha') or '')
+    return None
+
+
 def runtime_info():
-    """返回线上运行快照状态：{sha, released_at, released_by, ahead, dirty}。"""
+    """返回线上运行快照状态：{sha, head, released_at, released_by, ahead, dirty, last_result, last_rollback, last_same_restart, in_progress, quarantined_head}。"""
     repo = CONTENT
     meta = read_runtime_meta()
     rdir = runtime_dir()
@@ -12208,10 +12279,16 @@ def runtime_info():
         dirty = bool(rc == 0 and out)
     return dict(
         sha=sha,
+        head=head,
         released_at=meta.get('released_at') or '',
         released_by=meta.get('released_by') or '',
         ahead=ahead,
         dirty=dirty,
+        last_result=meta.get('last_result') if isinstance(meta.get('last_result'), dict) else None,
+        last_rollback=meta.get('last_rollback') if isinstance(meta.get('last_rollback'), dict) else None,
+        last_same_restart=meta.get('last_same_restart') if isinstance(meta.get('last_same_restart'), dict) else None,
+        in_progress=_release_in_progress(meta),
+        quarantined_head=bool(head and sha and head != sha and quarantined(head, meta)),
     )
 
 
@@ -12542,7 +12619,8 @@ def _probe_gate(code_dir, target_sha, cur_sha=None):
         fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data {_probe_text(r)}',
              fix='状态页不要在每次请求里做全量扫描或大量 git 调用（加缓存或只看必要仓库），提交后再发布；'
                  '确需放宽改 studio.json 的 release_status_max_seconds',
-             exit_code=EXIT_RULE, data={'sha': target_sha, 'status_seconds': r['seconds'], 'limit': r['limit'],
+             exit_code=EXIT_RULE, data={'sha': target_sha, 'rollback_sha': cur_sha or '', 'step': '发布前测速',
+                                        'status_seconds': r['seconds'], 'limit': r['limit'],
                                         'check_output': r['error'], 'verdict': r.get('verdict'),
                                         'load': r.get('load'), 'ncpu': r.get('ncpu'), 'phases': r.get('phases'),
                                         'baseline': r.get('baseline'), 'retest': r.get('retest')})
@@ -12985,15 +13063,30 @@ def _listen_pid(port):
         return None
 
 
-RUNTIME_KEEP_KEYS = ('last_healthy_sha', 'last_healthy_at', 'quarantine')
+RUNTIME_KEEP_KEYS = ('last_healthy_sha', 'last_healthy_at', 'quarantine', 'last_result', 'last_same_restart', 'last_rollback')
 
 
 def _keep_runtime_meta(meta, rec):
-    """切换快照重写 runtime.json 时保留健康版本和隔离清单（#73）。"""
+    """切换快照重写 runtime.json 时保留健康版本、隔离清单与上次操作记录（#73/#91）。"""
     for k in RUNTIME_KEEP_KEYS:
         if meta.get(k):
             rec.setdefault(k, meta[k])
     return rec
+
+
+def _record_runtime_result(result=None, *, same_restart=None, rollback_rec=None):
+    """更新 runtime.json 里的上次操作结果 / 同版本重启记录（#91），不影响其他字段。"""
+    try:
+        meta = dict(read_runtime_meta())
+        if result is not None:
+            meta['last_result'] = result
+        if same_restart is not None:
+            meta['last_same_restart'] = same_restart
+        if rollback_rec is not None:
+            meta['last_rollback'] = rollback_rec
+        write_runtime_meta(meta)
+    except OSError:
+        pass
 
 
 def quarantined(sha, meta=None):
@@ -13045,6 +13138,13 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 if dry_run:
                     return dict(mode='same', dry_run=True, sha=info['sha'], prev_sha=meta.get('prev_sha') or '',
                                 restarting=False, reason=reason or '')
+                ts = now_iso()
+                now_ts = time.time()
+                _record_runtime_result(
+                    dict(status='ok', kind='restart', sha=info['sha'], at=ts, ts=now_ts,
+                         summary=reason or '同版本重启（不换版本）'),
+                    same_restart=dict(sha=info['sha'], at=ts, ts=now_ts),
+                )
                 audit(conn, actor, 'restart-server', None, None,
                       _release_detail(ident, info['sha'], info['sha'], dict(ran=[], skipped=['全部（同版本重启）']),
                                       reason=reason or '保持当前版本重启服务'))
@@ -13072,9 +13172,12 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                                 check_skipped=True, restarting=False, reason=reason or '')
                 _checkout_runtime(repo, rdir, target_sha)
                 ts = now_iso()
+                rb_res = dict(status='rollback', kind='rollback', sha=cur_sha, rollback_to=target_sha,
+                              at=ts, ts=time.time(), reason=reason or '手动回滚到上一版本')
                 rec = _keep_runtime_meta(meta, dict(sha=target_sha, released_at=ts, released_by=actor,
                                                     prev_sha=cur_sha if cur_sha and cur_sha != target_sha else '',
-                                                    reason=reason or '回滚到上一版本'))
+                                                    reason=reason or '回滚到上一版本',
+                                                    last_result=rb_res, last_rollback=rb_res))
                 write_runtime_meta(rec)
                 audit(conn, actor, 'release-rollback', None, None,
                       _release_detail(ident, cur_sha, target_sha, dict(ran=[], skipped=['全部（回滚）']), reason=reason))
@@ -13104,86 +13207,314 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
             before = _state_counts(conn)
             _checkout_runtime(repo, rdir, target_sha)
             ts = now_iso()
-            new_prev = cur_sha if (cur_sha and cur_sha != target_sha) else (meta.get('prev_sha') or '')
+            now_ts = time.time()
+            unchanged = bool(cur_sha) and cur_sha == target_sha
+            will_check = bool(restart and cur_sha and not unchanged and health_fn)
+            new_prev = cur_sha if (cur_sha and not unchanged) else (meta.get('prev_sha') or '')
+            init_res = (dict(status='checking', kind='release', sha=target_sha, prev_sha=new_prev,
+                             at=ts, ts=now_ts, summary='检查中') if will_check
+                        else dict(status='ok', kind='restart' if unchanged else 'release', sha=target_sha,
+                                  prev_sha=new_prev, at=ts, ts=now_ts,
+                                  summary='版本未变，仅重启' if unchanged else '发布成功'))
             rec = _keep_runtime_meta(meta, dict(sha=target_sha, released_at=ts, released_by=actor, prev_sha=new_prev,
-                                                reason=reason or ''))
+                                                reason=reason or '', last_result=init_res))
+            if unchanged:
+                rec['last_same_restart'] = dict(sha=target_sha, at=ts, ts=now_ts)
             write_runtime_meta(rec)
             audit(conn, actor, 'release', None, None, _release_detail(ident, cur_sha, target_sha, gate, prov, reason))
             _release_notice(conn, ident, cur_sha, target_sha, prov)
             health = False
             if restart:
                 (restart_fn or schedule_server_restart)()
-                if cur_sha and cur_sha != target_sha:
+                if cur_sha and not unchanged:
                     health = bool(health_fn(target_sha, cur_sha, before)) if health_fn else False
+                    if will_check and not health:
+                        _record_runtime_result(dict(status='ok', kind='release', sha=target_sha, prev_sha=new_prev,
+                                                    at=ts, ts=time.time(), summary='发布成功'))
             return dict(mode='release', dry_run=False, sha=target_sha, prev_sha=new_prev,
                         released_at=ts, released_by=actor, check_passed=True,
                         check_skipped=bool(gate.get('check_skipped')), checks_ran=gate['ran'],
                         checks_skipped=gate['skipped'], status_seconds=gate.get('status_seconds'),
                         unknown_commits=prov['unknown'], check_changes=prov['check_changes'],
-                        health_check=health, unchanged=bool(cur_sha) and cur_sha == target_sha,
+                        health_check=health, unchanged=unchanged,
                         restarting=bool(restart), reason=reason or '')
         finally:
             fcntl.flock(lf, fcntl.LOCK_UN)
 
 
-def release_requester(conn, sha):
-    """最近一次把这个提交交给主脑请求发布的子脑汇报（正文或摘要里写了 sha 前 7 位）。"""
-    short = (sha or '')[:7]
+def _sha_matches_target(req_sha, live_sha, *, include_ancestors=False, repo=None):
+    r = (req_sha or '').strip().lower()
+    l = (live_sha or '').strip().lower()
+    if len(r) < 7 or len(l) < 7:
+        return False
+    if l.startswith(r) or r.startswith(l):
+        return True
+    if include_ancestors:
+        repo = repo or CONTENT
+        if is_git(repo):
+            rc, _, _ = _git_output(repo, 'merge-base', '--is-ancestor', r, l)
+            if rc == 0:
+                return True
+    return False
+
+
+def _is_release_request_card(r):
+    """这张卡是否是子脑发给主脑的麻薯发布请求（结构化 release_sha，或发给主脑的发布汇报）。"""
+    if not r or r.get('source_role') != 'producer' or r.get('holder') != 'assistant':
+        return False
+    m = report_meta(r)
+    if m.get('release_sha') or m.get('release_request'):
+        return True
+    if r.get('kind') == 'report':
+        txt = f'{r.get("summary") or ""}\n{r.get("text") or ""}'
+        return '发布' in txt or 'release' in txt.lower()
+    return False
+
+
+def release_request_reports(conn, sha, *, open_only=False, include_ancestors=False):
+    """查找最近 7 天内由子脑发给主脑、目标指向该 sha 的发布请求卡（优先读 meta.release_sha，兼容旧卡正文/摘要前 7 位，#92）。"""
+    short = (sha or '').strip().lower()[:7]
     if len(short) < 7:
-        return None
-    return one(conn, 'SELECT * FROM reports WHERE source_role="producer" AND film_id IS NOT NULL AND created_at>=? '
-                     'AND (text LIKE ? OR summary LIKE ?) ORDER BY id DESC LIMIT 1',
-               time.time() - 7 * 86400, f'%{short}%', f'%{short}%')
+        return []
+    sql = ('SELECT * FROM reports WHERE source_role="producer" AND film_id IS NOT NULL AND created_at>=? '
+           + ('AND status="open" ' if open_only else '')
+           + 'ORDER BY id DESC')
+    cand = rows(conn, sql, time.time() - 7 * 86400)
+    matched = []
+    for r in cand:
+        m = report_meta(r)
+        rsha = (m.get('release_sha') or '').strip().lower()
+        if rsha:
+            if _sha_matches_target(rsha, sha, include_ancestors=include_ancestors):
+                matched.append(r)
+            continue
+        txt = (r.get('text') or '').lower()
+        sm = (r.get('summary') or '').lower()
+        if short in txt or short in sm:
+            matched.append(r)
+    return matched
 
 
-def notify_release(conn, sha, ok, line):
+def release_requester(conn, sha):
+    """最近一次把这个提交交给主脑请求发布的子脑汇报（优先读结构化 meta.release_sha，兼容正文/摘要前 7 位）。"""
+    ms = release_request_reports(conn, sha)
+    return ms[0] if ms else None
+
+
+_PRIOR_RELEASE_OK_RX = re.compile(r'(\[\d{2}-\d{2}\s+\d{2}:\d{2}\s+发布结果\])(?!【已作废】)([^\n]*已发布上线[^\n]*)')
+
+
+def _invalidate_prior_ok_notice(text):
+    """把同一张卡里早先写过的「已发布上线」结果行标为【已作废】（#91）。"""
+    if not text:
+        return text, False
+    out, n = _PRIOR_RELEASE_OK_RX.subn(r'\1【已作废】\2', text)
+    return out, n > 0
+
+
+def _rollback_changes_summary(back_sha, new_sha, repo=None):
+    """汇总未生效的提交标题（最多 3 条），用于回滚通知里说明哪些改动没生效（#91）。"""
+    repo = repo or CONTENT
+    if not (back_sha and new_sha and back_sha != new_sha and is_git(repo)):
+        return ''
+    rc, out, _ = _git_output(repo, 'log', '--format=%s', '-n', '3', f'{back_sha}..{new_sha}')
+    if rc != 0 or not out:
+        return ''
+    titles = [x.strip() for x in out.splitlines() if x.strip()]
+    return '；'.join(titles)[:160]
+
+
+def _deliver_release_msg(conn, film_id, text, report_id=None):
+    if active_producer(conn, film_id):
+        post(conn, 'system', film_id, 'notice', text, target=f'producer:{film_id}', report_id=report_id)
+    else:       # 子脑不在线：只进项目频道，不为一条通知拉起会话
+        notice(conn, film_id, text)
+
+
+def notify_release(conn, sha, ok, line, *, report_row=None):
     """发布成功 / 失败后告诉请求发布的子脑，并在那张汇报卡末尾加一行结果（#145 #148）。出错不影响发布本身。"""
     try:
-        r = release_requester(conn, sha)
+        r = report_row if report_row is not None else release_requester(conn, sha)
         if not r:
             return None
         stamp = datetime.datetime.now().strftime('%m-%d %H:%M')
         conn.execute('UPDATE reports SET text=COALESCE(text, "") || ? WHERE id=?',
                      (f'\n\n[{stamp} 发布结果] {line}', r['id']))
         conn.commit()
-        text = f'[发布结果 #{r["id"]}] {line}'
-        if active_producer(conn, r['film_id']):
-            post(conn, 'system', r['film_id'], 'notice', text, target=f'producer:{r["film_id"]}', report_id=r['id'])
-        else:       # 子脑不在线：只进项目频道，不为一条通知拉起会话
-            notice(conn, r['film_id'], text)
+        _deliver_release_msg(conn, r['film_id'], f'[发布结果 #{r["id"]}] {line}', report_id=r['id'])
         return r['id']
     except Exception as exc:
         log_event(conn, 'error', level='warn', where='notify_release', err=f'{type(exc).__name__}: {exc}'[:300])
         return None
 
 
+def _save_release_diag(sha, payload, prefix='release-diag'):
+    """把发布测速 / 自检失败的完整诊断数据落盘到 state/logs/，返回路径（#97）。"""
+    try:
+        d = HOME / 'logs'
+        d.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        tag = (sha or 'unknown')[:7]
+        p = d / f'{prefix}-{stamp}-{tag}.json'
+        p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + '\n')
+        return str(p)
+    except OSError:
+        return ''
+
+
+def record_release_failure(conn, *, sha='', rollback_sha='', source='probe', code='check_failed', err='',
+                           step='', actor=None, entry=None, rollback=None,
+                           cold=None, cached=None, attempts=None,
+                           status_seconds=None, limit=None, cold_limit=None,
+                           load=None, ncpu=None, phases=None, baseline=None, retest=None, verdict=None,
+                           lock_wait=None, lock_holder=None, first_tick=None,
+                           failures=None, log_path=None, diag_path=None):
+    """#97 统一失败处理入口：发布前测速（state_probe / release_gate）与上线后自检（release_health）的所有失败与超时分支共用。
+    固定落盘诊断文件（若未已有 record）并写一条 level='warn' 的 release-fail 事件，含目标/回滚 sha、各次耗时、阈值、负载、
+    Handler.lock 等待时长与持有者、首拍 tick 起止时间与诊断文件路径。"""
+    if load is None:
+        try:
+            load = [round(x, 2) for x in os.getloadavg()]
+        except OSError:
+            load = []
+    if ncpu is None:
+        ncpu = os.cpu_count()
+    cold_secs, cached_secs = [], []
+    for a in (attempts or []):
+        if not isinstance(a, dict) or a.get('secs') is None:
+            continue
+        st = str(a.get('step') or '')
+        if '冷启动' in st:
+            cold_secs.append(a['secs'])
+        elif '缓存' in st:
+            cached_secs.append(a['secs'])
+    if cold is not None and not cold_secs:
+        cold_secs = [cold]
+    if cached is not None and not cached_secs:
+        cached_secs = [cached]
+    payload = dict(
+        source=source, code=code, err=str(err or '')[:500], step=step or None,
+        actor=actor, entry=entry,
+        sha=sha or None, target_sha=sha or None, rollback_sha=rollback_sha or None,
+        rollback=bool(rollback) if rollback is not None else None,
+        cold=cold, cached=cached, cold_secs=cold_secs or None, cached_secs=cached_secs or None,
+        status_seconds=status_seconds if status_seconds is not None else cold,
+        limit=limit, cold_limit=cold_limit,
+        load=load, ncpu=ncpu, phases=phases or None,
+        baseline=baseline, retest=retest, verdict=verdict or None,
+        lock_wait=lock_wait, lock_holder=lock_holder, first_tick=first_tick,
+        failures=failures or None, log=log_path or None,
+    )
+    if not diag_path:
+        diag_path = _save_release_diag(sha, dict(at=now_iso(), **payload))
+    payload['diag_path'] = diag_path or None
+    payload['record'] = diag_path or None
+    log_event(conn, 'release-fail', level='warn', **payload)
+    return diag_path
+
+
+def on_release_verified(conn, sha, *, cold=None, cached=None):
+    """上线后自检通过（或无自检模式发布完成）：核对运行中 sha 等于目标 sha 后发「已发布上线」通知并自动结掉目标发布请求卡（#91/#92/#96）。"""
+    if not sha:
+        return []
+    live_sha = runtime_info().get('sha') or ''
+    if live_sha and not _sha_matches_target(sha, live_sha):
+        return []
+    detail = f'，上线自检通过（冷启动 {cold}s / 缓存后 {cached}s）' if cold is not None and cached is not None else ''
+    line = f'{sha[:7]} 已发布上线（线上 sha {sha}{detail}）。'
+    targets = release_request_reports(conn, sha, open_only=True, include_ancestors=True)
+    if not targets:
+        r0 = release_requester(conn, sha)
+        targets = [r0] if r0 else []
+    done_ids = []
+    seen = set()
+    for r in targets:
+        if r['id'] in seen:
+            continue
+        seen.add(r['id'])
+        notify_release(conn, sha, True, line, report_row=r)
+        if r.get('status') == 'open' and _is_release_request_card(r):
+            why = f'{sha[:7]} 已上线{detail}，自动结案'
+            close_report(conn, r['id'], why, '调度器', status='closed')
+            add_route(conn, r['id'], action='close', who='调度器', level='system', note=why)
+            audit(conn, 'system', 'auto-close-release', r['film_id'], r['seq_key'], f'#{r["id"]} {why}')
+        done_ids.append(r['id'])
+    return done_ids
+
+
+def on_release_rollback(conn, new_sha, back_sha, reason, *, rolled_back=True):
+    """发生自动或手动回滚后：在同一张发布卡和项目对话追发回滚结论、标明未生效改动，并把原「已发布上线」标作废（#91/#96）。"""
+    try:
+        new7 = (new_sha or '')[:7] or '未知'
+        back7 = (back_sha or '')[:7] or '未知'
+        why = (reason or '上线后自检未通过').strip()
+        chg = _rollback_changes_summary(back_sha, new_sha)
+        chg_note = f'（未生效改动：{chg}）' if chg else ''
+        if rolled_back:
+            base_line = f'{new7} 已回滚，线上仍是 {back7}，原因：{why}，这些改动没生效{chg_note}。'
+        else:
+            base_line = f'{new7} 上线自检失败且回滚未完成，线上状态待核对，原因：{why}，这些改动未确认生效{chg_note}。'
+        targets = release_request_reports(conn, new_sha, open_only=False, include_ancestors=False)
+        stamp = datetime.datetime.now().strftime('%m-%d %H:%M')
+        notified_films = set()
+        ids = []
+        for r in targets:
+            old_txt = r.get('text') or ''
+            new_txt, had_ok = _invalidate_prior_ok_notice(old_txt)
+            line = base_line + (' 原「已发布上线」通知已作废。' if had_ok else '')
+            conn.execute('UPDATE reports SET text=? WHERE id=?',
+                         (new_txt + f'\n\n[{stamp} 发布回滚] {line}', r['id']))
+            conn.commit()
+            _deliver_release_msg(conn, r['film_id'], f'[发布结果 #{r["id"]}] {line}', report_id=r['id'])
+            notified_films.add(r['film_id'])
+            ids.append(r['id'])
+        if 'mashu' not in notified_films and film(conn, 'mashu'):
+            _deliver_release_msg(conn, 'mashu', f'[发布回滚] {base_line}')
+        return ids
+    except Exception as exc:
+        log_event(conn, 'error', level='warn', where='on_release_rollback', err=f'{type(exc).__name__}: {exc}'[:300])
+        return []
+
+
 def release_logged(conn, **kw):
-    """release_runtime 的包装：发布失败（检查没过、快照切换失败等）记一条 release-fail 事件，自迭代据此做事故小复盘；
-    发布（非演练）成功或失败后通知请求发布该提交的子脑。"""
+    """release_runtime 的包装：发布失败（检查没过、快照切换失败等）走统一 record_release_failure（#97）记 release-fail/warn；
+    有上线后自检时等自检出结论再发结果通知（#91/#96），无自检时直接通知并自动结案目标发布请求卡（#92）。"""
     try:
         res = release_runtime(conn, **kw)
     except MashuError as exc:
         if exc.code != 'usage_error' and not kw.get('dry_run'):
             d = exc.data if isinstance(exc.data, dict) else {}
-            log_event(conn, 'release-fail', level='warn', code=exc.code, err=str(exc.message)[:500], actor=kw.get('actor'),
-                      entry=kw.get('entry'), sha=d.get('sha') or kw.get('sha'), rollback=bool(kw.get('rollback')) or None,
-                      verdict=d.get('verdict') or None, status_seconds=d.get('status_seconds'),
-                      load=d.get('load'), ncpu=d.get('ncpu'), phases=d.get('phases') or None,
-                      baseline=d.get('baseline'), retest=d.get('retest'),
-                      failures=d.get('failures') or None, log=d.get('log_path') or None)
             target = d.get('sha') or ''
             if not target and not kw.get('rollback') and is_git(CONTENT):
                 rc, out, _ = _git_output(CONTENT, 'rev-parse', '--verify', f'{(kw.get("sha") or "HEAD").strip()}^{{commit}}')
                 target = out if rc == 0 else ''
+            online_full = runtime_info().get('sha') or ''
+            online = online_full[:7] or '未知'
+            rb_sha = d.get('rollback_sha') or d.get('current') or online_full
+            record_release_failure(
+                conn, source='probe', code=exc.code, err=str(exc.message)[:500],
+                step=d.get('step') or '', actor=kw.get('actor'), entry=kw.get('entry'),
+                sha=target or kw.get('sha') or '', rollback_sha=rb_sha,
+                rollback=bool(kw.get('rollback')) or None,
+                status_seconds=d.get('status_seconds'), limit=d.get('limit'),
+                load=d.get('load'), ncpu=d.get('ncpu'), phases=d.get('phases'),
+                baseline=d.get('baseline'), retest=d.get('retest'), verdict=d.get('verdict'),
+                failures=d.get('failures'), log_path=d.get('log_path'),
+            )
+            fails = d.get('failures') or []
+            why = ('失败项：' + '；'.join(fails)) if fails else str(exc.message).splitlines()[0][:200]
+            _record_runtime_result(dict(status='failed', kind='release', sha=target, online_sha=online_full,
+                                        at=now_iso(), ts=time.time(), code=exc.code, reason=why))
             if target:
-                fails = d.get('failures') or []
-                why = ('失败项：' + '；'.join(fails)) if fails else str(exc.message).splitlines()[0][:200]
                 log = f'（完整输出 {d["log_path"]}）' if d.get('log_path') else ''
-                online = (runtime_info().get('sha') or '')[:7] or '未知'
                 notify_release(conn, target, False, f'发布 {target[:7]} 失败：{why}{log}；线上仍是 {online}。')
         raise
-    if not res.get('dry_run') and res.get('mode') == 'release':
-        notify_release(conn, res.get('sha'), True, f'{(res.get("sha") or "")[:7]} 已发布上线（线上 sha {res.get("sha")}）。')
+    if not res.get('dry_run'):
+        if res.get('mode') == 'release' and not res.get('unchanged') and not res.get('health_check'):
+            on_release_verified(conn, res.get('sha'))
+        elif res.get('mode') == 'rollback' and res.get('prev_sha'):
+            on_release_rollback(conn, res.get('prev_sha'), res.get('sha'),
+                                res.get('reason') or '手动回滚到上一版本', rolled_back=True)
     return res
 
 
@@ -13235,6 +13566,8 @@ def _release_summary(res):
         return f'已回滚线上快照到 {short}，马上重启网页服务与调度器（各会话不受影响）。'
     if mode == 'same':
         return f'保持线上版本 {short}，马上重启网页服务与调度器（各会话不受影响）。'
+    if res.get('health_check'):
+        return f'已切到线上快照 {short}，正在重启并做上线后检查（检查中，以自检结论为准；各会话不受影响）。'
     return f'已发布线上快照 {short}，马上重启网页服务与调度器（各会话不受影响）。'
 
 
@@ -13533,6 +13866,7 @@ def cmd_send(args):
         re_id=getattr(args, 're', None),
         supersedes=getattr(args, 'supersedes', None),
         dedupe_key=getattr(args, 'key', None),
+        release_sha=getattr(args, 'release_sha', None),
     )
     payload = {k: v for k, v in res.items() if k != 'report'}
     if res['route'] == 'board':
@@ -14658,6 +14992,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('--re', help='关联/回复某条旧卡编号')
     s.add_argument('--supersedes', help='取代某条旧卡编号并自动将其结案')
     s.add_argument('--key', help='去重键（重试安全，同键不重复建卡）')
+    s.add_argument('--release-sha', help='发给主脑的麻薯发布请求目标提交 sha（该提交上线后自动结案）')
     s = add('reply', help='回答 / 批复一条上报（支持 --choice A）')
     s.add_argument('id', help='上报编号（如 380 或 #380）')
     s.add_argument('text', nargs='?', default='', help='回复文本或补充说明（写 - 从标准输入读取）')

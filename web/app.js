@@ -1319,28 +1319,90 @@ function renderSide() {
   const tmuxCmd = `tmux attach -t ${state.tmux || 'mashu-studio'}`;
   const rt = state.runtime || null;
   const shortSha = rt && rt.sha ? String(rt.sha).slice(0, 7) : '';
+  const headSha = rt && rt.head ? String(rt.head).slice(0, 7) : shortSha;
   const ahead = Number((rt && rt.ahead) || 0);
   const dirty = !!(rt && rt.dirty);
   const stale = !!state.server?.stale;       // 只看服务进程比快照旧；有新提交不算（按钮只重启不换版本，用户 #402）
-  const verText = shortSha ? (ahead > 0 ? `线上 ${shortSha} · 待发布 ${ahead}` : `线上 ${shortSha}`) : '';
-  const verTitle = shortSha
-    ? `线上版本：${rt.sha}${rt.released_at ? `\n发布时间：${rt.released_at}` : ''}${rt.released_by ? `\n发布人：${rt.released_by}` : ''}${ahead > 0 ? `\n工作区已领先 ${ahead} 个提交：由主脑跑检查后发布，「重启服务」不换版本` : ''}${dirty ? '\n工作区有未提交改动（不影响线上快照）' : ''}`
+  const inProg = (rt && rt.in_progress) || null;
+  const busy = restartBusy || !!inProg;
+  const lr = (rt && rt.last_result) || null;
+  const rb = (rt && rt.last_rollback) || null;
+  const verText = shortSha
+    ? (ahead > 0 ? `线上 ${shortSha}｜仓库 ${headSha}，${ahead} 个提交未上线` : `线上 ${shortSha}｜仓库 ${headSha}`)
     : '';
-  // 按钮只重启、不换版本（用户 #402）：发布新版本由主脑 mashu-dev release 做
-  const btnText = restartBusy ? '重启中…' : (stale ? '有更新，重启生效' : '重启服务');
-  const btnTitle = restartBusy
-    ? '正在重启网页服务与调度器…'
-    : `只重启网页服务与调度器，几秒钟，不换版本（各会话不受影响）${stale ? '；服务进程比快照旧，重启后生效' : ''}${ahead > 0 ? `；还有 ${ahead} 个新提交等主脑发布` : ''}`;
-  const trKey = `${tmuxCmd}|${shortSha}|${ahead}|${dirty}|${stale}|${restartBusy}`;
+  const verTitle = shortSha
+    ? `线上版本：${rt.sha}${rt.head ? `\n仓库 HEAD：${rt.head}` : ''}${rt.released_at ? `\n发布时间：${rt.released_at}` : ''}${rt.released_by ? `\n发布人：${rt.released_by}` : ''}${ahead > 0 ? `\n仓库领先 ${ahead} 个提交未上线：由主脑 mashu-dev release 发布，「重启服务」只重启不换版本` : ''}${rt.quarantined_head ? '\n注意：仓库最新提交上次自检失败已隔离，需修复后提交新版本' : ''}${dirty ? '\n工作区有未提交改动（不影响线上快照）' : ''}`
+    : '';
+  const resView = runtimeResultView(rt, busy);
+  // 按钮只重启、不换版本（用户 #402）：发布新版本由主脑 mashu-dev release 做；重启或发布进行中禁点（#91）
+  const btnText = busy
+    ? ((inProg && (inProg.kind === 'release' || inProg.kind === 'checking')) ? (inProg.kind === 'checking' ? '检查中…' : '发布中…') : '重启中…')
+    : (stale ? '有更新，仅重启' : '重启服务');
+  const btnTitle = busy
+    ? ((inProg && inProg.label) ? `${inProg.label}，请稍候…` : '重启或发布正在进行中，请稍候…')
+    : `只重启，不换版本（各会话不受影响）；换版本请等主脑发布${stale ? '；当前进程比线上快照旧，重启后生效' : ''}${ahead > 0 ? `；仓库有 ${ahead} 个提交未上线` : ''}`;
+  const resKey = resView ? `${resView.cls}|${resView.text}|${resView.title}` : '';
+  const trKey = `${tmuxCmd}|${shortSha}|${headSha}|${ahead}|${dirty}|${stale}|${busy}|${btnText}|${resKey}|${rb ? rb.at : ''}`;
   if (tr._cmd !== trKey) {
     tr._cmd = trKey;
     tr.innerHTML = `${verText ? `<span class="runtime-ver${ahead > 0 ? ' ahead' : ''}" title="${esc(verTitle)}">${esc(verText)}</span>` : ''}
-      <button class="ghost-btn restart-btn ${stale ? 'stale' : ''}${restartBusy ? ' busy' : ''}" data-restart ${restartBusy ? 'disabled' : ''} title="${esc(btnTitle)}">${icon('restart', 14)}<span>${esc(btnText)}</span></button>
+      ${resView ? `<span class="runtime-res ${esc(resView.cls)}" title="${esc(resView.title)}">${esc(resView.text)}</span>` : ''}
+      <button class="ghost-btn restart-btn ${stale ? 'stale' : ''}${busy ? ' busy' : ''}" data-restart ${busy ? 'disabled' : ''} title="${esc(btnTitle)}">${icon('restart', 14)}<span>${esc(btnText)}</span></button>
       <span class="tmux" data-copy="${esc(tmuxCmd)}" title="点击复制：${esc(tmuxCmd)}">${icon('terminal', 13)}<span class="tmux-text">${esc(tmuxCmd)}</span></span>
       <button class="ghost-btn bell" data-feed title="动态：各项目的进展和交互">${icon('bell', 16)}<span id="feedBadge"></span></button>
       <button class="ghost-btn" data-palette title="跳转 / 命令（⌘K）"><span class="kbd">⌘K</span></button>
       <button class="ghost-btn" data-panel-toggle title="收起 / 展开右侧栏（⌘\\）">${icon('panel', 16)}</button>`;
   }
+  const modalSame = $('#restartSameBtn');
+  if (modalSame) modalSame.disabled = busy;
+  const modalRel = $('[data-release]');
+  if (modalRel) modalRel.disabled = busy;
+}
+function runtimeResultView(rt, busy) {
+  if (busy) {
+    const ip = rt && rt.in_progress;
+    const label = (ip && ip.label) || '重启进行中';
+    return { cls: 'checking', text: `${label}…`, title: `${label}，期间重启与发布按钮禁用` };
+  }
+  const lr = rt && rt.last_result;
+  if (!lr || !lr.status) return null;
+  const sha7 = lr.sha ? String(lr.sha).slice(0, 7) : '';
+  const back7 = lr.rollback_to ? String(lr.rollback_to).slice(0, 7) : '';
+  const at = lr.at ? `\n时间：${lr.at}` : '';
+  if (lr.status === 'rollback') {
+    const why = String(lr.reason || '上线自检未通过').split('\n')[0];
+    const shortWhy = why.length > 24 ? `${why.slice(0, 24)}…` : why;
+    return {
+      cls: 'bad',
+      text: `上次已回滚：${shortWhy}`,
+      title: `${sha7 || '新版本'} 已回滚${back7 ? `，线上仍是 ${back7}` : ''}\n原因：${why}${at}`,
+    };
+  }
+  if (lr.status === 'failed') {
+    const why = String(lr.reason || '检查未通过').split('\n')[0];
+    const shortWhy = why.length > 24 ? `${why.slice(0, 24)}…` : why;
+    return {
+      cls: 'bad',
+      text: `上次发布失败：${shortWhy}`,
+      title: `发布 ${sha7 || ''} 未通过\n原因：${why}${at}`,
+    };
+  }
+  if (lr.status === 'checking') {
+    return { cls: 'checking', text: '检查中…', title: `正在验证 ${sha7 || '新版本'} 上线状态（检查中）${at}` };
+  }
+  if (lr.status === 'ok') {
+    const isRestart = lr.kind === 'restart';
+    const sum = lr.summary ? `\n详情：${lr.summary}` : '';
+    const rb = rt && rt.last_rollback;
+    const rbNote = (isRestart && rt && rt.quarantined_head && rb && rb.reason)
+      ? `\n注意：仓库最新提交 ${(rb.sha || '').slice(0, 7)} 上次已回滚（${rb.reason}）` : '';
+    return {
+      cls: 'ok',
+      text: isRestart ? '上次重启成功' : '上次发布成功',
+      title: `${isRestart ? '同版本重启成功（未换版本）' : '发布成功'}${sha7 ? `（${sha7}）` : ''}${sum}${rbNote}${at}`,
+    };
+  }
+  return null;
 }
 async function loadCandidates() {
   if (loadCandidates.busy) return;
@@ -5224,10 +5286,47 @@ function applyTheme() {
 darkMQ?.addEventListener?.('change', applyTheme);
 function cycleTheme() { themePref = { auto: 'light', light: 'dark', dark: 'auto' }[themePref]; save('mashu.theme', themePref); applyTheme(); toast(`主题：${{ auto: '跟随系统', light: '浅色', dark: '深色' }[themePref]}`); }
 let restartBusy = false;
+const REPEAT_RESTART_SECONDS = 600;
+function recentSameRestart(rt, curSha) {
+  const nowSec = Date.now() / 1000;
+  let best = null;
+  const pick = (rec) => {
+    if (!rec || !rec.sha || String(rec.sha) !== curSha) return;
+    const ts = Number(rec.ts || 0);
+    if (!ts || nowSec - ts >= REPEAT_RESTART_SECONDS || nowSec - ts < -60) return;
+    if (!best || ts > best.ts) best = { sha: curSha, ts, ageSec: Math.max(0, Math.round(nowSec - ts)) };
+  };
+  if (rt && rt.last_same_restart) pick(rt.last_same_restart);
+  try { pick(JSON.parse(load('mashu.lastSameRestart', ''))); } catch (e) {}
+  return best;
+}
+function confirmRepeatRestart(rt, recent, opts) {
+  const shortSha = (rt && rt.sha) ? String(rt.sha).slice(0, 7) : '未知';
+  const headSha = (rt && rt.head) ? String(rt.head).slice(0, 7) : shortSha;
+  const ahead = Number((rt && rt.ahead) || 0);
+  const mins = Math.max(1, Math.round(recent.ageSec / 60));
+  const ageText = recent.ageSec < 60 ? `${Math.max(1, recent.ageSec)} 秒前` : `${mins} 分钟前`;
+  const rv = runtimeResultView(rt, false);
+  const rb = rt && rt.last_rollback;
+  const rbHtml = (rt && rt.quarantined_head && rb && rb.reason)
+    ? `<p class="hint" style="margin-top:6px;color:var(--bad)">上次发版已回滚：${esc((rb.sha || '').slice(0, 7))}（${esc(rb.reason)}）</p>` : '';
+  openModal(`<h2>确认再次重启服务</h2>
+    <p style="margin:6px 0 0;color:var(--text-2)">刚重启过（${esc(ageText)}），版本仍是 <code>${esc(shortSha)}</code>，重启不会带上新代码。</p>
+    ${ahead > 0 ? `<p class="hint" style="margin-top:6px">仓库当前有 ${ahead} 个提交未上线（<code>${esc(headSha)}</code>）；要更新代码请等主脑发布。</p>` : ''}
+    ${rv ? `<p class="hint" style="margin-top:6px">上次结果：${esc(rv.text)}${rv.title ? `（${esc(rv.title.replace(/\n/g, ' · '))}）` : ''}</p>` : ''}
+    ${rbHtml}
+    <div class="api-actions" style="margin-top:14px">
+      <button class="btn" data-close>取消</button>
+      <button class="btn primary" id="confirmRepeatRestartBtn">仍要重启（不换版本）</button>
+    </div>`);
+  const okBtn = $('#confirmRepeatRestartBtn');
+  if (okBtn) okBtn.onclick = () => { closeModal(); restartServer({ ...opts, confirmed: true }); };
+}
 function showReleaseFailure(data, fallbackMsg) {
   const msg = (data && data.error) || fallbackMsg || '发布或重启失败';
   const detail = (data && data.check_output) || '';
   const fix = (data && data.fix) || '';
+  const busy = restartBusy || !!(state.runtime && state.runtime.in_progress);
   toast(`重启发布失败：${msg.split('\n')[0]}`);
   openModal(`<h2>发布 / 重启失败</h2>
     <p style="margin:6px 0 0;color:var(--text-2)">${esc(msg.split('\n')[0])}</p>
@@ -5237,24 +5336,35 @@ function showReleaseFailure(data, fallbackMsg) {
     ${fix ? `<p class="hint" style="margin-top:8px">建议：${esc(fix)}</p>` : ''}
     <div class="api-actions" style="margin-top:12px">
       <button class="btn" data-close>关闭</button>
-      <button class="btn" id="restartSameBtn">仅重启（不换版本）</button>
+      <button class="btn" id="restartSameBtn" ${busy ? 'disabled' : ''}>仅重启（不换版本）</button>
     </div>`);
   $('#modalBox').classList.add('wide');
   const sb = $('#restartSameBtn');
   if (sb) sb.onclick = () => { closeModal(); restartServer({ same: true }); };
 }
 async function restartServer(opts = {}) {
-  if (restartBusy) return;
+  const rt = state.runtime || null;
+  if (restartBusy || (rt && rt.in_progress)) {
+    toast('重启或发布正在进行中，请稍候');
+    return;
+  }
+  const curSha = (rt && rt.sha) ? String(rt.sha) : '';
+  if (opts && opts.same && !opts.confirmed && curSha) {
+    const recent = recentSameRestart(rt, curSha);
+    if (recent) return confirmRepeatRestart(rt, recent, opts);
+  }
   restartBusy = true;
   renderSide();
   toast('正在重启网页服务…');
   const oldStart = state.server?.started;
   let res, data = {};
   try {
+    const payload = { ...(opts || {}) };
+    delete payload.confirmed;
     res = await fetch('/api/restart-server', {
       method: 'POST',
       headers: { 'X-Mashu-Token': TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify(opts || {}),
+      body: JSON.stringify(payload),
     });
     data = await res.json().catch(() => ({}));
   } catch (e) {
@@ -5266,6 +5376,9 @@ async function restartServer(opts = {}) {
     restartBusy = false;
     renderSide();
     return showReleaseFailure(data, res.statusText);
+  }
+  if (data.mode === 'same' && (data.sha || curSha)) {
+    save('mashu.lastSameRestart', JSON.stringify({ sha: String(data.sha || curSha), ts: Date.now() / 1000 }));
   }
   const shortSha = data.sha ? String(data.sha).slice(0, 7) : '';
   toast(data.quarantined ? `${data.note || '最新提交已隔离'}正在重启网页服务…` : data.mode === 'same' ? '正在重启网页服务，马上自动刷新…' : `已切到最新代码${shortSha ? `（${shortSha}）` : ''}，正在重启网页服务…`);
