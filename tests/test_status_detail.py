@@ -47,7 +47,7 @@ class StatusDetailTests(Base):
         prod = studio.create_camera(self.conn, 'producer', 'demo', None, 'hi')
         studio.tick(self.conn)
         plan = self.tmp / 'plan.md'
-        plan.write_text('# 方案\n做审批测试\n')
+        plan.write_text('# 方案\n做审批测试\ntoken 上限：合计 3000万\n')
         self.cli(prod, 'new-feature', 'demo', 'kick', '--brief', '开工需求', '--title', '开工功能', '--plan', str(plan))
         kick_key = studio.one(self.conn, 'SELECT key FROM sequences WHERE slug="kick"')['key']
 

@@ -2015,7 +2015,7 @@ def parse_plan_budget(plan_text):
             except ValueError:
                 pass
         # 匹配「功能合计 / 合计 / 总预算 / token 预算 ... <数值>」
-        mt = re.search(r'(?:功能合计|合计|总预算|总\s*token|token\s*预算)[^0-9\n，。,；;]{0,12}' + _TOK_VAL_RX, line, re.I)
+        mt = re.search(r'(?:功能合计|合计|总预算|总\s*token|token\s*预算|token\s*上限)[^0-9\n，。,；;]{0,12}' + _TOK_VAL_RX, line, re.I)
         if mt and total is None:
             # 避免把「token 预算：单会话 2000 万」里的单会话值误当合计
             seg_before = line[mt.start():mt.start(1)]
@@ -2735,6 +2735,10 @@ def grant_kickoff(conn, f, key, who, exec_cfg=None, budget_cfg=None):
     save_state(f, key, data)
     if exec_cfg:
         audit(conn, 'executive', 'kickoff-exec', f['id'], key, exec_label(data['exec']['cli'], data['exec']['model'], data['exec']['effort']))
+        if rmeta.get('exec') and exec_differs(rmeta['exec'], data['exec']):     # 自迭代 #174：批准时卡上的执行者被改过，说出来
+            msg = f'批准开工时执行者从{exec_brief(rmeta["exec"])}改成了{exec_brief(data["exec"])}，执行者按后者启动'
+            notice(conn, f'{f["id"]}/{key}', msg)
+            notice(conn, f['id'], f'{seq_label(f, key)}：{msg}')
     if budget_cfg is not None:
         audit(conn, 'executive', 'kickoff-budget', f['id'], key, budget_label(data['budget']))
     for r in rows(conn, 'SELECT id FROM reports WHERE film_id=? AND seq_key=? AND gate="kickoff" AND status="open"', f['id'], key):
@@ -4102,6 +4106,11 @@ def launch(conn, cid, pane=None, no_prompt=False):
         prov = 'claude'
         launch_ex = None
     meta_set(conn, f'camprov:{cid}', prov)
+    if not sid:
+        try:
+            launch_exec_note(conn, c, prov, launch_ex, fb_info, st)
+        except Exception as exc:      # 记录失败不挡启动
+            log_event(conn, 'error', c, level='error', where='launch_exec_note', err=f'{type(exc).__name__}: {exc}')
     extra_env, pre = {}, []
     if prov == 'gemini':
         cmd, sid = agy_cmd(conn, c, cwd, sid, as_file, no_prompt, exec_override=launch_ex)
@@ -5557,6 +5566,10 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
         meta['exec'] = ex
         if '执行者：' not in q:
             q = q + f'\n\n执行者：{exec_label(ex["cli"], ex["model"], ex["effort"])}'
+        bud = (seq_state(kf, key) or {}).get('budget')
+        if not (isinstance(bud, dict) and bud.get('total')):         # 自迭代 #171：没有合计预算不发开工卡
+            fail('missing_budget', f'{seq_label(kf, key)} 没有 token 合计预算，先补写再申请开工',
+                 fix=f'mashu feature budget --ref {kf["id"]}/{seq_num(key)} --budget <合计> --session-budget 8000万', exit_code=EXIT_RULE)
         plan = seq_dir(kf, key) / 'docs' / 'plan.md'
         if plan.exists() and 'plan.md' not in q:
             q = q + f'\n\n方案（docs/plan.md）：\n{plan.read_text()}'
@@ -6677,11 +6690,15 @@ def digest_text(conn, since):
     for r in dg:
         out.append(f'   - {r["summary"]}')
     out.append('4. 各项目进度：')
-    stuck = []
+    stuck, nobud = [], []
     for f in films(conn):
         cnt = {}
         for s in sequences(conn, f):
             data = seq_state(f, s['key'])
+            if data and not seq_done(data) and not seq_flag(conn, f, s['key'], 'archive', data) \
+                    and not feature_budget_total(f, data.get('budget')):        # 自迭代 #171：在办功能没有合计预算
+                nobud.append(f'{seq_label(f, s["key"])}（已用 {fmt_tokens(feature_total_tokens(conn, f["id"], s["key"]))}）：'
+                             f'`mashu feature budget --ref {f["id"]}/{seq_num(s["key"])} --budget <合计>`')
             k = done_label(data) if seq_done(data) else ('阻塞' if (data or {}).get('blocker') else '进行中')
             cnt[k] = cnt.get(k, 0) + 1
             if (data or {}).get('blocker'):
@@ -6703,6 +6720,9 @@ def digest_text(conn, since):
                          f'{tok / 1e6:.1f}M token（中位约 22 分钟、9M）：让子脑核对阶段进度，是否该拆小或换方向')
     out.append('5. 风险与停滞：' + ('无' if not stuck else ''))
     out += [f'   - {x}' for x in stuck[:15]]
+    if nobud:
+        out.append(f'   - 没写 token 合计预算的在办功能 {len(nobud)} 个：转给对应项目子脑当天补写（mashu send <项目子脑> …）')
+        out += [f'     · {x}' for x in nobud[:20]]
     closed = rows(conn, 'SELECT * FROM reports WHERE answered_by="executive" AND closed_at>? AND kind NOT IN '
                         '("tell","report","stage-done","sequence-done")', since)
     waits = sorted((r['closed_at'] - (r['holder_since'] or r['created_at'])) / 60 for r in closed)
@@ -8240,6 +8260,43 @@ def exec_label(prov, model, effort):
     return f'{PROV_LABEL.get(prov, prov)} · {model or "默认模型"} · 思考 {effort or "默认"}'
 
 
+def exec_brief(ex):
+    """执行配置的一句话：有预设写预设名 + 字段，没有只写字段。"""
+    if not isinstance(ex, dict) or not ex:
+        return '默认配置'
+    pr = preset_by_id(ex.get('preset')) if ex.get('preset') else None
+    lab = exec_label(ex.get('cli') or 'claude', ex.get('model'), ex.get('effort'))
+    return f'预设「{pr["name"]}」（{lab}）' if pr else f'「{lab}」'
+
+
+def exec_differs(a, b):
+    """两份执行配置是否实质不同（平台、预设或模型不一样）。"""
+    a, b = a or {}, b or {}
+    return ((a.get('cli') or 'claude') != (b.get('cli') or 'claude') or (a.get('preset') or '') != (b.get('preset') or '')
+            or (a.get('model') or '') != (b.get('model') or ''))
+
+
+def exec_source(conn, c):
+    """新会话的执行配置从哪来（自迭代 #174）：对话里选的 > 开工批准时定的 > 角色默认预设。"""
+    p = get_pref(conn, channel_of(c))
+    if p.get('preset'):
+        pr = preset_by_id(p['preset'])
+        return f'功能对话里选了预设「{pr["name"] if pr else p["preset"]}」'
+    if any(p.get(k) for k in ('provider', *MODEL_KEY.values())):
+        return '功能对话里单独选了平台 / 模型'
+    if feature_exec(conn, c):
+        return '开工批准时定的执行配置'
+    return f'{LEVEL_LABEL.get(c["role"], c["role"])}的默认预设'
+
+
+def kickoff_card_exec(conn, film_id, key):
+    r = one(conn, 'SELECT meta FROM reports WHERE film_id=? AND seq_key=? AND gate="kickoff" ORDER BY id DESC LIMIT 1', film_id, key)
+    try:
+        return json.loads((r or {}).get('meta') or '{}').get('exec') or {}
+    except ValueError:
+        return {}
+
+
 # agy 没登录时拿不到真实列表，先用文档里的名字兜底；登录后 `mashu gemini-models --refresh`（或网页「默认设置」里的刷新）换成 agy models 的输出
 GEMINI_FALLBACK = ('Gemini 4 Neon', 'Gemini 4 Argon', 'Gemini 4 Carbon', 'Gemini 4 Hydrogen', 'Gemini 3.8 Flash', 'Gemini 3.1 Pro')
 GEMINI_MODEL_RE = re.compile(r'[A-Za-z0-9][A-Za-z0-9 ._()/:-]{0,79}')
@@ -8547,6 +8604,32 @@ def exec_usable(ex, limit_pct=None):
             return False, f'Claude 额度已用 {u:.0f}%（≥{limit_pct:.0f}%）'
         return True, ''
     return True, ''
+
+
+def launch_exec_note(conn, c, prov, launch_ex, fb_info, st):
+    """自迭代 #174：新会话启动时记下实际用的平台 / 模型和选择原因；执行者实际配置和开工卡批的不一样时在功能频道说一句。"""
+    ex = dict(launch_ex or {}, cli=prov)
+    if not launch_ex:
+        ex.update(model='', effort='', preset='')
+    if not st.get('ok'):
+        why = f'原定平台不能用（{st.get("reason")}），回退到 Claude'
+    elif fb_info and fb_info.get('switched'):
+        why = f'额度回退：主预设「{fb_info["from_name"]}」不能用（{fb_info["reason"]}），用备选「{fb_info["to_name"]}」'
+    else:
+        why = exec_source(conn, c)
+    log_event(conn, 'session-exec', c, cli=prov, model=ex.get('model') or '', effort=ex.get('effort') or '',
+              preset=ex.get('preset') or '', why=why)
+    if c['role'] != 'crew' or not c['film_id'] or not c['seq_key']:
+        return
+    card = kickoff_card_exec(conn, c['film_id'], c['seq_key'])
+    if card and exec_differs(card, ex):
+        k = f'model-note:{c["film_id"]}/{c["seq_key"]}:{ex.get("cli")}/{ex.get("preset") or ex.get("model")}'
+        if meta_get(conn, k):
+            return
+        meta_set(conn, k, int(time.time()))
+        notice(conn, channel_of(c), f'「{c["name"]}」模型已改为{exec_brief(ex)}（开工卡上是{exec_brief(card)}）。原因：{why}')
+        log_event(conn, 'model-fallback', c, level='info', cli=prov, model=ex.get('model') or '',
+                  card_cli=card.get('cli') or 'claude', card_preset=card.get('preset') or '', why=why)
 
 
 def resolve_launch_exec(conn, c):
@@ -12791,6 +12874,10 @@ def cmd_pitch(args):
         if not pfile.is_file():
             fail('not_found', f'找不到方案文件：{pfile}', fix='检查 --plan 路径是否存在', exit_code=EXIT_NOT_FOUND)
         plan = pfile.read_text()
+        if not getattr(args, 'budget', None) and not parse_plan_budget(plan)['total']:      # 自迭代 #171：开工卡上必须有合计预算
+            fail('missing_budget', '方案缺 token 预算：写一行「token 上限：合计 N 万 / 单会话 M 万」（含缓存读写），或加 --budget <合计>',
+                 fix=f'在 {pfile} 里补「token 上限：合计 3000万 / 单会话 8000万」后重试，或 mashu new-feature … --budget 3000万',
+                 exit_code=EXIT_RULE)
     preset_arg = getattr(args, 'preset', None)
     if preset_arg and (args.cli or getattr(args, 'cli_account', None)):
         fail('usage_error', '--preset 不能和 --cli / --cli-account 同时使用',

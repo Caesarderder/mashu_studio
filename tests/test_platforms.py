@@ -489,7 +489,7 @@ class TestKickoffExec(PlatBase):
         studio.grant_kickoff(self.conn, f, key, '用户')        # 网页上亲手启动 = 批准开工，按卡上的配置
         self.assertEqual(studio.seq_state(f, key)['exec'], dict(cli='codex', model='gpt-6-luna', effort='max'))
         # 重新申请开工的卡也写明执行配置
-        f2, key2, _ = studio.pitch(self.conn, 'builda', 'w2', '需求 w2', by=prod)
+        f2, key2, _ = studio.pitch(self.conn, 'builda', 'w2', '需求 w2', by=prod, budget='3000万')
         self.cli(prod, 'ask', '申请开工 w2', '--gate', 'kickoff', '--ref', f'builda/{studio.seq_num(key2)}')
         r = studio.one(self.conn, 'SELECT * FROM reports WHERE gate="kickoff" ORDER BY id DESC LIMIT 1')
         self.assertIn('执行者：Claude · 默认模型 · 思考 默认', r['text'])
@@ -497,7 +497,7 @@ class TestKickoffExec(PlatBase):
 
     def _plan(self):
         p = self.tmp / 'plan.md'
-        p.write_text('# 方案\n')
+        p.write_text('# 方案\ntoken 上限：合计 3000万\n')
         return p
 
 

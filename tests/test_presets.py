@@ -372,7 +372,7 @@ class TestPresetHttpAndCli(PlatBase):
         # 3) CLI: new-feature --preset 与 --cli 同时给时报错
         prod = studio.create_camera(self.conn, 'producer', 'builda', None, 'hi')
         plan_fp = self.tmp / 'plan.md'
-        plan_fp.write_text('# 方案\n测试方案\n', encoding='utf-8')
+        plan_fp.write_text('# 方案\n测试方案\ntoken 上限：合计 3000万\n', encoding='utf-8')
         env_p = dict(env, MASHU_SESSION=str(prod['id']))
         r_err = subprocess.run([str(BIN_MASHU), 'new-feature', 'builda', 'bad-mix', '--brief', 'x', '--plan', str(plan_fp),
                                 '--preset', p1['name'], '--cli', 'claude'], capture_output=True, text=True, env=env_p)
