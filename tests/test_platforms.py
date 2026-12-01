@@ -516,7 +516,7 @@ class TestQuotaStudio(PlatBase):
         self.assertIn('codex', res)
         self.assertIn('opencode', res)
         self.assertIn('gemini', res)
-        self.assertIn('agy CLI 不报额度', res['gemini']['reason'])      # 没导入 Gemini 号时（#4 账号池）
+        self.assertIn('不调用 agy 查额度', res['gemini']['reason'])      # 麻薯不再起 agy 查额度（不侵入 agy）
         self.assertFalse(res['gemini']['available'])
 
         # 缓存与失效测试

@@ -143,7 +143,9 @@ class TestParseAgyQuota(unittest.TestCase):
         self.assertIsNone(acct.parse_agy_quota({})['remaining'])
 
 
-class TestGeminiQuotaBehavior(unittest.TestCase):
+class TestGeminiNoAgyIntrusion(unittest.TestCase):
+    """麻薯不调用 agy（/quota 会起 agy 会话）、不直连 Google 内部接口：额度只保留本地记录。"""
+
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__('shutil').rmtree(self.tmp, True))
@@ -155,58 +157,24 @@ class TestGeminiQuotaBehavior(unittest.TestCase):
         self.kc = FakeKeychain({'token': {'refresh_token': RT1, 'access_token': 'ya29.old'}, 'auth_method': 'consumer'})
         self.pool.set_gemini_clients(dict(sig='', pairs=[[self.http.good_client, 'GOCSPX-good']]))
 
-    def test_quota_prefers_agy_cli_and_no_arg_works(self):
-        agy = make_fake_agy(self.tmp, 'agy-ok', SAMPLE_1416)
-        g = acct.Gemini(self.pool, str(agy), keychain=self.kc, token_file=self.tmp / 'none')
-        q = g.quota()
-        self.assertEqual(q['source'], 'agy_cli')
-        self.assertAlmostEqual(q['remaining'], 0.6312, places=4)
-        self.assertEqual(len(q['models']), 4)
-        # 没调旧的 fetchAvailableModels
-        self.assertFalse(any(c[1] == acct.CODE_ASSIST_MODELS_URL for c in self.http.calls))
+    def test_quota_never_spawns_agy_or_calls_google(self):
+        probe = self.tmp / 'agy-probe'
+        probe.write_text('#!/bin/sh\ntouch "' + str(self.tmp / 'agy-called') + '"\n')
+        probe.chmod(0o755)
+        g = acct.Gemini(self.pool, str(probe), keychain=self.kc, token_file=self.tmp / 'none')
+        with patch.object(acct.subprocess, 'run', side_effect=AssertionError('不能起 agy')):
+            with self.assertRaises(acct.AccountError):
+                g.quota('ya29.x')
+        self.assertEqual(len(self.http.calls), 0)
+        self.assertFalse((self.tmp / 'agy-called').exists())
 
-    def test_check_preserves_previous_real_quota_on_agy_failure_and_timeout(self):
-        agy_ok = make_fake_agy(self.tmp, 'agy-ok', SAMPLE_1416)
-        pin_fake_clients(self.pool, agy_ok, self.http)
-        g = acct.Gemini(self.pool, str(agy_ok), keychain=self.kc, token_file=self.tmp / 'none')
-        a = g.import_local()
-        self.assertEqual(a['quota']['source'], 'agy_cli')
-        # 把上次真实额度的时间改到 25 分钟前
-        old_at = time.time() - 25 * 60
-        old_q = dict(a['quota'], at=old_at)
-        self.pool.update(a['id'], quota=old_q)
-
-        # 场景 1：agy 退出码非 0 -> 保留上一次真实值与时间戳，不被 api_placeholder 覆盖
-        agy_bad = make_fake_agy(self.tmp, 'agy-bad', exit_code=1, stderr='boom')
-        pin_fake_clients(self.pool, agy_bad, self.http)
-        g.agy_exe = str(agy_bad)
-        b = g.check(a['id'])
-        self.assertEqual(b['quota']['source'], 'agy_cli')
-        self.assertAlmostEqual(b['quota']['remaining'], 0.6312, places=4)
-        self.assertEqual(b['quota']['at'], old_at)
-        self.assertIn('保留上次额度', b['error'])
-
-        # 场景 2：agy 超时 -> 同样保留上次真实值
-        with patch.object(acct.subprocess, 'run', side_effect=acct.subprocess.TimeoutExpired('agy', 30)):
-            c = g.check(a['id'])
-        self.assertEqual(c['quota']['source'], 'agy_cli')
-        self.assertEqual(c['quota']['at'], old_at)
-        self.assertIn('超时', c['error'])
-        self.assertIn('保留上次额度', c['error'])
-
-    def test_no_previous_real_quota_marks_api_placeholder(self):
-        agy_bad = make_fake_agy(self.tmp, 'agy-bad', exit_code=1, stderr='offline')
-        pin_fake_clients(self.pool, agy_bad, self.http)
-        g = acct.Gemini(self.pool, str(agy_bad), keychain=self.kc, token_file=self.tmp / 'none')
-        a = g.import_local()
-        self.assertEqual(a['quota']['source'], 'api_placeholder')
-        self.assertIsNone(acct.used_pct(a))
-        # 非本机活跃号不调用 agy
-        agy_ok = make_fake_agy(self.tmp, 'agy-ok', SAMPLE_1416)
-        pin_fake_clients(self.pool, agy_ok, self.http)
-        g.agy_exe = str(agy_ok)
-        b = g.import_rt(RT2, source='rt')
-        self.assertEqual(b['quota']['source'], 'api_placeholder')
+    def test_check_returns_local_record_only(self):
+        a = self.pool.add('gemini', source='rt', email='g1@x.com', label='g1', status='ok')
+        self.pool.update(a['id'], quota=dict(source='agy_cli', remaining=0.5, at=123.0))
+        with patch.object(acct.subprocess, 'run', side_effect=AssertionError('不能起 agy')):
+            b = acct.Gemini(self.pool, 'agy-not-used', keychain=self.kc, token_file=self.tmp / 'none').check(a['id'])
+        self.assertEqual(b['quota']['remaining'], 0.5)       # 额度保留上次的值
+        self.assertEqual(len(self.http.calls), 0)
 
 
 class TestStudioGeminiQuota(PlatBase):
@@ -225,55 +193,22 @@ class TestStudioGeminiQuota(PlatBase):
         self.p.set_gemini_clients(dict(sig='', pairs=[[self.http.good_client, 'GOCSPX-good']]))
         self.kc = FakeKeychain({'token': {'refresh_token': RT1, 'access_token': 'ya29.old'}, 'auth_method': 'consumer'})
 
-    def test_accounts_check_limits_and_fmt_account(self):
-        agy_ok = make_fake_agy(self.tmp, 'agy-ok', SAMPLE_1416)
-        pin_fake_clients(self.p, agy_ok, self.http)
-        g = acct.Gemini(self.p, str(agy_ok), keychain=self.kc, token_file=self.tmp / 'none')
+    def test_accounts_check_never_calls_agy_or_google(self):
+        probe = self.tmp / 'agy-probe'
+        probe.write_text('#!/bin/sh\ntouch "' + str(self.tmp / 'agy-called') + '"\n')
+        probe.chmod(0o755)
+        g = acct.Gemini(self.p, str(probe), keychain=self.kc, token_file=self.tmp / 'none')
         saved = studio.gemini_ops
         self.addCleanup(setattr, studio, 'gemini_ops', saved)
         studio.gemini_ops = lambda: g
-
-        a = studio.gemini_sync_local()
-        self.assertEqual(a['quota']['source'], 'agy_cli')
-
-        studio._ACCT_Q.clear()
-        lim = studio.collect_limits()['gemini']
-        self.assertEqual(lim['source'], 'agy_cli')
-        self.assertEqual(len(lim['groups']), 2)
-        self.assertEqual(len(lim['models']), 4)
-        self.assertAlmostEqual(lim['remaining'], 0.6312, places=4)
-
-        # session_limits_for 透传 source 与 groups
-        slim = studio.session_limits_for(self.conn, {'id': 1}, 'gemini', {'gemini': lim})
-        self.assertEqual(slim['source'], 'agy_cli')
-        self.assertEqual(len(slim['groups']), 2)
-
-        # fmt_account 按组展示
-        line = studio.fmt_account(studio.cli_accounts('gemini')[0])
-        self.assertIn('Gemini：5 小时剩 65% / 每周剩 63%', line)
-        self.assertIn('Claude/GPT：5 小时剩 100% / 每周剩 100%', line)
-
-        # 改回 20 分钟前并让 agy 失败：accounts_check 保留旧值并在结果里标出分钟数
-        old_at = time.time() - 20 * 60
-        self.p.update(a['id'], quota=dict(a['quota'], at=old_at))
-        agy_fail = make_fake_agy(self.tmp, 'agy-fail', exit_code=1, stderr='boom')
-        pin_fake_clients(self.p, agy_fail, self.http)
-        g.agy_exe = str(agy_fail)
+        a = self.p.add('gemini', source='rt', email='g1@x.com', label='g1', status='ok')
+        self.p.update(a['id'], quota=dict(source='agy_cli', remaining=0.5, at=123.0))
+        n = len(self.http.calls)
         res = dict(studio.accounts_check(force=True))
-        self.assertIn('20 分钟前', res[a['id']])
-        self.assertIn('保留旧值', res[a['id']])
-        kept = self.p.get(a['id'])
-        self.assertEqual(kept['quota']['source'], 'agy_cli')
-        self.assertEqual(kept['quota']['at'], old_at)
-
-        # 没有任何真实值时：fmt_account 显示「额度未知」，不显示 100%
-        self.p.update(a['id'], quota=acct.parse_quota({'models': {'m1': {'displayName': 'Gemini 4', 'quotaInfo': {'remainingFraction': 1.0}}}}), error='')
-        studio._ACCT_Q.clear()
-        line_unk = studio.fmt_account(studio.cli_accounts('gemini')[0])
-        self.assertIn('额度未知', line_unk)
-        self.assertNotIn('100%', line_unk)
-        lim_unk = studio.collect_limits()['gemini']
-        self.assertEqual(lim_unk['source'], 'api_placeholder')
+        self.assertIn('未体检', res[a['id']])
+        self.assertEqual(len(self.http.calls), n)
+        self.assertFalse((self.tmp / 'agy-called').exists())
+        self.assertEqual(self.p.get(a['id'])['quota']['remaining'], 0.5)     # 额度保留上次的值
 
         # status_data 增 today_usage（含主脑 + 各项目今日 token 与费用汇总）
         today = studio.today()

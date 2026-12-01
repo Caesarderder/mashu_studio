@@ -3464,7 +3464,7 @@ def accounts_in_use():
 
 def accounts_check(force=False, only=None):
     """账号体检（后台每 10 分钟一轮，或网页「体检」）：
-    - Gemini：access_token 过期前 5 分钟用 RT 续期（Google 回了新 RT 就换上），顺便查额度；invalid_grant 标「已撤销」；
+    - Gemini：不体检（不起 agy 会话、不打 Google、不替 agy 切号），额度保留上次的值；
     - Codex：读各号 auth.json 的登录状态、邮箱、套餐；麻薯自己持有的号超过 7 天没续期、又没有会话在用，就用 RT 续一次
       （本机默认号由 Codex 自己续，麻薯不碰：OpenAI 的 RT 每次续期都换新，两边轮流续会有一边掉登录）。
     返回 [(号, 结果)]。"""
@@ -3473,15 +3473,6 @@ def accounts_check(force=False, only=None):
         return []
     res = []
     busy = None
-    if p.list('gemini') and not only:      # Gemini 单号：钥匙串里换了号就跟上（不是麻薯切的，是用户自己用 agy 登录的）
-        try:
-            g = gemini_ops()
-            if not g.active_id() and ((g.kc.read() or {}).get('token') or {}).get('refresh_token'):
-                b = gemini_sync_local()
-                res.append((b['id'], f'ok（本机 agy 换成了 {b.get("email")}，已跟上）'))
-        except acct.AccountError as exc:
-            res.append(('gemini', f'同步本机登录失败：{exc}'))
-    gm_gap = 180 if acct.agy_running() else 600     # 有 agy 会话在跑时额度变得快：3 分钟查一次（/quota 不耗 token）
     for a in p.list():
         if only and a['id'] != only:
             continue
@@ -3494,7 +3485,7 @@ def accounts_check(force=False, only=None):
         if a.get('disabled') and not force:
             continue
         if (not force and not (a.get('kind') == 'api' and a['id'] not in _API_MODELS)
-                and time.time() - (a.get('last_check') or 0) < (gm_gap if a['platform'] == 'gemini' else 1800)):
+                and time.time() - (a.get('last_check') or 0) < 1800):
             continue
         try:
             if a.get('kind') == 'api':
@@ -3503,24 +3494,8 @@ def accounts_check(force=False, only=None):
                 p.update(a['id'], status='ok', error='', last_check=time.time())
                 res.append((a['id'], 'ok（按量）'))
                 continue
-            if a['platform'] == 'gemini':
-                if a.get('status') == 'revoked' and not force:
-                    continue
-                prev_q = a.get('quota') if isinstance(a.get('quota'), dict) else None
-                b = gemini_ops().check(a['id'])
-                bq = b.get('quota') or {}
-                if (prev_q and prev_q.get('source') == 'agy_cli' and prev_q.get('remaining') is not None
-                        and (not bq or bq.get('source') == 'api_placeholder')):
-                    b = p.update(a['id'], quota=prev_q)
-                    bq = prev_q
-                if bq.get('remaining') is not None and bq.get('source') != 'api_placeholder':
-                    age = ''
-                    if b.get('error') and bq.get('at'):
-                        mins = max(1, round((time.time() - bq['at']) / 60))
-                        age = f'（{mins} 分钟前，刷新失败保留旧值）'
-                    res.append((a['id'], f'{b["status"]}，额度剩 {round(bq["remaining"] * 100)}%{age}'))
-                else:
-                    res.append((a['id'], f'{b["status"]}，额度未知' + (f'（{b["error"]}）' if b.get('error') else '')))
+            if a['platform'] == 'gemini':       # 麻薯不替 Gemini 体检：不起 agy 会话、不打 Google；额度保留上次记下的值
+                res.append((a['id'], '未体检（麻薯不调用 agy，额度保留上次的值）'))
                 continue
             home = codex_acct_home(a)
             if a.get('source') != 'local':
@@ -9789,7 +9764,7 @@ def collect_limits(home=None):
     gemini_data = {
         'installed': gemini_installed,
         'available': False,
-        'reason': 'agy CLI 不报额度：到「模型池」登记本机 agy 登录，麻薯通过 agy /quota 查各组剩余额度',
+        'reason': '麻薯不调用 agy 查额度（不侵入 agy），Gemini 额度不实时显示',
     }
 
     # 5. 账号池（#4）：Codex、Gemini 显示默认号的数字，accounts 里是所有号（悬停显示）
