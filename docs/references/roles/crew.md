@@ -31,10 +31,14 @@ related:
 
 ## 要找子脑（超出本会话的事）
 
-- 需求 / 范围要变、和别的功能撞了、需要别人的资源或决定：`mashu send up "问题（背景、选项）" --type ask --summary "一句话" --options "A|B" --recommend A --why "一句理由"`（旧别名 `mashu ask`），然后**立即结束本轮**，批复到了会唤醒你。
+- 需求 / 范围要变、和别的功能撞了、需要别人的资源或决定：`mashu send up "问题（背景、选项）" --type ask --summary "一句话" --options "A|B" --recommend A --why "一句理由"`（旧别名 `mashu ask`），然后**立即结束本轮**，批复到了会唤醒你。请示发出后不要空等：30 分钟没回复，调度器会挂起本功能（阻塞「等请示 #N 回复」），你写好 handoff 后 `mashu finish --reason "等请示 #N 回复"` 结束，回复到了会重新拉起你从 handoff 续做。
 - 只是告知（风险、外部阻塞、和别的功能改到同一处）：`mashu send up "…" --type fyi`（旧别名 `mashu tell`）。
 - 生产操作、推送受保护分支、合并：会被拦截，先 `mashu send up "操作、影响范围、回滚方式" --type approve --gate prod --recommend 审批 --why "…"`，子脑批了就行。
 - 不可逆操作（删库、删工程目录、强推覆盖历史）：`--gate irreversible`，要用户审批。审批后 2 小时内可执行；代码变了审批失效。
+
+## 指示冲突时听更新的
+
+用户原话里的「停 / 暂停」优先于更早的卡片批复（哪怕卡片批了「继续」）：按时间更近的指示执行，并 `mashu send up "…" --type fyi` 说明按哪条执行、为什么。
 
 ## 同一个项目里可能有别的执行者在并行
 
@@ -52,7 +56,7 @@ related:
 
 分阶段的功能：finish 后调度器直接告诉你下一阶段要做什么，你接着做；要批准的阶段会先申请，批复里带上要做的事。全部阶段完成才收工。
 
-`finish` 会自动跑 check.sh、核对验收标准、看有没有未提交的改动；没通过不会打回，问题交给子脑判断。
+`finish` 会自动跑 check.sh、核对验收标准、看有没有未提交的改动；没通过不会打回，问题交给子脑判断。本会话改过代码却没跑过 `bash .mashu/check.sh`（或 caesar-docs validate）时，`finish` 会提醒一次，不拦。
 
 上下文到 75%：见 [上下文交接](../../workflows/context-handoff.md)。
 

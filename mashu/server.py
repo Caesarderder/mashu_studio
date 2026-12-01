@@ -14,6 +14,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
 import secrets
+import shutil
 import sys
 import tempfile
 import threading
@@ -184,6 +185,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({'error': 'forbidden'}, 403)
         if url.path == '/api/events':
             return self.events()
+        if url.path == '/api/notes':
+            return self.send_json(notes_list(q.get('q', [''])[0]))
+        if url.path == '/api/notes/file':
+            try:
+                if_mtime = q.get('if_mtime', [None])[0]
+                return self.send_json(notes_read_file(q.get('path', [''])[0], if_mtime=if_mtime))
+            except FileNotFoundError as exc:
+                return self.send_json({'error': str(exc)}, 404)
+        if url.path == '/api/notes/asset':
+            return self.notes_get_asset(q.get('path', [''])[0])
         conn = studio.db()
         if url.path == '/api/state':
             # 调度器一拍或别的写操作占着全局锁时最多等 STATE_LOCK_WAIT 秒，等不到就先回上一份状态（标 snapshot），
@@ -370,10 +381,109 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json({'path': str(f), 'name': name, 'size': n, 'mime': mime, 'dir': str(studio.HOME / 'uploads' / studio.today() / group) if group else '',
                                'image': mime.startswith('image/') or f.suffix.lower() in IMAGE_EXT})
 
+    def do_PUT(self):
+        url = urlparse(self.path)
+        if not self.api_ok():
+            return self.send_json({'error': 'forbidden'}, 403)
+        if url.path == '/api/notes/file':
+            return self._handle_notes_write(url)
+        return self.send_error(404)
+
+    def _handle_notes_write(self, url):
+        try:
+            q = parse_qs(url.query)
+            data = self.body() or {}
+            rel = q.get('path', [''])[0] or data.get('path') or ''
+            content = data.get('content')
+            if not isinstance(content, str):
+                raise ValueError('缺少文件内容')
+            res = notes_write_file(rel, content, expected_mtime=data.get('mtime'), force=bool(data.get('force')))
+            return self.send_json(res)
+        except NotesConflictError as exc:
+            return self.send_json({'error': '文件已被外部修改', 'conflict': True, 'mtime': exc.mtime, 'content': exc.content}, 409)
+        except FileNotFoundError as exc:
+            return self.send_json({'error': str(exc)}, 404)
+        except ValueError as exc:
+            return self.send_json({'error': str(exc)}, 400)
+        except OSError as exc:
+            return self.send_json({'error': f'保存失败：{exc}'}, 500)
+
+    def notes_get_asset(self, rel):
+        try:
+            p, _ = notes_resolve(rel)
+        except (ValueError, FileNotFoundError):
+            return self.send_error(404)
+        if not p.is_file() or p.suffix.lower() not in IMAGE_EXT:
+            return self.send_error(404)
+        if p.stat().st_size > MAX_UPLOAD:
+            raise ValueError('文件太大')
+        ctype = mimetypes.guess_type(p.name)[0] or 'application/octet-stream'
+        st = p.stat()
+        etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+        if self.headers.get('If-None-Match') == etag:
+            self.send_response(304)
+            self.send_header('ETag', etag)
+            self.end_headers()
+            return
+        self.send_response(200)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Cache-Control', 'private, no-cache')
+        self.send_header('ETag', etag)
+        self.send_header('Content-Disposition', f"inline; filename*=UTF-8''{quote_name(p.name)}")
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        if ctype in ('text/html', 'image/svg+xml'):
+            self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+        body = p.read_bytes()
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def notes_upload_asset(self):
+        n = int(self.headers.get('Content-Length') or 0)
+        if n <= 0:
+            return self.send_json({'error': '图片为空'}, 400)
+        if n > MAX_UPLOAD:
+            return self.send_json({'error': f'图片太大（上限 {MAX_UPLOAD // 1_000_000}MB）'}, 400)
+        mime = (self.headers.get('Content-Type') or '').split(';', 1)[0].strip().lower()
+        name = unquote(self.headers.get('X-File-Name') or '') or ''
+        safe = re.sub(r'[\\/:*?"<>|()\[\]\s\x00-\x1f]+', '_', Path(name).name).strip(' ._') if name else ''
+        ext = Path(safe).suffix.lower() if safe else ''
+        if ext not in IMAGE_EXT:
+            ext = MIME_IMAGE_EXT.get(mime, '')
+            if not ext:
+                return self.send_json({'error': '只支持常见图片格式（png/jpg/gif/webp/svg）'}, 400)
+            safe = f'{safe or "paste"}{ext}'
+        if len(safe) > 80:
+            stem, dot, suf = safe.rpartition('.')
+            safe = (stem[:70] + dot + suf) if dot and len(suf) <= 8 else safe[:80]
+        assets = notes_root(create=True) / 'assets'
+        assets.mkdir(parents=True, exist_ok=True)
+        fname = f'{time.strftime("%Y%m%d-%H%M%S")}-{secrets.token_hex(2)}-{safe}'
+        f = assets / fname
+        f.write_bytes(self.rfile.read(n))
+        rel = f'assets/{fname}'
+        return self.send_json({'ok': True, 'path': rel, 'name': fname, 'size': n, 'markdown': f'![]({rel})'})
+
     def do_POST(self):
         url = urlparse(self.path)
         if not self.api_ok():
             return self.send_json({'error': 'forbidden'}, 403)
+        if url.path == '/api/notes/file':
+            return self._handle_notes_write(url)
+        if url.path == '/api/notes/op':
+            try:
+                return self.send_json(notes_op(self.body() or {}))
+            except FileNotFoundError as exc:
+                return self.send_json({'error': str(exc)}, 404)
+            except ValueError as exc:
+                return self.send_json({'error': str(exc)}, 400)
+            except OSError as exc:
+                return self.send_json({'error': f'操作失败：{exc}'}, 500)
+        if url.path == '/api/notes/asset':
+            try:
+                return self.notes_upload_asset()
+            except OSError as exc:
+                return self.send_json({'error': f'保存图片失败：{exc}'}, 500)
         if url.path == '/api/upload':
             try:
                 return self.upload()
@@ -680,7 +790,266 @@ class Handler(BaseHTTPRequestHandler):
 DOC_EXT = ('.md', '.json', '.txt', '.sh')
 MAX_UPLOAD = 50_000_000
 IMAGE_EXT = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.bmp', '.heic')
+MIME_IMAGE_EXT = {
+    'image/png': '.png', 'image/jpeg': '.jpg', 'image/jpg': '.jpg', 'image/gif': '.gif',
+    'image/webp': '.webp', 'image/svg+xml': '.svg', 'image/bmp': '.bmp', 'image/heic': '.heic',
+}
+NOTE_EXT = ('.md', '.markdown', '.txt')
+NOTES_DEFAULT_NAME = '待办.md'
+NOTES_DEFAULT_TEXT = (
+    '# 待办\n\n'
+    '- [ ] 记下今天最重要的一件事\n'
+    '- [ ] 按 `⌘E` 切换编辑 / 阅读模式，或点右上角「分栏」实时预览\n'
+    '- [ ] 用 `[[双链]]` 链接另一篇笔记，或直接粘贴截图 `⌘V`\n\n'
+    '## 说明\n\n'
+    '笔记存放在麻薯工作区 `notes/` 目录（不同步到 Git），也可以直接用 Obsidian 打开同一个文件夹。\n'
+)
 SLASH_PASSTHROUGH = ('/compact',)     # 直接交给 Claude Code 的斜杠命令
+
+
+class NotesConflictError(Exception):
+    def __init__(self, mtime, content):
+        super().__init__('文件已被外部修改')
+        self.mtime = mtime
+        self.content = content
+
+
+def notes_root(create=False):
+    root = studio.CONTENT / 'notes'
+    if create and not root.exists():
+        root.mkdir(parents=True, exist_ok=True)
+        default_file = root / NOTES_DEFAULT_NAME
+        if not default_file.exists():
+            default_file.write_text(NOTES_DEFAULT_TEXT, encoding='utf-8')
+    return root
+
+
+def _notes_clean_rel(raw, *, allow_root=False, allow_hidden=False):
+    if not isinstance(raw, str):
+        raise ValueError('路径格式不正确')
+    s = raw.strip().replace('\\', '/')
+    if '\x00' in s or re.search(r'[\x00-\x1f]', s):
+        raise ValueError('路径包含非法字符')
+    if s.startswith('/') or s.startswith('~') or re.match(r'^[A-Za-z]:', s):
+        raise ValueError('不允许使用绝对路径')
+    s = s.strip('/')
+    if not s:
+        if allow_root:
+            return ''
+        raise ValueError('路径不能为空')
+    parts = s.split('/')
+    for part in parts:
+        if not part or part in ('.', '..'):
+            raise ValueError('路径不能包含 .. 或空段')
+        if not allow_hidden and part.startswith('.'):
+            raise ValueError('不允许访问隐藏路径')
+    return '/'.join(parts)
+
+
+def notes_resolve(rel, *, allow_root=False, allow_missing=False, allow_hidden=False):
+    root = notes_root(create=False)
+    root_res = root.resolve()
+    norm = _notes_clean_rel(rel, allow_root=allow_root, allow_hidden=allow_hidden)
+    cur = root
+    if norm:
+        for part in norm.split('/'):
+            cur = cur / part
+            if cur.is_symlink():
+                target = cur.resolve()
+                if target != root_res and root_res not in target.parents:
+                    raise ValueError('路径超出笔记目录（软链接越界）')
+    resolved = cur.resolve()
+    if resolved != root_res and root_res not in resolved.parents:
+        raise ValueError('路径超出笔记目录')
+    if resolved == root_res and not allow_root:
+        raise ValueError('不能操作笔记根目录')
+    if not allow_missing and not resolved.exists():
+        raise FileNotFoundError(f'文件不存在：{norm}')
+    return resolved, norm
+
+
+def _notes_safe_in_root(p, root_res):
+    try:
+        r = p.resolve()
+    except OSError:
+        return False
+    return r == root_res or root_res in r.parents
+
+
+def notes_list(query=''):
+    root = notes_root(create=True)
+    root_res = root.resolve()
+    files = []
+
+    def walk(d, rel_prefix=''):
+        dirs, fitems = [], []
+        try:
+            entries = list(d.iterdir())
+        except OSError:
+            return []
+        for p in entries:
+            name = p.name
+            if name.startswith('.'):
+                continue
+            if not _notes_safe_in_root(p, root_res):
+                continue
+            rel = f'{rel_prefix}/{name}' if rel_prefix else name
+            if p.is_dir():
+                children = walk(p, rel)
+                if rel == 'assets' and not children:
+                    continue
+                dirs.append(dict(type='dir', name=name, path=rel, children=children))
+            elif p.is_file() and p.suffix.lower() in NOTE_EXT:
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                info = dict(type='file', name=name, stem=p.stem, path=rel, mtime=st.st_mtime, size=st.st_size)
+                fitems.append(info)
+                files.append(dict(path=rel, name=name, stem=p.stem, mtime=st.st_mtime, size=st.st_size))
+        dirs.sort(key=lambda x: x['name'].lower())
+        fitems.sort(key=lambda x: (0 if (not rel_prefix and x['name'] == NOTES_DEFAULT_NAME) else 1, x['name'].lower()))
+        return dirs + fitems
+
+    tree = walk(root)
+    files.sort(key=lambda x: (0 if x['path'] == NOTES_DEFAULT_NAME else 1, x['path'].lower()))
+    q = (query or '').strip()
+    matches = None
+    if q:
+        ql = q.lower()
+        matches = []
+        for info in files:
+            name_hit = ql in info['path'].lower()
+            snippets = []
+            try:
+                p = root / info['path']
+                if p.stat().st_size <= 2_000_000:
+                    for idx, line in enumerate(p.read_text(encoding='utf-8', errors='replace').splitlines(), 1):
+                        if ql in line.lower():
+                            snippets.append(dict(line=idx, text=line.strip()[:160]))
+                            if len(snippets) >= 4:
+                                break
+            except OSError:
+                pass
+            if name_hit or snippets:
+                matches.append(dict(path=info['path'], name=info['name'], stem=info['stem'],
+                                    mtime=info['mtime'], name_match=name_hit, snippets=snippets))
+        matches.sort(key=lambda x: (0 if x['name_match'] else 1, -len(x['snippets']), x['path'].lower()))
+    return dict(root=str(root_res), default=NOTES_DEFAULT_NAME, tree=tree, files=files, matches=matches)
+
+
+def notes_read_file(rel, if_mtime=None):
+    p, norm = notes_resolve(rel)
+    if not p.is_file() or p.suffix.lower() not in NOTE_EXT:
+        raise ValueError('只能读取 Markdown / 文本笔记')
+    st = p.stat()
+    if st.st_size > 5_000_000:
+        raise ValueError('文件太大（超过 5MB）')
+    if if_mtime is not None:
+        try:
+            if abs(st.st_mtime - float(if_mtime)) < 0.005:
+                return dict(path=norm, unchanged=True, mtime=st.st_mtime, size=st.st_size)
+        except (TypeError, ValueError):
+            pass
+    text = p.read_text(encoding='utf-8', errors='replace')
+    return dict(path=norm, content=text, mtime=st.st_mtime, size=st.st_size)
+
+
+def notes_write_file(rel, content, expected_mtime=None, force=False):
+    notes_root(create=True)
+    p, norm = notes_resolve(rel, allow_missing=True)
+    if p.suffix.lower() not in NOTE_EXT:
+        raise ValueError('笔记扩展名必须是 .md / .markdown / .txt')
+    if p.exists():
+        if not p.is_file():
+            raise ValueError('目标是文件夹，无法写入')
+        cur_mtime = p.stat().st_mtime
+        if expected_mtime is not None and not force:
+            try:
+                if abs(cur_mtime - float(expected_mtime)) > 0.01:
+                    raise NotesConflictError(cur_mtime, p.read_text(encoding='utf-8', errors='replace'))
+            except (TypeError, ValueError):
+                pass
+    root_res = notes_root(create=True).resolve()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    if not _notes_safe_in_root(p.parent, root_res):
+        raise ValueError('父目录超出笔记目录')
+    tmp = p.parent / f'.{p.name}.tmp-{secrets.token_hex(4)}'
+    try:
+        tmp.write_text(content, encoding='utf-8')
+        os.replace(tmp, p)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+    st = p.stat()
+    return dict(ok=True, path=norm, mtime=st.st_mtime, size=st.st_size)
+
+
+def notes_op(data):
+    root = notes_root(create=True)
+    root_res = root.resolve()
+    op = (data.get('op') or '').strip()
+    if op == 'create':
+        raw = (data.get('path') or '').strip()
+        if not raw:
+            raise ValueError('请填写文件名')
+        if not Path(raw).suffix:
+            raw += '.md'
+        p, norm = notes_resolve(raw, allow_missing=True)
+        if p.suffix.lower() not in NOTE_EXT:
+            raise ValueError('笔记文件名需以 .md 结尾')
+        if p.exists():
+            raise ValueError(f'笔记已存在：{norm}')
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if not _notes_safe_in_root(p.parent, root_res):
+            raise ValueError('父目录超出笔记目录')
+        content = data.get('content')
+        if not isinstance(content, str):
+            content = f'# {p.stem}\n\n'
+        p.write_text(content, encoding='utf-8')
+        return dict(ok=True, path=norm, mtime=p.stat().st_mtime)
+    if op == 'mkdir':
+        p, norm = notes_resolve(data.get('path') or '', allow_missing=True)
+        if p.exists():
+            raise ValueError(f'已存在：{norm}')
+        p.mkdir(parents=True, exist_ok=False)
+        return dict(ok=True, path=norm)
+    if op == 'rename':
+        src, src_rel = notes_resolve(data.get('from') or '')
+        to_raw = (data.get('to') or '').strip()
+        if not to_raw:
+            raise ValueError('请填写新名称')
+        if src.is_file() and src.suffix.lower() in NOTE_EXT and not Path(to_raw).suffix:
+            to_raw += src.suffix
+        dst, dst_rel = notes_resolve(to_raw, allow_missing=True)
+        if src.is_file() and dst.suffix.lower() not in NOTE_EXT:
+            raise ValueError('笔记文件名需以 .md 结尾')
+        if src == dst:
+            return dict(ok=True, **{'from': src_rel, 'to': dst_rel})
+        if src.is_dir() and src in dst.parents:
+            raise ValueError('不能把文件夹移动到自己里面')
+        if dst.exists():
+            raise ValueError(f'目标已存在：{dst_rel}')
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not _notes_safe_in_root(dst.parent, root_res):
+            raise ValueError('目标目录超出笔记目录')
+        src.rename(dst)
+        return dict(ok=True, **{'from': src_rel, 'to': dst_rel})
+    if op == 'delete':
+        src, src_rel = notes_resolve(data.get('path') or '')
+        trash = root / '.trash'
+        trash.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        flat = src_rel.replace('/', '__')
+        dst = trash / f'{stamp}-{flat}'
+        if dst.exists():
+            dst = trash / f'{stamp}-{secrets.token_hex(2)}-{flat}'
+        shutil.move(str(src), str(dst))
+        return dict(ok=True, path=src_rel, trashed=str(dst.relative_to(root)))
+    raise ValueError(f'不支持的操作：{op}')
 
 
 def quote_name(name):

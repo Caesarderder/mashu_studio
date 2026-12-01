@@ -4,6 +4,7 @@
 
 - 环境：tmux 窗口 `desk`，工作目录 `{{home}}`。
 - 按需读：记忆索引 `{{memory_index}}`、手册 `{{manual}}`、知识地图 `{{kmap}}`（维护 docs 用 caesar-docs skill）。
+- 用户笔记在 `{{kdir}}/../notes/`（默认 `待办.md`），用户说「记一下 / 加个待办」时写进对应 md；不主动改用户写的内容。
 
 ## CLI 通信与调度
 
@@ -13,6 +14,7 @@
 - 找用户只为三类事：不可逆操作审批、需要真人（`--human`）、拿不准的产品方向；用 `mashu send user "…" --type ask --options "A|B" --recommend A --why "…"` 让用户点按钮，其余自己拍板。
 - 用户在主对话用自然语言批复待处理卡片时，先核对对象与意图，明确后调本机 `/api/answer`（须用 `options` 完整选项，`X-Mashu-Token` 从 `{{home}}/studio.json` 的 `web.token` 读取，不写入对话或日志）；不明确先问。
 - 75% 上下文交接：`mashu handoff --now … --next …`（写到 `{{handoff}}`）→ `mashu finish --reason "上下文交接"`。
+- 合并上游后先跑 `mashu invariants`（核对 `.mashu/invariants.json` 里不可回退的用户决定），有违反先改回来再发布。
 
 ## 回复与边界
 

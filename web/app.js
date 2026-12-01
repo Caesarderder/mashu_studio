@@ -11,7 +11,7 @@ const reports = {};
 let live = {};   // 频道 → 正在进行的回复（SSE live 推送）
 let current = load('mashu.channel', MAIN);
 let view = load('mashu.view', 'chat');
-if (['board', 'decisions', 'library', 'budget'].includes(view)) view = 'chat';   // 这几页顶部不显示了：上次停在那里就回聊天
+if (['board', 'decisions', 'library', 'budget', 'mail'].includes(view)) view = 'chat';   // 这几页顶部不显示了：上次停在那里就回聊天
 let seen = loadJSON('mashu.seen', {});
 let collapsed = loadJSON('mashu.collapsed', { _cands: true });
 let query = '';
@@ -130,6 +130,13 @@ const ICONS = {
   user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
   pause: '<rect x="6" y="4" width="4" height="16" rx="1"/><rect x="14" y="4" width="4" height="16" rx="1"/>',
   upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12"/>',
+  notes: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M16 13H8M16 17H8M10 9H8"/>',
+  'file-plus': '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v4a2 2 0 0 0 2 2h4M9 15h6M12 12v6"/>',
+  'folder-plus': '<path d="M12 10v6M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  'folder-open': '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
+  trash: '<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
+  eye: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
+  columns: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/>',
 };
 function icon(name, size = 16, cls = '') {
   return `<svg class="ic${cls ? ' ' + cls : ''}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.circle}</svg>`;
@@ -465,13 +472,17 @@ function nextPending(afterId) {
   go(r.film_id || MAIN, `card-${r.id}`);
 }
 function setView(v, noHash) {
+  if (v === 'mail') v = 'chat';
+  const prev = view;
+  if (prev === 'notes' && v !== 'notes' && typeof leaveNotesView === 'function') leaveNotesView();
   view = v; save('mashu.view', v);
+  document.body.dataset.page = v;
   if (!noHash) pushHash();
   document.querySelectorAll('#tabs button[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
   requestAnimationFrame(moveTabInd);
   document.querySelectorAll('.view').forEach((s) => s.classList.toggle('show', s.id === `view-${v}`));
   if (typeof applyProjMode === 'function' && $('#wfDash')) applyProjMode();
-  if (v === 'mail') renderMail();
+  if (v === 'notes') renderNotes();
   if (v === 'board') renderBoard();
   if (v === 'wall') renderWall();
   if (v === 'accounts') renderAccounts();
@@ -487,9 +498,9 @@ function renderTabs() {
   const n = (state.inbox || []).length;
   const d = state.decisions_pending || 0;
   const badge = (x, cls = '') => (x ? ` <span class="badge ${cls}">${x}</span>` : '');
-  const tab = (v, ic, t, extra = '') => { const b = document.querySelector(`[data-view="${v}"]`); if (!b) return; const h = `${icon(ic, 16)}<span>${t}</span>${extra}`; if (b._html !== h) { b.innerHTML = h; b._html = h; } };
+  const tab = (v, ic, t, extra = '') => { const b = document.querySelector(`#tabs [data-view="${v}"]`); if (!b) return; const h = `${icon(ic, 16)}<span>${t}</span>${extra}`; if (b._html !== h) { b.innerHTML = h; b._html = h; } };
   tab('chat', 'chat', '聊天', badge(n, 'gold'));
-  tab('mail', 'mail', '邮箱', badge(mailPending(), 'gold'));
+  tab('notes', 'notes', '笔记');
   tab('board', 'board', '看板');
   tab('wall', 'monitor', '会话监控');
   tab('accounts', 'wallet', '模型池');
@@ -1310,18 +1321,16 @@ function renderSide() {
   const shortSha = rt && rt.sha ? String(rt.sha).slice(0, 7) : '';
   const ahead = Number((rt && rt.ahead) || 0);
   const dirty = !!(rt && rt.dirty);
-  const stale = ahead > 0 || !!state.server?.stale;
-  const verText = shortSha ? (ahead > 0 ? `${shortSha} · +${ahead}` : `线上 ${shortSha}`) : '';
+  const stale = !!state.server?.stale;       // 只看服务进程比快照旧；有新提交不算（按钮只重启不换版本，用户 #402）
+  const verText = shortSha ? (ahead > 0 ? `线上 ${shortSha} · 待发布 ${ahead}` : `线上 ${shortSha}`) : '';
   const verTitle = shortSha
-    ? `线上版本：${rt.sha}${rt.released_at ? `\n发布时间：${rt.released_at}` : ''}${rt.released_by ? `\n发布人：${rt.released_by}` : ''}${ahead > 0 ? `\n工作区已领先 ${ahead} 个提交` : ''}${dirty ? '\n工作区有未提交改动（不影响线上快照）' : ''}`
+    ? `线上版本：${rt.sha}${rt.released_at ? `\n发布时间：${rt.released_at}` : ''}${rt.released_by ? `\n发布人：${rt.released_by}` : ''}${ahead > 0 ? `\n工作区已领先 ${ahead} 个提交：由主脑跑检查后发布，「重启服务」不换版本` : ''}${dirty ? '\n工作区有未提交改动（不影响线上快照）' : ''}`
     : '';
-  // 快照落后已提交代码：按钮就是「发布并重启」（先跑检查，不过不切换）；不落后只重启（服务端按 auto 再判一次）
-  const btnText = restartBusy ? (ahead > 0 ? '检查发布中…' : '重启中…') : (ahead > 0 ? `发布并重启（落后 ${ahead} 个提交）` : (stale ? '有更新，重启生效' : '重启服务'));
+  // 按钮只重启、不换版本（用户 #402）：发布新版本由主脑 mashu-dev release 做
+  const btnText = restartBusy ? '重启中…' : (stale ? '有更新，重启生效' : '重启服务');
   const btnTitle = restartBusy
-    ? (ahead > 0 ? '正在对工作区 HEAD 运行检查并切换稳定快照…' : '正在重启网页服务与调度器…')
-    : (ahead > 0
-      ? `线上快照落后工作区 ${ahead} 个已提交的改动：点击先运行检查，通过后发布新快照并重启服务；检查不过不切换（各会话不受影响；未提交的改动不会发布）`
-      : `线上已是最新提交，点击只重启网页服务与调度器，不换版本（各会话不受影响）${stale ? '；服务进程比快照旧，重启后生效' : ''}`);
+    ? '正在重启网页服务与调度器…'
+    : `只重启网页服务与调度器，几秒钟，不换版本（各会话不受影响）${stale ? '；服务进程比快照旧，重启后生效' : ''}${ahead > 0 ? `；还有 ${ahead} 个新提交等主脑发布` : ''}`;
   const trKey = `${tmuxCmd}|${shortSha}|${ahead}|${dirty}|${stale}|${restartBusy}`;
   if (tr._cmd !== trKey) {
     tr._cmd = trKey;
@@ -2307,7 +2316,7 @@ function panelMailRow(x) {
   else if (r && r.status === 'open') st = r.holder === 'digest' ? '<span class="pm-st">进简报</span>' : `<span class="pm-st open">在${esc(holderName(r))}手上</span>`;
   else if (r && r.status !== 'open') st = '<span class="pm-st">已结</span>';
   const who = x.dir === 'in' ? `← ${x.frm === '调度器' ? '系统' : x.frm}` : `→ ${x.to}`;
-  return `<div class="pm-row ${x.pending ? 'pending' : ''}" data-pmail="${esc(x.key)}" data-pdir="${x.dir}" title="${esc(x.subject)}${x.where ? ' · ' + esc(x.where) : ''}">
+  return `<div class="pm-row ${x.pending ? 'pending' : ''}" data-pmail="${esc(x.key)}" data-pdir="${x.dir}" data-prid="${x.report_id || ''}" data-pfilm="${esc(x.film_id || '')}" data-pseq="${esc(x.seq_key || '')}" data-pchan="${esc(x.channel || '')}" title="${esc(x.subject)}${x.where ? ' · ' + esc(x.where) : ''}">
     <div class="pm-l1"><span class="pm-dir ${x.dir}">${x.dir === 'in' ? '收' : '发'}</span><span class="tag">${esc(x.kind_label)}</span>
       <span class="pm-meta">${esc(who)}</span>${st}<span class="time">${timeText(x.ts).slice(6)}</span></div>
     <div class="pm-subj">${esc(x.subject)}</div></div>`;
@@ -2723,6 +2732,984 @@ function drawMail() {
   if (actKey) el.querySelector(`[${actKey}]`)?.focus({ preventScroll: true });
   const list1 = el.querySelector('.mail-list');
   if (list1) list1.scrollTop = top;
+}
+
+// ---------- 右栏往来定位回聊天（邮箱 tab 已移除） ----------
+function jumpFromPanelMail(t) {
+  const rid = Number(t.dataset.prid || 0);
+  if (rid) {
+    expanded.add(rid);
+    const cardMsg = messages.find((m) => m.report_id === rid && m.kind === 'card')
+      || messages.find((m) => m.report_id === rid && m.kind === 'raised')
+      || messages.find((m) => m.report_id === rid);
+    if (cardMsg) {
+      return go(cardMsg.channel, `${cardMsg.kind === 'raised' ? 'raised' : 'card'}-${rid}`);
+    }
+    const r = reports[rid];
+    const film = (r && r.film_id) || t.dataset.pfilm || '';
+    const seq = (r && r.seq_key) || t.dataset.pseq || '';
+    const ch = (r && r.holder === 'executive') ? (film || MAIN) : (film ? (seq ? `${film}/${seq}` : film) : MAIN);
+    return go(ch, `card-${rid}`);
+  }
+  const key = t.dataset.pmail || '';
+  const all = panelMail.data ? [...(panelMail.data.inbox || []), ...(panelMail.data.outbox || [])] : [];
+  const item = all.find((x) => x.key === key);
+  if (key.startsWith('m')) {
+    const mid = Number(key.slice(1));
+    const msg = messages.find((m) => m.id === mid);
+    if (msg && inChat(msg)) return go(msg.channel, `m-${msg.id}`);
+  }
+  if (item) {
+    const ch = item.channel || (item.film_id ? (item.seq_key ? `${item.film_id}/${item.seq_key}` : item.film_id) : MAIN);
+    openModal(`<div class="md-viewer">
+      <div class="lb-bar"><span class="path">${esc(item.kind_label || '消息')} · ${esc(item.frm || '')} → ${esc(item.to || '')} · ${esc(timeText(item.ts))}</span>
+        ${ch ? `<button class="btn" data-go="${esc(ch)}" data-close>去对话</button>` : ''}
+        <button class="btn" data-close>关闭</button></div>
+      <div class="md-viewer-body">${md(item.text || item.subject || '')}</div></div>`);
+    return;
+  }
+  const ch = t.dataset.pchan || (t.dataset.pfilm ? (t.dataset.pseq ? `${t.dataset.pfilm}/${t.dataset.pseq}` : t.dataset.pfilm) : MAIN);
+  go(ch);
+}
+
+// ---------- 笔记（Obsidian 风格 Markdown 编辑器） ----------
+const notesState = {
+  mounted: false,
+  root: '',
+  defaultFile: '待办.md',
+  tree: [],
+  files: [],
+  treeSig: '',
+  query: '',
+  matches: null,
+  active: load('mashu.notes.file', ''),
+  content: '',
+  mtime: null,
+  dirty: false,
+  saving: false,
+  saveAgain: false,
+  conflict: null,
+  mode: load('mashu.notes.mode', 'edit'),
+  closedDirs: new Set(loadJSON('mashu.notes.closed', [])),
+  editor: null,
+  saveTimer: null,
+  previewTimer: null,
+  searchTimer: null,
+  pollTimer: null,
+  polling: false,
+  syncScrollLock: false,
+};
+if (!['edit', 'split', 'read'].includes(notesState.mode)) notesState.mode = 'edit';
+
+function noteAssetUrl(rel) {
+  return `/api/notes/asset?token=${encodeURIComponent(TOKEN)}&path=${encodeURIComponent(rel)}`;
+}
+function noteDirOf(path) {
+  const i = String(path || '').lastIndexOf('/');
+  return i >= 0 ? path.slice(0, i + 1) : '';
+}
+function noteRelImg(assetPath, notePath) {
+  const depth = String(notePath || '').split('/').length - 1;
+  return depth > 0 ? `${'../'.repeat(depth)}${assetPath}` : assetPath;
+}
+function resolveNoteRelPath(curPath, rel) {
+  const clean = String(rel || '').trim().replace(/\\/g, '/').replace(/^\/+/, '');
+  if (!clean) return '';
+  if (clean.startsWith('assets/')) return clean;
+  const dir = noteDirOf(curPath);
+  return resolveRelPath(dir, clean).replace(/^\/+/, '');
+}
+function resolveWikilink(target, curPath = notesState.active) {
+  const raw = String(target || '').split('#')[0].trim().replace(/\\/g, '/');
+  if (!raw) return null;
+  const low = raw.toLowerCase();
+  const withMd = /\.(md|markdown|txt)$/i.test(raw) ? low : `${low}.md`;
+  const files = notesState.files || [];
+  let hit = files.find((f) => f.path.toLowerCase() === low || f.path.toLowerCase() === withMd);
+  if (hit) return hit.path;
+  const curDir = noteDirOf(curPath).toLowerCase();
+  if (curDir) {
+    hit = files.find((f) => f.path.toLowerCase() === `${curDir}${withMd}` || f.path.toLowerCase() === `${curDir}${low}`);
+    if (hit) return hit.path;
+  }
+  const stemKey = low.replace(/\.(md|markdown|txt)$/i, '');
+  hit = files.find((f) => f.stem.toLowerCase() === stemKey);
+  return hit ? hit.path : null;
+}
+
+function noteInlineMd(rawLine, curPath) {
+  let s = String(rawLine ?? '');
+  const slots = [];
+  const hold = (html) => { const idx = slots.length; slots.push(html); return `\x01N${idx}\x01`; };
+
+  // 1. 保护行内代码，不误解析里面的 [[双链]] 与图片
+  const codeHold = [];
+  s = s.replace(/`([^`\n]+)`/g, (m) => { const i = codeHold.length; codeHold.push(m); return `\x02C${i}\x02`; });
+
+  // 2. Obsidian 图片嵌入 ![[assets/a.png]] 或 ![[a.png]]
+  s = s.replace(/!\[\[([^\[\]\n|]+)(?:\|([^\[\]\n]*))?\]\]/g, (m, tgt, alt) => {
+    const clean = tgt.trim();
+    if (IMG_RX.test(clean)) {
+      const rel = clean.includes('/') ? resolveNoteRelPath(curPath, clean) : `assets/${clean}`;
+      const u = noteAssetUrl(rel);
+      return hold(`<span class="img-wrap"><img class="md-img" src="${esc(u)}" data-note-img="${esc(rel)}" alt="${esc(alt || baseName(rel))}" loading="lazy"><span class="img-miss">${esc(clean)}</span></span>`);
+    }
+    return m;
+  });
+
+  // 3. 相对路径图片 ![alt](assets/x.png) 或 ![alt](../assets/x.png)
+  s = s.replace(/!\[([^\]]*)\]\((?!\/|~\/|[a-z]+:)([^)\n]+)\)/gi, (m, alt, rawSpec) => {
+    const spec = mdLinkTarget(rawSpec);
+    if (!spec) return m;
+    let url = spec.url;
+    try { url = decodeURIComponent(url); } catch { /* 保留原样 */ }
+    const rel = resolveNoteRelPath(curPath, url);
+    if (!rel) return m;
+    const u = noteAssetUrl(rel);
+    return hold(`<span class="img-wrap"><img class="md-img" src="${esc(u)}" data-note-img="${esc(rel)}" alt="${esc(alt || baseName(rel))}" loading="lazy"><span class="img-miss">${esc(url)}</span></span>`);
+  });
+
+  // 4. [[双链]] 与 [[双链|显示名]]
+  s = s.replace(/\[\[([^\[\]\n|]+)(?:\|([^\[\]\n]+))?\]\]/g, (m, tgt, alias) => {
+    const clean = tgt.trim();
+    const label = (alias || clean.split('#')[0]).trim();
+    const found = resolveWikilink(clean, curPath);
+    const cls = found ? 'note-wikilink' : 'note-wikilink missing';
+    const tip = found ? `打开：${found}` : `点击新建笔记：${clean}`;
+    return hold(`<a class="${cls}" data-wikilink="${esc(clean)}" title="${esc(tip)}">${esc(label)}</a>`);
+  });
+
+  // 还原行内代码再交给现有 mdLines() 渲染（复用 app.js 的链接/粗体/行内代码/XSS 逻辑）
+  s = s.replace(/\x02C(\d+)\x02/g, (_, i) => codeHold[Number(i)] ?? '');
+  let html = mdLines(s);
+
+  // 补充斜体与删除线（跳过 HTML 标签和 <code>...</code>）
+  const tagsStash = [];
+  html = html.replace(/<code>[\s\S]*?<\/code>|<[^>]+>/g, (m) => { const i = tagsStash.length; tagsStash.push(m); return `\x03T${i}\x03`; });
+  html = html.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  html = html.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  html = html.replace(/\x03T(\d+)\x03/g, (_, i) => tagsStash[Number(i)] ?? '');
+
+  // 还原笔记专用占位符
+  html = html.replace(/\x01N(\d+)\x01/g, (_, i) => slots[Number(i)] ?? '');
+  return html;
+}
+
+function renderNoteMd(text, curPath = notesState.active) {
+  const lines = String(text ?? '').split('\n');
+  const out = [];
+  let i = 0;
+  let inFence = false;
+  let fenceLang = '';
+  let fenceBuf = [];
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const fm = line.match(/^```([\w-]*)\s*$/);
+    if (fm) {
+      if (!inFence) {
+        inFence = true;
+        fenceLang = fm[1] || '';
+        fenceBuf = [];
+      } else {
+        inFence = false;
+        out.push(md(`\`\`\`${fenceLang}\n${fenceBuf.join('\n')}\n\`\`\``));
+        fenceBuf = [];
+      }
+      i++;
+      continue;
+    }
+    if (inFence) {
+      fenceBuf.push(line);
+      i++;
+      continue;
+    }
+
+    // 表格块：复用现有 mdTable
+    if (MD_ROW.test(line) && MD_SEP.test(lines[i + 1] || '')) {
+      let k = i + 2;
+      while (k < lines.length && MD_ROW.test(lines[k])) k++;
+      const [head, , ...body] = lines.slice(i, k);
+      const cells = (ln) => ln.trim().replace(/^\||\|$/g, '').split('|').map((c) => noteInlineMd(c.trim(), curPath));
+      out.push(`<div class="md-table"><table><thead><tr>${cells(head).map((c) => `<th>${c}</th>`).join('')}</tr></thead><tbody>${body.map((r) => `<tr>${cells(r).map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
+      i = k;
+      continue;
+    }
+
+    // 分割线
+    if (/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(line)) {
+      out.push('<hr class="note-hr">');
+      i++;
+      continue;
+    }
+
+    // 标题
+    const hm = line.match(/^(#{1,6})\s+(.+)$/);
+    if (hm) {
+      const lvl = hm[1].length;
+      out.push(`<h${lvl} class="note-h note-h${lvl}">${noteInlineMd(hm[2], curPath)}</h${lvl}>`);
+      i++;
+      continue;
+    }
+
+    // 待办项（精确绑定行号，支持点击勾选写回文件）
+    const tm = line.match(/^([ \t]*)[-*+][ \t]+\[([ xX])\][ \t]+(.*)$/);
+    if (tm) {
+      const indent = Math.min(4, Math.floor(tm[1].replace(/\t/g, '  ').length / 2));
+      const checked = tm[2].toLowerCase() === 'x';
+      out.push(`<div class="note-todo-row" style="--indent:${indent}"><label class="note-todo ${checked ? 'done' : ''}"><input type="checkbox" data-note-todo="${i}" ${checked ? 'checked' : ''}><span class="note-todo-t">${noteInlineMd(tm[3], curPath)}</span></label></div>`);
+      i++;
+      continue;
+    }
+
+    // 引用块
+    const qm = line.match(/^>\s?(.*)$/);
+    if (qm) {
+      const qLines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i])) {
+        qLines.push(noteInlineMd(lines[i].replace(/^>\s?/, ''), curPath));
+        i++;
+      }
+      out.push(`<blockquote class="note-quote">${qLines.join('<br>')}</blockquote>`);
+      continue;
+    }
+
+    // 空行
+    if (!line.trim()) {
+      out.push('<div class="note-gap"></div>');
+      i++;
+      continue;
+    }
+
+    // 无序列表
+    const ulm = line.match(/^([ \t]*)[-*+][ \t]+(.*)$/);
+    if (ulm) {
+      const indent = Math.min(4, Math.floor(ulm[1].replace(/\t/g, '  ').length / 2));
+      out.push(`<div class="note-li" style="--indent:${indent}"><span class="note-bullet">•</span><span>${noteInlineMd(ulm[2], curPath)}</span></div>`);
+      i++;
+      continue;
+    }
+
+    // 有序列表
+    const olm = line.match(/^([ \t]*)(\d+\.)[ \t]+(.*)$/);
+    if (olm) {
+      const indent = Math.min(4, Math.floor(olm[1].replace(/\t/g, '  ').length / 2));
+      out.push(`<div class="note-li" style="--indent:${indent}"><span class="note-num">${esc(olm[2])}</span><span>${noteInlineMd(olm[3], curPath)}</span></div>`);
+      i++;
+      continue;
+    }
+
+    out.push(`<p class="note-p">${noteInlineMd(line, curPath)}</p>`);
+    i++;
+  }
+  if (inFence && fenceBuf.length) {
+    out.push(md(`\`\`\`${fenceLang}\n${fenceBuf.join('\n')}\n\`\`\``));
+  }
+  return out.join('') || '<div class="empty">空白笔记，按 ⌘E 开始编辑</div>';
+}
+
+function noteTodoStats(text) {
+  let total = 0, done = 0, inFence = false;
+  for (const line of String(text || '').split('\n')) {
+    if (/^```/.test(line)) { inFence = !inFence; continue; }
+    if (inFence) continue;
+    const m = line.match(/^[ \t]*[-*+][ \t]+\[([ xX])\][ \t]+/);
+    if (m) { total++; if (m[1].toLowerCase() === 'x') done++; }
+  }
+  return { total, done };
+}
+
+function mountNotesView() {
+  if (notesState.mounted) return;
+  const root = $('#view-notes');
+  if (!root) return;
+  root.innerHTML = `<div class="notes-wrap">
+    <aside class="notes-side">
+      <div class="notes-side-head">
+        <span class="notes-side-title">${icon('notes', 15)}<b>笔记</b></span>
+        <div class="notes-side-acts">
+          <button class="ghost-btn" data-note-act="new-file" title="新建笔记">${icon('file-plus', 15)}</button>
+          <button class="ghost-btn" data-note-act="new-dir" title="新建文件夹">${icon('folder-plus', 15)}</button>
+          <button class="ghost-btn" data-note-act="refresh" title="刷新目录">${icon('refresh', 14)}</button>
+        </div>
+      </div>
+      <div class="notes-search-box">
+        <span class="notes-search-ic">${icon('search', 13)}</span>
+        <input id="notesSearch" type="search" placeholder="搜索文件名或全文…" autocomplete="off">
+      </div>
+      <div class="notes-tree" id="notesTree"><div class="empty">加载中…</div></div>
+    </aside>
+    <div class="notes-main">
+      <div class="notes-bar">
+        <div class="notes-crumb" id="notesCrumb" title="点击重命名"></div>
+        <span class="notes-todo-stat" id="notesTodoStat" hidden></span>
+        <span class="notes-status" id="notesStatus"></span>
+        <div class="notes-bar-right">
+          <div class="seg notes-mode-seg" title="切换模式（⌘E 切换编辑 / 阅读）">
+            <button data-note-mode="edit">${icon('edit', 13)}编辑</button>
+            <button data-note-mode="split">${icon('columns', 13)}分栏</button>
+            <button data-note-mode="read">${icon('eye', 13)}阅读</button>
+          </div>
+          <span class="kbd notes-kbd" title="编辑 / 阅读快捷键">⌘E</span>
+          <button class="ghost-btn" data-note-act="insert-img" title="插入图片（也可直接 ⌘V 粘贴或拖入）">${icon('image', 15)}</button>
+          <button class="ghost-btn" data-note-act="reveal" title="在访达中打开笔记目录">${icon('folder', 15)}</button>
+          <input type="file" id="notesImgInput" accept="image/*" hidden>
+        </div>
+      </div>
+      <div class="notes-conflict" id="notesConflict" hidden>
+        <span>${icon('alert', 14)}此文件在外部被修改过，请选择处理方式：</span>
+        <button class="btn small primary" data-note-act="conflict-load">加载外部版本</button>
+        <button class="btn small" data-note-act="conflict-force">用当前内容覆盖</button>
+      </div>
+      <div class="notes-body" id="notesBody" data-mode="${esc(notesState.mode)}">
+        <div class="notes-editor-pane" id="notesEditorPane"></div>
+        <div class="notes-preview-pane" id="notesPreviewPane"><article class="notes-preview" id="notesPreview"></article></div>
+      </div>
+    </div>
+  </div>`;
+
+  const editorHost = $('#notesEditorPane');
+  if (window.MashuCM6 && typeof window.MashuCM6.createEditor === 'function') {
+    notesState.editor = window.MashuCM6.createEditor(editorHost, {
+      doc: '',
+      placeholder: '开始写点什么… 支持 Markdown、- [ ] 待办、[[双链]]、⌘V 粘贴图片',
+      onChange: (text) => {
+        notesState.content = text;
+        notesState.dirty = true;
+        updateNotesStatus('编辑中…');
+        updateNotesTodoStat();
+        scheduleNoteSave();
+        if (notesState.mode === 'split') {
+          clearTimeout(notesState.previewTimer);
+          notesState.previewTimer = setTimeout(drawNotePreview, 120);
+        }
+      },
+      onSave: () => saveNoteNow(),
+      onToggleMode: () => toggleNotesMode(),
+      onPasteImage: (file) => uploadNoteImage(file),
+      onWikilinkClick: (target) => openWikilink(target),
+      getWikilinkCandidates: () => (notesState.files || []).map((f) => ({
+        label: f.stem,
+        insert: f.path.includes('/') ? f.path.replace(/\.md$/i, '') : f.stem,
+        detail: f.path.includes('/') ? f.path : '',
+      })),
+      onScroll: (ratio) => {
+        if (notesState.mode !== 'split' || notesState.syncScrollLock) return;
+        const pane = $('#notesPreviewPane');
+        if (!pane) return;
+        const max = pane.scrollHeight - pane.clientHeight;
+        if (max > 0) {
+          notesState.syncScrollLock = true;
+          pane.scrollTop = ratio * max;
+          setTimeout(() => { notesState.syncScrollLock = false; }, 60);
+        }
+      },
+    });
+  } else {
+    // 兜底：若 vendor 脚本加载失败，仍退化为普通 textarea 不白屏
+    editorHost.innerHTML = '<textarea class="notes-fallback" id="notesFallback"></textarea>';
+    const ta = $('#notesFallback');
+    notesState.editor = {
+      getValue: () => ta.value,
+      setValue: (v) => { ta.value = v || ''; },
+      insertText: (str) => {
+        const s = ta.selectionStart || 0, e = ta.selectionEnd || 0;
+        ta.value = ta.value.slice(0, s) + str + ta.value.slice(e);
+        ta.selectionStart = ta.selectionEnd = s + str.length;
+        ta.dispatchEvent(new Event('input'));
+      },
+      focus: () => ta.focus(),
+      scrollToRatio: () => {},
+    };
+    ta.addEventListener('input', () => {
+      notesState.content = ta.value;
+      notesState.dirty = true;
+      updateNotesStatus('编辑中…');
+      scheduleNoteSave();
+      if (notesState.mode === 'split') drawNotePreview();
+    });
+  }
+
+  // 搜索框监听
+  const sInput = $('#notesSearch');
+  sInput.addEventListener('input', () => {
+    notesState.query = sInput.value;
+    clearTimeout(notesState.searchTimer);
+    notesState.searchTimer = setTimeout(() => loadNotesTree({ query: notesState.query }), 220);
+  });
+
+  // 图片文件选择
+  $('#notesImgInput').addEventListener('change', (ev) => {
+    const f = ev.target.files?.[0];
+    ev.target.value = '';
+    if (f) uploadNoteImage(f);
+  });
+
+  // 预览区点击事件（待办勾选、[[双链]]、相对 md 链接、图片放大）
+  $('#notesPreviewPane').addEventListener('click', (ev) => {
+    const cb = ev.target.closest('input[data-note-todo]');
+    if (cb) {
+      toggleNoteTodo(Number(cb.dataset.noteTodo), cb.checked);
+      return;
+    }
+    const wl = ev.target.closest('[data-wikilink]');
+    if (wl) {
+      ev.preventDefault();
+      openWikilink(wl.dataset.wikilink);
+      return;
+    }
+    const ml = ev.target.closest('[data-md-link]');
+    if (ml) {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const target = resolveNoteRelPath(notesState.active, ml.dataset.mdLink);
+      if (target) openNote(target);
+      return;
+    }
+    const im = ev.target.closest('img[data-note-img]');
+    if (im) {
+      ev.preventDefault();
+      const rel = im.dataset.noteImg;
+      const u = noteAssetUrl(rel);
+      openModal(`<div class="lightbox"><img src="${esc(u)}" alt="${esc(rel)}">
+        <div class="lb-bar"><span class="path">${esc(rel)}</span>
+          <a class="btn" href="${esc(u)}" target="_blank" rel="noopener">新标签打开</a>
+          <button class="btn" data-close>关闭</button></div></div>`);
+      $('#modalBox').classList.add('wide');
+    }
+  });
+
+  // 笔记视图内部按钮与树点击委托
+  root.addEventListener('click', (ev) => {
+    const modeBtn = ev.target.closest('[data-note-mode]');
+    if (modeBtn) return setNotesMode(modeBtn.dataset.noteMode);
+
+    const actBtn = ev.target.closest('[data-note-act]');
+    if (actBtn) {
+      ev.stopPropagation();
+      const act = actBtn.dataset.noteAct;
+      const target = actBtn.dataset.noteTarget || '';
+      if (act === 'new-file') return openNoteModal('create', target);
+      if (act === 'new-dir') return openNoteModal('mkdir', target);
+      if (act === 'rename') return openNoteModal('rename', target || notesState.active);
+      if (act === 'delete') return deleteNoteTarget(target || notesState.active);
+      if (act === 'refresh') return loadNotesTree({ query: notesState.query }).then(() => toast('已刷新笔记目录'));
+      if (act === 'insert-img') return $('#notesImgInput')?.click();
+      if (act === 'reveal') {
+        const p = notesState.active && notesState.root ? `${notesState.root}/${notesState.active}` : notesState.root;
+        if (p) api('/api/reveal', { path: p }).catch((e) => toast(e.message));
+        return;
+      }
+      if (act === 'conflict-load' && notesState.conflict) {
+        notesState.content = notesState.conflict.content;
+        notesState.mtime = notesState.conflict.mtime;
+        notesState.dirty = false;
+        notesState.conflict = null;
+        notesState.editor?.setValue(notesState.content, { preserveSelection: true });
+        drawNotePreview();
+        updateNotesConflictBar();
+        updateNotesTodoStat();
+        updateNotesStatus('已加载外部版本');
+        return;
+      }
+      if (act === 'conflict-force') {
+        notesState.conflict = null;
+        updateNotesConflictBar();
+        return saveNoteNow({ force: true });
+      }
+      return;
+    }
+
+    const dirRow = ev.target.closest('[data-note-dir]');
+    if (dirRow) {
+      const p = dirRow.dataset.noteDir;
+      if (notesState.closedDirs.has(p)) notesState.closedDirs.delete(p);
+      else notesState.closedDirs.add(p);
+      save('mashu.notes.closed', [...notesState.closedDirs]);
+      drawNotesTree();
+      return;
+    }
+
+    const fileRow = ev.target.closest('[data-note-open]');
+    if (fileRow) {
+      openNote(fileRow.dataset.noteOpen);
+      return;
+    }
+
+    if (ev.target.closest('#notesCrumb') && notesState.active) {
+      openNoteModal('rename', notesState.active);
+    }
+  });
+
+  // 预览区拖入图片也能上传插入
+  $('#notesBody').addEventListener('dragover', (ev) => {
+    if ([...(ev.dataTransfer?.items || [])].some((x) => x.kind === 'file')) {
+      ev.preventDefault();
+      $('#notesBody').classList.add('drag-over');
+    }
+  });
+  $('#notesBody').addEventListener('dragleave', (ev) => {
+    if (!ev.currentTarget.contains(ev.relatedTarget)) $('#notesBody').classList.remove('drag-over');
+  });
+  $('#notesBody').addEventListener('drop', (ev) => {
+    $('#notesBody').classList.remove('drag-over');
+    // CodeMirror 编辑区自己已处理 drop，这里处理阅读/空白区拖入
+    if (ev.target.closest('.cm-editor')) return;
+    const imgs = [...(ev.dataTransfer?.files || [])].filter((f) => (f.type || '').startsWith('image/') || IMG_RX.test(f.name));
+    if (imgs.length) {
+      ev.preventDefault();
+      imgs.forEach((f) => uploadNoteImage(f));
+    }
+  });
+
+  notesState.mounted = true;
+  applyNotesModeUi();
+}
+
+function applyNotesModeUi() {
+  const body = $('#notesBody');
+  if (body) body.dataset.mode = notesState.mode;
+  document.querySelectorAll('[data-note-mode]').forEach((b) => b.classList.toggle('active', b.dataset.noteMode === notesState.mode));
+  if (notesState.mode !== 'edit') drawNotePreview();
+  if (notesState.mode !== 'read') setTimeout(() => notesState.editor?.focus(), 20);
+}
+function setNotesMode(mode) {
+  if (!['edit', 'split', 'read'].includes(mode)) return;
+  notesState.mode = mode;
+  save('mashu.notes.mode', mode);
+  applyNotesModeUi();
+}
+function toggleNotesMode() {
+  setNotesMode(notesState.mode === 'read' ? 'edit' : 'read');
+}
+
+function updateNotesStatus(text, cls = '') {
+  const el = $('#notesStatus');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = `notes-status${cls ? ' ' + cls : ''}`;
+}
+function updateNotesTodoStat() {
+  const el = $('#notesTodoStat');
+  if (!el) return;
+  const { total, done } = noteTodoStats(notesState.content);
+  if (!total) { el.hidden = true; return; }
+  el.hidden = false;
+  el.textContent = `待办 ${done}/${total}`;
+  el.classList.toggle('all-done', done === total);
+}
+function updateNotesCrumb() {
+  const el = $('#notesCrumb');
+  if (!el) return;
+  if (!notesState.active) { el.innerHTML = '<span class="muted">未选择笔记</span>'; return; }
+  const parts = notesState.active.split('/');
+  const last = parts.pop();
+  const dirHtml = parts.map((p) => `<span class="nc-dir">${esc(p)}</span><span class="nc-sep">/</span>`).join('');
+  el.innerHTML = `${dirHtml}<span class="nc-name">${esc(last.replace(/\.md$/i, ''))}</span><span class="nc-ext">${esc(last.match(/\.[^.]+$/)?.[0] || '')}</span>`;
+}
+function updateNotesConflictBar() {
+  const el = $('#notesConflict');
+  if (el) el.hidden = !notesState.conflict;
+}
+function drawNotePreview() {
+  const el = $('#notesPreview');
+  if (!el) return;
+  el.innerHTML = renderNoteMd(notesState.content, notesState.active);
+}
+
+function highlightMatch(text, q) {
+  if (!q) return esc(text);
+  const safe = esc(text);
+  const rx = new RegExp(`(${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'ig');
+  return safe.replace(rx, '<mark>$1</mark>');
+}
+
+function renderTreeNodes(nodes, depth = 0) {
+  return (nodes || []).map((n) => {
+    if (n.type === 'dir') {
+      const open = !notesState.closedDirs.has(n.path);
+      return `<div class="nt-dir-wrap">
+        <div class="nt-row nt-dir" data-note-dir="${esc(n.path)}" style="--d:${depth}">
+          <span class="nt-caret ${open ? 'open' : ''}">${icon('chev-r', 12)}</span>
+          <span class="nt-ic">${icon(open ? 'folder-open' : 'folder', 14)}</span>
+          <span class="nt-label">${esc(n.name)}</span>
+          <span class="nt-acts">
+            <button class="nt-btn" data-note-act="new-file" data-note-target="${esc(n.path)}" title="在此新建笔记">${icon('plus', 12)}</button>
+            <button class="nt-btn" data-note-act="rename" data-note-target="${esc(n.path)}" title="重命名">${icon('pen', 11)}</button>
+            <button class="nt-btn danger" data-note-act="delete" data-note-target="${esc(n.path)}" title="移入回收站">${icon('trash', 11)}</button>
+          </span>
+        </div>
+        ${open ? `<div class="nt-children">${renderTreeNodes(n.children, depth + 1)}</div>` : ''}
+      </div>`;
+    }
+    const active = notesState.active === n.path;
+    const display = n.name.replace(/\.md$/i, '');
+    return `<div class="nt-row nt-file ${active ? 'active' : ''}" data-note-open="${esc(n.path)}" style="--d:${depth}" title="${esc(n.path)}">
+      <span class="nt-ic">${icon('doc', 14)}</span>
+      <span class="nt-label">${esc(display)}</span>
+      <span class="nt-acts">
+        <button class="nt-btn" data-note-act="rename" data-note-target="${esc(n.path)}" title="重命名">${icon('pen', 11)}</button>
+        <button class="nt-btn danger" data-note-act="delete" data-note-target="${esc(n.path)}" title="移入回收站">${icon('trash', 11)}</button>
+      </span>
+    </div>`;
+  }).join('');
+}
+
+function drawNotesTree() {
+  const el = $('#notesTree');
+  if (!el) return;
+  const q = notesState.query.trim();
+  if (q && Array.isArray(notesState.matches)) {
+    if (!notesState.matches.length) {
+      el.innerHTML = `<div class="empty">没有匹配「${esc(q)}」的笔记</div>`;
+      return;
+    }
+    el.innerHTML = `<div class="nt-search-list">${notesState.matches.map((m) => `
+      <div class="nt-hit ${notesState.active === m.path ? 'active' : ''}" data-note-open="${esc(m.path)}">
+        <div class="nt-hit-t">${icon('doc', 13)}<span>${highlightMatch(m.path.replace(/\.md$/i, ''), q)}</span></div>
+        ${(m.snippets || []).map((s) => `<div class="nt-hit-s"><span class="nt-hit-ln">${s.line}</span>${highlightMatch(s.text, q)}</div>`).join('')}
+      </div>`).join('')}</div>`;
+    return;
+  }
+  const html = renderTreeNodes(notesState.tree, 0);
+  el.innerHTML = html || `<div class="empty">还没有笔记<br><button class="btn small" style="margin-top:8px" data-note-act="new-file">新建第一篇笔记</button></div>`;
+}
+
+async function loadNotesTree({ query = '', silent = false } = {}) {
+  try {
+    const qs = query.trim() ? `?q=${encodeURIComponent(query.trim())}` : '';
+    const d = await api(`/api/notes${qs}`);
+    notesState.root = d.root || '';
+    notesState.defaultFile = d.default || '待办.md';
+    notesState.tree = d.tree || [];
+    notesState.files = d.files || [];
+    notesState.matches = d.matches ?? null;
+    const sig = JSON.stringify([d.tree, d.matches, notesState.active]);
+    if (!silent || sig !== notesState.treeSig) {
+      notesState.treeSig = sig;
+      drawNotesTree();
+    }
+    return d;
+  } catch (e) {
+    if (!silent) toast(`读取笔记目录失败：${e.message}`);
+    return null;
+  }
+}
+
+async function openNote(path, { preserveSelection = false } = {}) {
+  if (!path) return;
+  if (notesState.dirty && notesState.active && notesState.active !== path) {
+    await saveNoteNow();
+  }
+  try {
+    const d = await api(`/api/notes/file?path=${encodeURIComponent(path)}`);
+    notesState.active = d.path;
+    notesState.content = d.content ?? '';
+    notesState.mtime = d.mtime;
+    notesState.dirty = false;
+    notesState.conflict = null;
+    save('mashu.notes.file', d.path);
+    notesState.editor?.setValue(notesState.content, { preserveSelection });
+    updateNotesCrumb();
+    updateNotesTodoStat();
+    updateNotesConflictBar();
+    updateNotesStatus('已保存');
+    drawNotePreview();
+    drawNotesTree();
+  } catch (e) {
+    toast(`打不开笔记：${e.message}`);
+  }
+}
+
+function scheduleNoteSave() {
+  clearTimeout(notesState.saveTimer);
+  notesState.saveTimer = setTimeout(() => saveNoteNow(), 1000);
+}
+
+async function saveNoteNow({ force = false } = {}) {
+  clearTimeout(notesState.saveTimer);
+  if (!notesState.active) return;
+  if (!notesState.dirty && !force) return;
+  if (notesState.saving) { notesState.saveAgain = true; return; }
+  notesState.saving = true;
+  const path = notesState.active;
+  const content = notesState.editor ? notesState.editor.getValue() : notesState.content;
+  notesState.content = content;
+  updateNotesStatus('保存中…');
+  try {
+    const res = await fetch(`/api/notes/file?path=${encodeURIComponent(path)}`, {
+      method: 'PUT',
+      headers: { 'X-Mashu-Token': TOKEN, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content, mtime: notesState.mtime, force }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 409 && data.conflict) {
+      notesState.conflict = { mtime: data.mtime, content: data.content };
+      updateNotesConflictBar();
+      updateNotesStatus('外部已修改', 'warn');
+    } else if (!res.ok) {
+      throw new Error(data.error || res.statusText);
+    } else {
+      notesState.mtime = data.mtime;
+      notesState.conflict = null;
+      updateNotesConflictBar();
+      const curNow = notesState.editor ? notesState.editor.getValue() : notesState.content;
+      if (curNow === content) {
+        notesState.dirty = false;
+        updateNotesStatus('已保存');
+      } else {
+        notesState.dirty = true;
+        scheduleNoteSave();
+      }
+    }
+  } catch (e) {
+    updateNotesStatus('保存失败', 'err');
+    toast(`保存失败：${e.message}`);
+  } finally {
+    notesState.saving = false;
+    if (notesState.saveAgain) {
+      notesState.saveAgain = false;
+      saveNoteNow();
+    }
+  }
+}
+
+function toggleNoteTodo(lineIdx, checked) {
+  const lines = String(notesState.content || '').split('\n');
+  if (lineIdx < 0 || lineIdx >= lines.length) return;
+  const nextLine = lines[lineIdx].replace(/^([ \t]*[-*+][ \t]+\[)[ xX](\])/, `$1${checked ? 'x' : ' '}$2`);
+  if (nextLine === lines[lineIdx]) return;
+  lines[lineIdx] = nextLine;
+  const next = lines.join('\n');
+  notesState.content = next;
+  notesState.dirty = true;
+  notesState.editor?.setValue(next, { preserveSelection: true });
+  drawNotePreview();
+  updateNotesTodoStat();
+  saveNoteNow();
+}
+
+async function openWikilink(target) {
+  const clean = String(target || '').split('#')[0].trim();
+  if (!clean) return;
+  const hit = resolveWikilink(clean, notesState.active);
+  if (hit) return openNote(hit);
+  // 像 Obsidian 一样：双链目标不存在时自动新建并打开
+  const rel = clean.includes('/') ? clean : `${noteDirOf(notesState.active)}${clean}`;
+  const path = /\.(md|markdown|txt)$/i.test(rel) ? rel : `${rel}.md`;
+  try {
+    const res = await api('/api/notes/op', { op: 'create', path, content: `# ${clean.split('/').pop()}\n\n` });
+    await loadNotesTree({ query: notesState.query });
+    await openNote(res.path);
+    toast(`已创建笔记：${res.path}`);
+  } catch (e) {
+    toast(e.message);
+  }
+}
+
+async function uploadNoteImage(file) {
+  if (!notesState.active) return toast('请先打开一篇笔记');
+  updateNotesStatus('上传图片中…');
+  try {
+    const res = await fetch('/api/notes/asset', {
+      method: 'POST',
+      headers: {
+        'X-Mashu-Token': TOKEN,
+        'Content-Type': file.type || 'application/octet-stream',
+        'X-File-Name': encodeURIComponent(file.name || 'paste.png'),
+      },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || res.statusText);
+    const rel = noteRelImg(data.path, notesState.active);
+    const snippet = `![](${rel})\n`;
+    if (notesState.mode === 'read') {
+      notesState.content = `${notesState.content.replace(/\n*$/, '')}\n\n${snippet}`;
+      notesState.dirty = true;
+      notesState.editor?.setValue(notesState.content, { preserveSelection: true });
+    } else {
+      notesState.editor?.insertText(snippet);
+      notesState.content = notesState.editor ? notesState.editor.getValue() : notesState.content;
+      notesState.dirty = true;
+    }
+    drawNotePreview();
+    await saveNoteNow();
+    toast('已插入图片');
+  } catch (e) {
+    updateNotesStatus('上传失败', 'err');
+    toast(`图片上传失败：${e.message}`);
+  }
+}
+
+function openNoteModal(op, target = '') {
+  const isRename = op === 'rename';
+  const isDir = op === 'mkdir';
+  const title = isRename ? '重命名 / 移动' : (isDir ? '新建文件夹' : '新建笔记');
+  const prefix = !isRename && target ? `${target.replace(/\/+$/, '')}/` : '';
+  const initialVal = isRename ? target : prefix;
+  const placeholder = isDir ? '例如：项目/想法' : '例如：周报.md（可带子目录，如 日记/2026-11-30）';
+  openModal(`<div class="note-modal">
+    <h3>${esc(title)}</h3>
+    <input id="noteOpInput" type="text" value="${esc(initialVal)}" placeholder="${esc(placeholder)}" autocomplete="off">
+    <div class="note-modal-acts">
+      <button class="btn" data-close>取消</button>
+      <button class="btn primary" id="noteOpConfirm">确定</button>
+    </div>
+  </div>`);
+  const inp = $('#noteOpInput');
+  setTimeout(() => {
+    inp?.focus();
+    if (isRename && inp) {
+      const slash = initialVal.lastIndexOf('/');
+      const dot = initialVal.lastIndexOf('.');
+      inp.setSelectionRange(slash + 1, dot > slash ? dot : initialVal.length);
+    } else if (inp) {
+      inp.setSelectionRange(initialVal.length, initialVal.length);
+    }
+  }, 20);
+  const submit = async () => {
+    const val = (inp?.value || '').trim();
+    if (!val) return toast('请输入名称');
+    try {
+      if (isRename) {
+        if (notesState.dirty && notesState.active === target) await saveNoteNow();
+        const res = await api('/api/notes/op', { op: 'rename', from: target, to: val });
+        closeModal();
+        if (notesState.active === target) {
+          notesState.active = res.to;
+          save('mashu.notes.file', res.to);
+          updateNotesCrumb();
+        } else if (notesState.active && notesState.active.startsWith(`${target}/`)) {
+          notesState.active = `${res.to}${notesState.active.slice(target.length)}`;
+          save('mashu.notes.file', notesState.active);
+          updateNotesCrumb();
+        }
+        await loadNotesTree({ query: notesState.query });
+        toast(`已改名为：${res.to}`);
+      } else if (isDir) {
+        const res = await api('/api/notes/op', { op: 'mkdir', path: val });
+        closeModal();
+        notesState.closedDirs.delete(res.path);
+        await loadNotesTree({ query: notesState.query });
+        toast(`已新建文件夹：${res.path}`);
+      } else {
+        const res = await api('/api/notes/op', { op: 'create', path: val });
+        closeModal();
+        await loadNotesTree({ query: notesState.query });
+        await openNote(res.path);
+        setNotesMode(notesState.mode === 'read' ? 'edit' : notesState.mode);
+        toast(`已新建：${res.path}`);
+      }
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+  $('#noteOpConfirm').onclick = submit;
+  inp?.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.isComposing) { ev.preventDefault(); submit(); }
+    if (ev.key === 'Escape') { ev.preventDefault(); closeModal(); }
+  });
+}
+
+function deleteNoteTarget(path) {
+  if (!path) return;
+  openModal(`<div class="note-modal">
+    <h3>移入回收站</h3>
+    <p class="note-modal-desc">确定将 <code>${esc(path)}</code> 移到 <code>notes/.trash/</code> 吗？（不会永久删除）</p>
+    <div class="note-modal-acts">
+      <button class="btn" data-close>取消</button>
+      <button class="btn danger" id="noteDelConfirm">移入回收站</button>
+    </div>
+  </div>`);
+  $('#noteDelConfirm').onclick = async () => {
+    closeModal();
+    try {
+      await api('/api/notes/op', { op: 'delete', path });
+      const removedActive = notesState.active === path || notesState.active.startsWith(`${path}/`);
+      if (removedActive) {
+        clearTimeout(notesState.saveTimer);
+        notesState.dirty = false;
+        notesState.active = '';
+        notesState.content = '';
+        notesState.mtime = null;
+      }
+      const d = await loadNotesTree({ query: notesState.query });
+      if (removedActive) {
+        const next = (d?.files || []).find((f) => f.path === notesState.defaultFile)?.path || d?.files?.[0]?.path || '';
+        if (next) await openNote(next);
+        else {
+          notesState.editor?.setValue('');
+          updateNotesCrumb();
+          updateNotesTodoStat();
+          drawNotePreview();
+        }
+      }
+      toast(`已移入回收站：${path}`);
+    } catch (e) {
+      toast(e.message);
+    }
+  };
+}
+
+async function pollNotesExternal() {
+  if (view !== 'notes' || document.hidden || notesState.polling) return;
+  notesState.polling = true;
+  try {
+    if (notesState.active && !notesState.saving) {
+      try {
+        const url = `/api/notes/file?path=${encodeURIComponent(notesState.active)}${notesState.mtime != null ? `&if_mtime=${encodeURIComponent(notesState.mtime)}` : ''}`;
+        const d = await api(url, undefined, 8000);
+        if (!d.unchanged && typeof d.content === 'string') {
+          if (!notesState.dirty) {
+            notesState.content = d.content;
+            notesState.mtime = d.mtime;
+            notesState.conflict = null;
+            notesState.editor?.setValue(d.content, { preserveSelection: true });
+            drawNotePreview();
+            updateNotesTodoStat();
+            updateNotesConflictBar();
+            updateNotesStatus('已同步外部修改');
+          } else if (!notesState.conflict || notesState.conflict.mtime !== d.mtime) {
+            notesState.conflict = { mtime: d.mtime, content: d.content };
+            updateNotesConflictBar();
+            updateNotesStatus('外部已修改', 'warn');
+          }
+        }
+      } catch { /* 文件可能刚在外部被删除或改名，交给目录刷新处理 */ }
+    }
+    await loadNotesTree({ query: notesState.query, silent: true });
+  } finally {
+    notesState.polling = false;
+  }
+}
+
+function startNotesPoll() {
+  clearInterval(notesState.pollTimer);
+  notesState.pollTimer = setInterval(pollNotesExternal, 2000);
+}
+function leaveNotesView() {
+  clearInterval(notesState.pollTimer);
+  notesState.pollTimer = null;
+  if (notesState.dirty) saveNoteNow();
+}
+
+async function renderNotes() {
+  mountNotesView();
+  applyNotesModeUi();
+  const d = await loadNotesTree({ query: notesState.query });
+  const files = d?.files || notesState.files || [];
+  const exists = files.some((f) => f.path === notesState.active);
+  if (!exists) {
+    const pick = files.find((f) => f.path === notesState.defaultFile)?.path || files[0]?.path || '';
+    if (pick) await openNote(pick);
+    else { updateNotesCrumb(); drawNotePreview(); }
+  } else if (notesState.mtime == null) {
+    await openNote(notesState.active);
+  } else {
+    drawNotePreview();
+  }
+  startNotesPoll();
 }
 
 // ---------- 会话监控 ----------
@@ -4083,11 +5070,7 @@ document.addEventListener('click', async (ev) => {
   if (t.dataset.toggle) { ev.stopPropagation(); collapsed[t.dataset.toggle] = !collapsed[t.dataset.toggle]; save('mashu.collapsed', collapsed); renderSide(); return; }
   if (t.dataset.sfilter) { const v = t.dataset.sfilter === 'all' ? null : t.dataset.sfilter; sideFilter = sideFilter === v ? null : v; renderSide(); return; }
   if (t.dataset.pmbox || t.dataset.pmail) {
-    const box = t.dataset.pmbox || panelMail.box;
-    if (mailBox !== box) { mailBox = box; save('mashu.mailbox', box); mailData = null; mailOpen.clear(); }
-    if (t.dataset.pdir) { mailTab = t.dataset.pdir; save('mashu.mailtab', mailTab); }
-    if (t.dataset.pmail) mailOpen.add(t.dataset.pmail);
-    return setView('mail');
+    return jumpFromPanelMail(t);
   }
   if (t.dataset.mail) { mailOpen.has(t.dataset.mail) ? mailOpen.delete(t.dataset.mail) : mailOpen.add(t.dataset.mail); return drawMail(); }
   if (t.dataset.mbox) { mailBox = t.dataset.mbox; save('mashu.mailbox', mailBox); mailOpen.clear(); mailData = null; drawMail(); return loadMail(); }
@@ -4337,8 +5320,8 @@ document.documentElement.style.setProperty('--pw', `${panelW}px`);
   g.addEventListener('pointercancel', end);
 })();
 
-// 顶部只留用户常看的几页（用户 2026-11-26：看板、决策记录、资料库、用量不显示）；这几页的视图代码还在，聊天里的文件链接、右栏「去看看」照样能打开
-const VIEWS = [['chat', 'chat', '聊天'], ['mail', 'mail', '邮箱'], ['wall', 'monitor', '会话监控'], ['accounts', 'wallet', '模型池'], ['selfiter', 'refresh', '自迭代']];
+// 顶部只留用户常看的几页（2026-11-30：邮箱 tab 换成笔记）；隐藏页的视图代码和后端接口仍保留
+const VIEWS = [['chat', 'chat', '聊天'], ['notes', 'notes', '笔记'], ['wall', 'monitor', '会话监控'], ['accounts', 'wallet', '模型池'], ['selfiter', 'refresh', '自迭代']];
 let pal = { items: [], sel: 0 };
 function paletteItems() {
   const out = [];
@@ -4405,6 +5388,8 @@ document.addEventListener('keydown', (ev) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.tagName) || ev.target.isContentEditable;
   const mod = ev.metaKey || ev.ctrlKey;
   if (mod && ev.key.toLowerCase() === 'k') { ev.preventDefault(); return $('#palette').hidden ? openPalette() : closePalette(); }
+  if (mod && ev.key.toLowerCase() === 'e' && view === 'notes') { ev.preventDefault(); return toggleNotesMode(); }
+  if (mod && ev.key.toLowerCase() === 's' && view === 'notes') { ev.preventDefault(); return saveNoteNow(); }
   if (mod && ev.key === '\\') { ev.preventDefault(); return togglePanel(); }
   if (mod && ev.key.toLowerCase() === 'j') { ev.preventDefault(); return nextPending(focusEl && /^card-/.test(focusEl) ? Number(focusEl.split('-')[1]) : 0); }
   if (ev.altKey && /^Digit[1-8]$/.test(ev.code) && VIEWS[Number(ev.code.slice(5)) - 1]) { ev.preventDefault(); return setView(VIEWS[Number(ev.code.slice(5)) - 1][0]); }
@@ -4412,7 +5397,7 @@ document.addEventListener('keydown', (ev) => {
 });
 document.addEventListener('click', (ev) => {
   if (ev.target.closest('[data-theme-toggle]')) return cycleTheme();
-  if (ev.target.closest('[data-restart]')) return restartServer({ auto: true });
+  if (ev.target.closest('[data-restart]')) return restartServer({ same: true });     // 只重启不换版本（用户 #402）；restart_auto 留给 CLI / 测试
   if (ev.target.closest('[data-panel-toggle]')) return togglePanel();
   if (ev.target.closest('[data-palette]')) return openPalette();
   const cp = ev.target.closest('[data-copy]');
@@ -4587,7 +5572,7 @@ function setFaviconDot(on) {
 }
 function renderAll(stick) {
   markDoneSeen(); markSeen();   // 先记已读再画侧栏，红点立刻消失
-  renderSide(); renderHead(); applyProjMode(); renderPendingBar(); renderMessages(stick); renderPanel(); renderTabs(); loadMail();
+  renderSide(); renderHead(); applyProjMode(); renderPendingBar(); renderMessages(stick); renderPanel(); renderTabs();
   const n = state.inbox.length;
   document.title = n ? `(${n}) 麻薯电脑秘书` : '麻薯电脑秘书';
   setFaviconDot(n > 0);
