@@ -5247,7 +5247,7 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
         need = 'assistant'       # 这一类已经交给麻薯
     if force_need:
         need = force_need
-    meta = dict(auto_meta(conn, f, key, kind, gate), **(meta or {}))
+    meta = dict(auto_meta(conn, f, key, kind, gate, source_role=source_role, dedupe_key=dedupe_key), **(meta or {}))
     if meta.get('recommend') and options:
         meta['recommend'] = resolve_recommend(options, meta['recommend'])
     mt = msg_type if msg_type in MSG_TYPES else infer_msg_type(dict(kind=kind, gate=gate, confirm_stage=confirm_stage))
@@ -5269,10 +5269,15 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
         if supersede_report(conn, int(supersedes), rid, source_role, who_lbl):
             superseded_ids.append(int(supersedes))
     if auto_supersede and film_id and key and mt in ('ask', 'approve'):
+        # #99：自动取代仅在同类来源/类别内生效——系统预算卡只能取代同功能的旧预算卡，绝不能顶掉执行者的请示或界面确认卡
+        new_grp = _report_supersede_group(source_role, dedupe_key)
         same_open = rows(conn, 'SELECT * FROM reports WHERE status="open" AND id!=? AND film_id=? AND seq_key=? ORDER BY id',
                          rid, film_id, key)
         for old in same_open:
             if infer_msg_type(old) != mt:
+                continue
+            old_grp = _report_supersede_group(old.get('source_role') or 'system', old.get('dedupe_key'))
+            if old_grp != new_grp:
                 continue
             if mt == 'approve' and ((old.get('gate') or '') != (gate or '') or old.get('confirm_stage') != confirm_stage):
                 continue
@@ -6177,19 +6182,37 @@ def me_data(conn, cam):
     )
 
 
-def auto_meta(conn, f, key, kind, gate):
-    """给卡片附上证据：验收标准、改动统计、当前提交、异常点、不回复会怎样。"""
+def _report_supersede_group(source_role, dedupe_key):
+    """卡片自动取代分组（#99）：系统预算卡与执行者请示/确认卡互不取代，各自并存答复。"""
+    sr = (source_role or 'system').strip()
+    dk = (dedupe_key or '').strip()
+    if sr == 'system':
+        if dk.startswith('budget-'):
+            return 'system:budget'
+        if ':' in dk:
+            return f'system:{dk.split(":", 1)[0]}'
+        return 'system:other'
+    return f'role:{sr}'
+
+
+def auto_meta(conn, f, key, kind, gate, *, source_role=None, dedupe_key=None):
+    """给卡片附上证据：验收标准、改动统计、当前提交、异常点、不回复会怎样。
+    #101：系统预算/挂久通知跳过 git diffstat；其他卡片走浅扫描与缓存，避免 cysj 嵌套仓库把调度器卡死 20 秒。"""
     m = {}
     if not f:
         return m
+    dk = (dedupe_key or '').strip()
+    skip_diff = (source_role == 'system' and dk.startswith(('budget-', 'stale-'))) or (kind == 'tell' and not gate)
     if key:
         items = load_ac(f, key)
         if items:
             m['ac'] = dict(passed=sum(1 for i in items if i.get('passes')), total=len(items),
                            items=[dict(id=i['id'], text=i['text'][:160], passes=bool(i.get('passes'))) for i in items[:30]])
-        ds = diffstat(f, all_feature_commits(f, key), key=key)
-        if ds:
-            m['diff'] = ds
+        if not skip_diff:
+            shas = all_feature_commits(f, key, deep=False)
+            ds = diffstat(f, shas, key=key, deep=False) if shas else None
+            if ds:
+                m['diff'] = ds
     head = git_head(f['path'])
     if head:
         m['head'] = head[:12]
@@ -6381,8 +6404,12 @@ def _overlapping_active_crews(conn, f, key):
     return out
 
 
+POST_DONE_DEDUPE_SECONDS = 300
+
+
 def notify_post_done_activity(conn, f, key, *, reason='', actor='', cam=None, was_archived=False):
-    """#86：已完成 / 已归档功能仍有活会话或被消息唤起时，标「收尾后追加中」并通知子脑及声明范围重叠的执行者。"""
+    """#86/#102：已完成 / 已归档功能仍有活会话或被消息唤起时，标「收尾后追加中」并通知子脑及声明范围重叠的执行者。
+    同一功能同一次唤起周期内（同一会话或在冷却窗口内且无新增重叠对象）只记一次，避免连续刷屏。"""
     if not f or not key:
         return False
     data = seq_state(f, key)
@@ -6391,11 +6418,30 @@ def notify_post_done_activity(conn, f, key, *, reason='', actor='', cam=None, wa
     if seq_close_pending(data):
         return False
     overlaps = _overlapping_active_crews(conn, f, key)
-    sig = f'{cam["id"] if cam else 0}:{(reason or "")[:40]}:{",".join(sorted(k for k, _, _ in overlaps))}'
+    ov_list = sorted(k for k, _, _ in overlaps)
+    cam_id = int(cam['id']) if cam and cam.get('id') else 0
+    now = time.time()
     mk = f'post_done_notified:{f["id"]}/{key}'
-    if meta_get(conn, mk) == sig:
-        return False
-    meta_set(conn, mk, sig)
+    raw_prev = meta_get(conn, mk) or ''
+    prev = {}
+    if raw_prev.startswith('{'):
+        try:
+            prev = json.loads(raw_prev)
+        except ValueError:
+            prev = {}
+    if prev:
+        prev_ov = set(prev.get('overlaps') or [])
+        has_new_ov = bool(set(ov_list) - prev_ov)
+        prev_cam = int(prev.get('cam_id') or 0)
+        prev_ts = float(prev.get('ts') or 0)
+        same_cam = cam_id > 0 and prev_cam == cam_id
+        within_cool = (now - prev_ts) < POST_DONE_DEDUPE_SECONDS
+        if not has_new_ov and (same_cam or within_cool):
+            if cam_id > 0 and prev_cam == 0:
+                prev['cam_id'] = cam_id
+                meta_set(conn, mk, json.dumps(prev, ensure_ascii=False))
+            return False
+    meta_set(conn, mk, json.dumps(dict(ts=round(now, 2), cam_id=cam_id, overlaps=ov_list), ensure_ascii=False))
     lbl = seq_label(f, key)
     num = seq_num(key)
     why_txt = f'被唤起（{reason[:120]}）' if reason else '仍有活跃会话'
@@ -6889,10 +6935,39 @@ def feature_commits(f, key, since=None, deep=True):
     return [[sha, subj] for _, sha, subj in feature_commit_entries(f, key, since=since, deep=deep)]
 
 
-def diffstat(f, shas, key=None):
+def _is_broad_repo_glob(pat):
+    """判断声明范围是否属于整仓级宽泛通配（如 **、*、<repo>/**、<repo>/*，前缀最多 1 层目录）。"""
+    p = (pat or '').strip()
+    if not p or not any(ch in p for ch in '*?['):
+        return False
+    pref = glob_prefix(p).strip('/')
+    return '/' not in pref
+
+
+def _stage_commit_shared_check(conn, f, rel, key):
+    """#107：阶段完成核对提交路径越界时，若路径落在本功能更具体的 touches 内、而对方仅靠整仓宽泛通配命中，
+    归入 broad_only（只记日志不发提醒卡）；否则返回需要发卡提醒的对端功能列表。"""
+    mine = [p.strip() for p in claims_of(f, key) if p and p.strip()]
+    mine_hits = [p for p in mine if claim_match(rel, p)]
+    mine_specific_len = max((len(glob_prefix(p).rstrip('/')) for p in mine_hits if not _is_broad_repo_glob(p)), default=-1)
+    warn_others, broad_only = [], []
+    for other in active_writers(conn, f, key):
+        their_hits = [p.strip() for p in claims_of(f, other) if p and p.strip() and claim_match(rel, p)]
+        if not their_hits:
+            continue
+        if mine_specific_len >= 0 and all(_is_broad_repo_glob(p) for p in their_hits):
+            max_other_len = max((len(glob_prefix(p).rstrip('/')) for p in their_hits), default=0)
+            if mine_specific_len > max_other_len:
+                broad_only.append(other)
+                continue
+        warn_others.append(other)
+    return warn_others, broad_only
+
+
+def diffstat(f, shas, key=None, deep=True):
     if not shas:
         return None
-    repos = feature_git_repos(f, key) if key else ([Path(f['path']).resolve()] if is_git(f['path']) else [])
+    repos = feature_git_repos(f, key, deep=deep) if key else ([Path(f['path']).resolve()] if is_git(f['path']) else [])
     if not repos:
         return None
     files = ins = dels = 0
@@ -7114,10 +7189,12 @@ def finish_checks(conn, c):
             if strict:
                 return False, msg
             warns.append(msg)
+        prev_stage_commits = list(st.get('commits') or [])
         since = datetime.datetime.fromtimestamp(c['started_at']).isoformat() if c['started_at'] else None
         commit_entries = feature_commit_entries(f, key, since)
         st['commits'] = [sha for _, sha, _ in commit_entries]
         root = Path(f['path']).resolve()
+        broad_skipped = []
         for rp, sha, _ in commit_entries:
             try:
                 rel_base = rp.relative_to(root)
@@ -7129,18 +7206,36 @@ def finish_checks(conn, c):
                 if not p_raw:
                     continue
                 full_rel = str(rel_base / p_raw) if str(rel_base) != '.' else p_raw
-                if path_owner(conn, f, full_rel, key):
+                w_others, b_others = _stage_commit_shared_check(conn, f, full_rel, key)
+                if w_others:
                     shared.append(full_rel)
+                elif b_others:
+                    broad_skipped.append(full_rel)
             if shared:
                 warns.append(f'{sha[:8]} 涉及其他在跑功能的范围，请核对提交差异：' + '、'.join(shared[:8]))
+        if broad_skipped:
+            log_event(conn, 'touches-broad-overlap', c, paths=broad_skipped[:12])
         notes.append(f'本阶段提交 {len(st["commits"])} 个')
+    else:
+        prev_stage_commits, commit_entries = list(st.get('commits') or []), []
     check_failed_res = None
     if d.get('check'):
         waiver = has_approval(conn, f['id'], key, 'check-waiver')
+        cr_prev = data.get('check_review') if isinstance(data.get('check_review'), dict) else {}
+        new_commits = [sha for _, sha, _ in commit_entries if sha not in prev_stage_commits]
+        reused_approved = (
+            not waiver
+            and cr_prev.get('status') == 'approved'
+            and int(cr_prev.get('stage') or n) == n
+            and not new_commits
+            and not own_dirty(f, key)
+        )
         if waiver:
             conn.execute('DELETE FROM approvals WHERE id=?', (waiver['id'],))     # 豁免只用一次
             conn.commit()
             notes.append('自动检查：已获豁免（用掉了）')
+        elif reused_approved:
+            notes.append(f'自动检查：沿用子脑已放行结论（{cr_prev.get("reason") or "无新代码改动"}）')
         else:
             res = run_check(f, key, n, repos, data.setdefault('docs_baseline', {}))
             if not res['unconfigured']:
@@ -8013,11 +8108,34 @@ def launch_queue(conn):
         launch(conn, c['id'])
 
 
-def tick(conn):
-    """调度器一拍：出错和慢拍（> tick_slow_seconds）记进运行日志，异常照常抛给调度线程。"""
-    t0 = time.time()
+def _check_lock_busy(lock_path='/tmp/mashu-check.lock'):
+    """非阻塞探测是否有 check.sh / 发布检查正持有全机锁（仅在锁文件已存在时用共享锁探测并立刻释放）。"""
+    p = Path(lock_path)
+    if not p.exists():
+        return False
     try:
-        _tick(conn)
+        import fcntl
+        with open(p, 'rb') as fp:
+            try:
+                fcntl.flock(fp.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            finally:
+                try:
+                    fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return False
+
+
+def tick(conn):
+    """调度器一拍：出错和慢拍（> tick_slow_seconds）记进运行日志（#101 附分步耗时与检查锁状态），异常照常抛给调度线程。"""
+    t0 = time.time()
+    steps = {}
+    try:
+        _tick(conn, steps=steps)
     except Exception as exc:
         import traceback
         log_event(conn, 'error', level='error', where='tick', err=f'{type(exc).__name__}: {exc}',
@@ -8025,13 +8143,29 @@ def tick(conn):
         raise
     took = time.time() - t0
     if took > cfg('tick_slow_seconds'):
-        log_event(conn, 'tick-slow', level='warn', value=round(took, 2))
+        top = {k: round(v, 2) for k, v in sorted(steps.items(), key=lambda kv: kv[1], reverse=True) if v >= 0.05}
+        extra = dict(steps=dict(list(top.items())[:8]), check_running=_check_lock_busy())
+        try:
+            extra['load1'] = round(os.getloadavg()[0], 2)
+        except OSError:
+            pass
+        log_event(conn, 'tick-slow', level='warn', value=round(took, 2), **extra)
 
 
-def _tick(conn):
-    ensure_tmux()
-    sync_all_feature_dirs(conn)   # 另一台机器开的功能随 git 拉过来：登记进本机，免得重号（features 目录没变就不扫）
-    alive = alive_panes()
+def _tick(conn, steps=None):
+    def _run(name, fn, *args, **kwargs):
+        if steps is None:
+            return fn(*args, **kwargs)
+        s0 = time.time()
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            steps[name] = steps.get(name, 0.0) + (time.time() - s0)
+
+    _run('ensure_tmux', ensure_tmux)
+    _run('sync_feature_dirs', sync_all_feature_dirs, conn)   # 另一台机器开的功能随 git 拉过来：登记进本机，免得重号（features 目录没变就不扫）
+    alive = _run('alive_panes', alive_panes)
+    s_cam = time.time()
     lost_busy = []
     for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("running","idle")'):
         if c['pane'] in alive:
@@ -8049,37 +8183,42 @@ def _tick(conn):
                 lost_busy.append(c)
     if lost_busy:
         auto_resume_lost(conn, lost_busy)
-    ensure_assistant(conn)
-    auto_confirm_dialogs(conn)
-    resume_prompts(conn)
-    health_guard(conn)
-    watch_stages(conn)
-    context_guard(conn)
-    reconcile_agy_stops(conn, alive)
+    if steps is not None:
+        steps['reap_lost'] = time.time() - s_cam
+    _run('ensure_assistant', ensure_assistant, conn)
+    _run('auto_confirm', auto_confirm_dialogs, conn)
+    _run('resume_prompts', resume_prompts, conn)
+    _run('health_guard', health_guard, conn)
+    _run('watch_stages', watch_stages, conn)
+    _run('context_guard', context_guard, conn)
+    _run('reconcile_agy_stops', reconcile_agy_stops, conn, alive)
+    s_wrap = time.time()
     for c in rows(conn, 'SELECT * FROM cameras WHERE wrap_reason IS NOT NULL AND state IN ("running","idle")'):
         if c['last_stop'] >= c['last_active']:
             handle_wrap(conn, c)
-    crew_linger_guard(conn)
-    post_done_activity_guard(conn, alive)
-    bg_done_wake(conn, alive)
-    adapters_tick(conn, threaded=ADAPTER_THREADED)
-    accounts_tick(conn)
-    refresh_running_usage(conn)
-    budget_guard(conn)
-    report_timeouts(conn)
-    triage_reports(conn)
-    crew_ask_park(conn)
-    peer_wait_tick(conn)
-    auto_archive_tick(conn)
-    worktree_tick(conn)
-    schedules_tick(conn)
-    ensure_brain_schedules(conn)
-    maybe_digest(conn)
-    selfiter_call('maybe_run', conn)
-    deliver(conn)
-    apply_prefs(conn)
-    offduty_producers(conn)
-    launch_queue(conn)
+    if steps is not None:
+        steps['handle_wrap'] = time.time() - s_wrap
+    _run('crew_linger_guard', crew_linger_guard, conn)
+    _run('post_done_guard', post_done_activity_guard, conn, alive)
+    _run('bg_done_wake', bg_done_wake, conn, alive)
+    _run('adapters_tick', adapters_tick, conn, threaded=ADAPTER_THREADED)
+    _run('accounts_tick', accounts_tick, conn)
+    _run('refresh_running_usage', refresh_running_usage, conn)
+    _run('budget_guard', budget_guard, conn)
+    _run('report_timeouts', report_timeouts, conn)
+    _run('triage_reports', triage_reports, conn)
+    _run('crew_ask_park', crew_ask_park, conn)
+    _run('peer_wait_tick', peer_wait_tick, conn)
+    _run('auto_archive_tick', auto_archive_tick, conn)
+    _run('worktree_tick', worktree_tick, conn)
+    _run('schedules_tick', schedules_tick, conn)
+    _run('ensure_brain_schedules', ensure_brain_schedules, conn)
+    _run('maybe_digest', maybe_digest, conn)
+    _run('selfiter', selfiter_call, 'maybe_run', conn)
+    _run('deliver', deliver, conn)
+    _run('apply_prefs', apply_prefs, conn)
+    _run('offduty_producers', offduty_producers, conn)
+    _run('launch_queue', launch_queue, conn)
 
 
 # ---------- transcript 与预算 ----------

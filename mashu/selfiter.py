@@ -261,7 +261,9 @@ def scan_incidents(conn, now=None):
         conn.execute('INSERT INTO self_iterate_incidents(key, kind, title, detail, ts, status) VALUES(?,?,?,?,?,?)',
                      (key, kind, title, detail, ts or now, status))
         conn.commit()
-        studio.log_event(conn, 'incident', level='warn', key=key, title=title, status=status)
+        # #101：incident 按 release / restart-clicks / manual / error 区分 where，供各建议分开验效
+        inc_where = 'release' if kind == 'release' else ('restart-clicks' if key == 'restart-clicks' else ('manual' if kind == 'decide' else kind))
+        studio.log_event(conn, 'incident', level='warn', where=inc_where, key=key, title=title, status=status)
         n += 1
     return n
 
@@ -775,13 +777,29 @@ def sec_features(conn, since):
             h = data.get('handoff') or {}
             if h:
                 out.append(f'- 交接：做到 {short(h.get("progress"), 200)}；下一步 {short(h.get("next"), 200)}')
+            feat_cr = data.get('check_review') if isinstance(data.get('check_review'), dict) else {}
             for st in data.get('stages', []):
                 cr = st.get('check_result')
                 if not isinstance(cr, dict):
                     continue
-                out.append(f'- 自动检查 阶段{st["id"]}：{"通过" if cr.get("ok") else "失败"}' + (f'（{cr["path"]}）' if cr.get('path') else ''))
-                if not cr.get('ok'):
-                    out += [f'  - {x}' for x in failed_lines(f, s['key'], cr.get('path'))]
+                ev_path = cr.get('evidence') or cr.get('path')
+                waived = (
+                    not cr.get('ok')
+                    and (
+                        bool(cr.get('waived_by'))
+                        or (feat_cr.get('status') == 'approved' and int(feat_cr.get('stage') or st['id']) == st['id'])
+                    )
+                )
+                if cr.get('ok'):
+                    lbl = '通过'
+                elif waived:
+                    why = cr.get('waived_reason') or feat_cr.get('reason') or '子脑已放行'
+                    lbl = f'失败（子脑已放行：{short(why, 100)}）'
+                else:
+                    lbl = '失败'
+                out.append(f'- 自动检查 阶段{st["id"]}：{lbl}' + (f'（{ev_path}）' if ev_path else ''))
+                if not cr.get('ok') and not waived:
+                    out += [f'  - {x}' for x in failed_lines(f, s['key'], ev_path)]
     return '\n'.join(out)
 
 
