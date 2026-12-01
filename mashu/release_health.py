@@ -80,15 +80,22 @@ def listen_pid(port):
         return None
 
 
-def judge(status, data, secs, cfg, label):
+def cold_limit(cfg):
+    """冷启动那一次的耗时上限：新进程刚起来、首拍调度和缓存都没热，比稳态宽（默认 2 倍、至少 10 秒）。
+    稳态（缓存后）仍按 limit 判；切换前的真实数据测速也仍是 limit（11-30 21:43 a526fab 冷启动 5.04s 被误判，同机对照新旧一样快）。"""
+    return float(cfg.get('cold_limit') or max(cfg['limit'] * 2, 10))
+
+
+def judge(status, data, secs, cfg, label, limit=None):
     """一次请求的结论：None 表示通过，否则返回原因。"""
+    limit = cfg['limit'] if limit is None else limit
     if status != 200:
         return f'{label}请求返回 HTTP {status}'
     sha = ((data.get('runtime') or {}).get('sha') or '')
     if sha != cfg['new_sha']:
         return f'{label}线上版本是 {sha[:7] or "未知"}，不是 {cfg["new_sha"][:7]}'
-    if secs > cfg['limit']:
-        return f'{label}状态接口耗时 {secs:.1f}s，超过 {cfg["limit"]:g}s'
+    if secs > limit:
+        return f'{label}状态接口耗时 {secs:.1f}s，超过 {limit:g}s'
     before = cfg.get('before') or {}
     for key, name in (('films', '项目数'), ('presets', '预设数')):
         n = len(data.get(key) or [])
@@ -109,18 +116,19 @@ def is_new_instance(data, cfg):
         return False
 
 
-def _fetch_new(cfg, fetch, sleep, clock, deadline, label, attempts):
+def _fetch_new(cfg, fetch, sleep, clock, deadline, label, attempts, limit=None):
     """在 deadline 前拿到一份新实例的状态：连不上、旧实例应答、非 200、超时都继续重试。每次请求记进 attempts。
     返回 ((status, data, secs), None) 或 (None, 原因)。"""
     last = '新实例没有响应'
+    limit = cfg['limit'] if limit is None else limit
     while clock() < deadline:
         rec = dict(step=label.rstrip('：'), start=round(time.time(), 3))
         attempts.append(rec)
         try:
-            status, data, secs = fetch(state_url(cfg), cfg['token'], cfg['limit'] + 1)
+            status, data, secs = fetch(state_url(cfg), cfg['token'], limit + 1)
         except TimeoutError as exc:
-            rec.update(secs=cfg['limit'] + 1, error='TimeoutError', detail=str(exc)[:200])
-            last = f'{label}状态接口超过 {cfg["limit"] + 1:g}s 没返回'
+            rec.update(secs=limit + 1, error='TimeoutError', detail=str(exc)[:200])
+            last = f'{label}状态接口超过 {limit + 1:g}s 没返回'
             continue
         except ConnectionError as exc:
             rec.update(secs=round(time.time() - rec['start'], 3), error='ConnectionError', detail=str(exc)[:200])
@@ -147,11 +155,11 @@ def check(cfg, fetch=fetch_state, sleep=time.sleep, clock=time.time):
     """返回 dict(ok, reason, step, cold, cached, attempts)。冷启动、缓存后各要一份新实例的应答。"""
     attempts = []
     deadline = clock() + cfg['wait_up']
-    got, why = _fetch_new(cfg, fetch, sleep, clock, deadline, '冷启动：', attempts)
+    got, why = _fetch_new(cfg, fetch, sleep, clock, deadline, '冷启动：', attempts, limit=cold_limit(cfg))
     if got is None:
         return dict(ok=False, reason=why, step='冷启动', cold=None, cached=None, attempts=attempts)
     status, data, cold = got
-    why = judge(status, data, cold, cfg, '冷启动：')
+    why = judge(status, data, cold, cfg, '冷启动：', limit=cold_limit(cfg))
     if why:
         return dict(ok=False, reason=why, step='冷启动', cold=round(cold, 2), cached=None, attempts=attempts)
     got, why = _fetch_new(cfg, fetch, sleep, clock, max(deadline, clock() + 30), '缓存后：', attempts)
