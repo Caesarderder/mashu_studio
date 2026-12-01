@@ -563,6 +563,44 @@ class TestPostDoneFollowupAndExitBeforeArchive(SelfIter1130Base):
         self.assertIsNone(studio.active_crew(self.conn, 'demo', k1))
         self.assertTrue(studio.seq_flag(self.conn, f, k1, 'archive', studio.seq_state(f, k1)))
 
+    def test_done_idle_linger_does_not_false_followup_and_default_linger_is_zero(self):
+        """默认 crew_linger_minutes=0 完成后直接收工；即使显式开启 linger，纯 idle 待命也不误报「收尾后追加中」。"""
+        self.assertEqual(studio.DEFAULTS['crew_linger_minutes'], 0)
+        f, k1, c1 = studio.pitch(self.conn, 'demo', 'linger-check', '验证默认不留存与不误报', touches=['src/a.py'])
+        self.conn.execute('UPDATE cameras SET state="idle", pane="%9", last_active=100, last_stop=200 WHERE id=?', (c1['id'],))
+        self.conn.commit()
+        st1 = studio.seq_state(f, k1)
+        st1['stages'][0]['status'] = '已完成'
+        studio.save_state(f, k1, st1)
+
+        # 显式开启 linger 且会话纯 idle（last_stop >= last_active，无后台任务）→ 显示「已完成」而非「收尾后追加中」
+        with mock.patch.object(studio, 'alive_panes', return_value={'%9'}):
+            sd = studio.status_data(self.conn)
+            s1 = next(s for s in sd['films'][0]['sequences'] if s['key'] == k1)
+            self.assertEqual((s1['status'], s1['status_label']), ('done', '已完成'))
+            self.assertNotIn('收尾后追加中', studio.parallel_roster(self.conn, f))
+
+            # 一旦被唤起变 busy（last_active > last_stop）→ 立刻显示「收尾后追加中」
+            self.conn.execute('UPDATE cameras SET state="running", last_active=300, last_stop=200 WHERE id=?', (c1['id'],))
+            self.conn.commit()
+            sd2 = studio.status_data(self.conn)
+            s1_busy = next(s for s in sd2['films'][0]['sequences'] if s['key'] == k1)
+            self.assertEqual((s1_busy['status'], s1_busy['status_label']), ('followup', '收尾后追加中'))
+            self.assertIn('收尾后追加中', studio.parallel_roster(self.conn, f))
+
+        # 默认 crew_linger_minutes=0：handle_wrap 直接结束会话（ended），不发「先留 30 分钟」
+        self.conn.execute('UPDATE cameras SET state="idle", last_active=300, last_stop=400, wrap_reason="完成" WHERE id=?', (c1['id'],))
+        self.conn.commit()
+        old_ov = studio.CONFIG_OVERRIDES.pop('crew_linger_minutes', None)
+        try:
+            studio.handle_wrap(self.conn, studio.camera(self.conn, c1['id']))
+        finally:
+            if old_ov is not None:
+                studio.CONFIG_OVERRIDES['crew_linger_minutes'] = old_ov
+        self.assertEqual(studio.camera(self.conn, c1['id'])['state'], 'ended')
+        linger_msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE channel=? AND text LIKE "%先留%"', f'demo/{k1}')
+        self.assertEqual(linger_msgs, [])
+
 
 class TestPromptRules1130(unittest.TestCase):
     """#76/#84/#85：提示词规则落位与角色手册不重复。"""

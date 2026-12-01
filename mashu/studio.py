@@ -90,7 +90,7 @@ DEFAULTS = dict(
     context_handoff=0.75,         # 上下文到这个比例：提醒会话写 handoff.md 并换会话（同身份、同窗格）
     context_force=0.9,            # 提醒后又跑过一轮仍 ≥ 此值：调度器强制交接
     handoff_grace_minutes=10,     # 提醒后超过这么久还没交接：调度器强制交接
-    crew_linger_minutes=30,       # 功能全部完成后执行者先不收工，空闲这么久（或功能归档）再收工；期间的微调发回同一会话
+    crew_linger_minutes=0,        # 功能全部完成后默认立即收工退出；设为 >0 可先空留这么久待微调（用户 11-30 取消默认 30 分钟留存）
     crew_ask_park_minutes=30,     # 执行者的请示挂这么久没回复：功能挂起「等请示 #N 回复」、执行者写 handoff 收工，回复到了再拉起（0 = 不挂起）
     docs_skill='skills/caesar-docs',   # 启用仓库里的唯一来源；保留旧配置字段，空值跳过受管挂载
     permission_mode='bypassPermissions',
@@ -6361,16 +6361,20 @@ def project_codex(f):
 
 
 def parallel_roster(conn, f):
-    active = rows(conn, f'SELECT c.seq_key, c.name, s.title FROM cameras c JOIN sequences s ON '
+    active = rows(conn, f'SELECT c.seq_key, c.name, c.state, c.last_active, c.last_stop, s.title FROM cameras c JOIN sequences s ON '
                   f's.film_id=c.film_id AND s.key=c.seq_key WHERE c.film_id=? AND c.role="crew" '
                   f'AND c.state IN {ACTIVE} ORDER BY c.id', f['id'])
     lines = []
     for c in active:
         data = seq_state(f, c['seq_key'])
         tag = ''
+        archived = seq_flag(conn, f, c['seq_key'], 'archive', data)
+        active_run = (c['state'] == 'queued'
+                      or (c['last_active'] or 0) > (c['last_stop'] or 0)
+                      or (c['state'] == 'running' and not (c['last_stop'] or 0)))
         if seq_close_pending(data):
             tag = '（等结单审核）'
-        elif seq_done(data) or seq_flag(conn, f, c['seq_key'], 'archive', data):
+        elif (seq_done(data) and active_run) or archived:
             tag = '（收尾后追加中）'
         wt = feature_worktree(data)
         mode_tag = f' [worktree: {wt["branch"]}]' if wt else ' [主目录]'
@@ -7571,7 +7575,7 @@ def handle_wrap(conn, c):
             notice(conn, channel_of(c), f'「{c["name"]}」收工：功能阻塞「{blocker}」；解除后发消息会拉起新执行者')
             return
         if not f or seq_done(seq_state(f, c['seq_key'])):
-            if f and not ctx_wrap and cfg('crew_linger_minutes'):
+            if f and not ctx_wrap and (cfg('crew_linger_minutes') or 0) > 0:
                 conn.execute('UPDATE cameras SET wrap_reason=NULL WHERE id=?', (c['id'],))
                 conn.commit()
                 notice(conn, channel_of(c), f'「{c["name"]}」做完了，先留 {cfg("crew_linger_minutes"):g} 分钟：有微调直接说，还是它接着改')
@@ -7608,8 +7612,9 @@ def crew_linger_guard(conn):
         if f and not archived and not seq_done(data):
             continue
         yield_ = c['film_id'] in queued   # 本项目有新功能在排队就让位
-        if not f or archived or yield_ or time.time() - c['last_stop'] > limit:
-            why = '功能已归档' if archived else '让位给排队的新功能' if yield_ else f'完成后空闲超过 {limit / 60:g} 分钟'
+        if not f or archived or yield_ or limit <= 0 or time.time() - c['last_stop'] > limit:
+            why = ('功能已归档' if archived else '让位给排队的新功能' if yield_
+                   else ('功能已完成，自动收工' if limit <= 0 else f'完成后空闲超过 {limit / 60:g} 分钟'))
             end_camera(conn, c['id'], 'wrap', why)
             notice(conn, channel_of(c), f'「{c["name"]}」收工：{why}')
 
@@ -11596,11 +11601,15 @@ def seq_status(crew, reports_open, data, executive_open, archived=False, waits=N
         return 'sign', '等用户审批'
     if reports_open:
         return 'asking', '请示中'
-    live_crew = bool(crew and (crew['state'] == 'queued' or crew.get('alive')))
     if crew and crew.get('alive') and crew.get('health') in ('stuck', 'apierr'):
         return crew['health'], crew.get('health_note') or ('可能卡住' if crew['health'] == 'stuck' else 'API 报错')
-    # #86：已完成或归档的功能只要还有活着的会话（或排队被唤起），优先显示「收尾后追加中」
-    if live_crew and (seq_done(data) or archived) and not seq_close_pending(data):
+    # #86：已完成或归档的功能只有在真被唤起干活（排队 / 忙碌 / 有后台任务）或已归档仍有活会话时，才显示「收尾后追加中」；
+    # 已完成但仅空留待命（idle）的执行者不再误标「收尾后追加中」
+    active_followup = bool(crew and (
+        crew['state'] == 'queued'
+        or (crew.get('alive') and (crew.get('busy') or crew.get('bg') or archived))
+    ))
+    if active_followup and (seq_done(data) or archived) and not seq_close_pending(data):
         return 'followup', '收尾后追加中'
     if crew:
         if crew['state'] == 'queued':
