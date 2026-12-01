@@ -137,6 +137,11 @@ const ICONS = {
   trash: '<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
   eye: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
   columns: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/>',
+  'panel-left': '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>',
+  'panel-bottom': '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 15h18"/>',
+  layout: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M14 3v18M3 15h11"/>',
+  grip: '<circle cx="9" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.15" fill="currentColor" stroke="none"/>',
+  undock: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
 };
 function icon(name, size = 16, cls = '') {
   return `<svg class="ic${cls ? ' ' + cls : ''}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.circle}</svg>`;
@@ -426,6 +431,382 @@ function markSeen() {
   if (list.length) seen[current] = list[list.length - 1].id;
   save('mashu.seen', seen);
 }
+// ---------- 工作台可拖拽布局状态机 ----------
+const CORE_VIEWS = ['chat', 'notes', 'wall', 'accounts', 'selfiter'];
+const AUX_VIEWS = ['board', 'decisions', 'budget', 'library', 'schedules'];
+const VIEW_META = {
+  chat: { ic: 'chat', label: '聊天' },
+  notes: { ic: 'notes', label: '笔记' },
+  wall: { ic: 'monitor', label: '会话监控' },
+  accounts: { ic: 'wallet', label: '模型池' },
+  selfiter: { ic: 'refresh', label: '自迭代' },
+  board: { ic: 'board', label: '看板', aux: true },
+  decisions: { ic: 'notebook', label: '决策记录', aux: true },
+  budget: { ic: 'wallet', label: '用量', aux: true },
+  library: { ic: 'library', label: '资料库', aux: true },
+  schedules: { ic: 'clock', label: '定时任务', aux: true },
+};
+const LAYOUT_DEFAULTS = {
+  main: ['chat', 'notes', 'wall', 'accounts', 'selfiter'],
+  mainActive: 'chat',
+  right: [],
+  rightActive: null,
+  rightCollapsed: false,
+  rightWidth: 460,
+  bottom: [],
+  bottomActive: null,
+  bottomCollapsed: false,
+  bottomHeight: 300,
+  sideWidth: 296,
+  sideCollapsed: false,
+  lastRightView: 'notes',
+  lastBottomView: 'wall',
+};
+
+function clampNum(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function normalizeLayout(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const seenSet = new Set();
+  const pick = (arr) => {
+    const out = [];
+    if (Array.isArray(arr)) {
+      for (const v of arr) {
+        if (CORE_VIEWS.includes(v) && !seenSet.has(v)) { seenSet.add(v); out.push(v); }
+      }
+    }
+    return out;
+  };
+  const main = pick(src.main);
+  const right = pick(src.right);
+  const bottom = pick(src.bottom);
+  for (const v of CORE_VIEWS) {
+    if (!seenSet.has(v)) { seenSet.add(v); main.push(v); }
+  }
+  if (!main.length) {
+    if (right.length) main.push(right.shift());
+    else if (bottom.length) main.push(bottom.shift());
+    else main.push('chat');
+  }
+  const rawMainAct = src.mainActive === 'mail' ? 'chat' : src.mainActive;
+  const mainActive = (main.includes(rawMainAct) || AUX_VIEWS.includes(rawMainAct)) ? rawMainAct : main[0];
+  const rightActive = right.length ? (right.includes(src.rightActive) ? src.rightActive : right[0]) : null;
+  const bottomActive = bottom.length ? (bottom.includes(src.bottomActive) ? src.bottomActive : bottom[0]) : null;
+  const lastRightView = CORE_VIEWS.includes(src.lastRightView) ? src.lastRightView : 'notes';
+  const lastBottomView = CORE_VIEWS.includes(src.lastBottomView) ? src.lastBottomView : 'wall';
+  return {
+    main,
+    mainActive,
+    right,
+    rightActive,
+    rightCollapsed: right.length ? !!src.rightCollapsed : false,
+    rightWidth: clampNum(src.rightWidth, 260, 1200, LAYOUT_DEFAULTS.rightWidth),
+    bottom,
+    bottomActive,
+    bottomCollapsed: bottom.length ? !!src.bottomCollapsed : false,
+    bottomHeight: clampNum(src.bottomHeight, 160, 800, LAYOUT_DEFAULTS.bottomHeight),
+    sideWidth: clampNum(src.sideWidth, 200, 480, LAYOUT_DEFAULTS.sideWidth),
+    sideCollapsed: !!src.sideCollapsed,
+    lastRightView,
+    lastBottomView,
+  };
+}
+
+function layoutVisibleViews(l) {
+  const set = new Set();
+  if (l.mainActive) set.add(l.mainActive);
+  if (l.right.length && !l.rightCollapsed && l.rightActive) set.add(l.rightActive);
+  if (l.bottom.length && !l.bottomCollapsed && l.bottomActive) set.add(l.bottomActive);
+  return set;
+}
+
+function layoutSlotOf(l, v) {
+  if (l.right.includes(v)) return 'right';
+  if (l.bottom.includes(v)) return 'bottom';
+  return 'main';
+}
+
+function layoutActivate(l, rawView) {
+  const v = rawView === 'mail' ? 'chat' : rawView;
+  const next = normalizeLayout(l);
+  if (AUX_VIEWS.includes(v)) {
+    next.mainActive = v;
+    return next;
+  }
+  if (!CORE_VIEWS.includes(v)) return next;
+  if (next.right.includes(v)) {
+    next.rightActive = v;
+    next.rightCollapsed = false;
+    next.lastRightView = v;
+  } else if (next.bottom.includes(v)) {
+    next.bottomActive = v;
+    next.bottomCollapsed = false;
+    next.lastBottomView = v;
+  } else {
+    next.mainActive = v;
+  }
+  return normalizeLayout(next);
+}
+
+function layoutDock(l, v, targetSlot, insertIdx = null) {
+  if (!CORE_VIEWS.includes(v)) return normalizeLayout(l);
+  if (!['main', 'right', 'bottom'].includes(targetSlot)) return normalizeLayout(l);
+  const next = normalizeLayout(l);
+  const fromSlot = layoutSlotOf(next, v);
+
+  // 同槽位重排
+  if (fromSlot === targetSlot) {
+    const arr = next[targetSlot];
+    const oldIdx = arr.indexOf(v);
+    if (insertIdx != null && oldIdx >= 0) {
+      arr.splice(oldIdx, 1);
+      const bounded = Math.max(0, Math.min(arr.length, insertIdx > oldIdx ? insertIdx - 1 : insertIdx));
+      arr.splice(bounded, 0, v);
+    }
+    if (targetSlot === 'main') next.mainActive = v;
+    if (targetSlot === 'right') { next.rightActive = v; next.rightCollapsed = false; next.lastRightView = v; }
+    if (targetSlot === 'bottom') { next.bottomActive = v; next.bottomCollapsed = false; next.lastBottomView = v; }
+    return normalizeLayout(next);
+  }
+
+  // 主区只剩最后一个 tab 且要移去停靠栏：自动把目标槽（或另一停靠槽）的当前 tab 换回主区，保证主区不空
+  if (fromSlot === 'main' && next.main.length <= 1) {
+    const donorSlot = next[targetSlot].length ? targetSlot : (targetSlot === 'right' ? 'bottom' : 'right');
+    const donorArr = next[donorSlot];
+    if (!donorArr.length) return next;
+    const swapView = (donorSlot === 'right' ? next.rightActive : next.bottomActive) || donorArr[0];
+    const di = donorArr.indexOf(swapView);
+    if (di >= 0) donorArr.splice(di, 1);
+    next.main = [swapView];
+    next.mainActive = swapView;
+  } else {
+    const fromArr = next[fromSlot];
+    const fi = fromArr.indexOf(v);
+    if (fi >= 0) fromArr.splice(fi, 1);
+    if (fromSlot === 'main' && next.mainActive === v) {
+      next.mainActive = next.main[Math.min(fi, next.main.length - 1)] || next.main[0];
+    } else if (fromSlot === 'right' && next.rightActive === v) {
+      next.rightActive = next.right[Math.min(fi, next.right.length - 1)] || null;
+    } else if (fromSlot === 'bottom' && next.bottomActive === v) {
+      next.bottomActive = next.bottom[Math.min(fi, next.bottom.length - 1)] || null;
+    }
+  }
+
+  const dest = next[targetSlot];
+  if (insertIdx != null && Number.isFinite(insertIdx)) {
+    dest.splice(Math.max(0, Math.min(dest.length, insertIdx)), 0, v);
+  } else {
+    dest.push(v);
+  }
+  if (targetSlot === 'main') {
+    next.mainActive = v;
+  } else if (targetSlot === 'right') {
+    next.rightActive = v;
+    next.rightCollapsed = false;
+    next.lastRightView = v;
+  } else if (targetSlot === 'bottom') {
+    next.bottomActive = v;
+    next.bottomCollapsed = false;
+    next.lastBottomView = v;
+  }
+  return normalizeLayout(next);
+}
+
+function layoutUndock(l, v, activateInMain = false) {
+  if (!CORE_VIEWS.includes(v)) return normalizeLayout(l);
+  const next = normalizeLayout(l);
+  const fromSlot = layoutSlotOf(next, v);
+  if (fromSlot === 'main') {
+    if (activateInMain) next.mainActive = v;
+    return next;
+  }
+  const prevMainActive = next.mainActive;
+  const fromArr = next[fromSlot];
+  const fi = fromArr.indexOf(v);
+  if (fi >= 0) fromArr.splice(fi, 1);
+  if (fromSlot === 'right' && next.rightActive === v) next.rightActive = next.right[Math.min(fi, next.right.length - 1)] || null;
+  if (fromSlot === 'bottom' && next.bottomActive === v) next.bottomActive = next.bottom[Math.min(fi, next.bottom.length - 1)] || null;
+  // 按原始默认顺序附近插回顶部 main，体验最自然
+  const defIdx = CORE_VIEWS.indexOf(v);
+  let ins = next.main.findIndex((x) => CORE_VIEWS.indexOf(x) > defIdx);
+  if (ins < 0) ins = next.main.length;
+  next.main.splice(ins, 0, v);
+  next.mainActive = activateInMain ? v : prevMainActive;
+  return normalizeLayout(next);
+}
+
+function layoutSwap(l, slot) {
+  if (slot !== 'right' && slot !== 'bottom') return normalizeLayout(l);
+  const next = normalizeLayout(l);
+  const arr = next[slot];
+  const dv = slot === 'right' ? next.rightActive : next.bottomActive;
+  if (!arr.length || !dv) return next;
+  const mv = CORE_VIEWS.includes(next.mainActive) ? next.mainActive : next.main[0];
+  const mi = next.main.indexOf(mv);
+  const di = arr.indexOf(dv);
+  if (mi < 0 || di < 0) return next;
+  next.main[mi] = dv;
+  arr[di] = mv;
+  next.mainActive = dv;
+  if (slot === 'right') { next.rightActive = mv; next.rightCollapsed = false; next.lastRightView = mv; }
+  else { next.bottomActive = mv; next.bottomCollapsed = false; next.lastBottomView = mv; }
+  return normalizeLayout(next);
+}
+
+function layoutToggleDock(l, slot = 'right') {
+  const next = normalizeLayout(l);
+  if (slot !== 'right' && slot !== 'bottom') return next;
+  const arr = next[slot];
+  if (arr.length) {
+    if (slot === 'right') next.rightCollapsed = !next.rightCollapsed;
+    else next.bottomCollapsed = !next.bottomCollapsed;
+    return normalizeLayout(next);
+  }
+  // 槽位为空时：自动把偏好的视图（右侧默认笔记，底部默认会话监控）停靠进去
+  const pref = slot === 'right' ? next.lastRightView : next.lastBottomView;
+  const candidates = [pref, slot === 'right' ? 'notes' : 'wall', ...CORE_VIEWS];
+  const pick = candidates.find((v) => next.main.includes(v) && v !== next.mainActive && next.main.length > 1)
+    || candidates.find((v) => next.main.includes(v) && next.main.length > 1);
+  if (!pick) return next;
+  return layoutDock(next, pick, slot);
+}
+
+function layoutReset() {
+  return normalizeLayout(LAYOUT_DEFAULTS);
+}
+// ---------- 工作台可拖拽布局状态机结束 ----------
+
+let layout = normalizeLayout(loadJSON('mashu.layout.v1', null));
+if (!load('mashu.layout.v1', '') && CORE_VIEWS.includes(view)) {
+  layout = layoutActivate(layout, view);
+}
+function saveLayout() { save('mashu.layout.v1', layout); }
+function visibleViews() { return layoutVisibleViews(layout); }
+function isViewVisible(v) { return visibleViews().has(v); }
+function slotOfView(v) { return layoutSlotOf(layout, v); }
+
+function pulsePane(slot) {
+  const el = slot === 'right' ? $('#dockRight') : (slot === 'bottom' ? $('#dockBottom') : $('#mainViews'));
+  if (!el) return;
+  el.classList.remove('pane-pulse');
+  void el.offsetWidth;
+  el.classList.add('pane-pulse');
+}
+
+function ensureViewVisible(v, noHash) {
+  if (isViewVisible(v)) return;
+  const slot = slotOfView(v);
+  layout = layoutActivate(layout, v);
+  applyLayout({ noHash, pulseSlot: slot !== 'main' ? slot : null });
+}
+
+function remeasureNotes() {
+  const wrap = $('.notes-wrap');
+  if (!wrap) return;
+  const w = wrap.clientWidth;
+  if (w > 0 && w <= 720) wrap.classList.remove('tree-collapsed');
+  if (w > 720) wrap.classList.remove('tree-drawer-open');
+  if (notesState?.editor?.view?.requestMeasure) {
+    requestAnimationFrame(() => notesState.editor?.view?.requestMeasure());
+  }
+}
+
+function clampLayoutForViewport() {
+  const stage = $('#wsStage');
+  const sideW = layout.sideCollapsed ? 0 : layout.sideWidth;
+  const availW = stage ? stage.clientWidth : Math.max(600, window.innerWidth - sideW);
+  const availH = stage ? stage.clientHeight : Math.max(400, window.innerHeight - 52);
+  const maxRW = Math.max(280, Math.min(availW - 280, Math.floor(availW * 0.72)));
+  const maxBH = Math.max(180, Math.min(availH - 200, Math.floor(availH * 0.65)));
+  const rw = Math.max(260, Math.min(layout.rightWidth, maxRW));
+  const bh = Math.max(160, Math.min(layout.bottomHeight, maxBH));
+  const sw = Math.max(200, Math.min(layout.sideWidth, Math.min(460, Math.floor(window.innerWidth * 0.36))));
+  document.documentElement.style.setProperty('--sw', `${sw}px`);
+  document.documentElement.style.setProperty('--dock-rw', `${rw}px`);
+  document.documentElement.style.setProperty('--dock-bh', `${bh}px`);
+}
+
+let prevVisibleSet = new Set();
+function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}) {
+  layout = normalizeLayout(layout);
+  saveLayout();
+  const prevVis = prevVisibleSet;
+  const nextVis = layoutVisibleViews(layout);
+  prevVisibleSet = nextVis;
+
+  const prevView = view;
+  view = layout.mainActive;
+  save('mashu.view', view);
+  document.body.dataset.page = view;
+  if (!noHash && prevView !== view) pushHash();
+
+  // 应用左右/底栏状态 class 和尺寸变量
+  const hasRight = layout.right.length > 0;
+  const hasBottom = layout.bottom.length > 0;
+  document.body.classList.toggle('side-off', layout.sideCollapsed);
+  document.body.classList.toggle('dock-right-on', hasRight);
+  document.body.classList.toggle('dock-right-collapsed', hasRight && layout.rightCollapsed);
+  document.body.classList.toggle('dock-bottom-on', hasBottom);
+  document.body.classList.toggle('dock-bottom-collapsed', hasBottom && layout.bottomCollapsed);
+
+  const rightDock = $('#dockRight'), rightGrip = $('#rightGrip');
+  const bottomDock = $('#dockBottom'), bottomGrip = $('#bottomGrip');
+  if (rightDock) rightDock.hidden = !hasRight;
+  if (rightGrip) rightGrip.hidden = !hasRight;
+  if (bottomDock) bottomDock.hidden = !hasBottom;
+  if (bottomGrip) bottomGrip.hidden = !hasBottom;
+  clampLayoutForViewport();
+
+  // 将真实 .view DOM 节点归位到对应容器（仅父节点不同时 appendChild，完整保留滚动条/编辑器/输入框状态）
+  const mainBox = $('#mainViews');
+  const rightBox = $('#dockRightBody');
+  const bottomBox = $('#dockBottomBody');
+  const place = (v, box) => {
+    const el = $(`#view-${v}`);
+    if (el && box && el.parentElement !== box) box.appendChild(el);
+  };
+  for (const v of layout.main) place(v, mainBox);
+  for (const v of AUX_VIEWS) place(v, mainBox);
+  place('mail', mainBox);
+  for (const v of layout.right) place(v, rightBox);
+  for (const v of layout.bottom) place(v, bottomBox);
+
+  document.querySelectorAll('.view').forEach((s) => {
+    const v = s.id.replace(/^view-/, '');
+    s.classList.toggle('show', nextVis.has(v));
+  });
+
+  if (enterSlot) {
+    const el = enterSlot === 'right' ? rightDock : (enterSlot === 'bottom' ? bottomDock : null);
+    if (el) { el.classList.remove('dock-enter'); void el.offsetWidth; el.classList.add('dock-enter'); }
+  }
+  if (pulseSlot) pulsePane(pulseSlot);
+
+  renderTabs();
+  if (typeof applyProjMode === 'function' && $('#wfDash')) applyProjMode();
+
+  // 视图生命周期：进入可见时加载，离开可见时清理
+  if (prevVis.has('notes') && !nextVis.has('notes') && typeof leaveNotesView === 'function') leaveNotesView();
+  if (nextVis.has('notes') && !prevVis.has('notes') && typeof renderNotes === 'function') renderNotes();
+  else if (nextVis.has('notes')) remeasureNotes();
+  if (nextVis.has('board') && !prevVis.has('board') && typeof renderBoard === 'function') renderBoard();
+  if (nextVis.has('wall') && !prevVis.has('wall') && typeof renderWall === 'function') renderWall();
+  if (nextVis.has('accounts') && !prevVis.has('accounts') && typeof renderAccounts === 'function') renderAccounts();
+  if (nextVis.has('decisions') && !prevVis.has('decisions') && typeof renderDecisions === 'function') renderDecisions();
+  if (nextVis.has('budget') && !prevVis.has('budget') && typeof renderBudget === 'function') renderBudget();
+  if (nextVis.has('library') && !prevVis.has('library') && typeof renderLibrary === 'function') renderLibrary();
+  if (nextVis.has('selfiter') && !prevVis.has('selfiter') && typeof renderSelfIter === 'function') renderSelfIter();
+  if (nextVis.has('schedules') && !prevVis.has('schedules') && typeof renderSchedules === 'function') renderSchedules();
+  if (nextVis.has('chat') && !prevVis.has('chat')) {
+    if (typeof syncToBottom === 'function') requestAnimationFrame(syncToBottom);
+  }
+  if ($('#layoutPop')) $('#layoutPop').innerHTML = layoutPopHtml();
+}
+
 function go(ch, focus, fromHash) {
   if (ch !== current) { $('#input').value = drafts[ch] || ''; autosize(); closeSlash(); }
   if (!focus && !fromHash) { const u = unreadList(ch)[0]; if (u) focus = `m-${u.id}`; }   // 有未读就停在第一条未读
@@ -438,7 +819,7 @@ function go(ch, focus, fromHash) {
     if (reports[rid] && reports[rid].status === 'open' && reports[rid].holder !== 'executive') expanded.add(rid);
   }
   delete docsCache[current];
-  setView('chat', true);
+  ensureViewVisible('chat', true);
   renderAll(!focus);
   if (!fromHash) pushHash();
   if (focus) flashTo(focus);
@@ -473,50 +854,99 @@ function nextPending(afterId) {
 }
 function setView(v, noHash) {
   if (v === 'mail') v = 'chat';
-  const prev = view;
-  if (prev === 'notes' && v !== 'notes' && typeof leaveNotesView === 'function') leaveNotesView();
-  view = v; save('mashu.view', v);
-  document.body.dataset.page = v;
-  if (!noHash) pushHash();
-  document.querySelectorAll('#tabs button[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
-  requestAnimationFrame(moveTabInd);
-  document.querySelectorAll('.view').forEach((s) => s.classList.toggle('show', s.id === `view-${v}`));
-  if (typeof applyProjMode === 'function' && $('#wfDash')) applyProjMode();
-  if (v === 'notes') renderNotes();
-  if (v === 'board') renderBoard();
-  if (v === 'wall') renderWall();
-  if (v === 'accounts') renderAccounts();
-  if (v === 'decisions') renderDecisions();
-  if (v === 'budget') renderBudget();
-  if (v === 'library') renderLibrary();
-  if (v === 'selfiter') renderSelfIter();
-  if (v === 'schedules') renderSchedules();
+  const slot = slotOfView(v);
+  layout = layoutActivate(layout, v);
+  applyLayout({ noHash, pulseSlot: slot !== 'main' ? slot : null });
 }
 
-// ---------- 标签页角标 ----------
+// ---------- 标签页角标与停靠栏头部 ----------
+function viewBadgeHtml(v) {
+  if (v === 'chat') {
+    const n = (state.inbox || []).length;
+    return n ? ` <span class="badge gold">${n}</span>` : '';
+  }
+  if (v === 'decisions') {
+    const d = state.decisions_pending || 0;
+    return d ? ` <span class="badge dim">${d}</span>` : '';
+  }
+  if (v === 'selfiter') {
+    const p = state.self_iterate_pending || 0;
+    return p ? ` <span class="badge gold">${p}</span>` : '';
+  }
+  return '';
+}
+
+function renderDockHeader(slot) {
+  const head = slot === 'right' ? $('#dockRightHead') : $('#dockBottomHead');
+  if (!head) return;
+  const list = layout[slot] || [];
+  const active = slot === 'right' ? layout.rightActive : layout.bottomActive;
+  const tabsHtml = list.map((v) => {
+    const m = VIEW_META[v] || { ic: 'circle', label: v };
+    return `<button class="dock-tab${v === active ? ' active' : ''}" data-dock-tab="${esc(v)}" data-slot="${slot}" draggable="false" title="${esc(m.label)}（拖动可移回顶部或切换停靠位置）">${icon('grip', 11, 'drag-grip')}${icon(m.ic, 14)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}<span class="dt-x" data-undock="${esc(v)}" title="放回顶部标签栏">×</span></button>`;
+  }).join('');
+  const otherSlot = slot === 'right' ? 'bottom' : 'right';
+  const otherLabel = slot === 'right' ? '移到底部' : '移到右侧';
+  const otherIc = slot === 'right' ? 'panel-bottom' : 'panel';
+  const actsHtml = `<div class="dock-acts">
+    <button class="dock-act" data-dock-swap="${slot}" title="与主区互换位置">${icon('swap', 13)}</button>
+    <button class="dock-act" data-dock-move="${esc(active || '')}" data-to-slot="${otherSlot}" title="${otherLabel}">${icon(otherIc, 13)}</button>
+    <button class="dock-act" data-undock-focus="${esc(active || '')}" title="回到主区全屏查看">${icon('undock', 13)}</button>
+    <button class="dock-act" data-dock-collapse="${slot}" title="${slot === 'right' ? '收起右侧栏（⌘\\）' : '收起底部栏'}">${icon(slot === 'right' ? 'chev-r' : 'chev-d', 14)}</button>
+  </div>`;
+  const full = `<div class="dock-tabs" data-dock-tabs="${slot}">${tabsHtml}</div>${actsHtml}`;
+  if (head._html !== full) { head.innerHTML = full; head._html = full; }
+}
+
 function renderTabs() {
-  const n = (state.inbox || []).length;
-  const d = state.decisions_pending || 0;
-  const badge = (x, cls = '') => (x ? ` <span class="badge ${cls}">${x}</span>` : '');
-  const tab = (v, ic, t, extra = '') => { const b = document.querySelector(`#tabs [data-view="${v}"]`); if (!b) return; const h = `${icon(ic, 16)}<span>${t}</span>${extra}`; if (b._html !== h) { b.innerHTML = h; b._html = h; } };
-  tab('chat', 'chat', '聊天', badge(n, 'gold'));
-  tab('notes', 'notes', '笔记');
-  tab('board', 'board', '看板');
-  tab('wall', 'monitor', '会话监控');
-  tab('accounts', 'wallet', '模型池');
-  tab('decisions', 'notebook', '决策记录', badge(d, 'dim'));
-  tab('library', 'library', '资料库');
-  tab('budget', 'wallet', '用量');
-  tab('selfiter', 'refresh', '自迭代', badge(state.self_iterate_pending || 0, 'gold'));
-  moveTabInd();
+  const bar = $('#tabsBar');
+  if (bar) {
+    // 保留或重建 #tabsBar 按钮顺序，尽量复用节点以保持动画流畅
+    const existing = {};
+    bar.querySelectorAll('button[data-view]').forEach((b) => { existing[b.dataset.view] = b; });
+    const want = layout.main;
+    const curOrder = [...bar.querySelectorAll('button[data-view]')].map((b) => b.dataset.view);
+    const orderChanged = curOrder.length !== want.length || curOrder.some((v, i) => v !== want[i]);
+    if (orderChanged) {
+      for (const b of Object.values(existing)) {
+        if (!want.includes(b.dataset.view)) b.remove();
+      }
+      for (const v of want) {
+        let b = existing[v];
+        if (!b) {
+          b = document.createElement('button');
+          b.dataset.view = v;
+        }
+        bar.appendChild(b);
+      }
+    }
+    for (const v of want) {
+      const b = bar.querySelector(`button[data-view="${v}"]`);
+      if (!b) continue;
+      const m = VIEW_META[v] || { ic: 'circle', label: v };
+      b.draggable = false;
+      b.classList.toggle('active', layout.mainActive === v);
+      b.title = `${m.label}（可拖动排序，或拖到右侧 / 底部作为动态侧边栏）`;
+      const h = `${icon('grip', 11, 'drag-grip')}${icon(m.ic, 16)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}`;
+      if (b._html !== h) { b.innerHTML = h; b._html = h; }
+    }
+  }
+  renderDockHeader('right');
+  renderDockHeader('bottom');
+  const lb = $('[data-layout-menu]');
+  if (lb) lb.classList.toggle('active', layout.right.length > 0 || layout.bottom.length > 0);
+  requestAnimationFrame(moveTabInd);
 }
 function moveTabInd() {
-  const tabs = $('#tabs');
-  let ind = tabs.querySelector('.tab-ind');
-  if (!ind) { ind = document.createElement('i'); ind.className = 'tab-ind'; tabs.prepend(ind); }
-  const b = tabs.querySelector('button.active');
+  const bar = $('#tabsBar');
+  if (!bar) return;
+  let ind = bar.querySelector('.tab-ind');
+  if (!ind) { ind = document.createElement('i'); ind.className = 'tab-ind'; bar.prepend(ind); }
+  const b = bar.querySelector('button.active');
   if (!b) { ind.style.opacity = 0; return; }
-  ind.style.opacity = 1; ind.style.left = `${b.offsetLeft - tabs.scrollLeft}px`; ind.style.width = `${b.offsetWidth}px`;
+  ind.style.opacity = 1;
+  ind.style.left = `${b.offsetLeft}px`;
+  ind.style.width = `${b.offsetWidth}px`;
 }
 
 // ---------- 左侧：状态 ----------
@@ -1351,7 +1781,7 @@ function renderSide() {
       <span class="tmux" data-copy="${esc(tmuxCmd)}" title="点击复制：${esc(tmuxCmd)}">${icon('terminal', 13)}<span class="tmux-text">${esc(tmuxCmd)}</span></span>
       <button class="ghost-btn bell" data-feed title="动态：各项目的进展和交互">${icon('bell', 16)}<span id="feedBadge"></span></button>
       <button class="ghost-btn" data-palette title="跳转 / 命令（⌘K）"><span class="kbd">⌘K</span></button>
-      <button class="ghost-btn" data-panel-toggle title="收起 / 展开右侧栏（⌘\\）">${icon('panel', 16)}</button>`;
+      <button class="ghost-btn layout-btn${layout.right.length || layout.bottom.length ? ' active' : ''}" data-layout-menu title="网页布局 / 分屏（也可直接拖动顶部标签到右侧或底部；⌘\\ 开关右侧栏）">${icon('layout', 16)}</button>`;
   }
   const modalSame = $('#restartSameBtn');
   if (modalSame) modalSame.disabled = busy;
@@ -1631,6 +2061,7 @@ function renderHead() {
       ${s.stages.length > 1 && s.playbook && s.playbook.name ? `<span class="tag">工作流 ${esc(s.playbook.name)} v${esc(s.playbook.version)}</span>` : ''}
       ${c ? `<span class="sub">${esc(roleName(c.crew_role))}「${esc(c.name)}」</span>` : ''}`, sDet)}</div>
     <div class="head-acts">${sessCtl(ref, 'crew', c, false)}
+    <button class="btn" data-diff="${esc(ref)}" title="查看改动并按行批注">${icon('doc', 14)}<span class="bt">改动</span>${((diffNotes[ref] || []).filter((x) => !x.sent).length) ? `<span class="badge">${(diffNotes[ref] || []).filter((x) => !x.sent).length}</span>` : ''}</button>
     ${k !== 'archived' ? `<button class="btn ${k === 'done' ? 'primary' : ''}" data-cam="archive" data-ref="${esc(ref)}" title="归档：左栏收进「已归档」，之后有新进展会自动回来">${icon('archive', 14)}<span class="bt">归档</span></button>` : ''}
     ${k === 'archived' ? `<button class="btn" data-cam="unarchive" data-ref="${esc(ref)}" title="移回左栏列表">${icon('undo', 14)}<span class="bt">取消归档</span></button>` : ''}
     <button class="btn" data-cam="action" data-ref="${esc(ref)}" title="启动执行者">${icon('play', 14)}<span class="bt">启动</span></button>
@@ -2450,15 +2881,8 @@ function brainMailHtml(box, cam) {
     <div class="pm-list">${list.map(panelMailRow).join('') || '<div class="kv"><span class="k">这次会话还没有收发</span></div>'}</div>`;
 }
 
-// ---------- 右侧面板 ----------
+// ---------- 右侧面板（#25 已移除旧右侧信息侧边栏，改由可拖拽分屏停靠栏替代） ----------
 function renderPanel() {
-  const real = $('#panel');
-  const p = { innerHTML: '' };
-  panelInto(p);
-  if (real._html !== p.innerHTML) {
-    const top = real.scrollTop;
-    real.innerHTML = p.innerHTML; real._html = p.innerHTML; real.scrollTop = top;
-  }
   renderPanel.seen = new Set((state.inbox || []).map((r) => r.id));
 }
 function panelInto(p) {
@@ -2588,7 +3012,7 @@ let wfTab = loadJSON('mashu.wftab', {});           // 项目 id → 选中的工
 const wfArch = new Set();                          // 展开了「已归档」的工作流
 const dash = {};                                   // 项目 id → { data, at, sig, busy }
 function isFilmCh(ch) { return ch !== MAIN && !ch.includes('/') && !!filmOf(ch); }
-function wfOn() { return view === 'chat' && isFilmCh(current) && projMode[current] === 'wf'; }
+function wfOn() { return isViewVisible('chat') && isFilmCh(current) && projMode[current] === 'wf'; }
 function setProjMode(fid, mode) {
   if (mode === 'wf') projMode[fid] = 'wf'; else delete projMode[fid];
   save('mashu.projmode', projMode);
@@ -3137,6 +3561,7 @@ function mountNotesView() {
   const root = $('#view-notes');
   if (!root) return;
   root.innerHTML = `<div class="notes-wrap">
+    <div class="notes-backdrop" data-note-act="close-tree"></div>
     <aside class="notes-side">
       <div class="notes-side-head">
         <span class="notes-side-title">${icon('notes', 15)}<b>笔记</b></span>
@@ -3144,6 +3569,7 @@ function mountNotesView() {
           <button class="ghost-btn" data-note-act="new-file" title="新建笔记">${icon('file-plus', 15)}</button>
           <button class="ghost-btn" data-note-act="new-dir" title="新建文件夹">${icon('folder-plus', 15)}</button>
           <button class="ghost-btn" data-note-act="refresh" title="刷新目录">${icon('refresh', 14)}</button>
+          <button class="ghost-btn notes-drawer-close" data-note-act="close-tree" title="收起目录">${icon('x', 14)}</button>
         </div>
       </div>
       <div class="notes-search-box">
@@ -3154,6 +3580,7 @@ function mountNotesView() {
     </aside>
     <div class="notes-main">
       <div class="notes-bar">
+        <button class="ghost-btn notes-tree-toggle" data-note-act="toggle-tree" title="展开 / 收起笔记目录">${icon('panel-left', 15)}</button>
         <div class="notes-crumb" id="notesCrumb" title="点击重命名"></div>
         <span class="notes-todo-stat" id="notesTodoStat" hidden></span>
         <span class="notes-status" id="notesStatus"></span>
@@ -3302,6 +3729,19 @@ function mountNotesView() {
       ev.stopPropagation();
       const act = actBtn.dataset.noteAct;
       const target = actBtn.dataset.noteTarget || '';
+      if (act === 'toggle-tree') {
+        const wrap = root.querySelector('.notes-wrap');
+        if (wrap) {
+          if (wrap.clientWidth <= 720) wrap.classList.toggle('tree-drawer-open');
+          else wrap.classList.toggle('tree-collapsed');
+          remeasureNotes();
+        }
+        return;
+      }
+      if (act === 'close-tree') {
+        root.querySelector('.notes-wrap')?.classList.remove('tree-drawer-open');
+        return;
+      }
       if (act === 'new-file') return openNoteModal('create', target);
       if (act === 'new-dir') return openNoteModal('mkdir', target);
       if (act === 'rename') return openNoteModal('rename', target || notesState.active);
@@ -3345,6 +3785,7 @@ function mountNotesView() {
 
     const fileRow = ev.target.closest('[data-note-open]');
     if (fileRow) {
+      root.querySelector('.notes-wrap')?.classList.remove('tree-drawer-open');
       openNote(fileRow.dataset.noteOpen);
       return;
     }
@@ -3766,7 +4207,7 @@ function deleteNoteTarget(path) {
 }
 
 async function pollNotesExternal() {
-  if (view !== 'notes' || document.hidden || notesState.polling) return;
+  if (!isViewVisible('notes') || document.hidden || notesState.polling) return;
   notesState.polling = true;
   try {
     if (notesState.active && !notesState.saving) {
@@ -3842,8 +4283,8 @@ document.addEventListener('click', async (ev) => {
     const d = await api('/api/camera', { action: b.dataset.ocrefresh !== undefined ? 'opencode-models' : 'gemini-models' });
     toast(d.result);
     await refresh();
-    if (view === 'accounts') renderAccounts();
-    if (view === 'wall') renderWall();
+    if (isViewVisible('accounts')) renderAccounts();
+    if (isViewVisible('wall')) renderWall();
   } catch (e) { toast(e.message); } finally { b.disabled = false; }
 });
 // ---------- 模型池（#4 + #14）：预设管理、角色默认 + 各家账号与额度 ----------
@@ -4102,7 +4543,7 @@ async function acctApi(body) {
 }
 async function acctRefresh() {
   await refresh();
-  if (view === 'accounts') renderAccounts();
+  if (isViewVisible('accounts')) renderAccounts();
 }
 async function acctPoll() {
   if (!acctJob) return;
@@ -4334,7 +4775,7 @@ document.addEventListener('click', (ev) => {
 });
 async function refreshScreens() {
   clearTimeout(wallTimer);
-  if (view !== 'wall' && !zoomCam) return;
+  if (!isViewVisible('wall') && !zoomCam) return;
   const ids = zoomCam ? [zoomCam] : state.cameras.filter((c) => c.state !== 'queued').map((c) => c.id);
   await Promise.all(ids.map(async (id) => {
     try {
@@ -4587,15 +5028,15 @@ async function renderSelfIter() {
       ${effHtml}
       ${(rep.followups || []).length ? `<h3>已采纳改动的效果（${rep.followups.length}）</h3>${rep.followups.map((x) => `<div class="dec"><div class="dh"><span class="tag ${x.status === '生效' ? 'si-ok' : 'gold'}">${esc(x.status)}</span><b>${esc(x.item)}</b></div>${x.evidence ? `<div class="dt">${md(x.evidence)}</div>` : ''}</div>`).join('')}` : ''}
       <h3>会话 review（${(rep.sessions || []).length}）</h3>
-      <table><tr><th>会话</th><th>角色</th><th>项目</th><th>目的</th><th>链路</th><th>效果</th><th>说明</th></tr>
-      ${(rep.sessions || []).map((s) => `<tr><td>${esc(s.session)}</td><td>${esc(s.role)}</td><td>${esc(s.project)}</td><td>${esc(s.purpose)}</td><td>${esc(s.chain)}</td><td>${esc(s.effect)}</td><td>${esc(s.comment)}</td></tr>`).join('')}</table>` : ''}
+      <div class="si-table-wrap"><table><tr><th>会话</th><th>角色</th><th>项目</th><th>目的</th><th>链路</th><th>效果</th><th>说明</th></tr>
+      ${(rep.sessions || []).map((s) => `<tr><td>${esc(s.session)}</td><td>${esc(s.role)}</td><td>${esc(s.project)}</td><td>${esc(s.purpose)}</td><td>${esc(s.chain)}</td><td>${esc(s.effect)}</td><td>${esc(s.comment)}</td></tr>`).join('')}</table></div>` : ''}
     ${incHtml}`;
   el.querySelectorAll('[data-siday]').forEach((b) => { b.onclick = () => { siDay = b.dataset.siday; renderSelfIter(); }; });
 }
 
 // ---------- 弹窗 ----------
 function openModal(html) { $('#modalBox').innerHTML = html; $('#modal').hidden = false; }
-function closeModal() { $('#modal').hidden = true; zoomCam = null; $('#modalBox').innerHTML = ''; $('#modalBox').classList.remove('wide', 'api-dialog'); if (view === 'wall') refreshScreens(); }
+function closeModal() { $('#modal').hidden = true; zoomCam = null; $('#modalBox').innerHTML = ''; $('#modalBox').classList.remove('wide', 'api-dialog'); if (isViewVisible('wall')) refreshScreens(); }
 function greenlightModal() {
   openModal(`<h2>登记项目：把一个工程文件夹交给麻薯电脑秘书</h2>
     <div class="form"><input id="glPath" placeholder="工程文件夹路径，例如 ~/workspace/my-app"><input id="glTitle" placeholder="项目名（可选，默认用文件夹名）">
@@ -4945,7 +5386,7 @@ function addFiles(files) {
     }).catch((e) => { a.status = 'err'; toast(`${a.name} 上传失败：${e.message}`); }).finally(renderTray);
   }
   renderTray();
-  if (view !== 'chat') setView('chat');
+  ensureViewVisible('chat');
   $('#input').focus();
 }
 function busyHere() { const l = live[current]; return !!(l && !l.waiting); }
@@ -5035,22 +5476,32 @@ async function sessAction(btn) {
   await camApi({ action: kind, channel: current });
   btn.disabled = false;
 }
-// 拖文件进窗口：切到聊天、遮罩提示发给谁，松手就加进附件
+// 拖文件进窗口：拖到笔记里交给笔记插图；拖到其余区域切到聊天并提示发给谁，松手就加进附件
 let dragDepth = 0;
 function hasFiles(ev) { return [...(ev.dataTransfer?.types || [])].includes('Files'); }
 document.addEventListener('dragenter', (ev) => {
   if (!hasFiles(ev)) return;
+  if (ev.target?.closest?.('#view-notes')) return;
   ev.preventDefault();
   if (dragDepth++ === 0) {
-    if (view !== 'chat') setView('chat');
+    ensureViewVisible('chat');
     $('#dropWho').textContent = chWho(current);
     $('#dropZone').hidden = false;
   }
 });
-document.addEventListener('dragover', (ev) => { if (hasFiles(ev)) { ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; } });
-document.addEventListener('dragleave', (ev) => { if (hasFiles(ev) && --dragDepth <= 0) { dragDepth = 0; $('#dropZone').hidden = true; } });
+document.addEventListener('dragover', (ev) => {
+  if (!hasFiles(ev)) return;
+  if (ev.target?.closest?.('#view-notes')) return;
+  ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy';
+});
+document.addEventListener('dragleave', (ev) => {
+  if (!hasFiles(ev)) return;
+  if (ev.target?.closest?.('#view-notes')) return;
+  if (--dragDepth <= 0) { dragDepth = 0; $('#dropZone').hidden = true; }
+});
 document.addEventListener('drop', (ev) => {
   if (!hasFiles(ev)) return;
+  if (ev.target?.closest?.('#view-notes')) { dragDepth = 0; $('#dropZone').hidden = true; return; }
   ev.preventDefault();            // 别让浏览器直接打开文件
   dragDepth = 0; $('#dropZone').hidden = true;
   const entries = [...(ev.dataTransfer.items || [])].map((it) => it.webkitGetAsEntry?.()).filter(Boolean);
@@ -5078,7 +5529,7 @@ function walkDir(dir, pre, out) {
 async function addFolder(entry) {
   const a = { id: ++attachSeq, name: entry.name, folder: true, size: 0, count: 0, done: 0, status: 'up' };
   attach.push(a); renderTray();
-  if (view !== 'chat') setView('chat');
+  ensureViewVisible('chat');
   let files = (await walkDir(entry, '', [])).filter(Boolean);
   const big = files.filter((x) => x.f.size > 50e6);
   files = files.filter((x) => x.f.size <= 50e6);
@@ -5188,7 +5639,7 @@ document.addEventListener('click', async (ev) => {
   if (t.dataset.mail) { mailOpen.has(t.dataset.mail) ? mailOpen.delete(t.dataset.mail) : mailOpen.add(t.dataset.mail); return drawMail(); }
   if (t.dataset.mbox) { mailBox = t.dataset.mbox; save('mashu.mailbox', mailBox); mailOpen.clear(); mailData = null; drawMail(); return loadMail(); }
   if (t.dataset.mtab) { mailTab = t.dataset.mtab; save('mashu.mailtab', mailTab); return drawMail(); }
-  if (t.dataset.go) { if (view !== 'chat') setView('chat'); return go(t.dataset.go, t.dataset.focus); }
+  if (t.dataset.go) { ensureViewVisible('chat'); return go(t.dataset.go, t.dataset.focus); }
   if (t.dataset.doc) return openDoc(t.dataset.doc, t.dataset.path);
   if (t.dataset.quick) {
     t.disabled = true;
@@ -5322,7 +5773,6 @@ window.addEventListener('resize', syncToBottom);
 new MutationObserver(syncToBottom).observe($('#messages'), { childList: true });
 $('#toBottom').addEventListener('click', () => { const box = $('#messages'); box.scrollTop = box.scrollHeight; syncToBottom(); });
 $('#search').addEventListener('input', (ev) => { query = ev.target.value; renderSide(); });
-document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
 
 
 // ---------- 主题、命令面板、快捷键 ----------
@@ -5444,45 +5894,480 @@ async function restartServer(opts = {}) {
   };
   setTimeout(poll, 600);
 }
-function togglePanel(force) {
-  const off = force ?? !document.body.classList.contains('panel-off');
-  document.body.classList.toggle('panel-off', off); save('mashu.paneloff', off ? '1' : '');
-  setTimeout(moveTabInd, 300);
+// ---------- 工作台布局控制、三向分割条拖拽与 Tab 自由停靠拖拽 ----------
+function toggleSide(force) {
+  layout.sideCollapsed = force ?? !layout.sideCollapsed;
+  applyLayout();
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
 }
-if (load('mashu.paneloff', '')) document.body.classList.add('panel-off');
-// 右侧栏滑动：拖左边缘调宽度，拖到很窄松手就收起；收起后从右边缘往左拖、或点边上的小把手展开
-let panelW = Math.min(560, Math.max(260, Number(load('mashu.pw', '340')) || 340));
-document.documentElement.style.setProperty('--pw', `${panelW}px`);
-(() => {
-  const g = $('#panelGrip');
-  const setW = (w) => document.documentElement.style.setProperty('--pw', `${w}px`);
+
+function toggleDock(slot = 'right') {
+  const wasEmpty = layout[slot].length === 0;
+  layout = layoutToggleDock(layout, slot);
+  applyLayout({ enterSlot: wasEmpty && layout[slot].length ? slot : null });
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
+}
+
+function dockViewTo(v, slot, insertIdx = null) {
+  const prevSlot = slotOfView(v);
+  const wasEmpty = slot !== 'main' && layout[slot].length === 0;
+  layout = layoutDock(layout, v, slot, insertIdx);
+  applyLayout({
+    enterSlot: wasEmpty && slot !== 'main' ? slot : null,
+    pulseSlot: prevSlot !== slot ? slot : null,
+  });
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
+}
+
+function undockView(v, activateInMain = false) {
+  layout = layoutUndock(layout, v, activateInMain);
+  applyLayout();
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
+}
+
+function swapDockWithMain(slot) {
+  layout = layoutSwap(layout, slot);
+  applyLayout({ pulseSlot: slot });
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
+}
+
+function resetWorkspaceLayout() {
+  layout = layoutReset();
+  applyLayout();
+  toast('已恢复默认布局');
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
+}
+
+// 兼容外部或历史调用
+function togglePanel(force) {
+  if (typeof force === 'boolean') {
+    if (force && layout.right.length) { layout.rightCollapsed = true; applyLayout(); }
+    else if (!force) {
+      if (layout.right.length) { layout.rightCollapsed = false; applyLayout(); }
+      else toggleDock('right');
+    }
+    return;
+  }
+  toggleDock('right');
+}
+
+// 1) 左侧栏、右侧停靠栏、底部停靠栏三向分割条拖拽
+function wireSplitGrip(el, opts) {
+  if (!el) return;
   let drag = null;
-  g.addEventListener('pointerdown', (ev) => {
-    if (ev.button !== 0) return;
+  let raf = 0;
+  const scheduleSync = () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      moveTabInd();
+      remeasureNotes();
+      syncToBottom();
+    });
+  };
+  el.addEventListener('dblclick', (ev) => {
+    if (ev.target.closest('.sg-btn')) return;
+    opts.onReset();
+    applyLayout();
+    scheduleSync();
+  });
+  el.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 || ev.target.closest('.sg-btn')) return;
     ev.preventDefault();
-    drag = { x: ev.clientX, moved: false };
-    g.setPointerCapture(ev.pointerId);
+    drag = { x: ev.clientX, y: ev.clientY, moved: false, startSize: opts.getSize() };
+    el.setPointerCapture(ev.pointerId);
   });
-  g.addEventListener('pointermove', (ev) => {
+  el.addEventListener('pointermove', (ev) => {
     if (!drag) return;
-    if (!drag.moved && Math.abs(ev.clientX - drag.x) < 5) return;
-    if (!drag.moved) { drag.moved = true; document.body.classList.add('dragging-panel'); document.body.classList.remove('panel-off'); }
-    setW(Math.max(0, Math.min(560, window.innerWidth - ev.clientX)));
+    const dist = opts.axis === 'x' ? Math.abs(ev.clientX - drag.x) : Math.abs(ev.clientY - drag.y);
+    if (!drag.moved && dist < 4) return;
+    if (!drag.moved) {
+      drag.moved = true;
+      document.body.classList.add('dragging-split', opts.axis === 'x' ? 'dragging-col' : 'dragging-row');
+      opts.onStart?.();
+    }
+    const raw = opts.calc(ev, drag);
+    el.classList.toggle('will-collapse', raw < opts.collapseThreshold);
+    opts.applyPreview(raw);
+    scheduleSync();
   });
-  const end = (ev) => {
+  const finish = (ev) => {
     if (!drag) return;
     const d = drag; drag = null;
-    document.body.classList.remove('dragging-panel');
-    if (!d.moved) return togglePanel();
-    const w = window.innerWidth - ev.clientX;
-    if (w < 200) { setW(panelW); togglePanel(true); } else {
-      panelW = Math.max(260, Math.min(560, w)); setW(panelW); save('mashu.pw', String(panelW)); togglePanel(false);
-    }
-    setTimeout(moveTabInd, 300);
+    el.classList.remove('will-collapse');
+    document.body.classList.remove('dragging-split', 'dragging-col', 'dragging-row');
+    if (!d.moved) return;
+    const raw = opts.calc(ev, d);
+    opts.onEnd(raw);
+    applyLayout();
+    setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 240);
   };
-  g.addEventListener('pointerup', end);
-  g.addEventListener('pointercancel', end);
+  el.addEventListener('pointerup', finish);
+  el.addEventListener('pointercancel', finish);
+}
+
+wireSplitGrip($('#sideGrip'), {
+  axis: 'x',
+  collapseThreshold: 148,
+  getSize: () => (layout.sideCollapsed ? 0 : layout.sideWidth),
+  onStart: () => { if (layout.sideCollapsed) { layout.sideCollapsed = false; document.body.classList.remove('side-off'); } },
+  calc: (ev) => ev.clientX,
+  applyPreview: (w) => {
+    const clamped = Math.max(120, Math.min(460, w));
+    document.documentElement.style.setProperty('--sw', `${clamped}px`);
+  },
+  onEnd: (w) => {
+    if (w < 148) { layout.sideCollapsed = true; }
+    else { layout.sideCollapsed = false; layout.sideWidth = clampNum(w, 200, 460, 296); }
+  },
+  onReset: () => { layout.sideCollapsed = false; layout.sideWidth = LAYOUT_DEFAULTS.sideWidth; },
+});
+
+wireSplitGrip($('#rightGrip'), {
+  axis: 'x',
+  collapseThreshold: 180,
+  getSize: () => (layout.rightCollapsed ? 0 : layout.rightWidth),
+  onStart: () => { if (layout.rightCollapsed) { layout.rightCollapsed = false; document.body.classList.remove('dock-right-collapsed'); } },
+  calc: (ev) => {
+    const stage = $('#wsStage');
+    const r = stage ? stage.getBoundingClientRect().right : window.innerWidth;
+    return r - ev.clientX;
+  },
+  applyPreview: (w) => {
+    const stage = $('#wsStage');
+    const avail = stage ? stage.clientWidth : window.innerWidth;
+    const maxW = Math.max(280, Math.min(avail - 260, Math.floor(avail * 0.74)));
+    document.documentElement.style.setProperty('--dock-rw', `${Math.max(140, Math.min(maxW, w))}px`);
+  },
+  onEnd: (w) => {
+    const stage = $('#wsStage');
+    const avail = stage ? stage.clientWidth : window.innerWidth;
+    const maxW = Math.max(280, Math.min(avail - 260, Math.floor(avail * 0.74)));
+    if (w < 180) { layout.rightCollapsed = true; }
+    else { layout.rightCollapsed = false; layout.rightWidth = clampNum(w, 260, maxW, 460); }
+  },
+  onReset: () => {
+    const stage = $('#wsStage');
+    const half = stage ? Math.round(stage.clientWidth * 0.45) : 480;
+    layout.rightCollapsed = false;
+    layout.rightWidth = clampNum(half, 360, 680, 480);
+  },
+});
+
+wireSplitGrip($('#bottomGrip'), {
+  axis: 'y',
+  collapseThreshold: 110,
+  getSize: () => (layout.bottomCollapsed ? 0 : layout.bottomHeight),
+  onStart: () => { if (layout.bottomCollapsed) { layout.bottomCollapsed = false; document.body.classList.remove('dock-bottom-collapsed'); } },
+  calc: (ev) => {
+    const col = $('#wsCol');
+    const b = col ? col.getBoundingClientRect().bottom : window.innerHeight;
+    return b - ev.clientY;
+  },
+  applyPreview: (h) => {
+    const col = $('#wsCol');
+    const avail = col ? col.clientHeight : window.innerHeight;
+    const maxH = Math.max(180, Math.min(avail - 180, Math.floor(avail * 0.68)));
+    document.documentElement.style.setProperty('--dock-bh', `${Math.max(90, Math.min(maxH, h))}px`);
+  },
+  onEnd: (h) => {
+    const col = $('#wsCol');
+    const avail = col ? col.clientHeight : window.innerHeight;
+    const maxH = Math.max(180, Math.min(avail - 180, Math.floor(avail * 0.68)));
+    if (h < 110) { layout.bottomCollapsed = true; }
+    else { layout.bottomCollapsed = false; layout.bottomHeight = clampNum(h, 160, maxH, 300); }
+  },
+  onReset: () => { layout.bottomCollapsed = false; layout.bottomHeight = LAYOUT_DEFAULTS.bottomHeight; },
+});
+
+// 2) 顶部 / 停靠栏 Tab 拖拽引擎（支持排序、拖到右侧/底部作为动态侧边栏、拖回主区或互换）
+let suppressTabClick = false;
+(() => {
+  let d = null;
+  let ghost = null;
+  let insertLine = null;
+
+  function ensureInsertLine() {
+    if (!insertLine) {
+      insertLine = document.createElement('div');
+      insertLine.className = 'tab-insert-line';
+      document.body.appendChild(insertLine);
+    }
+    return insertLine;
+  }
+
+  function hideInsertLine() {
+    if (insertLine) insertLine.style.display = 'none';
+  }
+
+  function calcBarInsert(container, sel, clientX) {
+    const btns = [...container.querySelectorAll(sel)];
+    const cRect = container.getBoundingClientRect();
+    let idx = btns.length;
+    let lineX = btns.length ? btns[btns.length - 1].getBoundingClientRect().right + 1 : cRect.left + 8;
+    for (let i = 0; i < btns.length; i++) {
+      const r = btns[i].getBoundingClientRect();
+      if (clientX < r.left + r.width / 2) {
+        idx = i;
+        lineX = r.left - 1;
+        break;
+      }
+    }
+    const line = ensureInsertLine();
+    line.style.display = 'block';
+    line.style.left = `${Math.round(lineX)}px`;
+    line.style.top = `${Math.round(cRect.top + 5)}px`;
+    line.style.height = `${Math.max(20, Math.round(cRect.height - 10))}px`;
+    return idx;
+  }
+
+  function hitTest(ev) {
+    const x = ev.clientX, y = ev.clientY;
+    // 1. 顶部主 Tab 栏（含上下容差，方便拖回顶部重排）
+    const tabsBar = $('#tabsBar');
+    if (tabsBar) {
+      const r = tabsBar.getBoundingClientRect();
+      if (y >= r.top - 12 && y <= r.bottom + 18 && x >= r.left - 16 && x <= ($('#tabs')?.getBoundingClientRect().right || r.right)) {
+        const idx = calcBarInsert(tabsBar, 'button[data-view]', x);
+        return { kind: 'bar', slot: 'main', idx, label: d.fromSlot === 'main' ? '调整标签顺序' : '放回顶部标签栏' };
+      }
+    }
+    // 2. 右侧停靠栏头部
+    const rHead = $('#dockRightHead');
+    if (rHead && !$('#dockRight')?.hidden && !layout.rightCollapsed) {
+      const r = rHead.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top - 6 && y <= r.bottom + 8) {
+        const idx = calcBarInsert(rHead, '.dock-tab', x);
+        return { kind: 'bar', slot: 'right', idx, label: d.fromSlot === 'right' ? '调整右侧顺序' : '加入右侧栏' };
+      }
+    }
+    // 3. 底部停靠栏头部
+    const bHead = $('#dockBottomHead');
+    if (bHead && !$('#dockBottom')?.hidden && !layout.bottomCollapsed) {
+      const r = bHead.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top - 6 && y <= r.bottom + 8) {
+        const idx = calcBarInsert(bHead, '.dock-tab', x);
+        return { kind: 'bar', slot: 'bottom', idx, label: d.fromSlot === 'bottom' ? '调整底栏顺序' : '加入底部栏' };
+      }
+    }
+    hideInsertLine();
+
+    // 4. 工作区舞台热区（右 / 底 / 主区）
+    const stage = $('#wsStage');
+    if (!stage) return null;
+    const sr = stage.getBoundingClientRect();
+    if (x < sr.left - 24 || x > sr.right + 24 || y < sr.top - 10 || y > sr.bottom + 24) return null;
+
+    // 优先命中已展开的停靠区
+    const rd = $('#dockRight');
+    if (rd && !rd.hidden && !layout.rightCollapsed) {
+      const rr = rd.getBoundingClientRect();
+      if (x >= rr.left - 16 && x <= rr.right + 20 && y >= rr.top && y <= rr.bottom) {
+        const lbl = d.fromSlot === 'right' ? '保留在右侧栏' : '停靠到右侧栏';
+        return { kind: 'zone', slot: 'right', label: lbl };
+      }
+    }
+    const bd = $('#dockBottom');
+    if (bd && !bd.hidden && !layout.bottomCollapsed) {
+      const br = bd.getBoundingClientRect();
+      if (x >= br.left && x <= br.right && y >= br.top - 14 && y <= br.bottom + 20) {
+        const lbl = d.fromSlot === 'bottom' ? '保留在底部栏' : '停靠到底部栏';
+        return { kind: 'zone', slot: 'bottom', label: lbl };
+      }
+    }
+
+    const rx = (x - sr.left) / Math.max(1, sr.width);
+    const ry = (y - sr.top) / Math.max(1, sr.height);
+    const rightEdge = sr.right - x;
+    const bottomEdge = sr.bottom - y;
+
+    if (rx >= 0.62 || rightEdge <= Math.min(260, sr.width * 0.42)) {
+      const lbl = layout.right.length && d.fromSlot !== 'right' ? '添加到右侧栏' : (d.fromSlot === 'right' ? '保留在右侧栏' : '停靠到右侧栏');
+      return { kind: 'zone', slot: 'right', label: lbl };
+    }
+    if (ry >= 0.70 || bottomEdge <= Math.min(180, sr.height * 0.34)) {
+      const lbl = layout.bottom.length && d.fromSlot !== 'bottom' ? '添加到底部栏' : (d.fromSlot === 'bottom' ? '保留在底部栏' : '停靠到底部栏');
+      return { kind: 'zone', slot: 'bottom', label: lbl };
+    }
+    const lbl = d.fromSlot === 'main' ? '保持在主区（拖向右侧或底部可分屏）' : '移回主区';
+    return { kind: 'zone', slot: 'main', label: lbl };
+  }
+
+  function updateOverlay(hit) {
+    const ov = $('#dropOverlay');
+    if (!ov) return;
+    const showOv = !!(hit && hit.kind === 'zone') || !hit;
+    ov.hidden = !showOv;
+    const activeSlot = hit && hit.kind === 'zone' ? hit.slot : null;
+    const defaults = {
+      main: d.fromSlot === 'main' ? '主区' : '移回主区',
+      right: layout.right.length && d.fromSlot !== 'right' ? '添加到右侧栏' : '拖到这里作为右侧栏',
+      bottom: layout.bottom.length && d.fromSlot !== 'bottom' ? '添加到底部栏' : '拖到这里作为底部栏',
+    };
+    ov.querySelectorAll('.drop-zone-box').forEach((box) => {
+      const s = box.dataset.drop;
+      const isAct = s === activeSlot;
+      box.classList.toggle('active', isAct);
+      box.classList.toggle('subtle', !isAct && s !== d.fromSlot);
+      const badge = box.querySelector('.dz-badge');
+      if (badge) {
+        const ic = s === 'right' ? 'panel' : (s === 'bottom' ? 'panel-bottom' : 'layout');
+        badge.innerHTML = `${icon(ic, 16)}<span>${esc(isAct && hit ? hit.label : defaults[s])}</span>`;
+      }
+    });
+  }
+
+  function beginDrag(ev) {
+    d.active = true;
+    document.body.classList.add('is-tab-dragging');
+    d.sourceEl?.classList.add('is-drag-source');
+    const m = VIEW_META[d.view] || { ic: 'circle', label: d.view };
+    ghost = document.createElement('div');
+    ghost.className = 'drag-ghost';
+    ghost.innerHTML = `${icon(m.ic, 15)}<b>${esc(m.label)}</b><span class="dg-hint">拖到右侧或底部分屏</span>`;
+    document.body.appendChild(ghost);
+    moveGhost(ev);
+    updateOverlay(hitTest(ev));
+  }
+
+  function moveGhost(ev) {
+    if (!ghost) return;
+    ghost.style.transform = `translate3d(${Math.round(ev.clientX + 12)}px, ${Math.round(ev.clientY + 12)}px, 0)`;
+  }
+
+  function cleanup() {
+    document.body.classList.remove('is-tab-dragging');
+    d?.sourceEl?.classList.remove('is-drag-source');
+    if (ghost) { ghost.remove(); ghost = null; }
+    hideInsertLine();
+    const ov = $('#dropOverlay');
+    if (ov) ov.hidden = true;
+    d = null;
+  }
+
+  document.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    if (ev.target.closest('.dt-x, .dock-act')) return;
+    const mainTab = ev.target.closest('#tabsBar button[data-view]');
+    const dockTab = ev.target.closest('.dock-tab[data-dock-tab]');
+    const dockHead = !dockTab && ev.target.closest('.dock-head[data-dock-head]');
+    let v = null, fromSlot = null, sourceEl = null;
+    if (mainTab && CORE_VIEWS.includes(mainTab.dataset.view)) {
+      v = mainTab.dataset.view; fromSlot = 'main'; sourceEl = mainTab;
+    } else if (dockTab && CORE_VIEWS.includes(dockTab.dataset.dockTab)) {
+      v = dockTab.dataset.dockTab; fromSlot = dockTab.dataset.slot; sourceEl = dockTab;
+    } else if (dockHead) {
+      const sl = dockHead.dataset.dockHead;
+      const act = sl === 'right' ? layout.rightActive : layout.bottomActive;
+      if (act && CORE_VIEWS.includes(act)) { v = act; fromSlot = sl; sourceEl = dockHead.querySelector(`.dock-tab[data-dock-tab="${act}"]`) || dockHead; }
+    }
+    if (!v) return;
+    d = { view: v, fromSlot, sourceEl, x0: ev.clientX, y0: ev.clientY, active: false, hit: null };
+  });
+
+  document.addEventListener('pointermove', (ev) => {
+    if (!d) return;
+    if (!d.active) {
+      if (Math.hypot(ev.clientX - d.x0, ev.clientY - d.y0) < 6) return;
+      beginDrag(ev);
+    }
+    ev.preventDefault();
+    moveGhost(ev);
+    const hit = hitTest(ev);
+    d.hit = hit;
+    if (ghost) {
+      const hint = ghost.querySelector('.dg-hint');
+      if (hint) hint.textContent = hit ? hit.label : '松手取消';
+    }
+    updateOverlay(hit);
+  });
+
+  document.addEventListener('pointerup', () => {
+    if (!d) return;
+    const cur = d;
+    if (!cur.active) { d = null; return; }
+    suppressTabClick = true;
+    setTimeout(() => { suppressTabClick = false; }, 0);
+    const hit = cur.hit;
+    cleanup();
+    if (!hit) return;
+    if (hit.kind === 'bar') {
+      dockViewTo(cur.view, hit.slot, hit.idx);
+    } else if (hit.kind === 'zone') {
+      if (hit.slot === cur.fromSlot) return;
+      dockViewTo(cur.view, hit.slot);
+    }
+  });
+
+  document.addEventListener('pointercancel', () => { if (d) cleanup(); });
+  document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && d?.active) cleanup(); });
 })();
+
+// 3) 右上角布局快捷浮层（一键在右侧 / 底部打开任意标签页，或恢复默认布局）
+function layoutPopHtml() {
+  const row = (v) => {
+    const m = VIEW_META[v];
+    const sl = slotOfView(v);
+    const badge = sl === 'right' ? '<span class="lp-tag on">右侧</span>' : (sl === 'bottom' ? '<span class="lp-tag on">底部</span>' : '<span class="lp-tag">主区</span>');
+    return `<div class="lp-row">
+      <span class="lp-name">${icon(m.ic, 14)}<span>${esc(m.label)}</span>${badge}</span>
+      <span class="lp-btns">
+        <button class="lp-btn${sl === 'right' ? ' active' : ''}" data-lp-dock="${esc(v)}" data-lp-slot="right" title="${sl === 'right' ? '移回顶部主标签栏' : '停靠到右侧栏'}">${icon('panel', 13)}右侧</button>
+        <button class="lp-btn${sl === 'bottom' ? ' active' : ''}" data-lp-dock="${esc(v)}" data-lp-slot="bottom" title="${sl === 'bottom' ? '移回顶部主标签栏' : '停靠到底部栏'}">${icon('panel-bottom', 13)}底部</button>
+      </span>
+    </div>`;
+  };
+  const hasDock = layout.right.length > 0 || layout.bottom.length > 0;
+  return `<div class="lp-hd"><b>工作台布局</b><span class="lp-sub">拖动顶部标签也可直接分屏</span></div>
+    <div class="lp-list">${CORE_VIEWS.map(row).join('')}</div>
+    <div class="lp-foot">
+      <button class="lp-act" data-side-toggle>${icon('panel-left', 13)}${layout.sideCollapsed ? '展开左侧栏' : '收起左侧栏'}<span class="kbd">⌘B</span></button>
+      ${layout.right.length ? `<button class="lp-act" data-dock-swap="right">${icon('swap', 13)}互换主区与右侧</button>` : ''}
+      ${hasDock || layout.sideCollapsed ? `<button class="lp-act" data-layout-reset>${icon('refresh', 13)}恢复默认布局</button>` : ''}
+    </div>`;
+}
+function closeLayoutPop() { $('#layoutPop')?.remove(); }
+function openLayoutPop() {
+  if ($('#layoutPop')) return closeLayoutPop();
+  const pop = document.createElement('div');
+  pop.id = 'layoutPop';
+  pop.className = 'layout-pop';
+  pop.innerHTML = layoutPopHtml();
+  document.body.appendChild(pop);
+}
+
+// 顶部 Tab 栏与停靠栏点击委托
+document.addEventListener('click', (ev) => {
+  if (suppressTabClick) return;
+  const tabBtn = ev.target.closest('#tabsBar button[data-view]');
+  if (tabBtn) return setView(tabBtn.dataset.view);
+  const undockBtn = ev.target.closest('[data-undock]');
+  if (undockBtn) { ev.stopPropagation(); return undockView(undockBtn.dataset.undock, false); }
+  const undockFocus = ev.target.closest('[data-undock-focus]');
+  if (undockFocus && undockFocus.dataset.undockFocus) { ev.stopPropagation(); return undockView(undockFocus.dataset.undockFocus, true); }
+  const dockTab = ev.target.closest('.dock-tab[data-dock-tab]');
+  if (dockTab) return setView(dockTab.dataset.dockTab);
+  const swapBtn = ev.target.closest('[data-dock-swap]');
+  if (swapBtn) { ev.stopPropagation(); return swapDockWithMain(swapBtn.dataset.dockSwap); }
+  const moveBtn = ev.target.closest('[data-dock-move]');
+  if (moveBtn && moveBtn.dataset.dockMove) { ev.stopPropagation(); return dockViewTo(moveBtn.dataset.dockMove, moveBtn.dataset.toSlot); }
+  const colBtn = ev.target.closest('[data-dock-collapse]');
+  if (colBtn) { ev.stopPropagation(); return toggleDock(colBtn.dataset.dockCollapse); }
+  const sideBtn = ev.target.closest('[data-side-toggle]');
+  if (sideBtn) { ev.stopPropagation(); return toggleSide(); }
+  const lm = ev.target.closest('[data-layout-menu]');
+  if (lm) { ev.stopPropagation(); return openLayoutPop(); }
+  const lpd = ev.target.closest('[data-lp-dock]');
+  if (lpd) {
+    ev.stopPropagation();
+    const v = lpd.dataset.lpDock, sl = lpd.dataset.lpSlot;
+    if (slotOfView(v) === sl) undockView(v, false);
+    else dockViewTo(v, sl);
+    return;
+  }
+  if (ev.target.closest('[data-layout-reset]')) { ev.stopPropagation(); closeLayoutPop(); return resetWorkspaceLayout(); }
+  if ($('#layoutPop') && !ev.target.closest('#layoutPop')) closeLayoutPop();
+});
 
 // 顶部只留用户常看的几页（2026-11-30：邮箱 tab 换成笔记）；隐藏页的视图代码和后端接口仍保留
 const VIEWS = [['chat', 'chat', '聊天'], ['notes', 'notes', '笔记'], ['wall', 'monitor', '会话监控'], ['accounts', 'wallet', '模型池'], ['selfiter', 'refresh', '自迭代']];
@@ -5501,11 +6386,15 @@ function paletteItems() {
   }
   VIEWS.forEach(([v, ic, t], i) => out.push({ sec: '页面', ic, t, s: `⌥${i + 1}`, run: () => setView(v) }));
   out.push({ sec: '页面', ic: 'clock', t: '定时任务', s: '', run: () => setView('schedules') });
+  out.push({ sec: '布局', ic: 'panel', t: '右侧分屏打开笔记（或收起右侧栏）', s: '⌘\\', run: () => (slotOfView('notes') === 'right' ? toggleDock('right') : dockViewTo('notes', 'right')) });
+  out.push({ sec: '布局', ic: 'monitor', t: '右侧分屏打开会话监控', s: '', run: () => dockViewTo('wall', 'right') });
+  out.push({ sec: '布局', ic: 'panel-bottom', t: '底部分屏打开会话监控', s: '', run: () => dockViewTo('wall', 'bottom') });
+  out.push({ sec: '布局', ic: 'panel-left', t: '收起 / 展开左侧栏', s: '⌘B', run: () => toggleSide() });
+  out.push({ sec: '布局', ic: 'refresh', t: '恢复默认网页布局', s: '', run: () => resetWorkspaceLayout() });
   for (const f of state.films) out.push({ sec: '操作', ic: 'plus', t: `给 ${f.title} 开新功能`, s: '', run: () => pitchModal(f.id) });
   out.push({ sec: '操作', ic: 'plus', t: '登记一个项目', s: '', run: () => greenlightModal() });
   if (inbox.length) out.push({ sec: '操作', ic: 'arrow-d', t: '逐件处理等你的事', s: '⌘J', run: () => nextPending(0) });
   out.push({ sec: '操作', ic: 'contrast', t: '切换主题（跟随系统 / 浅色 / 深色）', s: '', run: cycleTheme });
-  out.push({ sec: '操作', ic: 'panel', t: '收起 / 展开右侧栏', s: '⌘\\', run: () => togglePanel() });
   if (window.Notification && Notification.permission === 'default') out.push({ sec: '操作', ic: 'bell', t: '开启桌面提醒（有事等你时通知）', s: '', run: () => Notification.requestPermission().then((p) => toast(p === 'granted' ? '已开启桌面提醒' : '没有开启桌面提醒')) });
   if (Object.values(live).some((l) => !l.waiting)) out.push({ sec: '操作', ic: 'stop', t: '打断所有正在忙的会话', s: '/stopall', run: () => camApi({ action: 'interrupt-all' }) });
   out.push({ sec: '操作', ic: 'news', t: '现在要一份简报', s: '', run: () => api('/api/camera', { action: 'digest-now' }).then((d) => toast(d.result)).catch((e) => toast(e.message)) });
@@ -5551,18 +6440,21 @@ $('#palette').addEventListener('keydown', (ev) => {
 document.addEventListener('keydown', (ev) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.tagName) || ev.target.isContentEditable;
   const mod = ev.metaKey || ev.ctrlKey;
+  if (ev.key === 'Escape' && $('#layoutPop')) closeLayoutPop();
   if (mod && ev.key.toLowerCase() === 'k') { ev.preventDefault(); return $('#palette').hidden ? openPalette() : closePalette(); }
-  if (mod && ev.key.toLowerCase() === 'e' && view === 'notes') { ev.preventDefault(); return toggleNotesMode(); }
-  if (mod && ev.key.toLowerCase() === 's' && view === 'notes') { ev.preventDefault(); return saveNoteNow(); }
-  if (mod && ev.key === '\\') { ev.preventDefault(); return togglePanel(); }
+  const inNotes = isViewVisible('notes') && (ev.target.closest?.('#view-notes') || layout.mainActive === 'notes');
+  if (mod && ev.key.toLowerCase() === 'e' && inNotes) { ev.preventDefault(); return toggleNotesMode(); }
+  if (mod && ev.key.toLowerCase() === 's' && inNotes) { ev.preventDefault(); return saveNoteNow(); }
+  if (mod && ev.key === '\\') { ev.preventDefault(); return toggleDock('right'); }
+  if (mod && ev.key.toLowerCase() === 'b' && !ev.target.closest?.('.cm-editor')) { ev.preventDefault(); return toggleSide(); }
   if (mod && ev.key.toLowerCase() === 'j') { ev.preventDefault(); return nextPending(focusEl && /^card-/.test(focusEl) ? Number(focusEl.split('-')[1]) : 0); }
   if (ev.altKey && /^Digit[1-8]$/.test(ev.code) && VIEWS[Number(ev.code.slice(5)) - 1]) { ev.preventDefault(); return setView(VIEWS[Number(ev.code.slice(5)) - 1][0]); }
-  if (!typing && !mod && ev.key === '/') { ev.preventDefault(); if (view !== 'chat') setView('chat'); return $('#input').focus(); }
+  if (!typing && !mod && ev.key === '/') { ev.preventDefault(); ensureViewVisible('chat'); return $('#input').focus(); }
 });
 document.addEventListener('click', (ev) => {
   if (ev.target.closest('[data-theme-toggle]')) return cycleTheme();
   if (ev.target.closest('[data-restart]')) return restartServer({ same: true });     // 只重启不换版本（用户 #402）；restart_auto 留给 CLI / 测试
-  if (ev.target.closest('[data-panel-toggle]')) return togglePanel();
+  if (ev.target.closest('[data-panel-toggle]')) return toggleDock('right');
   if (ev.target.closest('[data-palette]')) return openPalette();
   const cp = ev.target.closest('[data-copy]');
   if (cp) navigator.clipboard?.writeText(cp.dataset.copy).then(() => toast('已复制'), () => {});
@@ -5593,8 +6485,8 @@ document.addEventListener('click', (ev) => {
   const sl = ev.target.closest('[data-slash]');
   if (sl) return runSlash(Number(sl.dataset.slash));
 });
-window.addEventListener('resize', () => moveTabInd());
-$('#tabs').addEventListener('scroll', () => moveTabInd());
+window.addEventListener('resize', () => { clampLayoutForViewport(); moveTabInd(); remeasureNotes(); });
+$('#tabsBar')?.addEventListener('scroll', () => moveTabInd());
 applyTheme();
 
 
@@ -5683,7 +6575,7 @@ function feedOnNew(newMsgs) {
   for (const m of newMsgs) {
     const x = feedItem(m);
     if (!x) continue;
-    if (view === 'chat' && x.ch === current && !document.hidden) continue;   // 正在看的对话不重复提醒
+    if (isViewVisible('chat') && x.ch === current && !document.hidden) continue;   // 正在看的对话不重复提醒
     notifyPop(x);
   }
   renderFeedBadge();
@@ -5700,7 +6592,7 @@ document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') $('#feed
 // ---------- 同步 ----------
 // 打开已完成的功能 = 看过结果：去掉左栏的小点
 function markDoneSeen() {
-  if (view !== 'chat' || document.hidden) return;
+  if (!isViewVisible('chat') || document.hidden) return;
   const [f, s] = seqOf(current);
   const fail = markDoneSeen.fail || (markDoneSeen.fail = {});
   if (!f || !s || !unseenDone(s) || markDoneSeen.busy === current || Date.now() - (fail[current] || 0) < 60000) return;
@@ -5781,8 +6673,8 @@ async function refresh() {
         state = s;
         live = s.live || {};
         trackLive();
-        if (view === 'wall' && !renderWall.ready && state.platforms) renderWall();   // 第一次画时状态还没到（平台表、账号池是空的）：到了重画一次
-        if (view === 'accounts') {     // 账号池页跟着状态更新（额度、体检结果）；正在点按钮 / 展开时不重画
+        if (isViewVisible('wall') && !renderWall.ready && state.platforms) renderWall();   // 第一次画时状态还没到（平台表、账号池是空的）：到了重画一次
+        if (isViewVisible('accounts')) {     // 账号池页跟着状态更新（额度、体检结果）；正在点按钮 / 展开时不重画
           const ap = $('#view-accounts'), h = acctPageHtml();
           if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('details[open]')) { ap.innerHTML = h; acctPageLast = h; }
         }
@@ -5805,7 +6697,7 @@ async function refresh() {
       }
       renderAll(false);
       feedOnNew(newMsgs);
-      if (view === 'board') renderBoard();
+      if (isViewVisible('board')) renderBoard();
     } catch (e) { console.error(e); }
   })();
   await refreshing;
@@ -5824,8 +6716,8 @@ function startEvents() {
 function poll() { clearInterval(pollTimer); pollTimer = setInterval(refresh, 1500); }
 setInterval(refresh, 10000);   // 兜底：tmux 层面的变化
 const initial = readHash();
-if (initial) { current = initial.channel; view = initial.view; focusEl = initial.focus; }
-setView(view, true);
+if (initial) { current = initial.channel; focusEl = initial.focus; layout = layoutActivate(layout, initial.view); }
+applyLayout({ noHash: true });
 history.replaceState(null, '', hashOf());
 $('#input').value = drafts[current] || ''; autosize();
 refresh().then(() => { renderMessages(true); if (focusEl) flashTo(focusEl); pollDetail(); });
