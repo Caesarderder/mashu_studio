@@ -8,7 +8,8 @@
 
 | 功能 | 执行者 | 交付 / 状态 | 方案 |
 | --- | --- | --- | --- |
-| #26 agy-live-ux 实时消息同步与插话注入体验改造 | 待批准开工（推荐预设 p-1） | 改 `live_parsers.py`（`agy_tool_info` / `thinking_preview` / `turn_input`）、`studio.py`（`deliver` 运行中 agy 分流、`cmd_hook_prompt --agy` `PreInvocation` 原位注入、`live_replies` 增思考/待注入/触发字段）、`web/app.js` & `web/style.css`（`liveHtml` 思路/待读入/修 `收到：` 旧消息 Bug，不碰右上角 `[data-restart]`）、`docs/references/platforms.md`、`tests/test_agy_live_ux.py` | `.mashu/plans/agy-live-ux.md` |
+| #26 agy-live-ux 实时消息同步与插话注入体验改造 | 橄榄树（进行中） | 改 `live_parsers.py`（`agy_tool_info` / `thinking_preview` / `turn_input`）、`studio.py`（`deliver` 运行中 agy 分流、`cmd_hook_prompt --agy` `PreInvocation` 原位注入、`live_replies` 增思考/待注入/触发字段）、`web/app.js`（仅 `liveHtml`/实时气泡相关）& `web/style.css`（仅 `.live-*`/`.lv-*` 样式，不碰右上角 `[data-restart]` 与分屏布局）、`docs/references/platforms.md`、`tests/test_agy_live_ux.py` | `.mashu/plans/agy-live-ux.md` |
+| #25 侧边栏优化，网页可拖拽布局 | 原来你什么都不要（进行中） | 去掉原右侧 `#panel`，将顶部 tab 与页面升级为可拖拽分屏/停靠布局；只改 `web/index.html`、`web/app.js`（顶栏 tab / 拖拽分屏与布局区，不碰 `liveHtml` 与 `[data-restart]`）、`web/style.css`（布局/拖拽/容器样式，不碰 `.lv-*`）、`tests/test_web_layout.py` | 用户网页直开 |
 | #18 gemini-quota 额度改读 agy /quota + 左下角用量面板重做 | 已完成并上线（4685784、2c9fec4、e35ab4c） | accounts.py `GeminiOps.quota`/`parse_agy_quota`；studio.py 只改 Gemini 体检循环里失败时保留旧值的处理，status_data 只增用量字段；web 改左下角整个 `#sideFoot`、模型池 Gemini 卡片 | `.mashu/plans/gemini-quota.md` |
 | #17 stable-runtime 线上跑稳定快照（发布 = 重启服务） | 已上线（线上 13bad01，15:10 发布） | `bin/mashu` 分流器、`bin/mashu-dev`、`start.sh` 服务路径、studio.py 路径常量 + `MASHU_CONTENT` + `cmd_release`/`runtime_info`/`cmd_restart_server`、`status_data` 只加 `runtime` 字段、server.py 重启接口、web 右上角。不碰 #16 的通信命令/hook_prompt/卡片，不碰 #15 的左栏 | `.mashu/plans/stable-runtime.md` |
 | #16 agent-cli 统一收发 + 收件箱分拣 + agent 友好输出 | 已上线（b1b5703…e164ae5） | 新增 `cmd_me/inbox/send/reply/forward/close`、`resolve_address`、`triage_reports`、`fail()`；旧通信命令改为别名；`reports` 加列；hook_prompt 摘要；web 卡片类型/过时；提示词瘦身。`peer` 只调用 #15 的函数，不改其表 | `.mashu/plans/agent-cli.md` |
@@ -21,6 +22,10 @@
 **验收**：每个功能的 AC 写在方案里；交付后由子脑请主脑跑 `bin/mashu-dev release` 过检查发布上线（网页「重启服务」只重启不换版本），上线后子脑用 HTTP/curl 核对接口才算上线。
 
 **待决**：
+- **#25 ↔ #26 并行分工（2026-11-30 星期一）**：
+  - `#25`（原来你什么都不要）负责 `web/index.html`、`web/app.js` 的顶栏 tab / `#panel` 撤除 / 拖拽分屏与停靠布局、`web/style.css` 的布局与容器响应式样式、`tests/test_web_layout.py`。**不碰** `liveHtml` / `renderLive` / `detailHtml` 实时气泡区、**不碰**右上角 `[data-restart]`（`.mashu/invariants.json` 保护）、**不碰** `mashu/*.py`。
+  - `#26`（橄榄树）负责 `mashu/live_parsers.py`、`mashu/studio.py`、`docs/references/platforms.md`、`tests/test_agy_live_ux.py`；在 `web/app.js` **仅改** `liveHtml` / 实时气泡与本轮触发逻辑，在 `web/style.css` **仅改** `.live-*` / `.lv-*` 样式。**不碰** `web/index.html`、顶栏 tab / 拖拽分屏布局、右上角 `[data-restart]`。
+  - **共享文件 `web/app.js`、`web/style.css` 纪律**：编辑前重读最新内容；提交时用 `git add -p` 只暂存自己的 hunk，确认 `git diff --cached` 不含对方改动再提交（严禁整文件提交把对方未提交改动串进去）。撞车先 `mashu send #<对方> "…"` 协商。
 - **#17 ↔ #18 并行分工（2026-11-27 星期五）**：
   - #18 在 studio.py 里只改 Gemini 体检循环（`refresh_accounts` 一带，约 2250–2300 行）的额度失败处理，以及 `mashu account` 的 Gemini 输出。主要改动放在 `mashu/accounts.py`。
   - #17 不碰这些地方。#18 也不碰路径常量、`cmd_release`/`cmd_restart_server`、`status_data`、argparse 里的 release 段。
