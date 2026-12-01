@@ -1420,7 +1420,7 @@ function renderGeminiCard(data) {
   if (!data.available || !geminiQuotaReal(data)) {
     const lastAt = data.at || (gmAcct && gmAcct.last_check) || null;
     const ageStr = lastAt ? quotaAgeLong(lastAt) : '';
-    const reason = data.reason || err || (data.source === 'api_placeholder' ? '未能从 agy /quota 获取真实额度（旧接口仅返回占位值）' : 'agy /quota 暂无额度数据');
+    const reason = data.reason || err || (data.source === 'api_placeholder' ? '旧数据是占位值，不是真实额度' : '麻薯不再查 Gemini 额度，没有上次记下的数据');
     const txt = `额度未知${ageStr ? ` · ${ageStr}` : ''}`;
     return qfCard('gemini', 'Gemini', slots, '', '', `<div class="qf-empty">${esc(txt)}</div>`, `<span class="qf-empty">${esc(txt)}</span>`, `Gemini：${reason}\n点击查看详情`);
   }
@@ -1557,7 +1557,7 @@ function quotaPopHtml(prov) {
         body = head + geminiQuotaBars(gq.models || []);
       }
     } else {
-      body = head + `<div class="hint">额度未知（未能从 agy /quota 获取真实额度${err ? `：${esc(err)}` : ''}）</div>`;
+      body = head + `<div class="hint">额度未知（麻薯不再查 Gemini 额度${err ? `：${esc(err)}` : ''}）</div>`;
     }
   } else if (prov === 'opencode') {
     const oc = L.opencode || {};
@@ -2739,7 +2739,7 @@ function detailHtml(d) {
               ? [gmWin.h5 ? `5 小时剩 ${Math.round(gmWin.h5.remaining * 100)}%` : '', gmWin.wk ? `周剩 ${Math.round(gmWin.wk.remaining * 100)}%` : ''].filter(Boolean).join(' · ')
               : `剩 ${Math.round(L.remaining * 100)}%`,
             geminiQuotaTip(L, L.error) || [L.low_model ? `最低 ${L.low_model}` : '', L.reset ? resetText(L.reset) : ''].filter(Boolean).join(' · '))
-        : L.source === 'api_placeholder' ? chip('额度', '额度未知', '未能从 agy /quota 获取真实额度') : '']
+        : L.source === 'api_placeholder' ? chip('额度', '额度未知', '麻薯不再查 Gemini 额度，没有上次记下的数据') : '']
     : (d.provider === 'opencode'
       ? [L.today != null ? chip('今日花费', `$${(+L.today).toFixed(2)}`, L.week != null ? `本周 $${(+L.week).toFixed(2)}` : '') : '',
         L.week != null ? chip('本周花费', `$${(+L.week).toFixed(2)}`) : '']
@@ -4336,7 +4336,7 @@ function acctRow(a) {
     <span class="ac-t" title="最近续期 / 体检">${a.last_refresh ? `续期 ${ago(a.last_refresh)}前` : ''}${a.last_check ? ` · 体检 ${ago(a.last_check)}前` : ''}</span>
     <span class="ac-acts">
       ${a.default || a.platform === 'gemini' ? '' : btn('default', '设为默认', '没指定号、额度又差不多时优先用它；左下角显示默认号的额度')}
-      ${btn('check', '体检', a.platform === 'gemini' ? '用 RT 续期并查一次额度' : '读登录状态；池里的号超过 7 天没续期会用 RT 续一次')}
+      ${btn('check', '体检', a.platform === 'gemini' ? '不再主动查询：麻薯不起 agy、不续期、不查额度，只保留上次记下的值' : '读登录状态；池里的号超过 7 天没续期会用 RT 续一次')}
       ${a.platform === 'codex' && a.source !== 'local' && a.kind !== 'api' ? btn('relogin', '重新登录', '在这个号目录里重新跑 codex login（设备码）') : ''}
       ${a.platform === 'gemini' ? '' : btn(a.disabled ? 'enable' : 'disable', a.disabled ? '启用' : '禁用', a.disabled ? '重新参与自动选号' : '自动选号不再选它（指定了也会改为自动）')}
       ${btn('remove', '删除', a.source === 'local' && a.platform === 'codex' ? '只取消登记，不动 ~/.codex 里你自己的登录' : '删掉这个号的登录文件和记录', 'danger')}
@@ -4510,8 +4510,8 @@ function acctPageHtml() {
   const gmBody = !g ? '<div class="hint">还没登记：点「登记 / 同步本机 agy 登录」</div>'
     : acctRow(g) + (gmReal && (gq.models || []).length
       ? `<details class="vd-models" open><summary>各组剩余额度（${gq.models.length} 个窗口，最低的是 ${esc(gq.low_model || '')}${gmAge ? ` · ${esc(gmAge)}` : ''}）</summary>${geminiQuotaBars(gq.models)}</details>`
-      : `<div class="hint">额度未知${g.error ? `（${esc(g.error)}）` : '（未能从 agy /quota 获取真实额度）'}</div>`);
-  const gemini = vendCard('gemini', 'Gemini（agy）', '只管本机 agy 当前登录的这一个号：后台用 RT 续期，通过 agy /quota 查各组剩余额度；不加第二个号、不切号（Google 在封第三方工具走 Antigravity 登录、多号轮换的号）。要换号就自己在终端运行 agy 重新登录，麻薯会自动跟上',
+      : `<div class="hint">额度未知${g.error ? `（${esc(g.error)}）` : '（麻薯不再查 Gemini 额度，没有上次记下的数据）'}</div>`);
+  const gemini = vendCard('gemini', 'Gemini（agy）', '只管本机 agy 当前登录的这一个号。麻薯已停用对 agy 的一切调用：不起 agy、不续期、不切号、不直连 Google，额度只显示上次手动登记时记下的值，不会自动刷新。要换号就自己在终端运行 agy 重新登录；麻薯不会替它切号',
     gmBody,
     `<button class="btn small" data-acct-add="gemini-local" title="把本机 agy 现在的登录（钥匙串）登记进来；已经登记过的会换成现在这个号">登记 / 同步本机 agy 登录</button>`);
   const opencode = vendCard('opencode', 'OpenCode', '按量付费，没有账号额度；提供方和密钥在 OpenCode 自己的配置里',
@@ -4520,7 +4520,7 @@ function acctPageHtml() {
   const rules = vendCard('rules', '预设、选号与体检', '',
     `<ul class="vd-rules"><li><b>预设与备选</b>：优先级为「对话单改字段 &gt; 对话选的预设 &gt; 功能开工配置 &gt; 角色默认预设 &gt; CLI 默认」。开新会话时若 CLI 不可用、指定号异常或已知额度 ≥ ${esc(String(state.preset_fallback_pct ?? 95))}%，自动按备选链切换（最多 3 跳，不改对话偏好，恢复会话不换）。</li>
       <li><b>Codex 选号</b>：预设/对话指定的号 &gt; 自动（状态正常、没禁用、额度剩得最多；一样多时默认号优先）。API 号仅手动选择或设为默认时使用。只在新会话开工时选，会话中途不换号。</li>
-      <li><b>体检</b>：后台每 10 分钟（Gemini）/ 30 分钟（Codex）一次：Gemini 快过期前用 RT 续期并查额度；Codex 读登录状态，麻薯自己持有的号超过 7 天没续期就续一次（本机号让 Codex 自己续）。</li>
+      <li><b>体检</b>：Gemini 不再体检（不起 agy、不续期、不查额度，额度保留上次的值）；Codex 后台每 30 分钟一次读登录状态，麻薯自己持有的号超过 7 天没续期就续一次（本机号让 Codex 自己续）。</li>
       <li><b>凭据</b>：统一存在 <code>state/studio.json</code>（0600）与各号运行时目录里，页面和日志里不显示。</li></ul>`,
     `<button class="btn small" data-acct-checkall title="马上给所有号体检一次（续期 + 查额度）">${icon('refresh', 13)}全部体检</button>`);
   return `<div id="acctPage"><h2>模型池</h2><p class="hint">管理模型预设、各角色默认预设，以及各家 CLI 的账号与额度。</p>
