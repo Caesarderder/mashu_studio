@@ -212,10 +212,18 @@ related:
 
 外部卡片：`cards` 每项 `{ref, key, title, text, summary, options, url, web_only, source}`。麻薯建成直接到用户手上的上报（`meta.external=1`），**只有用户能在网页回答**，子脑 / 主脑不能代答；按 `ref` 去重，用户静默过的不再出；`key` 对不上功能的进项目频道；`web_only` 的只显示「去外部网页处理」。`close` 每项 `{ref, answer, deliver}`：外部那边已处理，麻薯关卡片，`deliver` 投给该功能的执行者（没在跑就带着消息拉起一个）。`messages` 每项 `{key, text}`：有 `key` 投给执行者，没有就发到项目频道。
 
-## 功能 worktree（子脑按功能决定，#23）
+## 功能 worktree（子脑按功能决定，#23 / #27）
 
 **隔不隔离由子脑决定，不需要用户拍板。** 默认不隔离：执行者在工程目录里做，靠子脑在法典里分好工。子脑判断某个功能该隔离时，执行者就在独立的 git worktree 里做，做完自动合回。
 
+- **分级判断清单（开功能前先查在跑会话、范围与 `.mashu/hotspots.txt`）**：
+  - **开 `--worktree` 隔离**：① `--touches` 与在跑功能范围重叠或命中 `.mashu/hotspots.txt` 热点文件；② 改动面大、跨模块重构，半成品可能影响同仓库其他会话测试或构建；③ 周期长、探索/试验性强、可能整体放弃。
+  - **留主目录（不隔离）**：与在跑会话无范围重叠、不碰核心热点的独立小功能或小修，直接在主工作区按法典分区开发，省去 worktree 创建与合回成本。
+  - **防漏判与网页直开兜底**：子脑执行 `mashu new-feature` 未传 `--worktree` 但存在范围重叠、命中热点或任一方未声明范围时，CLI 文本与 `--json`（`worktree_advice`）会输出建议并在开工审批卡写明工作区模式，不硬性拦截；用户从网页直开功能且项目已有在跑会话时，系统自动通知子脑核对 `.mashu/codex.md` 分工与后续隔离策略。
+- **跨 worktree 协同与防合回冲突（最佳实践）**：
+  - **通信全程互通**：主目录与 worktree 共享同一份工程法典（`.mashu/codex.md`）、协作板（`.mashu/board.jsonl`，`mashu sync` / `mashu send @crew`）和点对点 CLI（`mashu send #N`）。`parallel_roster` 会标注每个活跃会话的模式（`[主目录]` 或 `[worktree: mashu/<key>]`），方便团队感知隔离状态。
+  - **实时范围追踪与对齐提醒**：`edit_guard` 对 worktree 内写入同样生效——受保护文件（`.mashu/codex.md`、`state.json`、`acceptance.json`）照常拦截；修改声明外文件自动补记进本功能 `claims.extra`；不给隔离 worktree 误加主目录 `take_hotspot` 硬锁，但在与其他活跃会话范围重叠时往协作板写带「跨 worktree 对齐接口」提示的提醒（按 `(功能, 文件, 对方)` 15 分钟冷却去重防刷屏）。
+  - **合回前防冲突**：改共享接口、数据结构或公共契约时主动发 `mashu send @crew`，收到重叠提醒先 `mashu send #N` 点对点对齐再继续改，把冲突消灭在 `finish` rebase 之前。
 - **怎么定**：
   - 开功能时 `mashu new-feature … --worktree`；
   - 或者在执行者开工前 `mashu worktree on|off --feature <key>`。

@@ -2672,15 +2672,52 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
         pr_obj = preset_by_id(ex.get('preset')) if ex.get('preset') else None
         exec_txt = (f'预设「{pr_obj["name"]}」（{exec_label(ex["cli"], ex["model"], ex["effort"])}）' if pr_obj
                     else exec_label(ex['cli'], ex['model'], ex['effort']))
+        conf = wtree.load_conf(f['path'])
+        if data.get('workdir'):
+            ws_txt = f'指定目录（{data["workdir"]}）'
+        elif wants_worktree(data, conf):
+            ws_txt = f'独立 worktree（`{wtree.branch_name(key)}`）'
+        else:
+            adv = _worktree_advice(conn, f, key, touches)
+            if adv['should_consider']:
+                peer_str = '、'.join(f'#{p["num"]}' for p in adv['peers'])
+                if any('范围重叠' in r for r in adv['reasons']):
+                    ws_txt = f'主工作区（与 {peer_str} 存在范围重叠，开工前可按需隔离）'
+                else:
+                    ws_txt = f'主工作区（与 {peer_str} 并发且命中热点/范围未明，开工前可按需隔离）'
+            else:
+                ws_txt = '主工作区'
         text = (f'申请开工 {seq_label(f, key)}：{title or slug}\n\n执行者：{exec_txt}\n'
+                f'工作区：{ws_txt}\n'
                 f'token 预算：{budget_label(budget_cfg)}\n\n需求：{brief}'
                 + (f'\n\n方案（docs/plan.md）：\n{plan}' if plan else ''))
         create_report(conn, 'gate', by, f['id'], key, text, summary=f'批准开工 #{num}：{title or slug}',
                       options=['批准开工', '先别'], gate='kickoff', meta=dict(exec=ex, budget=budget_cfg))
         return f, key, None
+    existing_crews = []
+    if not by:
+        seen_ek = set()
+        for oc in rows(conn, f'SELECT c.seq_key, c.name, s.title FROM cameras c LEFT JOIN sequences s ON '
+                       f's.film_id=c.film_id AND s.key=c.seq_key WHERE c.film_id=? AND c.role="crew" '
+                       f'AND c.state IN {LIVE} ORDER BY c.id', f['id']):
+            ok = oc.get('seq_key')
+            if not ok or ok == key or ok in seen_ek:
+                continue
+            seen_ek.add(ok)
+            odata = seq_state(f, ok)
+            ow = feature_worktree(odata)
+            wt_tag = f'[worktree: {ow["branch"]}]' if ow else '[主目录]'
+            existing_crews.append(f'#{seq_num(ok)} {oc.get("title") or ok}（{oc["name"]}，{wt_tag}）')
     need = (brief or '').strip() or (f'（没写需求，只有标题「{title or slug}」。先看标题、项目资料和最近的对话推断；'
                                      '推断不了就 mashu send up 问一句，别凭空开工）')
     cam, _ = request_crew(conn, f, key, continue_prompt(f, key, f'新功能的需求（来自{by["name"] if by else "用户"}）：\n{need}'))
+    if not by and existing_crews:
+        wt_self = '独立 worktree' if (wants_worktree(data, wtree.load_conf(f['path'])) and not data.get('workdir')) else '主目录'
+        post(conn, 'system', f['id'], 'notice',
+             f'用户从网页直开了并发功能 #{num}（{title or slug}，{wt_self}），'
+             f'项目当前已有在跑功能：{"、".join(existing_crews)}。'
+             f'请核对 .mashu/codex.md 补充分工，后续再开冲突/大改功能注意加 --worktree 隔离。',
+             target=f'producer:{f["id"]}')
     return f, key, cam
 
 
@@ -6335,7 +6372,9 @@ def parallel_roster(conn, f):
             tag = '（等结单审核）'
         elif seq_done(data) or seq_flag(conn, f, c['seq_key'], 'archive', data):
             tag = '（收尾后追加中）'
-        lines.append(f'#{seq_num(c["seq_key"])} {c["title"]} · {c["name"]}{tag}')
+        wt = feature_worktree(data)
+        mode_tag = f' [worktree: {wt["branch"]}]' if wt else ' [主目录]'
+        lines.append(f'#{seq_num(c["seq_key"])} {c["title"]} · {c["name"]}{tag}{mode_tag}')
     return '当前并行功能（自动）\n' + ('\n'.join(lines) or '无')
 
 
@@ -6562,6 +6601,98 @@ def path_owner(conn, f, rel, exclude_key):
         if any(claim_match(rel, p) for p in claims_of(f, other)):
             return other
     return None
+
+
+def _pat_overlaps(a, b):
+    """精准判断两个路径/glob 是否可能重叠，避免 *.md 这类空前缀通配符与无关路径误判重叠。"""
+    a, b = a.strip(), b.strip()
+    if not a or not b:
+        return False
+    ha = any(ch in a for ch in '*?[')
+    hb = any(ch in b for ch in '*?[')
+    if not ha and not hb:
+        return claim_match(a, b) or claim_match(b, a)
+    if not ha:
+        pa = a.rstrip('/')
+        return claim_match(a, b) or glob_prefix(b).startswith(pa + '/')
+    if not hb:
+        pb = b.rstrip('/')
+        return claim_match(b, a) or glob_prefix(a).startswith(pb + '/')
+    pa, pb = glob_prefix(a), glob_prefix(b)
+    if pa and pb:
+        return pa.startswith(pb) or pb.startswith(pa)
+    sa, sb = Path(a).suffix, Path(b).suffix
+    if sa and sb and not any(ch in sa + sb for ch in '*?[') and sa != sb:
+        return False
+    return globs_overlap(a, b)
+
+
+def _worktree_advice(conn, f, key, touches=None):
+    """检查未开隔离的新功能是否与在跑写会话范围重叠、命中热点或存在未声明范围，返回防漏判建议（不拦截）。"""
+    data = seq_state(f, key) or {}
+    conf = wtree.load_conf(f['path'])
+    empty = dict(should_consider=False, reasons=[], peers=[], command='')
+    if wants_worktree(data, conf) or data.get('workdir'):
+        return empty
+    others = []
+    seen = set()
+    for oc in rows(conn, f'SELECT * FROM cameras WHERE role="crew" AND film_id=? AND state IN {ACTIVE} ORDER BY id', f['id']):
+        other = oc.get('seq_key')
+        if not other or other == key or other in seen:
+            continue
+        if not stage_writes(f, other, oc['stage_no']):
+            continue
+        seen.add(other)
+        others.append((other, oc))
+    if not others:
+        return empty
+    mine = list(touches) if touches is not None else claims_of(f, key)
+    hs = hotspots(f)
+    reasons = []
+    peer_keys = []
+
+    def add_peer(ok):
+        if ok not in peer_keys:
+            peer_keys.append(ok)
+
+    if not mine:
+        reasons.append('本功能尚未声明改动范围（--touches），且项目已有在跑功能')
+        for ok, _ in others:
+            add_peer(ok)
+    else:
+        for ok, _ in others:
+            theirs = claims_of(f, ok)
+            onum = seq_num(ok)
+            if not theirs:
+                reasons.append(f'在跑功能 #{onum} 尚未声明改动范围')
+                add_peer(ok)
+                continue
+            hit = next(((a, b) for a in mine for b in theirs if _pat_overlaps(a, b)), None)
+            if hit:
+                reasons.append(f'与在跑功能 #{onum} 改动范围重叠（{hit[0]} ↔ {hit[1]}）')
+                add_peer(ok)
+        hit_hots = [h for h in hs if any(_pat_overlaps(a, h) for a in mine)]
+        if hit_hots:
+            reasons.append(f'命中项目热点文件（{"、".join(hit_hots[:3])}）且项目已有在跑功能')
+            for ok, _ in others:
+                add_peer(ok)
+    if not reasons:
+        return empty
+    peers = []
+    for ok in peer_keys:
+        odata = seq_state(f, ok) or {}
+        peers.append(dict(
+            key=ok,
+            num=seq_num(ok),
+            title=odata.get('title') or ok,
+            worktree=bool(feature_worktree(odata)),
+        ))
+    return dict(
+        should_consider=True,
+        reasons=reasons,
+        peers=peers,
+        command=f'mashu worktree on --feature {key}',
+    )
 
 
 def git_head(path):
@@ -11007,28 +11138,69 @@ def take_hotspot(conn, f, key, rel):
     return None
 
 
+EDIT_REMIND_COOLDOWN = 900
+
+
+def _should_remind_edit(conn, film_id, key, rel, owner, now=None):
+    """按 (film_id, seq_key, rel, owner) 冷却去重协作板「写入提醒」，避免重复编辑同一文件刷屏。"""
+    now = time.time() if now is None else float(now)
+    mk = f'edit_remind:{film_id}:{key}:{rel}:{owner}'
+    prev = meta_get(conn, mk)
+    try:
+        if prev is not None and (now - float(prev)) < EDIT_REMIND_COOLDOWN:
+            return False
+    except (TypeError, ValueError):
+        pass
+    meta_set(conn, mk, str(now))
+    return True
+
+
 def edit_guard(conn, c, f, fp):
+    if not fp:
+        return None
     try:
         p, root = Path(fp).resolve(), Path(f['path']).resolve()
     except (OSError, RuntimeError):
         return None
-    if root not in p.parents:
-        return None
-    rel = str(p.relative_to(root))
+    key = c['seq_key']
+    data = seq_state(f, key) if key else None
+    wt = feature_worktree(data)
+    in_worktree = False
+    rel = None
+    if wt:
+        try:
+            wt_root = Path(wt['path']).resolve()
+        except (OSError, RuntimeError):
+            wt_root = None
+        if wt_root and wt_root in p.parents:
+            rel = p.relative_to(wt_root).as_posix()
+            in_worktree = True
+    if rel is None:
+        if root not in p.parents:
+            return None
+        rel = p.relative_to(root).as_posix()
     if rel == '.mashu/codex.md':
         return '工程法典由子脑维护，请用 mashu tell 提交分工建议。'
     if rel.startswith('.mashu/'):
         if p.name in ('acceptance.json', 'state.json'):
             return 'acceptance.json 和 state.json 只能用 mashu ac / mashu feature 修改'
         return None
-    key = c['seq_key']
-    if any(claim_match(rel, pattern) for pattern in hotspots(f)):
+    if not key:
+        return None
+    if not in_worktree and any(claim_match(rel, pattern) for pattern in hotspots(f)):
         denied = take_hotspot(conn, f, key, rel)
         if denied:
             return denied
     owner = path_owner(conn, f, rel, key)
-    if owner:
-        board_post(f, '写入提醒', f'#{seq_num(key)} 正在编辑 {rel}，与 #{seq_num(owner)} 的范围重叠。请按法典分区编辑。')
+    if owner and _should_remind_edit(conn, f['id'], key, rel, owner):
+        owner_wt = bool(feature_worktree(seq_state(f, owner)))
+        if in_worktree or owner_wt:
+            me_lbl = f'#{seq_num(key)}（worktree）' if in_worktree else f'#{seq_num(key)}'
+            ow_lbl = f'#{seq_num(owner)}（worktree）' if owner_wt else f'#{seq_num(owner)}'
+            msg = f'{me_lbl}正在编辑 {rel}，与 {ow_lbl} 的范围重叠。请用 mashu send #{seq_num(owner)} 对齐接口，避免合回冲突。'
+        else:
+            msg = f'#{seq_num(key)} 正在编辑 {rel}，与 #{seq_num(owner)} 的范围重叠。请按法典分区编辑。'
+        board_post(f, '写入提醒', msg)
     if '.local' in Path(rel).parts:      # 被 git 忽略的本机产物（评测输出等）不算改动范围（自迭代 #131）
         return None
     if not any(claim_match(rel, x) for x in claims_of(f, key)):
@@ -13812,13 +13984,26 @@ def cmd_pitch(args):
         fail('pitch_failed', str(exc), fix='mashu help new-feature', exit_code=EXIT_ERR)
     if c:
         record_decision(conn, c, f['id'], key, f'开新功能 {seq_label(f, key)}：{args.title or args.slug}（等用户批准开工）')
+    advice = _worktree_advice(conn, f, key, args.touches) if (c and not getattr(args, 'worktree', False)) else None
+    if advice and not advice.get('should_consider'):
+        advice = None
     payload = dict(film=f['id'], key=key, label=seq_label(f, key), kickoff_pending=not cam,
-                   camera=dict(id=cam['id'], name=cam['name'], state=cam['state']) if cam else None)
+                   camera=dict(id=cam['id'], name=cam['name'], state=cam['state']) if cam else None,
+                   worktree_advice=advice)
+    adv_line = ''
+    if advice:
+        peer_str = '、'.join(f'#{p["num"]}' for p in advice['peers'])
+        reason_str = '；'.join(advice['reasons'])
+        if not cam:
+            adv_line = (f'\n⚠ 防漏判提醒：{reason_str}。建议在用户批准开工前运行 `{advice["command"]}` 开启隔离'
+                        f'（确属无冲突小改可忽略；涉及在跑功能：{peer_str}）。')
+        else:
+            adv_line = (f'\n⚠ 并行提醒：{reason_str}（涉及在跑功能：{peer_str}），请核对 .mashu/codex.md 分工。')
     if not cam:
-        out_ok(payload, f'已开 {seq_label(f, key)}（{key}），已向用户申请批准开工；批准后执行者自动启动，在此之前不要 start / note',
+        out_ok(payload, f'已开 {seq_label(f, key)}（{key}），已向用户申请批准开工；批准后执行者自动启动，在此之前不要 start / note{adv_line}',
                as_json=getattr(args, 'json', False))
         return
-    out_ok(payload, f'已开 {seq_label(f, key)}（{key}），执行者「{cam["name"]}」{"排队中" if cam["state"] == "queued" else cam["state"]}',
+    out_ok(payload, f'已开 {seq_label(f, key)}（{key}），执行者「{cam["name"]}」{"排队中" if cam["state"] == "queued" else cam["state"]}{adv_line}',
            as_json=getattr(args, 'json', False))
 
 

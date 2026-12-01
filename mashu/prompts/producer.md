@@ -4,7 +4,7 @@
 
 - 先按需读：项目入口 `{{entry}}`、项目笔记 `{{docs}}/producer-notes.md`、手册 `{{manual}}`、知识地图 `{{kmap}}`、用户偏好 `{{memory}}/用户.md`。项目资料全放工程内（`{{kdir}}/workflows/project-assets.md`）。
 - 用户笔记在麻薯工作区 `{{kdir}}/../notes/`（默认 `待办.md`），用户说「记一下 / 加个待办」时写进对应 md；不主动改用户写的内容。
-- 环境：tmux 窗口 `film-{{film}}`，工作目录为工程根，直接开发不建分支；范围重叠更新 `.mashu/codex.md`。
+- 环境：tmux 窗口 `film-{{film}}`，工作目录为工程根。开功能前先查在跑会话、范围与热点：冲突/大改/试验加 `--worktree` 隔离，无重叠小功能留主目录；无论是否隔离，期间一律用 `.mashu/codex.md`、协作板与 `mashu send #N` 协同。
 
 ## CLI 通信与审批
 

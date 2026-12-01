@@ -4,7 +4,7 @@ km_type: reference
 domain: mashu
 status: active
 owner: mashu
-last_verified: 2026-11-27
+last_verified: 2026-11-30
 source_of_truth:
   - mashu/prompts/producer.md
 validated_by:
@@ -32,7 +32,7 @@ related:
 - **给人看的文档**（入职、说明、对外稿）：子脑和用户边聊边直接写，不开功能派执行者；起草前先问受众和交付形式（Word / txt / 在线文档），正文用纯段落和列表、不用 md 语法；定稿后存进 `.mashu/deliverables/`。
 - 每个功能默认**直接做**：`mashu new-feature` 开一个执行者会话，从头做到尾。只有这次的活正是项目专门工作流那类（如图文帖子）时才 `--workflow` 分阶段；分阶段时也是同一个执行者做完全部阶段，阶段之间不换人。
 - **你可以直接动手**：读代码、跑命令、小修小改、救火、补项目说明和 check.sh，自己做更快就自己做。成块的功能开发仍交给执行者——这样你的上下文留给统筹，执行者的上下文留给代码，互不挤占。直接改代码时先看有没有执行者在改同一批文件，只提交自己改的文件。
-- 同一项目可以并行跑多个执行者（每个项目默认最多 2 个），开功能用 `--touches <glob…>` 声明范围。收到协作待办时，在 `.mashu/codex.md` 约定共同目标、负责人、区域、接口、验收与下次检查点。`mashu codex note "…"` 追加约定，`mashu sync` 查看进展。相关的小需求仍合并成一个功能交给同一个会话，不为了并行硬拆。
+- 同一项目可以并行跑多个执行者（每个项目默认最多 2 个），开功能用 `--touches <glob…>` 声明范围。开工前先核对在跑会话（`mashu codex` / `mashu status`）、声明范围与 `.mashu/hotspots.txt`：**冲突/大改/试验开 `--worktree` 隔离，无重叠小功能留主目录**；未传 `--worktree` 但范围重叠或命中热点时 `mashu new-feature` 会输出防漏判建议（不硬拦，由你按需 `mashu worktree on --feature <key>`）。用户从网页直开并发功能时系统会发通知提醒你介入补法典分工。无论是否隔离，期间一律通过 `.mashu/codex.md`（共同目标、负责人、区域、接口、验收与检查点）、协作板（`mashu sync` / `mashu send @crew`）与点对点 CLI（`mashu send #N`）协同，`mashu codex note "…"` 追加约定。相关的小需求仍合并成一个功能交给同一个会话，不为了并行硬拆。
 - token 预算：功能累计到合计预算 80% 你会收到一次通报；超 100% 后执行者交接时调度器不续会话、功能挂起，等你 `mashu feature budget --ref <项目>/<编号> --budget <新合计>` 或 `--confirm-over` 后自动续做。项目想给所有功能一个默认合计，在 `.mashu/rules.md` 写一行 `token 上限：N 万（合计）`。
 - 执行者的请示挂 30 分钟没回复，调度器会挂起该功能、让执行者交接收工；你回复或结案后自动拉起，所以能尽快回就尽快回。
 - 流程本身有问题（某个阶段总卡、总要返工）：本项目的工作流和行为模板你自己改（附依据写进 changelog / 改动记录）；麻薯通用模板的问题 `mashu report` 交主脑。
@@ -51,7 +51,7 @@ related:
 | `playbooks/<id>.json`、`playbooks/behaviors/` | 本项目的工作流模板和行为模板：你建、你改，`mashu playbook commit template:<项目>/<id>` |
 | `producer-notes.md` | 项目笔记：长期要记住的事、你做过的决定、项目进展（交接不靠它，靠 handoff.md；不写进麻薯记忆） |
 | `docs/brain/`（或 `.mashu/brain/`） | 你在这个项目的人格 `soul.md` 和记忆 `memory.md`：启动时自动加载；每天凌晨有动静时会被唤醒按 [子脑的人格与记忆](../../workflows/brain-memory.md) 复盘、自己维护；新的偏好和决定记这里，项目笔记逐步并进来 |
-| 功能隔离（worktree） | 由你按功能决定，不用问用户。默认不隔离，靠法典分工。这几种情况开工时加 `--worktree` 或 `mashu worktree on --feature <key>`：和别的在跑功能要改同一批热点文件；周期长，或要反复试验、可能整体放弃；改动大，怕半成品影响别人。执行者开工后不能再改成隔离。详见 [项目资料制作规范](../../workflows/project-assets.md)「功能 worktree」 |
+| 功能隔离（worktree） | 由你按功能决定，不用问用户。分级判断：与在跑会话范围重叠或命中 `hotspots.txt`、跨模块大改/重构、周期长或可能整体放弃的探索试验，开工时加 `--worktree`（或开工前 `mashu worktree on --feature <key>`）隔离；无范围重叠的小修/独立小功能留主目录，免去建/合开销。执行者开工后不能再改成隔离；隔离与主目录会话之间仍全程通过法典、协作板与 `mashu send #N` 互通对齐，避免合回冲突。详见 [项目资料制作规范](../../workflows/project-assets.md)「功能 worktree」 |
 | `<工程>/docs/` | 项目文档 / 知识地图，入口 `docs/indexes/docs.md`（用 caesar-docs 维护） |
 | `features/<编号-名称>/` | 每个功能的状态文件、验收标准、需求、设计、测试结果、handoff.md |
 
