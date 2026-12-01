@@ -212,7 +212,7 @@ related:
 
 外部卡片：`cards` 每项 `{ref, key, title, text, summary, options, url, web_only, source}`。麻薯建成直接到用户手上的上报（`meta.external=1`），**只有用户能在网页回答**，子脑 / 主脑不能代答；按 `ref` 去重，用户静默过的不再出；`key` 对不上功能的进项目频道；`web_only` 的只显示「去外部网页处理」。`close` 每项 `{ref, answer, deliver}`：外部那边已处理，麻薯关卡片，`deliver` 投给该功能的执行者（没在跑就带着消息拉起一个）。`messages` 每项 `{key, text}`：有 `key` 投给执行者，没有就发到项目频道。
 
-## 功能 worktree（子脑按功能决定，#23 / #27）
+## 功能 worktree（子脑按功能决定，#23）
 
 **隔不隔离由子脑决定，不需要用户拍板。** 默认不隔离：执行者在工程目录里做，靠子脑在法典里分好工。子脑判断某个功能该隔离时，执行者就在独立的 git worktree 里做，做完自动合回。
 
