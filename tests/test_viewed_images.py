@@ -163,6 +163,31 @@ class PersistReplyImages(Base):
         self.assertEqual(studio.turn_images_of(self.conn, None), [])
 
 
+class InterruptKeepsImages(Base):
+    """打断一轮时，已经写出来的半截回复也带上这一轮读过的图（去重、保序）。"""
+
+    def test_interrupted_partial_reply_carries_turn_images(self):
+        now = time.time()
+        self.conn.execute("INSERT INTO cameras(role, film_id, seq_key, name, state, prompt, claude_sid, pane, last_active, last_stop, updated) "
+                          "VALUES('assistant', NULL, NULL, '主脑', 'busy', '', 'sid-int', '%9', ?, 0, ?)", (now, now))
+        self.conn.commit()
+        cam = studio.camera(self.conn, self.conn.execute('SELECT MAX(id) n FROM cameras').fetchone()[0])
+        saved = {k: getattr(studio, k) for k in ('alive_panes', 'tmux', 'turn_progress_of', 'session_detail', 'cam_provider')}
+        for k in saved:
+            self.addCleanup(setattr, studio, k, saved[k])
+        studio.alive_panes = lambda: {'%9'}
+        studio.tmux = lambda *a, **k: ''
+        studio.turn_progress_of = lambda conn, c, tail=256_000: ('看了两张图，正在比较', '')
+        studio.cam_provider = lambda conn, c: 'claude'
+        studio.session_detail = lambda conn, c: {'images': ['/Users/x/half.png', '/Users/x/half.png', '/Users/x/b.jpg']}
+        res = studio.interrupt(self.conn, cam, by='测试')
+        self.assertIn('已打断', res)
+        row = self.conn.execute("SELECT text, images FROM messages WHERE kind='reply' AND text LIKE '%这一轮被打断%' ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertIsNotNone(row, '打断后应写出半截回复')
+        self.assertIn('比较', row['text'])
+        self.assertEqual(json.loads(row['images']), ['/Users/x/half.png', '/Users/x/b.jpg'])
+
+
 class WebStripMarkup(unittest.TestCase):
     """前端：横向缩略图条的数据解析与结构（在 Node 里执行 web/app.js 的真实函数）。"""
 
