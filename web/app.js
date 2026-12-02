@@ -2061,11 +2061,7 @@ function renderHead() {
       ${s.stages.length > 1 && s.playbook && s.playbook.name ? `<span class="tag">工作流 ${esc(s.playbook.name)} v${esc(s.playbook.version)}</span>` : ''}
       ${c ? `<span class="sub">${esc(roleName(c.crew_role))}「${esc(c.name)}」</span>` : ''}`, sDet)}</div>
     <div class="head-acts">${sessCtl(ref, 'crew', c, false)}
-    <button class="btn" data-diff="${esc(ref)}" title="查看改动并按行批注">${icon('doc', 14)}<span class="bt">改动</span>${((diffNotes[ref] || []).filter((x) => !x.sent).length) ? `<span class="badge">${(diffNotes[ref] || []).filter((x) => !x.sent).length}</span>` : ''}</button>
-    ${k !== 'archived' ? `<button class="btn ${k === 'done' ? 'primary' : ''}" data-cam="archive" data-ref="${esc(ref)}" title="归档：左栏收进「已归档」，之后有新进展会自动回来">${icon('archive', 14)}<span class="bt">归档</span></button>` : ''}
     ${k === 'archived' ? `<button class="btn" data-cam="unarchive" data-ref="${esc(ref)}" title="移回左栏列表">${icon('undo', 14)}<span class="bt">取消归档</span></button>` : ''}
-    <button class="btn" data-cam="action" data-ref="${esc(ref)}" title="启动执行者">${icon('play', 14)}<span class="bt">启动</span></button>
-    <button class="btn danger" data-cam="cut" data-ref="${esc(ref)}" title="结束这个执行者会话">${icon('stop', 14)}<span class="bt">停止</span></button>
     <button class="btn" data-cam="retake" data-ref="${esc(ref)}" title="换一个新执行者重来">${icon('restart', 14)}<span class="bt">重启</span></button></div>`;
   input.placeholder = `直接对这个功能的执行者说…（没有在运行的会自动启动）`;
 }

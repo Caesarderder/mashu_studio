@@ -1222,33 +1222,20 @@ def sec_usage_anomaly(conn, since):
             feats.setdefault((c['film_id'], c['seq_key']), 0)
     rows_b, nobudget = [], []
     for (fid, key) in feats:
-        tot = one(conn, 'SELECT COUNT(*) n, '
-                        'MAX(COALESCE(tokens_in,0)+COALESCE(tokens_out,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)) mx '
-                        'FROM cameras WHERE film_id=? AND seq_key=?', fid, key)
+        tot = one(conn, 'SELECT COUNT(*) n FROM cameras WHERE film_id=? AND seq_key=?', fid, key)
         actual_total = studio.feature_total_tokens(conn, fid, key)
-        max_sess = int((tot or {}).get('mx') or 0)
         n_cams = int((tot or {}).get('n') or 0)
         f = studio.film(conn, fid)
-        # #83：预算只读结构化字段（与 budget_guard 同源），不再从方案正文猜数字
+        # #83：预算只读结构化字段（与 budget_guard 同源），不再从方案正文猜数字。12-02 起只有功能合计预算，单会话预算已取消
         data = studio.seq_state(f, key) if f else None
         b = (data or {}).get('budget') if isinstance((data or {}).get('budget'), dict) else None
         tot_lim = int(b['total']) if (b and isinstance(b.get('total'), (int, float)) and b['total'] > 0) else None
-        sess_lim = int(b['session']) if (b and isinstance(b.get('session'), (int, float)) and b['session'] > 0) else None
         label = f'{fid} #{studio.seq_num(key)}'
-        if not tot_lim and not sess_lim:
+        if not tot_lim:
             nobudget.append((actual_total, label))
             continue
-        if tot_lim:
-            over_tot = f' → **超出 {actual_total / tot_lim:.1f} 倍**' if actual_total > tot_lim else ' → 未超'
-            sess_part = ''
-            if sess_lim:
-                sess_part = f' / 单会话 {fmt_tok(sess_lim)}'
-                if max_sess > sess_lim:
-                    over_tot += f'（单会话最大 {fmt_tok(max_sess)}，**超出 {max_sess / sess_lim:.1f} 倍**）'
-            rows_b.append(f'- {label}：预算 {fmt_tok(tot_lim)}（合计）{sess_part}；实际合计 {fmt_tok(actual_total)}，{n_cams} 个会话{over_tot}')
-        else:
-            over_sess = f' → **超出 {max_sess / sess_lim:.1f} 倍**' if max_sess > sess_lim else ' → 未超'
-            rows_b.append(f'- {label}：预算 {fmt_tok(sess_lim)}/会话；实际单会话最大 {fmt_tok(max_sess)}（合计 {fmt_tok(actual_total)}），{n_cams} 个会话{over_sess}')
+        over_tot = f' → **超出 {actual_total / tot_lim:.1f} 倍**' if actual_total > tot_lim else ' → 未超'
+        rows_b.append(f'- {label}：预算 {fmt_tok(tot_lim)}（合计）；实际合计 {fmt_tok(actual_total)}，{n_cams} 个会话{over_tot}')
     out += rows_b
     if nobudget:
         nobudget.sort(reverse=True)
