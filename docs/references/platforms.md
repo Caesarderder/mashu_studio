@@ -44,7 +44,7 @@ related:
 - 子脑开功能优先用 `mashu new-feature … --preset <名或id>`（可用 `mashu preset list [--json]` 查询，不能与 `--cli / --cli-account` 同时给）；开工审批卡默认选中该预设，用户可在卡上修改后再批准。
 - 平台只对新会话生效；恢复会话沿用开会话时那家（`meta` 的 `provider:<会话 ID>`、`camprov:<机位>`）。
 - 思考程度共用一组（low / medium / high / xhigh / max），Codex / OpenCode 按模型支持的档位取最接近的（`platforms.nearest_effort`）。
-- **能不能选**：Codex、OpenCode 要装了、版本在已验证范围内（`studio.VERIFIED_VERSIONS`：Codex 0.166.x、OpenCode 1.18.x；`studio.json` 的 `platform_versions` 可追加）。不满足的在网页上灰掉并写原因，`set_pref` / 默认设置 / 开工卡都拒绝；偏好里写着但现在不能用且无可用备选的，新会话退回 Claude 并提示。CLI 升级后先实测安全拦截，再把版本加进去。
+- **能不能选**：Codex、OpenCode 要装了、版本在已验证范围内（`studio.VERIFIED_VERSIONS`：Codex 0.166.x、0.172.x（2026-12-01 真实会话实测安全拦截五项：ls 放行；状态文件、暂存、推送受保护分支、强推被拦）、OpenCode 1.18.x；`studio.json` 的 `platform_versions` 可追加）。不满足的在网页上灰掉并写原因，`set_pref` / 默认设置 / 开工卡都拒绝；偏好里写着但现在不能用且无可用备选的，新会话退回 Claude 并提示。CLI 升级后先实测安全拦截，再把版本加进去。
 - `mashu platforms --check` 看各家状态，并跑一遍安全拦截自检（只验证输入格式转换和判定，不调模型）。
 
 ## 对照表

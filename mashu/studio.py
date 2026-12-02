@@ -9255,7 +9255,7 @@ MODEL_KEY = dict(claude='model', gemini='gmodel', codex='xmodel', opencode='omod
 DEFAULT_MODELS = dict(claude='models', gemini='gemini_models', codex='codex_models', opencode='opencode_models')   # studio.json 的默认模型键
 PROV_EXE = dict(claude='claude', gemini='agy', codex='codex', opencode='opencode')         # cfg 里可执行文件的键
 # 安全拦截（PreToolUse 的全部检查）在这些版本上做过真实会话实测；别的版本 hook 格式可能变了，不让选（studio.json 的 platform_versions 可追加）
-VERIFIED_VERSIONS = dict(codex=('0.166',), opencode=('1.18',))
+VERIFIED_VERSIONS = dict(codex=('0.166', '0.172'), opencode=('1.18',))   # codex 0.172：2026-12-01 真实会话实测五项安全拦截（ls 放行；状态文件 / 暂存 / 推送受保护分支 / 强推被拦）
 _PLAT_CACHE = {}
 
 

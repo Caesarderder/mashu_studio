@@ -113,7 +113,7 @@ class TestSessionBudget(Base):
         key, cam = self._crew_at(0.85)
         studio.budget_guard(self.conn)
         studio.budget_guard(self.conn)
-        n = studio.one(self.conn, 'SELECT COUNT(*) n FROM messages WHERE text LIKE "%80%%" AND kind="notice"')['n']
+        n = studio.one(self.conn, 'SELECT COUNT(*) n FROM messages WHERE instr(text, "预算的 80%") > 0 AND kind="notice"')['n']
         self.assertEqual(n, 1)
         self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM events WHERE kind="budget-sess-80"')['n'], 1)
         self.assertFalse(studio.meta_get(self.conn, f'budget_sess_stop:{cam["id"]}'))
