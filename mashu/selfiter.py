@@ -1515,15 +1515,16 @@ def store_report(conn, rid, rep, incident=None):
         lines = '\n'.join(f'- #{x["id"]} [{x["priority"] or "-"}] {x["title"]}' for x in items) or '- （没有建议）'
         studio.post(conn, 'system', 'assistant', 'report',
                     f'[系统] 事故小复盘（#{rid}）：{incident["title"]}。\n{clip(rep["summary"], 300)}\n{lines}\n'
-                    f'请当轮处理：mashu self-iterate list --status 待定 看全文，能定的 adopt（带 --signal）/ reject / cover；'
+                    f'自动采纳已冻结（用户 12-02 定）：不要自行 adopt，建议全部留待定，等用户每周批；'
+                    f'事实可核对的 reject / cover 仍可当轮处理。看全文：mashu self-iterate list --status 待定；'
                     f'不用打扰用户，结果会写进下一份简报。报告：{d / "report.md"}', target='assistant')
         return items
     bad = [e for e in effs if e['verdict'] in ('复发', '未见效')]
     studio.post(conn, 'system', 'assistant', 'notice',
                 f'自迭代报告（{run["day"]}）好了：{n} 条改进建议、{len(items) - n - len(auto)} 条可沉淀项待定'
                 + (f'；自动验效发现 {len(bad)} 条复发 / 未见效（' + '、'.join(f'#{e["id"]}' for e in bad) + '），已补高优先级条目' if bad else '')
-                + '。请在下一份简报前处理完：mashu self-iterate show 看，能自己定的 adopt（带 --signal）/ reject / cover / outdated，'
-                '只把产品方向拿不准的问用户；复发的要查为什么上次没生效',
+                + '。自动采纳已冻结（用户 12-02 定）：不要自行 adopt，全部留待定，由用户每周批一次；'
+                '事实明确的 reject / cover / outdated 可照常处理；复发的要查为什么上次没生效',
                 target='web')
     return items
 
