@@ -463,7 +463,9 @@ class TestBudgetNeverNudgesAgents(unittest.TestCase):
     def test_plan_without_budget_line_gets_default_total_not_rejected(self):
         # 开功能不再因为方案里缺「token 上限」而失败：缺的时候写入默认合计，只用于展示
         self.assertIsNone(studio.parse_plan_budget('# 方案\n没有预算行\n')['total'])
-        self.assertEqual(studio.normalize_budget(plan='# 方案\n没有预算行\n', default_total=True)['total'], 160_000_000)
+        # #175：没写合计按类型补默认（未指定类型时按开发类 5000 万），不再是旧的 1.6 亿
+        self.assertEqual(studio.normalize_budget(plan='# 方案\n没有预算行\n', default_total=True)['total'],
+                         studio.DEFAULT_BUDGET_BY_KIND['dev'])
 
 
 if __name__ == '__main__':
