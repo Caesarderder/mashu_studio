@@ -390,6 +390,10 @@ h2 { font-family: var(--serif); font-size: 20px; font-weight: 600; margin: 0 0 1
 .quick { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .quick .btn { border-radius: 999px; }
 .pb-film { color: var(--muted); margin-right: 4px; }
+.pb-id { color: var(--muted); font-variant-numeric: tabular-nums; margin-right: 5px; font-size: 12px; }
+/* 子脑 / 主脑消息里指向待你处理卡的 #NNNN：可点，虚下划线提示 */
+.card-ref { color: var(--accent); font-weight: 600; text-decoration: underline dotted; text-underline-offset: 3px; cursor: pointer; white-space: nowrap; }
+.card-ref:hover { text-decoration-style: solid; }
 
 @media (max-width: 1180px) { .panel { display: none; } }
 @media (max-width: 760px) {

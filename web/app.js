@@ -2430,7 +2430,7 @@ function renderMsg(m) {
   }
   return `<div class="msg ${m.kind === 'forward' ? 'small' : ''} ${m.sender}">${avOf(m)}<div class="body">
     ${whoLine(name, role, m.ts, `${tag ? `<span class="tag gold">${tag}</span>` : ''}${copyBtn(m)}`)}
-    <div class="bubble">${md(text)}</div>${galleryHtml(text)}${imgStripHtml(imagesOf(m).filter((p) => !text.includes(p)), 'msg-imgs')}${quick}</div></div>`;
+    <div class="bubble">${mdCardRefs(text, m.sender)}</div>${galleryHtml(text)}${imgStripHtml(imagesOf(m).filter((p) => !text.includes(p)), 'msg-imgs')}${quick}</div></div>`;
 }
 function copyBtn(m) { return `<button class="msg-copy" data-copymsg="${m.id}" title="复制这条">${icon('copy', 12)}复制</button>`; }
 function renderEvent(m) {
@@ -2461,6 +2461,38 @@ function renderStaleBanner() {
       <span class="sb-feat">${esc(x.feature || x.film || '')}</span>${esc(x.summary)}<span class="sb-age">已等 ${x.age_hours} 小时${x.crew_stopped ? ' · 执行者已停' : ''}</span></button>`).join('')}${list.length > 4 ? `<span class="sb-more">…还有 ${list.length - 4} 件</span>` : ''}</div>
     <button class="btn small ghost" data-stale-dismiss title="收起（有新的卡等满 6 小时才会再出现）">收起</button>`;
 }
+// ---------- 待你处理卡片：待办条与卡号链接（纯函数，测试见 tests/test_web_pending_bar.py）----------
+// 卡落到哪个对话、定位哪个元素：功能的序列卡在序列对话里（raised-N），其余在功能 / 主对话（card-N）
+function pendingCardTarget(r) {
+  if (r.film_id && r.seq_key) return { ch: `${r.film_id}/${r.seq_key}`, focus: `raised-${r.id}` };
+  return { ch: r.film_id || MAIN, focus: `card-${r.id}` };
+}
+function pendingCardMap(list) { return new Map((list || []).map((r) => [Number(r.id), r])); }
+// 子脑 / 主脑消息 HTML 里的 #NNNN：只有待你处理的卡才变成可点链接；代码、已有链接、按钮里的原样保留
+function linkCardRefs(html, cards) {
+  if (!cards || !cards.size) return html;
+  let depth = 0;
+  return String(html).split(/(<[^>]+>)/).map((tok) => {
+    if (tok.startsWith('<')) {
+      const m = tok.match(/^<\s*(\/?)\s*(code|pre|a|button)\b/i);
+      if (m) depth = Math.max(0, depth + (m[1] ? -1 : 1));
+      return tok;
+    }
+    if (depth) return tok;
+    return tok.replace(/(^|[^\w&#])#(\d{2,6})(?!\d)/g, (all, pre, num) => {
+      const r = cards.get(Number(num));
+      if (!r) return all;
+      const t = pendingCardTarget(r);
+      return `${pre}<a class="card-ref" data-go="${esc(t.ch)}" data-focus="${esc(t.focus)}" title="待你处理：${esc(r.summary || '')}">#${num}</a>`;
+    });
+  }).join('');
+}
+// 子脑 / 主脑的正文渲染：卡号可点；其他发言人照旧
+function mdCardRefs(text, sender) {
+  const h = md(text);
+  return sender === 'assistant' || sender === 'producer' ? linkCardRefs(h, pendingCardMap(state.inbox)) : h;
+}
+// ---------- 待你处理卡片结束 ----------
 function renderPendingBar() {
   renderStaleBanner();
   const bar = $('#pendingBar');
@@ -2468,12 +2500,12 @@ function renderPendingBar() {
   if (current !== MAIN) list = list.filter((r) => current === r.film_id || current === `${r.film_id}/${r.seq_key}`);
   if (!list.length) { bar.hidden = true; renderBatchKickoff(); return; }
   bar.hidden = false;
-  const inSeq = current.includes('/');
-  const focusOf = (r) => (inSeq ? `raised-${r.id}` : `card-${r.id}`);
-  const goOf = (r) => (inSeq ? current : (r.film_id || MAIN));
   bar.innerHTML = `<span class="pb-title">${icon('inbox', 15)}待您处理 <b>${list.length}</b> 件</span>
-    <div class="pb-list">${list.slice(0, 5).map((r) => `<button class="pb-item ${r.gate ? 'gate' : ''}" data-go="${esc(goOf(r))}" data-focus="${focusOf(r)}">${current === MAIN && r.film_id ? `<span class="pb-film">${esc((filmOf(r.film_id) || {}).title || r.film_id)}</span>` : ''}
-      <span class="tag k-${r.gate ? 'gate' : (r.kind === 'confirm' ? 'confirm' : 'ask')}">${esc(KIND[r.kind] || r.kind)}</span>${esc(r.summary || '')}</button>`).join('')}</div>
+    <div class="pb-list">${list.slice(0, 5).map((r) => {
+      const t = pendingCardTarget(r);
+      return `<button class="pb-item ${r.gate ? 'gate' : ''}" data-go="${esc(t.ch)}" data-focus="${esc(t.focus)}" title="#${r.id} ${esc(r.summary || '')}">${current === MAIN && r.film_id ? `<span class="pb-film">${esc((filmOf(r.film_id) || {}).title || r.film_id)}</span>` : ''}
+      <span class="pb-id">#${r.id}</span><span class="tag k-${r.gate ? 'gate' : (r.kind === 'confirm' ? 'confirm' : 'ask')}">${esc(KIND[r.kind] || r.kind)}</span>${esc(r.summary || '')}</button>`;
+    }).join('')}</div>
     <button class="btn small" data-next="0">逐件处理${icon('arrow-d', 13)}</button>`;
   renderBatchKickoff();
 }
