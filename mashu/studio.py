@@ -345,7 +345,8 @@ def db():
                        ('approvals', 'payload TEXT'), ('cameras', 'ctx_at REAL'),
                        ('cameras', 'handoff_at REAL'), ('cameras', 'effort TEXT'), ('cameras', 'pref_applied TEXT'),
                        ('cameras', 'ctx_window INTEGER'), ('cameras', 'health TEXT'), ('cameras', 'health_at REAL'),
-                       ('cameras', 'health_note TEXT'), ('peer_waits', 'timed_out_at REAL')):
+                       ('cameras', 'health_note TEXT'), ('peer_waits', 'timed_out_at REAL'),
+                       ('messages', 'images TEXT')):
         if col.split()[0] not in {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}:
             conn.execute(f'ALTER TABLE {table} ADD COLUMN {col}')
     # 旧数据按 kind / gate / confirm_stage 回填 msg_type（只填 NULL 行，幂等）
@@ -475,34 +476,44 @@ TEMP_DIRS = ('/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/')
 IMG_EXT = ('.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg', '.mp4', '.webm', '.mov')
 
 
+def keep_temp_file(p):
+    """临时目录里的图片会话一结束就被清掉：入库前复制进 uploads，返回新路径；其余原样返回。"""
+    if not p or not p.startswith(TEMP_DIRS) or not p.lower().endswith(IMG_EXT):
+        return p
+    try:
+        src = Path(p)
+        if not src.is_file() or src.stat().st_size > 30 << 20:
+            return p
+        d = HOME / 'uploads' / today() / 'kept'
+        d.mkdir(parents=True, exist_ok=True)
+        dst = d / f'{uuid.uuid5(uuid.NAMESPACE_URL, p).hex[:8]}-{src.name}'
+        shutil.copy2(src, dst)
+        return str(dst)
+    except OSError:
+        return p
+
+
 def keep_temp_images(text):
     """消息里引用的临时目录图片（会话草稿区、浏览器截图）会话一结束就被清掉，入库前复制进 uploads 并改写路径。"""
     def one(m):
-        p = m.group(2)
-        if not p.startswith(TEMP_DIRS) or not p.lower().endswith(IMG_EXT):
-            return m.group(0)
-        try:
-            src = Path(p)
-            if not src.is_file() or src.stat().st_size > 30 << 20:
-                return m.group(0)
-            d = HOME / 'uploads' / today() / 'kept'
-            d.mkdir(parents=True, exist_ok=True)
-            dst = d / f'{uuid.uuid5(uuid.NAMESPACE_URL, p).hex[:8]}-{src.name}'
-            shutil.copy2(src, dst)
-            return f'![{m.group(1)}]({dst})'
-        except OSError:
-            return m.group(0)
+        new = keep_temp_file(m.group(2))
+        return m.group(0) if new == m.group(2) else f'![{m.group(1)}]({new})'
     return re.sub(r'!\[([^\]]*)\]\(([^)\s]+)\)', one, text or '') if text and '](' in text else text
 
 
-def post(conn, sender, channel, kind, text, target='web', camera=None, report_id=None):
+def post(conn, sender, channel, kind, text, target='web', camera=None, report_id=None, images=None):
     film, seq = split_channel(channel)
     text = keep_temp_images(text)
+    imgs = []
+    for p in images or []:          # 这一轮 AI 读过的图：临时目录的先复制进 uploads，去重、保序、上限 50
+        q = keep_temp_file(p)
+        if q and q not in imgs:
+            imgs.append(q)
     cur = conn.execute(
-        'INSERT INTO messages(ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id, delivered) '
-        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+        'INSERT INTO messages(ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id, delivered, images) '
+        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (now_iso(), sender, camera['id'] if camera else None, camera['name'] if camera else None, channel, film, seq,
-         target, kind, text, report_id, 1 if target == 'web' else 0))
+         target, kind, text, report_id, 1 if target == 'web' else 0, json.dumps(imgs[:lp.IMAGES_LIMIT], ensure_ascii=False) if imgs else None))
     conn.commit()
     return cur.lastrowid
 
@@ -8949,8 +8960,10 @@ def session_detail(conn, cam, tail=1_500_000):
                 elif b.get('type') == 'tool_use':
                     inp = b.get('input') or {}
                     name = b.get('name') or '工具'
-                    tools[b.get('id')] = dict(name=name, detail=tool_label(b).split(' · ', 1)[1] if ' · ' in tool_label(b) else '',
-                                              state='doing', start=ts, end=None)
+                    tools[b.get('id')] = lp.mark_image(
+                        dict(name=name, detail=tool_label(b).split(' · ', 1)[1] if ' · ' in tool_label(b) else '',
+                             state='doing', start=ts, end=None),
+                        inp.get('file_path') if name == 'Read' else '')
                     if name in ('TodoWrite',) and isinstance(inp.get('todos'), list):
                         todos = [dict(text=x.get('content') or x.get('subject') or '', state=x.get('status') or '') for x in inp['todos']]
                     if name in ('Agent', 'Task', 'Workflow') or inp.get('run_in_background'):
@@ -8977,7 +8990,7 @@ def session_detail(conn, cam, tail=1_500_000):
         shells = [a for a in shells if a['state'] != 'running']
     tl = [dict(v, id=k) for k, v in tools.items()]
     res = dict(tools=tl[-10:], tools_total=len(tl), thinking=thinking[-1500:], todos=todos, turn_start=turn_start,
-               turn_out=turn_out, agents=agents[-12:], shells=shells[-12:])
+               turn_out=turn_out, agents=agents[-12:], shells=shells[-12:], images=lp.collect_images(tl))
     _DETAIL_CACHE[p] = (key, res)
     return dict(out, **res)
 
@@ -9033,9 +9046,11 @@ def live_replies(conn):
         thinking_preview = ''
         det_turn_start = None
         det_turn_input = ''
+        imgs = []
         if prov in ('gemini', 'codex', 'opencode'):
             det = live_detail_of(conn, c)
             text, tool = det.get('text') or '', det.get('tool') or ''
+            imgs = det.get('images') or []
             tl = det.get('tools') or []
             rtools = [dict(name=t['name'], detail=t.get('detail') or '', state=t.get('state') or 'done') for t in tl[-8:]]
             ttotal = det.get('tools_total', len(tl))
@@ -9047,6 +9062,7 @@ def live_replies(conn):
             rtools, ttotal = None, 0
             try:
                 sd = session_detail(conn, c)
+                imgs = sd.get('images') or []
                 tl = sd.get('tools') or []
                 if tl:
                     rtools = [dict(name=t['name'], detail=t.get('detail') or '', state=t.get('state') or 'done') for t in tl[-8:]]
@@ -9084,6 +9100,8 @@ def live_replies(conn):
         if rtools:
             entry['tools'] = rtools
             entry['tools_total'] = ttotal
+        if imgs:
+            entry['images'] = imgs
         if pend:
             entry['pending_inputs'] = pend
         out[channel_of(c)] = entry
@@ -9105,6 +9123,7 @@ def interrupt(conn, c, by='用户'):
     if c['last_active'] <= c['last_stop']:
         return f'「{c["name"]}」现在没在忙'
     text, tool = turn_progress_of(conn, c)
+    imgs = turn_images_of(conn, c) if text else []
     tmux('send-keys', '-t', c['pane'], 'Escape', check=False)
     if cam_provider(conn, c) == 'opencode':       # OpenCode 要连按两次 Esc 才打断
         time.sleep(0.2)
@@ -9112,7 +9131,7 @@ def interrupt(conn, c, by='用户'):
     conn.execute('UPDATE cameras SET state="idle", last_stop=? WHERE id=?', (time.time(), c['id']))
     conn.commit()
     if text:
-        post(conn, c['role'], channel_of(c), 'reply', text + '\n\n*（这一轮被打断）*', camera=c)
+        post(conn, c['role'], channel_of(c), 'reply', text + '\n\n*（这一轮被打断）*', camera=c, images=imgs)
     post(conn, 'system', channel_of(c), 'handover',
          f'—— {by}打断了「{c["name"]}」这一轮{f"（当时在用 {tool}）" if tool else ""}，会话还在，等你下一句 ——')
     audit(conn, 'executive', 'interrupt', c['film_id'], c['seq_key'], c['name'])
@@ -11356,10 +11375,22 @@ def guard_reply_language(conn, c, text):
     post(conn, 'system', channel_of(c), 'notice', '[系统] ' + NON_ZH_RESEND, target=target_of(c))
 
 
+def turn_images_of(conn, c):
+    """这一轮 AI 读过的图片（绝对路径，按出现顺序）。口径与实时气泡一致：Claude 走 session_detail，其余平台走 live_detail_of。"""
+    if not c:
+        return []
+    try:
+        prov = cam_provider(conn, c)
+        det = live_detail_of(conn, c) if prov in ('gemini', 'codex', 'opencode') else session_detail(conn, c)
+    except Exception:
+        return []
+    return list(det.get('images') or [])
+
+
 def _post_camera_reply(conn, c, text):
     if text in SKIP_REPLY:
         return
-    post(conn, c['role'], channel_of(c), 'reply', text, camera=c)
+    post(conn, c['role'], channel_of(c), 'reply', text, camera=c, images=turn_images_of(conn, c))
     try:
         guard_reply_language(conn, c, text)
     except Exception:

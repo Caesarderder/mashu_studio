@@ -49,7 +49,7 @@ SCHEDULER_BOOT_WAIT = 5.0              # 没人请求 /api/state 时调度器最
 SCHEDULER_AFTER_STATE_WAIT = 1.0       # 首条 /api/state 完成后留短暂窗口给紧接着的缓存后检查，再跑首拍
 LOCK_STATE = {'holder': None, 'acquired_at': None}     # #97：当前持有 Handler.lock 的入口与时间戳
 FIRST_TICK = {'start': None, 'end': None, 'secs': None}  # #97：进程启动后首拍 studio.tick() 起止时间
-MSG_COLS = 'id, ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id'
+MSG_COLS = 'id, ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id, images'
 
 
 @contextlib.contextmanager

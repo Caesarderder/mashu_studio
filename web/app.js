@@ -2430,7 +2430,7 @@ function renderMsg(m) {
   }
   return `<div class="msg ${m.kind === 'forward' ? 'small' : ''} ${m.sender}">${avOf(m)}<div class="body">
     ${whoLine(name, role, m.ts, `${tag ? `<span class="tag gold">${tag}</span>` : ''}${copyBtn(m)}`)}
-    <div class="bubble">${md(text)}</div>${galleryHtml(text)}${quick}</div></div>`;
+    <div class="bubble">${md(text)}</div>${galleryHtml(text)}${imgStripHtml(imagesOf(m).filter((p) => !text.includes(p)), 'msg-imgs')}${quick}</div></div>`;
 }
 function copyBtn(m) { return `<button class="msg-copy" data-copymsg="${m.id}" title="复制这条">${icon('copy', 12)}复制</button>`; }
 function renderEvent(m) {
@@ -2654,6 +2654,18 @@ function liveThinkingHtml(l) {
   }
   return `<div class="lv-think sub"><span class="lv-think-tag">思路</span><span class="lv-think-body">${esc(tp)}</span></div>`;
 }
+// 这一轮 AI 读过的图（消息的 images 字段，或实时气泡的 images）：一排小缩略图，横向滑动，点开放大（复用 imgHtml 的 data-img）
+function imagesOf(m) {
+  const v = m?.images;
+  if (Array.isArray(v)) return v;
+  if (typeof v !== 'string' || !v) return [];
+  try { const a = JSON.parse(v); return Array.isArray(a) ? a : []; } catch { return []; }
+}
+function imgStripHtml(list, cls = '') {
+  const ps = (Array.isArray(list) ? list : []).filter((p) => typeof p === 'string' && p);
+  if (!ps.length) return '';
+  return `<div class="img-strip ${cls}" title="这一轮看过 ${ps.length} 张图（左右滑动，点开放大）">${ps.map((p) => imgHtml(p)).join('')}</div>`;
+}
 function liveHtml(l) {
   if (!l) return '';
   const m = { sender: l.role, film_id: l.film_id, camera_name: l.name };
@@ -2678,6 +2690,7 @@ function liveHtml(l) {
       ${livePendingHtml(l)}
       ${shown.length ? `<div class="lv-tools">${totalTools > shown.length ? `<div class="lv-more">前面还用过 ${totalTools - shown.length} 次工具</div>` : ''}${shown.map((t) =>
         `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}
+      ${imgStripHtml(l.images, 'lv-imgs')}
       ${liveThinkingHtml(l)}
       ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
     </div></div></div>`;
@@ -2700,11 +2713,13 @@ function renderLive() {
   const el = box.querySelector('#liveMsg');
   if ((el ? el._html : '') === html) return;
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+  const keepX = [...(el?.querySelectorAll('.img-strip') || [])].map((s) => s.scrollLeft);
   el?.remove();
   if (html) {
     box.querySelector('.empty')?.remove();
     box.insertAdjacentHTML('beforeend', html);
     box.lastElementChild._html = html;
+    box.lastElementChild.querySelectorAll('.img-strip').forEach((s, i) => { s.scrollLeft = keepX[i] || 0; });
   }
   renderDetail();
   if (nearBottom) box.scrollTop = box.scrollHeight;

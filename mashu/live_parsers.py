@@ -26,13 +26,47 @@ import time
 import platforms as plat
 
 
+IMG_READ_EXTS = ('.png', '.jpg', '.jpeg', '.gif', '.webp')
+IMAGES_LIMIT = 50
+
+
+def image_file_path(fp):
+    """Read / ImageView 读的文件是图片时返回它的绝对路径，否则返回 ''。"""
+    s = str(fp or '').strip()
+    if s.startswith('file://'):
+        s = s[len('file://'):]
+    if not s.startswith('/') or not s.lower().endswith(IMG_READ_EXTS):
+        return ''
+    return s
+
+
+def mark_image(tdict, fp):
+    """工具记录带上图片路径（tdict['img']），供这一轮汇总 images 用。"""
+    p = image_file_path(fp)
+    if p:
+        tdict['img'] = p
+    return tdict
+
+
+def collect_images(tools, limit=IMAGES_LIMIT):
+    """这一轮 AI 读过的图（绝对路径，按出现顺序去重，失败的读取不算）。"""
+    out = []
+    for t in tools or []:
+        p = t.get('img') if isinstance(t, dict) else None
+        if p and t.get('state') != 'error' and p not in out:
+            out.append(p)
+            if len(out) >= limit:
+                break
+    return out
+
+
 def empty_detail():
     return dict(
         text='', tool='', last_reply='',
         tools=[], tools_total=0, thinking='', thinking_preview='',
         turn_input='', todos=[],
         agents=[], shells=[], turn_start=None, turn_out=0,
-        model=None, context_pct=None, ctx_window=None,
+        model=None, context_pct=None, ctx_window=None, images=[],
     )
 
 
@@ -456,6 +490,8 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
                 low = {str(k).lower(): _agy_unquote(v) for k, v in args.items()}
                 tid = f'agy-{si}-{idx}'
                 tdict = dict(id=tid, name=name, detail=detail, state='doing', start=ts, end=None)
+                if name == 'Read':
+                    mark_image(tdict, low.get('path') or low.get('absolutepath') or low.get('file_path'))
                 tools.append(tdict)
 
                 ln = str(tc.get('name') or '').lower()
@@ -577,6 +613,7 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
         turn_start=turn_start,
         turn_out=turn_out,
         model=model,
+        images=collect_images(tools),
     )
     return res
 
@@ -790,8 +827,8 @@ def _codex_item_completed_tool(item, start_ts, end_ts):
                     state='error' if failed else 'done', start=start_ts, end=end_ts)
     if itype == 'ImageView':
         fp = str(item.get('path') or '').replace('file://', '')
-        return dict(id=iid or f'img-{start_ts}', name='Read', detail=Path(fp).name if fp else '',
-                    state='done', start=start_ts, end=end_ts)
+        return mark_image(dict(id=iid or f'img-{start_ts}', name='Read', detail=Path(fp).name if fp else '',
+                               state='done', start=start_ts, end=end_ts), fp)
     return None
 
 
@@ -1030,6 +1067,7 @@ def parse_codex_entries(entries, now=None, mtime=None):
         model=model,
         context_pct=context_pct,
         ctx_window=ctx_window,
+        images=collect_images(tools),
     )
     return res
 
