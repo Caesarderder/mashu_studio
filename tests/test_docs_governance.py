@@ -74,10 +74,10 @@ class DocsGovernanceTests(Base):
             _, errors = skill_sync.sync(*options, apply=True)   # #180：先存 diff 与副本，再覆盖
             self.assertFalse(errors)
             self.assertEqual((target / 'SKILL.md').read_text(), skill_sync.SOURCE.joinpath('SKILL.md').read_text())
-            diff = next((studio.HOME / 'skill-host' / 'merge-back').glob('*/*.diff'))
-            self.assertIn('+local changes', diff.read_text())
-            saved = next((studio.HOME / 'skill-host' / 'merge-back').glob('*/copy/*/SKILL.md'))
-            self.assertEqual(saved.read_text(), 'local changes')
+            diffs = list((studio.HOME / 'skill-host' / 'merge-back').glob('*/*.diff'))     # 同一次同步可能存多份，逐个核对
+            self.assertTrue(any('+local changes' in d.read_text() for d in diffs))
+            saved = list((studio.HOME / 'skill-host' / 'merge-back').glob('*/copy/*/SKILL.md'))
+            self.assertTrue(any(s.read_text() == 'local changes' for s in saved))
 
     def test_source_stays_in_worktree_when_running_snapshot(self):
         work = self.tmp / 'work'
