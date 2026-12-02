@@ -2456,7 +2456,24 @@ function renderEvent(m) {
     <div class="card-main"><div class="ch"><span class="tag k-ev">${label}</span><span class="origin">${f ? `${esc(f.title)}${s ? ` #${esc(s.num ?? '')} ${esc(s.title)}` : ''}` : ''}</span><span class="time">${timeText(m.ts)}</span></div>
       <div class="ct-title">${esc(text)}</div></div>${ch ? goLink(`data-go="${esc(ch)}"`) : ''}</div>`;
 }
+// 阻塞型用户卡等满 6 小时的聚合提示（调度器 stale_blocking_banner）：可收起；收起后同一批卡不再弹，有新卡再出现
+function renderStaleBanner() {
+  const bar = $('#pendingBar');
+  let el = $('#staleBanner');
+  const list = state.stale_blocking_banner || [];
+  const sig = list.map((x) => x.report_id).join(',');
+  let hid = '';
+  try { hid = localStorage.getItem('mashu.staleBanner') || ''; } catch { /* 忽略 */ }
+  if (!bar || !list.length || hid === sig) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement('div'); el.id = 'staleBanner'; el.className = 'stale-banner'; bar.parentNode.insertBefore(el, bar); }
+  el.dataset.sig = sig;
+  el.innerHTML = `<span class="sb-title">${icon('clock', 15)}${list.length} 个功能卡在等你超 6 小时</span>
+    <div class="sb-list">${list.slice(0, 4).map((x) => `<button class="sb-item" data-go="${esc(x.seq_key ? `${x.film}/${x.seq_key}` : (x.film || MAIN))}" data-focus="${x.seq_key ? 'raised' : 'card'}-${x.report_id}" title="${esc(x.summary)}">
+      <span class="sb-feat">${esc(x.feature || x.film || '')}</span>${esc(x.summary)}<span class="sb-age">已等 ${x.age_hours} 小时${x.crew_stopped ? ' · 执行者已停' : ''}</span></button>`).join('')}${list.length > 4 ? `<span class="sb-more">…还有 ${list.length - 4} 件</span>` : ''}</div>
+    <button class="btn small ghost" data-stale-dismiss title="收起（有新的卡等满 6 小时才会再出现）">收起</button>`;
+}
 function renderPendingBar() {
+  renderStaleBanner();
   const bar = $('#pendingBar');
   let list = state.inbox || [];
   if (current !== MAIN) list = list.filter((r) => current === r.film_id || current === `${r.film_id}/${r.seq_key}`);
@@ -6455,6 +6472,7 @@ document.addEventListener('click', (ev) => {
   if (ev.target.closest('[data-theme-toggle]')) return cycleTheme();
   if (ev.target.closest('[data-restart]')) return restartServer({ same: true });     // 只重启不换版本（用户 #402）；restart_auto 留给 CLI / 测试
   if (ev.target.closest('[data-panel-toggle]')) return toggleDock('right');
+  if (ev.target.closest('[data-stale-dismiss]')) { try { localStorage.setItem('mashu.staleBanner', $('#staleBanner')?.dataset.sig || ''); } catch { /* 忽略 */ } return $('#staleBanner')?.remove(); }
   if (ev.target.closest('[data-palette]')) return openPalette();
   const cp = ev.target.closest('[data-copy]');
   if (cp) navigator.clipboard?.writeText(cp.dataset.copy).then(() => toast('已复制'), () => {});

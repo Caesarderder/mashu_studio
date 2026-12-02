@@ -90,8 +90,9 @@ related:
 | `mashu start / stop / restart <项目>/<编号>` | 启动 / 停止 / 换新执行者（restart 会换一个新名字；有生效批准时 stop 需 `--confirm`） |
 | `mashu send #<编号> "…"`（旧 `note`） | 给执行者补充指令 |
 | `mashu feature status --ref <项目>/<编号>` | 看某个功能的状态 |
-| `mashu feature budget --ref <项目>/<编号> [--budget <合计>] [--session-budget <单会话>] [--confirm-over]` | 给功能设置或补写结构化 token 预算（存量无预算功能下次拉起执行者前需补写或 `--confirm-over` 确认超额，并自动结案缺预算提醒卡） |
+| `mashu feature budget --ref <项目>/<编号> [--budget <合计>] [--session-budget <单会话>] [--confirm-over] [--reason <原因> --remaining <剩余工作量>]` | 给功能设置或补写结构化 token 预算（第 2 次起追加必须带 `--reason` 和 `--remaining`，缺一拒收；存量无预算功能下次拉起执行者前需补写或 `--confirm-over` 确认超额，并自动结案缺预算提醒卡） |
 | `mashu feature block --ref <项目>/<编号> --text "暂停：等…"` / `--clear` | 标阻塞 / 暂停：执行者 finish 时不自动申请下一阶段、直接收工；解除后发消息再拉起 |
+| `mashu feature block --until-done '#30,#32' --text "等…"` | 等同项目其他功能：全部完成 / 归档或相对登记时有新提交后，调度器（`feature_wait_tick`，约 15 秒一拍）自动清阻塞、写审计与频道通知并唤醒等待方；依赖已满足时拒收（`already_satisfied`）。执行者 `sleep` 超 300 秒 / `watch` / cron 类排程会被 PreToolUse 拦截并记 `poll-detected` 事件 |
 | `mashu inbox` / `reply` / `forward` / `close` | 处理收件箱；`forward <id> user` 发到项目对话给用户；`close` 清理过时卡 |
 | `mashu waive <项目>/<编号> --reason "…"` | 自动检查失败但不是这个功能造成的，豁免一次 |
 | `mashu send boss "…"`（旧 `report`） | 跨项目的事交给主脑 |

@@ -1663,6 +1663,13 @@ details.sd-sec summary { cursor: pointer; }
 .bulk-arch-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
 .batch-kickoff { padding: 10px 22px; background: var(--card-2); border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 10px; max-height: 40vh; overflow-y: auto; }
 .batch-kickoff[hidden] { display: none; }
+.stale-banner { display: flex; align-items: center; gap: 10px; padding: 8px 22px; background: var(--warn-bg, #fbf3e8); border-bottom: 1px solid var(--warn-line, #efdcc3); font-size: 13px; }
+.stale-banner .sb-title { display: inline-flex; align-items: center; gap: 5px; color: var(--amber, #b7791f); font-weight: 600; flex: none; }
+.stale-banner .sb-list { display: flex; flex-wrap: wrap; gap: 6px; flex: 1 1 auto; min-width: 0; }
+.stale-banner .sb-item { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 3px 9px; border: 1px solid var(--warn-line, #efdcc3); border-radius: 8px; background: var(--card, #fff); color: var(--text, inherit); cursor: pointer; font: inherit; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stale-banner .sb-item:hover { border-color: var(--amber, #b7791f); }
+.stale-banner .sb-feat { color: var(--text-2, #666); flex: none; }
+.stale-banner .sb-age, .stale-banner .sb-more { color: var(--muted, #888); font-size: 12px; flex: none; }
 .bk-group { background: var(--card); border: 1px solid var(--warn-line, var(--line)); border-radius: 12px; padding: 0; box-shadow: var(--shadow-card, none); }
 .bk-head { position: sticky; top: -10px; z-index: 2; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 12px 8px; background: var(--card); border-bottom: 1px solid var(--line); border-radius: 11px 11px 0 0; }
 .bk-ht { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 13px; }
@@ -2574,6 +2581,7 @@ body.is-tab-dragging * {
   .composer { padding: 8px 12px 12px; gap: 6px; }
   .pending-bar { padding: 8px 12px; }
   .batch-kickoff { padding: 8px 12px; }
+  .stale-banner { padding: 8px 12px; flex-wrap: wrap; }
 }
 @container chat (max-width: 460px) {
   .msg { gap: 8px; margin: 12px 0; }

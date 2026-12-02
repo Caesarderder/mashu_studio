@@ -1631,10 +1631,39 @@ def api_data(conn, day=''):
 
 # ---------- CLI ----------
 
+# 12-01（#100）：靠关键词匹配、容易误报 / 漏报的旧信号，对齐到调度器直接写的结构化事件
+#  #29/#46/#59：用户卡挂久 → card-stale-blocking/warn（仅「阻塞功能且用户活跃时段累计 >6 小时」才是 warn，离线夜晚不算）
+#  #57：人工卡被转回 / 催办给子脑 → human-card-reassigned/warn
+SIGNAL_ALIGN = {
+    29: 'event:card-stale-blocking/warn | 下降',
+    46: 'event:card-stale-blocking/warn | 下降',
+    59: 'event:card-stale-blocking/warn | 下降',
+    57: 'event:human-card-reassigned/warn | 降到0',
+}
+
+
+def align_signals(conn, mapping=None):
+    """把 SIGNAL_ALIGN 里列的条目的生效信号改成结构化事件信号（只改存在且信号不同的条目；不改状态、不改落实时间）。返回 [(编号, 旧信号文本, 新信号文本)]。"""
+    ensure_tables(conn)
+    done = []
+    for iid, text in (mapping or SIGNAL_ALIGN).items():
+        x = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', iid)
+        if not x:
+            continue
+        new = parse_signal(text)
+        old = load_signal(x.get('signal'))
+        if old == new:
+            continue
+        conn.execute('UPDATE self_iterate_items SET signal=? WHERE id=?', (json.dumps(new, ensure_ascii=False), iid))
+        done.append((iid, signal_text(old), signal_text(new)))
+    conn.commit()
+    return done
+
+
 def add_parser(sub):
     s = sub.add_parser('self-iterate', help='每日自迭代报告')
     s.add_argument('action', choices=['run', 'material', 'show', 'list', 'effects', 'adopt', 'reject', 'cover', 'outdated', 'reset',
-                                      'signal', 'supersede'])
+                                      'signal', 'supersede', 'align-signals'])
     s.add_argument('ids', nargs='*', help='adopt/reject/cover/outdated/reset/signal/supersede：条目编号；show：日期')
     s.add_argument('--force', action='store_true'); s.add_argument('--note'); s.add_argument('--status')
     s.add_argument('--signal', help='采纳 / 已覆盖时写明怎么看出生效（signal 动作只改信号不改状态）。' + SIGNAL_HELP
@@ -1707,6 +1736,14 @@ def cmd(args):
     elif args.action == 'effects':
         effs = effects(conn, days=args.days)
         print('\n'.join(effect_line(e) for e in effs) or '近期没有采纳 / 已覆盖的建议')
+    elif args.action == 'align-signals':
+        c = studio.env_camera(conn)
+        if c and c['role'] != 'assistant':
+            raise SystemExit('只有主脑能改自迭代建议的信号（或用户在终端里）')
+        changed = align_signals(conn)
+        for iid, a, b in changed:
+            studio.audit(conn, studio.actor_label(c), 'self-iterate-signal', detail=f'#{iid} {b}（对齐结构化事件）')
+        print('\n'.join(f'#{i} 信号 {a} → {b}' for i, a, b in changed) or '没有需要对齐的条目')
     elif args.action == 'list':
         day = (datetime.date.today() - datetime.timedelta(days=args.days)).isoformat()
         sql, a = 'SELECT * FROM self_iterate_items WHERE day>=?', [day]
