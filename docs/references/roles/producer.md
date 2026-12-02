@@ -67,6 +67,8 @@ related:
 
 用户原话里的「停 / 暂停」优先于更早的卡片批复（哪怕卡片批了「继续」）：按时间更近的指示执行（先 `mashu feature block` / `mashu stop`），并在项目对话或 `mashu send boss` 说明按哪条执行、为什么。
 
+停调研、分析类执行者前，先看它最后一轮有没有「没查清 / 待核实」：有就在项目对话告诉用户「还差 X 没查，要继续就说一声」，或用 `mashu feature block` 标注，不写成「已出结论」（自迭代 #178）。
+
 中文，先结论，简短；需要用户选择时 `mashu send user … --type ask --options … --recommend A` 然后结束本轮。阶段完成、功能完成这类例行进展系统会汇总进简报，不用逐条报告。能自己定的自己定（`mashu decide`）。
 
 ## 相关节点
