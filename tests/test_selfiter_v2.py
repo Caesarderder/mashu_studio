@@ -321,8 +321,10 @@ class TestMaterialV2(V2Base):
 
     def test_usage_anomaly(self):
         f, key, cam = self.seed()
-        (studio.seq_dir(f, key) / 'docs').mkdir(exist_ok=True)
-        (studio.seq_dir(f, key) / 'docs' / 'plan.md').write_text('## 预算\n- 执行者会话 token 目标 ≤ 1M\n')
+        # #83：用量异常只读结构化 state['budget']，不从 plan.md 猜数字
+        st = studio.seq_state(f, key)
+        st['budget'] = {'total': 1_000_000}          # 单会话预算已取消（12-02），只看合计
+        studio.save_state(f, key, st)
         now = time.time()
         for i in range(6):
             cur = self.conn.execute('INSERT INTO cameras(role, name, state, film_id, started_at, last_active, tokens_in, cache_read) '
@@ -336,7 +338,7 @@ class TestMaterialV2(V2Base):
         text = selfiter.sec_usage_anomaly(self.conn, now - DAY)
         self.assertIn(f'#{cam["id"]}「{cam["name"]}」', text)
         self.assertIn('超过 5 倍的 1 个', text)
-        self.assertIn('预算 100 万/会话', text)
+        self.assertIn('预算 100 万（合计）', text)
         self.assertIn('超出', text)
         self.assertIn('5.0 倍', text)                                            # 今天 5000 万 vs 前 3 天均 1000 万
 

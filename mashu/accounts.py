@@ -543,98 +543,18 @@ class Gemini:
         code, body = http('GET', GOOGLE_USERINFO_URL, headers={'Authorization': f'Bearer {at}'})
         return body if code == 200 and isinstance(body, dict) else {}
 
-    def agy_quota(self, timeout=AGY_QUOTA_TIMEOUT):
-        """运行本机 agy -p /quota --output-format json（不耗 token），按模型组解析 5 小时 / 每周两个窗口。"""
-        env = dict(os.environ)
-        env.pop('MASHU_SESSION', None)
-        try:
-            r = subprocess.run([self.agy_exe, '-p', '/quota', '--output-format', 'json'],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout, env=env)
-        except subprocess.TimeoutExpired:
-            raise AccountError(f'agy /quota 超时（>{timeout} 秒）')
-        except OSError as exc:
-            raise AccountError(f'运行 agy /quota 失败：{exc}')
-        if r.returncode != 0:
-            err = redact((r.stderr or r.stdout or '').strip())[:200]
-            raise AccountError(f'agy /quota 返回错误（退出码 {r.returncode}）' + (f'：{err}' if err else ''))
-        try:
-            body = json.loads(r.stdout or '{}')
-        except ValueError:
-            raise AccountError(f'agy /quota 输出不是合法 JSON：{redact((r.stdout or "").strip())[:160]}')
-        q = parse_agy_quota(body)
-        if q.get('remaining') is None:
-            st = body.get('status') if isinstance(body, dict) else ''
-            raise AccountError(f'agy /quota 未返回有效额度窗口' + (f'（status={st}）' if st else ''))
-        return q
-
     def quota(self, at=None, *, use_agy=True, allow_fallback=True):
-        """查 Gemini 额度：优先跑本机 agy -p /quota --output-format json（source=agy_cli）；
-        拿不到时再以旧的 fetchAvailableModels 兜底（source=api_placeholder，个人号会返回 100% 占位值）。
-        返回 dict(remaining=最小剩余比例, reset=对应重置时间戳, low_model=组·窗口名, models=[...], groups=[...], source, at)。"""
-        agy_err = ''
-        if use_agy:
-            try:
-                return self.agy_quota()
-            except AccountError as exc:
-                agy_err = str(exc)
-        if not allow_fallback or not at:
-            raise AccountError(agy_err or '查 Gemini 额度失败：缺少 access_token')
-        code, body = http('POST', CODE_ASSIST_MODELS_URL, {}, headers={'Authorization': f'Bearer {at}', 'Content-Type': 'application/json',
-                                                                       'User-Agent': 'antigravity'})
-        if code != 200 or not isinstance(body, dict):
-            msg = f'查 Gemini 额度失败：HTTP {code} {redact(_err_code(body))}'
-            raise AccountError(f'{agy_err}；兜底接口也失败：{msg}' if agy_err else msg)
-        return parse_quota(body)
+        """已停用：麻薯不查 Gemini 额度。agy /quota 会起一个 agy 会话（写进 agy 的对话记录），
+        直连 Google 内部接口又是第三方访问；两者都不做，额度不再实时显示。"""
+        raise AccountError('麻薯不查 Gemini 额度（不起 agy 会话、不直连接口）')
 
     # --- 凭据（统一存在主文件 studio.json 里）---
     def cred(self, aid):
         return self.pool.get_credentials(aid)
 
-    def ensure_token(self, aid, margin=300):
-        """这个号的 access_token：离过期不到 margin 秒就用 RT 续期（加锁，原子写回主文件）；Google 回了新 RT 就换上。
-        invalid_grant → 状态「已撤销」并抛 Revoked；其它失败 → 「续期失败」。返回 access_token。"""
-        with file_lock(self.pool.root / 'gemini' / f'.{aid}.lock'):
-            c = self.cred(aid)
-            if not c.get('refresh_token'):
-                self.pool.update(aid, status='logged_out', error='没有 RT')
-                raise AccountError(f'{aid} 没有 RT')
-            if c.get('access_token') and (c.get('expiry') or 0) - time.time() > margin:
-                return c['access_token']
-            try:
-                t = self.refresh_token(c['refresh_token'])
-            except Revoked as exc:
-                self.pool.update(aid, status='revoked', error=str(exc), last_check=time.time())
-                raise
-            except AccountError as exc:
-                self.pool.update(aid, status='refresh_failed', error=str(exc), last_check=time.time())
-                raise
-            c.update(access_token=t['access_token'], expiry=t['expiry'], refresh_token=t['refresh_token'], client_id=t['client_id'])
-            self.pool.set_credentials(aid, c)
-            self.pool.update(aid, status='ok', error='', last_refresh=time.time(), last_check=time.time())
-            return c['access_token']
-
     def check(self, aid):
-        """体检：续期（需要时）+ 查额度，写回元数据。agy /quota 失败时保留上一次真实额度。返回更新后的号。"""
-        at = self.ensure_token(aid)
-        prev = (self.pool.get(aid) or {}).get('quota')
-        prev_real = isinstance(prev, dict) and prev.get('source') == 'agy_cli' and prev.get('remaining') is not None
-        use_agy = self.active_id() == aid
-        agy_err = ''
-        if use_agy:
-            try:
-                q = self.agy_quota()
-                return self.pool.update(aid, quota=q, last_check=time.time(), error='')
-            except AccountError as exc:
-                agy_err = str(exc)
-                if prev_real:
-                    return self.pool.update(aid, last_check=time.time(), error=f'{agy_err}（保留上次额度）')
-        try:
-            q = self.quota(at, use_agy=False)
-        except AccountError as exc:
-            return self.pool.update(aid, last_check=time.time(), error=agy_err or str(exc))
-        if prev_real and q.get('source') == 'api_placeholder':
-            return self.pool.update(aid, last_check=time.time(), error=f'{agy_err or "未能从 agy 获取真实额度"}（保留上次额度）')
-        return self.pool.update(aid, quota=q, last_check=time.time(), error=agy_err)
+        """体检（已停用主动查询）：不起 agy、不续期、不打 Google，只返回本地记录。额度保留上次写下的值。"""
+        return self.pool.get(aid) or {}
 
     def import_rt(self, rt, source='rt', extra=None):
         """导入一个 RT：先换一次 access_token 校验，再取邮箱、查额度。同一个邮箱已经在池里就更新它的 RT。返回号。"""
@@ -656,18 +576,6 @@ class Gemini:
         upd = dict(status='ok', error='', email=email, label=email or a.get('label'), last_refresh=time.time(), last_check=time.time())
         if same and source == 'local':
             upd['source'] = 'local'
-        prev_q = (same or {}).get('quota') if isinstance((same or {}).get('quota'), dict) else None
-        prev_real = bool(prev_q and prev_q.get('source') == 'agy_cli' and prev_q.get('remaining') is not None)
-        cur_rt = ((self.kc.read() or {}).get('token') or {}).get('refresh_token')
-        use_agy = bool(cur_rt and rt_hash(cur_rt) == rt_hash(t['refresh_token']))
-        try:
-            q = self.quota(t['access_token'], use_agy=use_agy)
-            if prev_real and q.get('source') == 'api_placeholder':
-                upd['error'] = 'agy /quota 查询失败（保留上次额度）'
-            else:
-                upd['quota'] = q
-        except AccountError as exc:
-            upd['error'] = str(exc)
         return self.pool.update(a['id'], **upd)
 
     # --- 钥匙串（agy 全机只认这一个位置）---
@@ -694,27 +602,9 @@ class Gemini:
         return None
 
     def activate(self, aid):
-        """全局切号：把这个号写进钥匙串（agy 全机共用；调用方先确认没有运行中的 agy）。备用文件存在就同步改。返回号。"""
-        a = self.pool.get(aid)
-        if not a or a.get('platform') != 'gemini':
-            raise AccountError(f'没有这个 Gemini 号：{aid}')
-        at = self.ensure_token(aid)
-        c = self.cred(aid)
-        with file_lock(self.pool.root / 'gemini' / '.keychain.lock'):
-            cur = self.kc.read() or {}
-            exp = datetime.fromtimestamp(c.get('expiry') or time.time(), timezone.utc).astimezone()
-            tok = dict(access_token=at, token_type='Bearer', refresh_token=c['refresh_token'],
-                       expiry=exp.isoformat(timespec='microseconds'), expires_in=max(0, int((c.get('expiry') or 0) - time.time())))
-            val = dict(cur, token=tok, auth_method=cur.get('auth_method') or 'consumer')
-            if c.get('email') or a.get('email'):
-                val['id_token_email'] = c.get('email') or a.get('email')
-            self.kc.write(val)
-            if self.token_file.exists():         # 备用文件：只在已经有的时候按原格式改 token 部分
-                old = read_json(self.token_file)
-                if isinstance(old, dict):
-                    new = dict(old, **({'token': tok} if 'token' in old else tok))
-                    write_json(self.token_file, new)
-        return a
+        """已停用：麻薯不再写 agy 的钥匙串 / 备用凭据文件，也不替 agy 切号（那是多号切号，会被 Google 当成第三方接入）。
+        要换号请在终端里自己用 agy 登录，麻薯会读它当前的登录。"""
+        raise AccountError('麻薯已停用全局切号：请在终端里自己用 agy 切换账号（麻薯只读 agy 当前登录的号的额度）')
 
     # --- 网页授权（本地回调）---
     def login_url(self, port, verifier, state):

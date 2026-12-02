@@ -15,6 +15,7 @@ source_of_truth:
 validated_by:
   - tests/test_platforms.py
   - tests/test_live_parsers.py
+  - tests/test_agy_live_ux.py
   - tests/test_accounts.py
   - tests/test_gemini_quota.py
   - tests/test_config_file.py
@@ -43,7 +44,7 @@ related:
 - 子脑开功能优先用 `mashu new-feature … --preset <名或id>`（可用 `mashu preset list [--json]` 查询，不能与 `--cli / --cli-account` 同时给）；开工审批卡默认选中该预设，用户可在卡上修改后再批准。
 - 平台只对新会话生效；恢复会话沿用开会话时那家（`meta` 的 `provider:<会话 ID>`、`camprov:<机位>`）。
 - 思考程度共用一组（low / medium / high / xhigh / max），Codex / OpenCode 按模型支持的档位取最接近的（`platforms.nearest_effort`）。
-- **能不能选**：Codex、OpenCode 要装了、版本在已验证范围内（`studio.VERIFIED_VERSIONS`：Codex 0.166.x、OpenCode 1.18.x；`studio.json` 的 `platform_versions` 可追加）。不满足的在网页上灰掉并写原因，`set_pref` / 默认设置 / 开工卡都拒绝；偏好里写着但现在不能用且无可用备选的，新会话退回 Claude 并提示。CLI 升级后先实测安全拦截，再把版本加进去。
+- **能不能选**：Codex、OpenCode 要装了、版本在已验证范围内（`studio.VERIFIED_VERSIONS`：Codex 0.166.x、0.172.x（2026-12-01 真实会话实测安全拦截五项：ls 放行；状态文件、暂存、推送受保护分支、强推被拦）、OpenCode 1.18.x；`studio.json` 的 `platform_versions` 可追加）。不满足的在网页上灰掉并写原因，`set_pref` / 默认设置 / 开工卡都拒绝；偏好里写着但现在不能用且无可用备选的，新会话退回 Claude 并提示。CLI 升级后先实测安全拦截，再把版本加进去。
 - `mashu platforms --check` 看各家状态，并跑一遍安全拦截自检（只验证输入格式转换和判定，不调模型）。
 
 ## 对照表
@@ -56,9 +57,22 @@ related:
 | 系统提示 | `--append-system-prompt` | SessionStart hook 注入 | `-c developer_instructions=`（每次启动、恢复都传） | 插件 `experimental.chat.system.transform` 追加 `MASHU_SYSTEM_FILE` |
 | hooks 在哪 | `--settings state/claude-settings.json`（只对受管会话） | 全局 `~/.gemini/config/hooks.json` 的 `mashu` 项 | 麻薯专用 `CODEX_HOME`（`state/codex-home`）的 config.toml 里内联 `[[hooks.*]]` | 麻薯插件（`OPENCODE_CONFIG_DIR=state/opencode-config` → `plugins/mashu.js`） |
 | 会话记录 | `~/.claude/projects/<目录>/<ID>.jsonl` | `~/.gemini/antigravity-cli/brain/<ID>/.system_generated/logs/transcript.jsonl`（及 `transcript_full.jsonl`、`messages/`） | `state/codex-home/sessions/YYYY/MM/DD/rollout-*-<ID>.jsonl` | OpenCode 自己的库 `~/.local/share/opencode/`；麻薯读插件原子写的 `state/live/<机位>.json` |
-| 网页实时同步 | transcript 完整解析（工具/思考/待办/子代理/后台命令） | `live_parsers.parse_agy`（工具列表/状态/耗时、中间文字、思考、后台任务、子代理、待办、`agy_last_reply` 真实格式） | `live_parsers.parse_codex`（rollout 完整事件含 Code Mode 内层命令/改文件、推理摘要、`update_plan` 待办、后台 shell、子代理） | 插件写入 + `live_parsers.parse_opencode`（工具列表/状态/耗时、推理、待办、`task` 子代理及子工具、中间文字） |
+| 网页实时同步 | transcript 完整解析（工具/思考/待办/子代理/后台命令） | `live_parsers.parse_agy`（工具列表/状态/耗时、`run_command` 优先 `toolSummary`、中间文字、思考与 `thinking_preview`、待读入插话 `pending_inputs`、`turn_trigger`、后台任务、子代理、待办、`agy_last_reply` 真实格式） | `live_parsers.parse_codex`（rollout 完整事件含 Code Mode 内层命令/改文件、推理摘要、`update_plan` 待办、后台 shell、子代理） | 插件写入 + `live_parsers.parse_opencode`（工具列表/状态/耗时、推理、待办、`task` 子代理及子工具、中间文字） |
 | 上下文 / 用量 | 状态栏 + transcript | 状态栏 | rollout 里的 `token_count`（Stop 时 + 长轮每 10 分钟） | 插件：每条助手消息完成调 `statusline --opencode`（占比 = 这条消息 tokens / `opencode models` 的窗口），每轮结束把会话累计 tokens 和花费交给 `hook-stop` |
 | 打断 | Esc | Esc | Esc | 连按两次 Esc |
+
+## Gemini（agy）实时同步与中途插话注入（#26）
+
+- **运行中插话原位注入**：agy CLI 在执行回合中途收到 tmux TUI 输入框粘贴不会立即消费，而是压进 `user-queued message` 队列等到整轮结束。因此：
+  - `deliver()` 对运行中（`state in LIVE` 且 `not idle`）的 `gemini` 机位不再直接 `paste()`，保留消息 `delivered=0`；
+  - `cmd_hook_prompt --agy` 在每次 `PreInvocation`（含 `invocationNum > 0`）时，在 `BEGIN IMMEDIATE` 写事务内原子取出该机位非 `piggyback_only` 且含紧急消息的待投递记录、标记 `delivered=1`（同时更新 `last_active` / `last_from` 并执行归档唤起与收尾后通知），通过 `injectSteps` 的 `{"systemMessage": {"systemMessage": "..."}}` 原位注入并引导模型先用 1–2 句中文直接回应，再决定继续工具循环或停下等待；
+  - `invocationNum == 0` 原有协作板 / 收件箱摘要 / 状态文件注入照常保留，并与本轮待注入插话合并输出为单段合法 JSON；
+  - 若当前轮结束触发 `Stop`（或被打断）变回 `idle`，尚未被 `PreInvocation` 消费的消息由下一拍 `deliver()` 走 `paste()` 兜底，保证零丢消息。
+  - **为什么选 `systemMessage`（agy 1.5.15 实测 2026-11-30）**：在隔离工作区用真实 `agy 1.5.15` 对比 `systemMessage` 与 `userMessage` 中途注入，`systemMessage` 在转向+回复和强暂停两类场景均于紧接着的下一步立即输出 `PLANNER_RESPONSE.content` 并按新指令行动，且不会写入 `USER_INPUT` 伪造用户消息或重置 `parse_agy_entries()` 的当前轮工具/token 统计。
+- **实时可见与防旧消息串台**：
+  - `live_parsers.agy_tool_info()` 对 `run_command` 优先取 `toolSummary`，无 `toolSummary` 时自动剥离前导 `cd <路径> && ` / `cd <路径>; ` 后再截取命令主体；
+  - `parse_agy_entries()` 新增 `thinking_preview`（最新 1–2 句、去换行与冗余 markdown，约 180 字）与 `turn_input`（剥离 `<USER_REQUEST>` 与 `[系统]` 包装）；`live_replies()` 复用已缓存解析结果，增量透出 `thinking_preview`、`pending_inputs`、`turn_trigger`、`turn_start`、`provider`；
+  - 网页 `liveHtml()` 在无正文回复时直接展示「当前思路」，存在等待 `PreInvocation` 消费的插话时展示「待下步读入：…」，并用本轮 `turn_trigger` + 时间/交接分界替代无条件抓最后一条历史用户消息，避免 `收到：` 挂十几个小时前的旧消息。
 
 ## Codex 怎么接（不改 `~/.codex`）
 

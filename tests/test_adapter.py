@@ -308,6 +308,63 @@ class TestPretool(AdapterBase):
         self.launched(key)
         self.assertIn('安全拦截', self.pretool(self.cam(cam['id']), 'git push origin main'))
 
+    def test_producer_pretool_opt_in_and_role_dispatch(self):
+        """#76 后续：未声明 PRETOOL_ROLES 的老适配器不拦截子脑；声明支持 producer 时传入 ctx.role 与可选 role 参数。"""
+        prod = studio.create_camera(self.conn, 'producer', 'ws', None, 'hi')
+        # 1) 默认 FAKE_ADAPTER 未声明 PRETOOL_ROLES → 只对 crew 调用，不误伤子脑
+        self.assertEqual(self.pretool(prod, 'wf answer 1069/req/1 --approve'), '')
+        self.assertEqual(self.pretool(prod, 'git push origin main'), '')  # 子脑在麻薯侧可自批 prod
+
+        # 2) 声明 PRETOOL_ROLES = ('crew', 'producer')，按 ctx.role / role 分流：拦子脑 wf close，不误伤子脑其他命令
+        (self.docs / 'adapter.py').write_text(r'''
+import json
+PRETOOL_ROLES = ('crew', 'producer')
+
+def pretool(ctx, feature, tool, inp, risky, role='crew'):
+    with open(ctx.docs / 'pretool-roles.jsonl', 'a') as fh:
+        fh.write(json.dumps({'ctx_role': ctx.role, 'arg_role': role, 'has_feature': feature is not None,
+                             'cmd': inp.get('command', '')}) + '\n')
+    cmd = inp.get('command', '')
+    if 'wf close' in cmd:
+        return f'结单前拦截({ctx.role})：还有未决请求'
+    if role == 'crew' and 'wf answer' in cmd:
+        return '执行者不能自答'
+    return None
+''')
+        studio._adapter_mods.clear()
+        # 子脑跑 wf close → 被 close_gate 拦截；跑 wf answer → 适配器按角色放行，不误伤子脑
+        out_p_close = self.pretool(prod, 'wf close 1089')
+        self.assertIn('"deny"', out_p_close)
+        self.assertIn('结单前拦截(producer)', out_p_close)
+        self.assertEqual(self.pretool(prod, 'wf answer 1089/req/1 --approve'), '')
+        # 不可逆操作即使适配器返回 True 也不能放行
+        self.assertIn('"deny"', self.pretool(prod, f'rm -rf {self.repo.resolve()}'))
+
+        # 执行者同样拿到 ctx.role='crew'、role='crew'、has_feature=True，且两边规则都生效
+        key, cam = self.new('1089-wf')
+        self.launched(key)
+        cam = self.cam(cam['id'])
+        self.assertIn('结单前拦截(crew)', self.pretool(cam, 'wf close 1089'))
+        self.assertIn('执行者不能自答', self.pretool(cam, 'wf answer 1089/req/1 --approve'))
+
+        # 3) 兼容旧签名（不接 role 关键字参数，只读 ctx.role）
+        (self.docs / 'adapter.py').write_text(r'''
+PRETOOL_ROLES = ('crew', 'producer')
+
+def pretool(ctx, feature, tool, inp, risky):
+    if ctx.role == 'producer' and 'wf close' in inp.get('command', ''):
+        return '旧签名也能读 ctx.role 拦子脑'
+    return None
+''')
+        studio._adapter_mods.clear()
+        self.assertIn('旧签名也能读 ctx.role 拦子脑', self.pretool(prod, 'wf close 1089'))
+
+        recs = [json.loads(line) for line in (self.docs / 'pretool-roles.jsonl').read_text().splitlines()]
+        p_rec = next(r for r in recs if r['ctx_role'] == 'producer' and 'wf close' in r['cmd'])
+        c_rec = next(r for r in recs if r['ctx_role'] == 'crew' and 'wf close' in r['cmd'])
+        self.assertEqual((p_rec['arg_role'], p_rec['has_feature']), ('producer', False))
+        self.assertEqual((c_rec['arg_role'], c_rec['has_feature']), ('crew', True))
+
 
 class TestIdleAndCron(AdapterBase):
     def idle(self, cam):

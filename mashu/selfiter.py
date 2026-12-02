@@ -36,13 +36,35 @@ CREATE TABLE IF NOT EXISTS self_iterate_incidents(
   id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT, kind TEXT, title TEXT, detail TEXT, ts REAL, status TEXT DEFAULT 'pending',
   run_id INTEGER);
 """
-# signal：怎么看出这条改动生效了（JSON：kind/query/expect）；source：日报 / 事故 / 验效（自动补的复发条目）
-ITEM_COLUMNS = (('signal', 'TEXT'), ('source', 'TEXT'))
+# signal：怎么看出这条改动生效了（JSON：kind/query/expect）；source：日报 / 事故 / 验效（自动补的复发条目）；superseded_by：被哪条新条目接替
+ITEM_COLUMNS = (('signal', 'TEXT'), ('source', 'TEXT'), ('superseded_by', 'INTEGER'))
 SECTIONS = {'suggestion': '改进建议', 'memory': '记忆候选', 'workflow': '固定工作流候选'}
 AREAS = ('prompt', 'memory', 'workflow', 'rules', 'harness')
 # 已覆盖：别的改动已经解决了；过时：情况变了，问题不再成立。和「不采纳」分开，采纳率才看得准
 STATUS_OF = {'adopt': '采纳', 'reject': '不采纳', 'cover': '已覆盖', 'outdated': '过时', 'reset': '待定'}
 THREADS = []                      # tick 启动的后台线程（测试里 join）
+
+
+def migrate_known_items(conn):
+    """安全迁移历史已知条目：#28/#45/#60 信号改读 {{default_session_budget}}（#77）；#40/#61 关联 superseded_by=#47（#79）。
+    仅按精确内容匹配，不影响单测临时库。"""
+    changed = False
+    old_tok = "json_extract(detail,'$.tokens')>30000000"
+    new_tok = "json_extract(detail,'$.tokens')>{{default_session_budget}}"
+    for iid in (28, 45, 60):
+        r = one(conn, 'SELECT id, title, signal FROM self_iterate_items WHERE id=?', iid)
+        if r and r.get('signal') and old_tok in r['signal'] and any(k in (r['title'] or '') for k in ('预算', 'token', '余额')):
+            conn.execute('UPDATE self_iterate_items SET signal=? WHERE id=?', (r['signal'].replace(old_tok, new_tok), iid))
+            changed = True
+    r47 = one(conn, 'SELECT id, title FROM self_iterate_items WHERE id=47')
+    if r47 and '2FA' in (r47['title'] or ''):
+        for iid in (40, 61):
+            r = one(conn, 'SELECT id, title, superseded_by FROM self_iterate_items WHERE id=?', iid)
+            if r and not r.get('superseded_by') and ('2FA' in (r['title'] or '') or '验证码' in (r['title'] or '')):
+                conn.execute('UPDATE self_iterate_items SET superseded_by=47 WHERE id=?', (iid,))
+                changed = True
+    if changed:
+        conn.commit()
 
 
 def ensure_tables(conn):
@@ -55,6 +77,7 @@ def ensure_tables(conn):
             added = True
     if added:
         conn.commit()
+    migrate_known_items(conn)
 
 
 def clip(text, n):
@@ -238,7 +261,9 @@ def scan_incidents(conn, now=None):
         conn.execute('INSERT INTO self_iterate_incidents(key, kind, title, detail, ts, status) VALUES(?,?,?,?,?,?)',
                      (key, kind, title, detail, ts or now, status))
         conn.commit()
-        studio.log_event(conn, 'incident', level='warn', key=key, title=title, status=status)
+        # #101：incident 按 release / restart-clicks / manual / error 区分 where，供各建议分开验效
+        inc_where = 'release' if kind == 'release' else ('restart-clicks' if key == 'restart-clicks' else ('manual' if kind == 'decide' else kind))
+        studio.log_event(conn, 'incident', level='warn', where=inc_where, key=key, title=title, status=status)
         n += 1
     return n
 
@@ -348,6 +373,17 @@ def load_signal(raw):
         return None
 
 
+_ARCHIVE_BATCH_RE = re.compile(r'批次=(\S+)')
+_ARCHIVE_SRC_RE = re.compile(r'来源=(auto|bulk|single)')
+
+
+def _expand_signal_query(q):
+    """信号 SQL 里的动态配置占位符（如 {{default_session_budget}}）按当前配置展开（#77）。"""
+    if '{{default_session_budget}}' in q:
+        q = q.replace('{{default_session_budget}}', str(int(cfg('default_session_budget') or 80_000_000)))
+    return q
+
+
 def signal_sql(sig):
     k, q = sig['kind'], sig['query']
     if k == 'event':
@@ -361,17 +397,18 @@ def signal_sql(sig):
         return sql, a
     if k == 'audit':
         action, _, actor = q.partition('@')
-        sql, a = 'SELECT ts FROM audit WHERE action=?', [action.strip()]
+        sql, a = 'SELECT ts, detail FROM audit WHERE action=?', [action.strip()]
         if actor.strip():
             sql, a = sql + ' AND actor=?', a + [actor.strip()]
         return sql, a
     if k == 'msg':      # 同一条通知会 cc 到几个频道，按发送者 + 原文去重；自迭代自己的通知不算
         return ("SELECT MIN(ts) FROM messages WHERE text LIKE ? AND text NOT LIKE '%自迭代%' GROUP BY sender, text", [f'%{q}%'])
-    return q, []
+    return _expand_signal_query(q), []
 
 
 def signal_times(conn, sig):
-    """信号命中的时间点（epoch）。sql 用只读连接跑，写不了库。查询出错抛 ValueError。"""
+    """信号命中的时间点（epoch）。sql 用只读连接跑，写不了库。查询出错抛 ValueError。
+    audit:archive 按批次号去重（一键批量归档按 1 次用户操作计，#80）。"""
     sql, a = signal_sql(sig)
     path = studio.HOME / 'studio.db'
     ro = None
@@ -387,6 +424,22 @@ def signal_times(conn, sig):
     finally:
         if ro:
             ro.close()
+    if sig['kind'] == 'audit' and sig['query'].partition('@')[0].strip() == 'archive':
+        batches = {}
+        out = []
+        for r in got:
+            t = ts_of(r[0])
+            if t is None:
+                continue
+            detail = r[1] if len(r) > 1 else ''
+            m = _ARCHIVE_BATCH_RE.search(detail or '')
+            if m:
+                bid = m.group(1)
+                if bid not in batches or t < batches[bid]:
+                    batches[bid] = t
+            else:
+                out.append(t)
+        return sorted(out + list(batches.values()))
     return sorted(t for t in (ts_of(r[0]) for r in got) if t is not None)
 
 
@@ -454,22 +507,57 @@ def user_active_since(conn, since, now):
     return False
 
 
+def _resolve_superseder(conn, item):
+    """沿 superseded_by 链路找最终接替条目（带防环）。没有接替返回 None。"""
+    seen = {item['id']}
+    cur = item
+    target = None
+    while cur and cur.get('superseded_by'):
+        nid = int(cur['superseded_by'])
+        if nid in seen:
+            break
+        seen.add(nid)
+        nxt = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', nid)
+        if not nxt:
+            break
+        target = nxt
+        cur = nxt
+    return target
+
+
+def _effective_decided(conn, item):
+    """计算一条建议的实际生效起点：(decided_ts, decided_at_iso, pending_feature_dict_or_None)。"""
+    decided = ts_of(item.get('decided_at'))
+    decided_at = item.get('decided_at') or ''
+    feat = pending_feature(conn, item.get('note') or '')
+    if feat and feat['done_ts'] is None:
+        return None, decided_at, feat
+    if feat:
+        if feat['done_ts'] > (decided or 0):
+            decided = feat['done_ts']
+            decided_at = iso(decided)
+    return decided, decided_at, None
+
+
 def effects(conn, now=None, days=14):
-    """近 N 天采纳 / 已覆盖的建议逐条验效 → [dict]（复发在前）。没写信号的 verdict=无信号。"""
+    """近 N 天采纳 / 已覆盖的建议逐条验效 → [dict]（复发在前）。没写信号的 verdict=无信号。
+    带 superseded_by 的条目从接替条目的落实时间起算（#79）。"""
+    ensure_tables(conn)
     now = now or time.time()
     day = (datetime.date.fromtimestamp(now) - datetime.timedelta(days=days)).isoformat()
     out = []
     for x in rows(conn, 'SELECT * FROM self_iterate_items WHERE day>=? AND status IN ("采纳","已覆盖") AND section="suggestion" '
                         'ORDER BY id', day):
         sig = load_signal(x.get('signal'))
-        base = dict(id=x['id'], title=x['title'], status=x['status'], decided_at=x['decided_at'] or '', signal=signal_text(sig))
-        decided = ts_of(x['decided_at'])
-        feat = pending_feature(conn, x.get('note') or '')
-        if feat and feat['done_ts'] is None:      # 改法并进的功能还没做完：不判生效 / 复发
-            out.append(dict(base, verdict='待落实', feature=feat['label']))
+        sup = _resolve_superseder(conn, x)
+        eff_item = sup or x
+        decided, decided_at, pend = _effective_decided(conn, eff_item)
+        base = dict(id=x['id'], title=x['title'], status=x['status'], decided_at=decided_at, signal=signal_text(sig))
+        if sup:
+            base['superseded_by'] = sup['id']
+        if pend:      # 改法并进的功能还没做完：不判生效 / 复发
+            out.append(dict(base, verdict='待落实', feature=pend['label']))
             continue
-        if feat:
-            decided = max(decided or 0, feat['done_ts'])
         if not sig or sig['kind'] == 'none' or not decided:
             out.append(dict(base, verdict='无信号' if not sig else '无法量化'))
             continue
@@ -481,13 +569,14 @@ def effects(conn, now=None, days=14):
         if ev['verdict'] in ('生效', '看不出') and not ev['after'] and 'executive' in base['signal'] \
                 and not user_active_since(conn, decided, now):
             ev['verdict'] = '看不出'               # 信号靠用户行为，采纳后用户一条消息、一个操作都没有：0 次说明不了什么
-        out.append(dict(base, **ev, daily_text=daily_text(ev['daily'], (x['decided_at'] or '')[:10])))
+        out.append(dict(base, **ev, daily_text=daily_text(ev['daily'], (decided_at or '')[:10])))
     order = {'复发': 0, '未见效': 1, '查询出错': 2, '生效': 3, '待观察': 4, '待落实': 5, '看不出': 6, '无法量化': 7, '无信号': 8}
     return sorted(out, key=lambda e: (order.get(e['verdict'], 9), e['id']))
 
 
 def effect_line(e):
-    head = f'#{e["id"]} [{e["status"]}] {short(e["title"], 80)}'
+    sup = f'（由 #{e["superseded_by"]} 接替）' if e.get('superseded_by') else ''
+    head = f'#{e["id"]} [{e["status"]}]{sup} {short(e["title"], 80)}'
     if e['verdict'] in ('无信号', '无法量化'):
         return f'- {head} → {e["verdict"]}'
     if e['verdict'] == '待落实':
@@ -513,10 +602,14 @@ def sec_effects(conn, effs=None):
 
 
 def recurrence_items(conn, run, effs):
-    """复发 / 未见效、模型又没出对应「复发：」条目的，自动补一条高优先级待定条目（同一条只补一次）。"""
+    """复发 / 未见效、模型又没出对应「复发：」条目的，自动补一条高优先级待定条目（同一条只补一次）。
+    已被有效接替（superseded_by 在本次验效列表里）的旧条目不重复补。"""
+    eff_ids = {e['id'] for e in effs}
     made = []
     for e in effs:
         if e['verdict'] not in ('复发', '未见效'):
+            continue
+        if e.get('superseded_by') and e['superseded_by'] in eff_ids:
             continue
         tag = f'复发：#{e["id"]} '
         if one(conn, 'SELECT id FROM self_iterate_items WHERE title LIKE ?', tag + '%'):
@@ -582,6 +675,57 @@ def sec_sessions(conn, since, since_iso):
     return '\n'.join(out), len(cams)
 
 
+_DEFER_RE = re.compile(r'稍后|晚点|过会|换设备后再看|先放着|先不用管|明天再看')
+
+
+def stale_card_audit(conn, since, now=None):
+    """#78 验效：统计 #21 上线后（或窗口内）创建且等待超 2 小时的阻塞用户卡，
+    按「已记 card-stale-notify」「用户静默/稍后看」「疑似漏提醒（调度器缺陷）」三类分开。"""
+    now = now or time.time()
+    remind_sec = (cfg('user_ask_remind_minutes') or 120) * 60
+    floor = since
+    # 若项目里有 mashu #21（2 小时提醒上线），只统计它完工之后创建的卡
+    f21 = studio.film(conn, 'mashu')
+    if f21:
+        s21 = one(conn, 'SELECT key FROM sequences WHERE film_id="mashu" AND num=21')
+        if s21:
+            d21 = studio.seq_state(f21, s21['key'])
+            t21 = studio._seq_done_timestamp(d21) if studio.seq_done(d21) else None
+            if t21:
+                floor = max(floor, t21)
+    rs = rows(conn, 'SELECT * FROM reports WHERE holder="executive" AND created_at>=? ORDER BY id', floor)
+    notified_ids = set()
+    try:
+        for e in rows(conn, 'SELECT detail FROM events WHERE kind="card-stale-notify"'):
+            d = json.loads(e['detail'] or '{}')
+            if d.get('card_id'):
+                notified_ids.add(int(d['card_id']))
+            for cid in d.get('cards') or []:
+                notified_ids.add(int(cid))
+    except Exception:
+        pass
+    notified, deferred, missed = [], [], []
+    for r in rs:
+        if not studio.is_blocking_user_card(r, allow_closed=True):
+            continue
+        if r.get('film_id') and studio.is_film_paused(conn, r['film_id']):
+            continue
+        start = r.get('holder_since') or r.get('created_at') or now
+        end = r.get('closed_at') or now
+        if end - start < remind_sec:
+            continue
+        rid = r['id']
+        if rid in notified_ids:
+            notified.append(rid)
+            continue
+        is_def = (r.get('status') == 'muted') or bool(_DEFER_RE.search((r.get('answer') or '') + ' ' + (r.get('route') or '')))
+        if is_def:
+            deferred.append(rid)
+        else:
+            missed.append(rid)
+    return dict(notified=notified, deferred=deferred, missed=missed)
+
+
 def sec_reports(conn, since):
     rs = rows(conn, 'SELECT * FROM reports WHERE created_at>? OR closed_at>? ORDER BY id', since, since)
     out = [f'## 2 上报与处理（{len(rs)} 张）']
@@ -595,6 +739,16 @@ def sec_reports(conn, since):
                    + (f'；经 {"→".join(levels)}' if levels else '') + (f'；超时自动上交 {auto} 次' if auto else '')
                    + f'；{r["status"]}' + (f' by {studio.LEVEL_LABEL.get(r["answered_by"], r["answered_by"])}' if r['answered_by'] else '')
                    + (f'：{short((r["answer"] or "").replace(chr(10), " "), 200)}' if r['answer'] else '') + took)
+    sa = stale_card_audit(conn, since)
+    if sa['notified'] or sa['deferred'] or sa['missed']:
+        parts = []
+        if sa['notified']:
+            parts.append('已提醒 ' + '、'.join(f'#{i}' for i in sa['notified']))
+        if sa['deferred']:
+            parts.append('用户静默/稍后看（不算漏提醒）' + '、'.join(f'#{i}' for i in sa['deferred']))
+        if sa['missed']:
+            parts.append('⚠ 疑似漏提醒（调度器缺陷）' + '、'.join(f'#{i}' for i in sa['missed']))
+        out.append('- 阻塞卡 2 小时提醒核对：' + '；'.join(parts))
     return '\n'.join(out), len(rs)
 
 
@@ -623,13 +777,29 @@ def sec_features(conn, since):
             h = data.get('handoff') or {}
             if h:
                 out.append(f'- 交接：做到 {short(h.get("progress"), 200)}；下一步 {short(h.get("next"), 200)}')
+            feat_cr = data.get('check_review') if isinstance(data.get('check_review'), dict) else {}
             for st in data.get('stages', []):
                 cr = st.get('check_result')
                 if not isinstance(cr, dict):
                     continue
-                out.append(f'- 自动检查 阶段{st["id"]}：{"通过" if cr.get("ok") else "失败"}' + (f'（{cr["path"]}）' if cr.get('path') else ''))
-                if not cr.get('ok'):
-                    out += [f'  - {x}' for x in failed_lines(f, s['key'], cr.get('path'))]
+                ev_path = cr.get('evidence') or cr.get('path')
+                waived = (
+                    not cr.get('ok')
+                    and (
+                        bool(cr.get('waived_by'))
+                        or (feat_cr.get('status') == 'approved' and int(feat_cr.get('stage') or st['id']) == st['id'])
+                    )
+                )
+                if cr.get('ok'):
+                    lbl = '通过'
+                elif waived:
+                    why = cr.get('waived_reason') or feat_cr.get('reason') or '子脑已放行'
+                    lbl = f'失败（子脑已放行：{short(why, 100)}）'
+                else:
+                    lbl = '失败'
+                out.append(f'- 自动检查 阶段{st["id"]}：{lbl}' + (f'（{ev_path}）' if ev_path else ''))
+                if not cr.get('ok') and not waived:
+                    out += [f'  - {x}' for x in failed_lines(f, s['key'], ev_path)]
     return '\n'.join(out)
 
 
@@ -918,12 +1088,54 @@ def cue_sources(conn, cues, day):
     return out, files[:5]
 
 
+def _archive_ops_stats(audit_rows):
+    """按批次号去重统计归档操作：一键批量归档按 1 次用户操作计（#80）。
+    返回 (总操作次数, 单点次数, 批量次数, 批量归档总条数)。"""
+    single = 0
+    bulk_batches = {}
+    legacy = 0
+    for r in audit_rows:
+        detail = r.get('detail') or ''
+        ms = _ARCHIVE_SRC_RE.search(detail)
+        mb = _ARCHIVE_BATCH_RE.search(detail)
+        src = ms.group(1) if ms else ''
+        if src == 'bulk' and mb:
+            bulk_batches[mb.group(1)] = bulk_batches.get(mb.group(1), 0) + 1
+        elif src == 'single':
+            single += 1
+        elif mb:
+            bulk_batches[mb.group(1)] = bulk_batches.get(mb.group(1), 0) + 1
+        else:
+            legacy += 1
+    bulk_ops = len(bulk_batches)
+    bulk_items = sum(bulk_batches.values())
+    total_ops = single + bulk_ops + legacy
+    return total_ops, single + legacy, bulk_ops, bulk_items
+
+
 def sec_user_ops(conn, since, since_iso):
-    """用户自己的操作：最耗用户精力的地方（11-26/27 一天点 35 次重启，日报一直没看见）。"""
+    """用户自己的操作：最耗用户精力的地方（11-26/27 一天点 35 次重启，日报一直没看见）。
+    一键批量归档按 1 次用户操作统计（#80）。"""
     day0 = datetime.date.fromtimestamp(since).isoformat()
     out = ['## 用户操作（网页 / 终端里用户亲手做的事；同类一天 ≥10 次的单列并找出是谁引出来的）']
-    au = rows(conn, 'SELECT action, COUNT(*) n FROM audit WHERE actor="executive" AND ts>? GROUP BY action ORDER BY n DESC', since_iso)
-    out.append('- 窗口内按类型：' + ('，'.join(f'{ACTION_LABEL.get(x["action"], x["action"])} {x["n"]}' for x in au) or '无'))
+    au_rows = rows(conn, 'SELECT action, detail FROM audit WHERE actor="executive" AND ts>?', since_iso)
+    counts = {}
+    arch_rows = []
+    for x in au_rows:
+        if x['action'] == 'archive':
+            arch_rows.append(x)
+        else:
+            counts[x['action']] = counts.get(x['action'], 0) + 1
+    arch_note = ''
+    if arch_rows:
+        ops, s_cnt, b_ops, b_items = _archive_ops_stats(arch_rows)
+        counts['archive'] = ops
+        if b_ops:
+            arch_note = f'（单点 {s_cnt}、批量 {b_ops} 次共 {b_items} 个）'
+    au_sorted = sorted(counts.items(), key=lambda kv: -kv[1])
+    out.append('- 窗口内按类型：' + ('，'.join(
+        f'{ACTION_LABEL.get(k, k)} {v}' + (arch_note if k == 'archive' else '') for k, v in au_sorted
+    ) or '无'))
     rs = rows(conn, 'SELECT kind, msg_type, gate, answer, meta FROM reports WHERE answered_by="executive" AND closed_at>?', since)
     if rs:
         by = {}
@@ -940,8 +1152,19 @@ def sec_user_ops(conn, since, since_iso):
     chats = rows(conn, 'SELECT channel, COUNT(*) n FROM messages WHERE sender="executive" AND kind="chat" AND ts>? '
                        'GROUP BY channel ORDER BY n DESC', since_iso)
     out.append(f'- 聊天 {sum(c["n"] for c in chats)} 条' + (('：' + '，'.join(f'{c["channel"]} {c["n"]}' for c in chats[:6])) if chats else ''))
-    heavy = rows(conn, 'SELECT substr(ts,1,10) d, action, COUNT(*) n FROM audit WHERE actor="executive" AND substr(ts,1,10)>=? '
-                       'GROUP BY d, action HAVING n>=? ORDER BY d, n DESC', day0, HEAVY_PER_DAY)
+    day_rows = rows(conn, 'SELECT substr(ts,1,10) d, action, detail FROM audit WHERE actor="executive" AND substr(ts,1,10)>=?', day0)
+    by_day_act = {}
+    for r in day_rows:
+        by_day_act.setdefault((r['d'], r['action']), []).append(r)
+    heavy = []
+    for (d, act), grp in by_day_act.items():
+        if act == 'archive':
+            n, _, _, _ = _archive_ops_stats(grp)
+        else:
+            n = len(grp)
+        if n >= HEAVY_PER_DAY:
+            heavy.append(dict(d=d, action=act, n=n))
+    heavy.sort(key=lambda h: (h['d'], -h['n']))
     for h in heavy:
         label = ACTION_LABEL.get(h['action'], h['action'])
         out.append(f'\n### {h["d"][5:]} {label} {h["n"]} 次（全天计数）')
@@ -999,20 +1222,20 @@ def sec_usage_anomaly(conn, since):
             feats.setdefault((c['film_id'], c['seq_key']), 0)
     rows_b, nobudget = [], []
     for (fid, key) in feats:
-        tot = one(conn, 'SELECT COUNT(*) n, SUM(COALESCE(tokens_in,0)+COALESCE(tokens_out,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)) t, '
-                        'MAX(COALESCE(tokens_in,0)+COALESCE(tokens_out,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)) mx '
-                        'FROM cameras WHERE film_id=? AND seq_key=?', fid, key)
+        tot = one(conn, 'SELECT COUNT(*) n FROM cameras WHERE film_id=? AND seq_key=?', fid, key)
+        actual_total = studio.feature_total_tokens(conn, fid, key)
+        n_cams = int((tot or {}).get('n') or 0)
         f = studio.film(conn, fid)
-        b = parse_budget(plan_text(f, key)) if f else None
+        # #83：预算只读结构化字段（与 budget_guard 同源），不再从方案正文猜数字。12-02 起只有功能合计预算，单会话预算已取消
+        data = studio.seq_state(f, key) if f else None
+        b = (data or {}).get('budget') if isinstance((data or {}).get('budget'), dict) else None
+        tot_lim = int(b['total']) if (b and isinstance(b.get('total'), (int, float)) and b['total'] > 0) else None
         label = f'{fid} #{studio.seq_num(key)}'
-        if not b:
-            nobudget.append((tot['t'] or 0, label))
+        if not tot_lim:
+            nobudget.append((actual_total, label))
             continue
-        n, per, line = b
-        actual = tot['mx'] if per else tot['t']
-        rows_b.append(f'- {label}：预算 {fmt_tok(n)}{"/会话" if per else "（合计）"}（原文：{short(line, 60)}）；实际 '
-                      f'{"单会话最大" if per else "合计"} {fmt_tok(actual)}，{tot["n"]} 个会话'
-                      + (f' → **超出 {(actual or 0) / n:.1f} 倍**' if n and (actual or 0) > n else ' → 未超'))
+        over_tot = f' → **超出 {actual_total / tot_lim:.1f} 倍**' if actual_total > tot_lim else ' → 未超'
+        rows_b.append(f'- {label}：预算 {fmt_tok(tot_lim)}（合计）；实际合计 {fmt_tok(actual_total)}，{n_cams} 个会话{over_tot}')
     out += rows_b
     if nobudget:
         nobudget.sort(reverse=True)
@@ -1395,14 +1618,44 @@ def api_data(conn, day=''):
 
 # ---------- CLI ----------
 
+# 12-01（#100）：靠关键词匹配、容易误报 / 漏报的旧信号，对齐到调度器直接写的结构化事件
+#  #29/#46/#59：用户卡挂久 → card-stale-blocking/warn（仅「阻塞功能且用户活跃时段累计 >6 小时」才是 warn，离线夜晚不算）
+#  #57：人工卡被转回 / 催办给子脑 → human-card-reassigned/warn
+SIGNAL_ALIGN = {
+    29: 'event:card-stale-blocking/warn | 下降',
+    46: 'event:card-stale-blocking/warn | 下降',
+    59: 'event:card-stale-blocking/warn | 下降',
+    57: 'event:human-card-reassigned/warn | 降到0',
+}
+
+
+def align_signals(conn, mapping=None):
+    """把 SIGNAL_ALIGN 里列的条目的生效信号改成结构化事件信号（只改存在且信号不同的条目；不改状态、不改落实时间）。返回 [(编号, 旧信号文本, 新信号文本)]。"""
+    ensure_tables(conn)
+    done = []
+    for iid, text in (mapping or SIGNAL_ALIGN).items():
+        x = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', iid)
+        if not x:
+            continue
+        new = parse_signal(text)
+        old = load_signal(x.get('signal'))
+        if old == new:
+            continue
+        conn.execute('UPDATE self_iterate_items SET signal=? WHERE id=?', (json.dumps(new, ensure_ascii=False), iid))
+        done.append((iid, signal_text(old), signal_text(new)))
+    conn.commit()
+    return done
+
+
 def add_parser(sub):
     s = sub.add_parser('self-iterate', help='每日自迭代报告')
     s.add_argument('action', choices=['run', 'material', 'show', 'list', 'effects', 'adopt', 'reject', 'cover', 'outdated', 'reset',
-                                      'signal'])
-    s.add_argument('ids', nargs='*', help='adopt/reject/cover/outdated/reset/signal：条目编号；show：日期')
+                                      'signal', 'supersede', 'align-signals'])
+    s.add_argument('ids', nargs='*', help='adopt/reject/cover/outdated/reset/signal/supersede：条目编号；show：日期')
     s.add_argument('--force', action='store_true'); s.add_argument('--note'); s.add_argument('--status')
     s.add_argument('--signal', help='采纳 / 已覆盖时写明怎么看出生效（signal 动作只改信号不改状态）。' + SIGNAL_HELP
                    + '。例：--signal "audit:restart-server@executive | 下降"')
+    s.add_argument('--superseded-by', '--by', dest='superseded_by', help='接替该条目的新条目编号（0 表示清除，#79）')
     s.add_argument('--days', type=int, default=14); s.add_argument('--hours', type=float)
 
 
@@ -1412,6 +1665,7 @@ def item_line(x):
             + (f'\n    位置：{x["target"]}' if x['target'] else '') + (f'\n    依据：{x["evidence"]}' if x['evidence'] else '')
             + (f'\n    改法：{x["change"]}' if x['change'] else '')
             + (f'\n    生效信号：{signal_text(load_signal(x["signal"]))}' if x.get('signal') else '')
+            + (f'\n    接替：由 #{x["superseded_by"]} 接替' if x.get('superseded_by') else '')
             + (f'\n    来源：{x["source"]}' if x.get('source') and x['source'] != '日报' else '')
             + (f'\n    备注：{x["note"]}（{x["decided_by"]}）' if x['note'] else ''))
 
@@ -1469,6 +1723,14 @@ def cmd(args):
     elif args.action == 'effects':
         effs = effects(conn, days=args.days)
         print('\n'.join(effect_line(e) for e in effs) or '近期没有采纳 / 已覆盖的建议')
+    elif args.action == 'align-signals':
+        c = studio.env_camera(conn)
+        if c and c['role'] != 'assistant':
+            raise SystemExit('只有主脑能改自迭代建议的信号（或用户在终端里）')
+        changed = align_signals(conn)
+        for iid, a, b in changed:
+            studio.audit(conn, studio.actor_label(c), 'self-iterate-signal', detail=f'#{iid} {b}（对齐结构化事件）')
+        print('\n'.join(f'#{i} 信号 {a} → {b}' for i, a, b in changed) or '没有需要对齐的条目')
     elif args.action == 'list':
         day = (datetime.date.today() - datetime.timedelta(days=args.days)).isoformat()
         sql, a = 'SELECT * FROM self_iterate_items WHERE day>=?', [day]
@@ -1494,11 +1756,32 @@ def cmd(args):
                 raise SystemExit(f'--signal 查不了：{exc}')
         if args.action == 'signal' and not given:
             raise SystemExit('signal 动作要带 --signal "…"。' + SIGNAL_HELP)
+        sup_raw = getattr(args, 'superseded_by', None)
+        sup_id = None
+        if sup_raw is not None:
+            s_val = str(sup_raw).strip().lstrip('#')
+            if not s_val.isdigit():
+                raise SystemExit(f'--superseded-by 要给条目编号（或 0 清除）：{sup_raw}')
+            sup_id = int(s_val)
+            if sup_id and not one(conn, 'SELECT id FROM self_iterate_items WHERE id=?', sup_id):
+                raise SystemExit(f'找不到接替条目 #{sup_id}')
+        if args.action == 'supersede' and sup_raw is None:
+            raise SystemExit('supersede 动作要带 --by <接替条目编号>（如 mashu self-iterate supersede 40 61 --by 47；0 表示清除）')
         items = []
         for i in args.ids:
             x = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', int(i.lstrip('#'))) if i.lstrip('#').isdigit() else None
             if not x:
                 raise SystemExit(f'没有条目 {i}')
+            if sup_id and sup_id == x['id']:
+                raise SystemExit(f'#{x["id"]} 不能接替自己')
+            if sup_id:
+                cur = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', sup_id)
+                seen = {x['id']}
+                while cur and cur.get('superseded_by'):
+                    if int(cur['superseded_by']) in seen:
+                        raise SystemExit(f'#{x["id"]} → #{sup_id} 会形成循环接替')
+                    seen.add(int(cur['superseded_by']))
+                    cur = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', int(cur['superseded_by']))
             sig = given or load_signal(x.get('signal'))
             if args.action in ('adopt', 'cover') and x['section'] == 'suggestion' and not sig:
                 raise SystemExit(f'#{x["id"]} 没有生效信号，采纳 / 判已覆盖要带 --signal（之后的报告据此自动验效；确实无法量化写 --signal 无）。\n'
@@ -1506,17 +1789,29 @@ def cmd(args):
             items.append((x, sig))
         for x, sig in items:
             sig_json = json.dumps(sig, ensure_ascii=False) if sig else (x.get('signal') or '')
+            if args.action == 'supersede':
+                new_sup = sup_id if sup_id else None
+                conn.execute('UPDATE self_iterate_items SET superseded_by=? WHERE id=?', (new_sup, x['id']))
+                conn.commit()
+                desc = f'由 #{new_sup} 接替' if new_sup else '清除接替'
+                studio.audit(conn, who, 'self-iterate-supersede', detail=f'#{x["id"]} {desc}')
+                print(f'#{x["id"]} → {desc}')
+                continue
             if args.action == 'signal':
                 conn.execute('UPDATE self_iterate_items SET signal=? WHERE id=?', (sig_json, x['id']))
+                if sup_raw is not None:
+                    conn.execute('UPDATE self_iterate_items SET superseded_by=? WHERE id=?', (sup_id if sup_id else None, x['id']))
                 conn.commit()
                 studio.audit(conn, who, 'self-iterate-signal', detail=f'#{x["id"]} {signal_text(sig)}')
                 print(f'#{x["id"]} 信号 → {signal_text(sig)}')
                 continue
             status = STATUS_OF[args.action]
             note = args.note if args.note is not None else ('' if args.action == 'reset' else x['note'])
-            conn.execute('UPDATE self_iterate_items SET status=?, note=?, decided_by=?, decided_at=?, signal=? WHERE id=?',
+            new_sup = (sup_id if sup_id else None) if sup_raw is not None else (None if args.action == 'reset' else x.get('superseded_by'))
+            conn.execute('UPDATE self_iterate_items SET status=?, note=?, decided_by=?, decided_at=?, signal=?, superseded_by=? WHERE id=?',
                          (status, note, '' if args.action == 'reset' else who,
-                          '' if args.action == 'reset' else studio.now_iso(), sig_json, x['id']))
+                          '' if args.action == 'reset' else studio.now_iso(), sig_json, new_sup, x['id']))
             conn.commit()
             studio.audit(conn, who, f'self-iterate-{args.action}', detail=f'#{x["id"]} {x["title"]}' + (f'：{note}' if note else ''))
-            print(f'#{x["id"]} → {status}：{x["title"]}' + (f'（信号 {signal_text(sig)}）' if sig else ''))
+            print(f'#{x["id"]} → {status}：{x["title"]}' + (f'（信号 {signal_text(sig)}）' if sig else '')
+                  + (f'（由 #{new_sup} 接替）' if new_sup else ''))

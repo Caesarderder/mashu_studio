@@ -1,0 +1,174 @@
+import json
+import pathlib
+import shutil
+import subprocess
+import unittest
+
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+APP_JS = ROOT / 'web' / 'app.js'
+INDEX_HTML = ROOT / 'web' / 'index.html'
+STYLE_CSS = ROOT / 'web' / 'style.css'
+
+
+def run_layout_harness(script_body):
+    """在 Node.js 里直接截取并执行 web/app.js 中的真实布局状态机代码。"""
+    src = APP_JS.read_text(encoding='utf-8')
+    start = src.index('// ---------- 工作台可拖拽布局状态机 ----------')
+    end = src.index('// ---------- 工作台可拖拽布局状态机结束 ----------')
+    snippet = src[start:end]
+    code = "'use strict';\n" + snippet + "\n" + script_body
+    proc = subprocess.run(['node', '-e', code], capture_output=True, text=True, timeout=15)
+    if proc.returncode != 0:
+        raise AssertionError(f'node 执行失败:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}')
+    return json.loads(proc.stdout)
+
+
+class WebDraggableLayoutTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        if not shutil.which('node'):
+            raise unittest.SkipTest('需要 node 运行前端布局状态机测试')
+
+    def test_app_js_syntax(self):
+        proc = subprocess.run(['node', '--check', str(APP_JS)], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, f'web/app.js 语法错误:\n{proc.stderr}')
+
+    def test_old_info_panel_removed_and_dock_skeleton_present(self):
+        html = INDEX_HTML.read_text(encoding='utf-8')
+        self.assertNotIn('id="panel"', html)
+        self.assertNotIn('id="panelGrip"', html)
+        for must in (
+            'id="sideGrip"',
+            'id="tabsBar"',
+            'id="wsStage"',
+            'id="mainViews"',
+            'id="dockRight"',
+            'id="rightGrip"',
+            'id="dockBottom"',
+            'id="bottomGrip"',
+            'id="dropOverlay"',
+        ):
+            self.assertIn(must, html)
+        css = STYLE_CSS.read_text(encoding='utf-8')
+        self.assertIn('container: notes / inline-size;', css)
+        self.assertIn('container: pane / inline-size;', css)
+        self.assertIn('container: side / inline-size;', css)
+
+    def test_normalize_preserves_unique_core_views_and_bounds(self):
+        res = run_layout_harness("""
+        const d = normalizeLayout(null);
+        const dup = normalizeLayout({
+          main: ['chat', 'chat', 'bogus'],
+          right: ['notes', 'chat'],
+          bottom: ['wall'],
+          rightWidth: 99999,
+          bottomHeight: 10,
+          sideWidth: 50,
+        });
+        const emptyMain = normalizeLayout({ main: [], right: ['notes', 'chat'], rightActive: 'notes' });
+        process.stdout.write(JSON.stringify({ d, dup, emptyMain }));
+        """)
+        self.assertEqual(res['d']['main'], ['chat', 'notes', 'wall', 'accounts', 'selfiter'])
+        self.assertEqual(res['d']['right'], [])
+        self.assertEqual(res['d']['bottom'], [])
+        self.assertEqual(res['d']['mainActive'], 'chat')
+
+        # 去重补全，全部 5 个核心视图不重不漏
+        all_dup = res['dup']['main'] + res['dup']['right'] + res['dup']['bottom']
+        self.assertEqual(sorted(all_dup), sorted(['chat', 'notes', 'wall', 'accounts', 'selfiter']))
+        self.assertEqual(len(all_dup), 5)
+        self.assertEqual(res['dup']['rightWidth'], 1200)
+        self.assertEqual(res['dup']['bottomHeight'], 160)
+        self.assertEqual(res['dup']['sideWidth'], 200)
+
+        # main 绝不为空
+        self.assertGreaterEqual(len(res['emptyMain']['main']), 1)
+        self.assertIn(res['emptyMain']['mainActive'], res['emptyMain']['main'])
+
+    def test_dock_undock_reorder_swap_and_toggle(self):
+        res = run_layout_harness("""
+        let l = layoutReset();
+        // 1) 把笔记拖到右侧栏
+        l = layoutDock(l, 'notes', 'right');
+        const step1 = { main: l.main, mainActive: l.mainActive, right: l.right, rightActive: l.rightActive, vis: [...layoutVisibleViews(l)].sort() };
+
+        // 2) 再把会话监控拖到右侧栏，并切回笔记
+        l = layoutDock(l, 'wall', 'right');
+        const step2 = { right: l.right, rightActive: l.rightActive, vis: [...layoutVisibleViews(l)].sort() };
+
+        // 3) 激活隐藏在右侧栏非活跃槽的笔记 -> 应切右侧激活态而不动主区
+        l = layoutActivate(l, 'notes');
+        const step3 = { mainActive: l.mainActive, rightActive: l.rightActive, rightCollapsed: l.rightCollapsed };
+
+        // 4) 与主区互换位置 -> 主区变 notes，右侧变 chat
+        l = layoutSwap(l, 'right');
+        const step4 = { main: l.main, mainActive: l.mainActive, right: l.right, rightActive: l.rightActive };
+
+        // 5) 在顶部重排顺序
+        l = layoutDock(l, 'selfiter', 'main', 0);
+        const step5 = { main: l.main, mainActive: l.mainActive };
+
+        // 6) 把 chat 从右侧放回顶部（不抢主区焦点）
+        l = layoutUndock(l, 'chat', false);
+        const step6 = { main: l.main, mainActive: l.mainActive, right: l.right, rightActive: l.rightActive };
+
+        // 7) 把所有视图都尽量拖到右侧，确保拖最后一个 main 时自动与右侧互换，main 永不为空
+        l = layoutReset();
+        l = layoutDock(l, 'notes', 'right');
+        l = layoutDock(l, 'wall', 'right');
+        l = layoutDock(l, 'accounts', 'right');
+        l = layoutDock(l, 'selfiter', 'right');
+        // 此时 main 只有 ['chat']，再把 chat 拖去 right -> 应把 rightActive('selfiter') 换回 main
+        l = layoutDock(l, 'chat', 'right');
+        const step7 = { main: l.main, mainActive: l.mainActive, right: l.right, rightActive: l.rightActive };
+
+        // 8) 空右侧栏按 ⌘\\ (layoutToggleDock) -> 智能拉出笔记停靠右侧；再按一次收起
+        let t = layoutReset();
+        t = layoutToggleDock(t, 'right');
+        const step8a = { right: t.right, rightActive: t.rightActive, rightCollapsed: t.rightCollapsed, mainActive: t.mainActive };
+        t = layoutToggleDock(t, 'right');
+        const step8b = { right: t.right, rightCollapsed: t.rightCollapsed, vis: [...layoutVisibleViews(t)].sort() };
+
+        process.stdout.write(JSON.stringify({ step1, step2, step3, step4, step5, step6, step7, step8a, step8b }));
+        """)
+        self.assertEqual(res['step1']['right'], ['notes'])
+        self.assertEqual(res['step1']['rightActive'], 'notes')
+        self.assertEqual(res['step1']['mainActive'], 'chat')
+        self.assertEqual(res['step1']['vis'], ['chat', 'notes'])
+
+        self.assertEqual(res['step2']['right'], ['notes', 'wall'])
+        self.assertEqual(res['step2']['rightActive'], 'wall')
+        self.assertEqual(res['step2']['vis'], ['chat', 'wall'])
+
+        self.assertEqual(res['step3']['mainActive'], 'chat')
+        self.assertEqual(res['step3']['rightActive'], 'notes')
+        self.assertFalse(res['step3']['rightCollapsed'])
+
+        self.assertEqual(res['step4']['mainActive'], 'notes')
+        self.assertEqual(res['step4']['rightActive'], 'chat')
+        self.assertIn('notes', res['step4']['main'])
+        self.assertIn('chat', res['step4']['right'])
+
+        self.assertEqual(res['step5']['main'][0], 'selfiter')
+        self.assertEqual(res['step5']['mainActive'], 'selfiter')
+
+        self.assertIn('chat', res['step6']['main'])
+        self.assertEqual(res['step6']['mainActive'], 'selfiter')
+        self.assertEqual(res['step6']['right'], ['wall'])
+
+        self.assertEqual(res['step7']['main'], ['selfiter'])
+        self.assertEqual(res['step7']['mainActive'], 'selfiter')
+        self.assertIn('chat', res['step7']['right'])
+        self.assertEqual(res['step7']['rightActive'], 'chat')
+
+        self.assertEqual(res['step8a']['right'], ['notes'])
+        self.assertEqual(res['step8a']['rightActive'], 'notes')
+        self.assertFalse(res['step8a']['rightCollapsed'])
+        self.assertEqual(res['step8b']['right'], ['notes'])
+        self.assertTrue(res['step8b']['rightCollapsed'])
+        self.assertEqual(res['step8b']['vis'], ['chat'])
+
+
+if __name__ == '__main__':
+    unittest.main()

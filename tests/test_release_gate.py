@@ -217,12 +217,25 @@ class TestReleaseHealth(StableRuntimeBase):
         self.assertEqual(_git(self.home / 'runtime', 'rev-parse', 'HEAD'), v2)
         return v2
 
+    def test_cold_start_gets_wider_limit_than_steady_state(self):
+        """11-30 21:43 a526fab：冷启动那次 5.04s 被 5s 线误判。冷启动默认用 2 倍上限，缓存后仍按原上限。"""
+        self.assertEqual(release_health.cold_limit(dict(limit=5.0)), 10.0)
+        self.assertEqual(release_health.cold_limit(dict(limit=1.0)), 10.0)
+        self.assertEqual(release_health.cold_limit(dict(limit=8.0, cold_limit=12)), 12.0)
+        port = self._serve('s2', [('ok', self.SW + 1, 1.5), ('ok', self.SW + 1, 0.05)])
+        res = release_health.check(self._cfg(port, 's2', 's1', 1.0))
+        self.assertTrue(res['ok'], res)
+        port = self._serve('s2', [('ok', self.SW + 1, 0.05), ('ok', self.SW + 1, 1.5)])
+        res = release_health.check(self._cfg(port, 's2', 's1', 1.0))
+        self.assertFalse(res['ok'])
+        self.assertEqual(res['step'], '缓存后')
+
     def test_slow_new_instance_rolls_back_with_record_and_quarantine(self):
         """#64/#71/#73：新实例状态接口故意放慢 → 写结构化记录、新版本进隔离清单、快照切回、记 error（where=release-health）、
         主对话提示附记录路径；之后网页按钮保持当前版本，release 拒发。"""
         v2 = self._switch_to_v2()
         port = self._serve(v2, [('ok', self.SW + 1, 1.5)])
-        res = release_health.run(self._cfg(port, v2, self.v1, 1.0))
+        res = release_health.run(self._cfg(port, v2, self.v1, 1.0, cold_limit=1.0))
         self.assertFalse(res['ok'])
         self.assertTrue(res['rolled_back'])
         self.assertEqual(_git(self.home / 'runtime', 'rev-parse', 'HEAD'), self.v1)

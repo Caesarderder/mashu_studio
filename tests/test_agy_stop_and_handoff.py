@@ -169,10 +169,9 @@ class TestReconcileStuckAgyStops(Base):
             studio.tick(self.conn)
 
         after = self.cam(cam['id'])
-        self.assertEqual(after['state'], 'idle')
+        # handle_wrap 紧接着跑完：默认 crew_linger_minutes=0，已完成功能直接收工退出（ended）
+        self.assertEqual(after['state'], 'ended')
         self.assertGreaterEqual(after['last_stop'], after['last_active'])
-        # handle_wrap 也紧接着跑完：已完成且启用 linger，wrap_reason 清空
-        self.assertIsNone(after['wrap_reason'])
         # 漏发的最终回复也补发到了对话，且再跑一拍不会重复发
         reps = studio.rows(self.conn, 'SELECT text FROM messages WHERE camera_id=? AND kind="reply"', cam['id'])
         self.assertEqual(len(reps), 1)

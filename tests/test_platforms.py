@@ -444,6 +444,16 @@ class TestPlatformGate(PlatBase):
         studio.CONFIG_OVERRIDES['platform_versions'] = {'codex': ['0.150']}
         self.assertTrue(studio.platform_status('codex')['ok'])
 
+    def test_codex_0172_verified_and_0173_not(self):
+        fp = self.tmp / 'codex-172'
+        fp.write_text('#!/bin/sh\necho "codex-cli 0.172.0"\n')
+        fp.chmod(0o755)
+        studio.CONFIG_OVERRIDES['codex'] = str(fp)
+        self.assertTrue(studio.platform_status('codex')['ok'])
+        fp.write_text('#!/bin/sh\necho "codex-cli 0.173.0"\n')
+        studio._PLAT_CACHE.clear()
+        self.assertFalse(studio.platform_status('codex')['ok'])
+
     def test_platforms_selfcheck(self):
         for prov in ('codex', 'opencode'):
             res = studio.platform_selfcheck(prov)
@@ -516,7 +526,7 @@ class TestQuotaStudio(PlatBase):
         self.assertIn('codex', res)
         self.assertIn('opencode', res)
         self.assertIn('gemini', res)
-        self.assertIn('agy CLI 不报额度', res['gemini']['reason'])      # 没导入 Gemini 号时（#4 账号池）
+        self.assertIn('不调用 agy 查额度', res['gemini']['reason'])      # 麻薯不再起 agy 查额度（不侵入 agy）
         self.assertFalse(res['gemini']['available'])
 
         # 缓存与失效测试

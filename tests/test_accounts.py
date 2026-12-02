@@ -380,9 +380,7 @@ class TestGemini(AcctBase):
     def test_import_refresh_quota(self):
         a = self.g.import_rt(RT1)
         self.assertEqual((a['id'], a['email'], a['status']), ('gm-1', 'g1@x.com', 'ok'))
-        self.assertAlmostEqual(a['quota']['remaining'], 0.25)
-        self.assertEqual(a['quota']['low_model'], 'Claude X')
-        self.assertEqual(len(a['quota']['models']), 2)          # 没有 displayName 的内部模型不算
+        self.assertIsNone(a.get('quota'))                       # 没登录 agy 的号不查额度：不直连 Google 内部接口
         cred = self.g.cred('gm-1')
         self.assertEqual(cred['refresh_token'], RT1)
         self.assertEqual(stat.S_IMODE(self.pool.config_path.stat().st_mode), 0o600)
@@ -398,34 +396,19 @@ class TestGemini(AcctBase):
         self.assertNotIn('ya29.', json.dumps(self.pool.view()))
         self.assertIn(RT1, self.pool.config_path.read_text())
 
-    def test_ensure_token_margin_and_rotation(self):
+    def test_check_never_refreshes_or_calls_google(self):
+        """体检不再用 RT 续期、不打 Google：即使 access_token 过期也不发请求。"""
         self.g.import_rt(RT1)
         n = len(self.http.calls)
-        self.g.ensure_token('gm-1')                 # 还有 1 小时：不续
-        self.assertEqual(len(self.http.calls), n)
-        c = self.g.cred('gm-1')
-        c['expiry'] = time.time() + 120             # 不到 5 分钟：续期；Google 回了新 RT 就换上
-        self.pool.set_credentials('gm-1', c)
-        self.http.rotate[RT1] = RT2
-        at = self.g.ensure_token('gm-1')
-        self.assertTrue(at.startswith('ya29.FAKE-access'))
-        self.assertEqual(self.g.cred('gm-1')['refresh_token'], RT2)
-        self.assertGreater(self.g.cred('gm-1')['expiry'], time.time() + 3000)
-
-    def test_invalid_grant_marks_revoked(self):
-        self.g.import_rt(RT1)
         c = self.g.cred('gm-1')
         c['expiry'] = 0
         self.pool.set_credentials('gm-1', c)
+        self.g.check('gm-1')                         # 非 agy 当前号：什么都不做，也不抛
+        self.assertEqual(len(self.http.calls), n)
+
+    def test_invalid_grant_on_import_marks_nothing(self):
         self.http.revoked.add(RT1)
-        with self.assertRaises(acct.Revoked):
-            self.g.check('gm-1')
-        a = self.pool.get('gm-1')
-        self.assertEqual(a['status'], 'revoked')
-        self.assertIn('invalid_grant', a['error'])
-        self.assertNotIn(RT1, a['error'])
-        self.assertIsNone(acct.pick(self.pool.list('gemini'))[0])
-        with self.assertRaises(acct.Revoked):        # 导入时就失效：不建号
+        with self.assertRaises(acct.Revoked):        # 手动导入时就失效：不建号
             self.g.import_rt(RT1)
 
     def test_bad_rt_format(self):
@@ -442,14 +425,12 @@ class TestGemini(AcctBase):
         self.assertEqual(self.g.active_id(), 'gm-1')
         b = self.g.import_rt(RT2)
         self.assertEqual(b['id'], 'gm-2')
-        self.g.activate('gm-2')
-        self.assertEqual(self.g.active_id(), 'gm-2')
+        with self.assertRaises(acct.AccountError):   # 已停用全局切号：不写钥匙串、不建备用文件
+            self.g.activate('gm-2')
+        self.assertEqual(self.g.active_id(), 'gm-1')
         v = self.kc.value
-        self.assertEqual(v['token']['refresh_token'], RT2)
-        self.assertEqual(v['auth_method'], 'consumer')
-        self.assertEqual(v['id_token_email'], 'g2@x.com')
-        self.assertTrue(v['token']['access_token'].startswith('ya29.FAKE'))
-        self.assertFalse((self.tmp / 'no-token-file').exists())        # 备用文件本来没有：不建
+        self.assertEqual(v['token']['refresh_token'], RT1)
+        self.assertFalse((self.tmp / 'no-token-file').exists())
         raw = acct.encode_keyring(v)
         self.assertTrue(raw.startswith('go-keyring-base64:'))
         self.assertEqual(acct.decode_keyring(raw), v)
@@ -744,19 +725,13 @@ class TestStudioPool(PlatBase):
         cam = dict(id=1, role='assistant', film_id=None, seq_key=None, name='麻薯')
         self.assertEqual(studio.choose_account(self.conn, cam, 'gemini'), (None, ''))     # 不挑号
         self.assertNotIn('account', studio.check_exec(dict(cli='gemini', account='gm-1')))
-        # 用户自己用 agy 换了号：体检时跟上，旧号删掉；钥匙串一次也没被麻薯写过
+        # 用户自己用 agy 换了号：体检不再自动跟上（不替 agy 动钥匙串、不自动换号），要手动 import-local；钥匙串一次也没被麻薯写过
         kc.value = {'token': {'refresh_token': RT2, 'access_token': 'ya29.new'}, 'auth_method': 'consumer'}
         studio._ACCT_Q.clear()
         res = dict(studio.accounts_check())
-        self.assertIn('已跟上', res['gm-2'])
-        self.assertEqual([(a['id'], a['email']) for a in self.p.list('gemini')], [('gm-2', 'g2@x.com')])
-        self.assertEqual(self.p.default('gemini')['id'], 'gm-2')
+        self.assertNotIn('gm-2', res)
+        self.assertEqual([a['id'] for a in self.p.list('gemini')], ['gm-1'])
         self.assertEqual(kc.writes, 0)
-        studio._ACCT_Q.clear()
-        lim = studio.collect_limits()
-        self.assertTrue(lim['gemini']['available'])
-        self.assertEqual(lim['gemini']['account'], 'gm-2')
-        self.assertAlmostEqual(lim['gemini']['remaining'], 0.25)
         self.assertNotIn(RT2, json.dumps(studio.cli_accounts(), default=str))
 
     def test_local_import_dedups_by_platform_and_email(self):

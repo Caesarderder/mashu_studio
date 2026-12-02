@@ -137,6 +137,11 @@ const ICONS = {
   trash: '<path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
   eye: '<path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/>',
   columns: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M12 3v18"/>',
+  'panel-left': '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/>',
+  'panel-bottom': '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M3 15h18"/>',
+  layout: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M14 3v18M3 15h11"/>',
+  grip: '<circle cx="9" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.15" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.15" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.15" fill="currentColor" stroke="none"/>',
+  undock: '<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>',
 };
 function icon(name, size = 16, cls = '') {
   return `<svg class="ic${cls ? ' ' + cls : ''}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ICONS.circle}</svg>`;
@@ -426,6 +431,382 @@ function markSeen() {
   if (list.length) seen[current] = list[list.length - 1].id;
   save('mashu.seen', seen);
 }
+// ---------- 工作台可拖拽布局状态机 ----------
+const CORE_VIEWS = ['chat', 'notes', 'wall', 'accounts', 'selfiter'];
+const AUX_VIEWS = ['board', 'decisions', 'budget', 'library', 'schedules'];
+const VIEW_META = {
+  chat: { ic: 'chat', label: '聊天' },
+  notes: { ic: 'notes', label: '笔记' },
+  wall: { ic: 'monitor', label: '会话监控' },
+  accounts: { ic: 'wallet', label: '模型池' },
+  selfiter: { ic: 'refresh', label: '自迭代' },
+  board: { ic: 'board', label: '看板', aux: true },
+  decisions: { ic: 'notebook', label: '决策记录', aux: true },
+  budget: { ic: 'wallet', label: '用量', aux: true },
+  library: { ic: 'library', label: '资料库', aux: true },
+  schedules: { ic: 'clock', label: '定时任务', aux: true },
+};
+const LAYOUT_DEFAULTS = {
+  main: ['chat', 'notes', 'wall', 'accounts', 'selfiter'],
+  mainActive: 'chat',
+  right: [],
+  rightActive: null,
+  rightCollapsed: false,
+  rightWidth: 460,
+  bottom: [],
+  bottomActive: null,
+  bottomCollapsed: false,
+  bottomHeight: 300,
+  sideWidth: 296,
+  sideCollapsed: false,
+  lastRightView: 'notes',
+  lastBottomView: 'wall',
+};
+
+function clampNum(val, min, max, fallback) {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function normalizeLayout(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const seenSet = new Set();
+  const pick = (arr) => {
+    const out = [];
+    if (Array.isArray(arr)) {
+      for (const v of arr) {
+        if (CORE_VIEWS.includes(v) && !seenSet.has(v)) { seenSet.add(v); out.push(v); }
+      }
+    }
+    return out;
+  };
+  const main = pick(src.main);
+  const right = pick(src.right);
+  const bottom = pick(src.bottom);
+  for (const v of CORE_VIEWS) {
+    if (!seenSet.has(v)) { seenSet.add(v); main.push(v); }
+  }
+  if (!main.length) {
+    if (right.length) main.push(right.shift());
+    else if (bottom.length) main.push(bottom.shift());
+    else main.push('chat');
+  }
+  const rawMainAct = src.mainActive === 'mail' ? 'chat' : src.mainActive;
+  const mainActive = (main.includes(rawMainAct) || AUX_VIEWS.includes(rawMainAct)) ? rawMainAct : main[0];
+  const rightActive = right.length ? (right.includes(src.rightActive) ? src.rightActive : right[0]) : null;
+  const bottomActive = bottom.length ? (bottom.includes(src.bottomActive) ? src.bottomActive : bottom[0]) : null;
+  const lastRightView = CORE_VIEWS.includes(src.lastRightView) ? src.lastRightView : 'notes';
+  const lastBottomView = CORE_VIEWS.includes(src.lastBottomView) ? src.lastBottomView : 'wall';
+  return {
+    main,
+    mainActive,
+    right,
+    rightActive,
+    rightCollapsed: right.length ? !!src.rightCollapsed : false,
+    rightWidth: clampNum(src.rightWidth, 260, 1200, LAYOUT_DEFAULTS.rightWidth),
+    bottom,
+    bottomActive,
+    bottomCollapsed: bottom.length ? !!src.bottomCollapsed : false,
+    bottomHeight: clampNum(src.bottomHeight, 160, 800, LAYOUT_DEFAULTS.bottomHeight),
+    sideWidth: clampNum(src.sideWidth, 200, 480, LAYOUT_DEFAULTS.sideWidth),
+    sideCollapsed: !!src.sideCollapsed,
+    lastRightView,
+    lastBottomView,
+  };
+}
+
+function layoutVisibleViews(l) {
+  const set = new Set();
+  if (l.mainActive) set.add(l.mainActive);
+  if (l.right.length && !l.rightCollapsed && l.rightActive) set.add(l.rightActive);
+  if (l.bottom.length && !l.bottomCollapsed && l.bottomActive) set.add(l.bottomActive);
+  return set;
+}
+
+function layoutSlotOf(l, v) {
+  if (l.right.includes(v)) return 'right';
+  if (l.bottom.includes(v)) return 'bottom';
+  return 'main';
+}
+
+function layoutActivate(l, rawView) {
+  const v = rawView === 'mail' ? 'chat' : rawView;
+  const next = normalizeLayout(l);
+  if (AUX_VIEWS.includes(v)) {
+    next.mainActive = v;
+    return next;
+  }
+  if (!CORE_VIEWS.includes(v)) return next;
+  if (next.right.includes(v)) {
+    next.rightActive = v;
+    next.rightCollapsed = false;
+    next.lastRightView = v;
+  } else if (next.bottom.includes(v)) {
+    next.bottomActive = v;
+    next.bottomCollapsed = false;
+    next.lastBottomView = v;
+  } else {
+    next.mainActive = v;
+  }
+  return normalizeLayout(next);
+}
+
+function layoutDock(l, v, targetSlot, insertIdx = null) {
+  if (!CORE_VIEWS.includes(v)) return normalizeLayout(l);
+  if (!['main', 'right', 'bottom'].includes(targetSlot)) return normalizeLayout(l);
+  const next = normalizeLayout(l);
+  const fromSlot = layoutSlotOf(next, v);
+
+  // 同槽位重排
+  if (fromSlot === targetSlot) {
+    const arr = next[targetSlot];
+    const oldIdx = arr.indexOf(v);
+    if (insertIdx != null && oldIdx >= 0) {
+      arr.splice(oldIdx, 1);
+      const bounded = Math.max(0, Math.min(arr.length, insertIdx > oldIdx ? insertIdx - 1 : insertIdx));
+      arr.splice(bounded, 0, v);
+    }
+    if (targetSlot === 'main') next.mainActive = v;
+    if (targetSlot === 'right') { next.rightActive = v; next.rightCollapsed = false; next.lastRightView = v; }
+    if (targetSlot === 'bottom') { next.bottomActive = v; next.bottomCollapsed = false; next.lastBottomView = v; }
+    return normalizeLayout(next);
+  }
+
+  // 主区只剩最后一个 tab 且要移去停靠栏：自动把目标槽（或另一停靠槽）的当前 tab 换回主区，保证主区不空
+  if (fromSlot === 'main' && next.main.length <= 1) {
+    const donorSlot = next[targetSlot].length ? targetSlot : (targetSlot === 'right' ? 'bottom' : 'right');
+    const donorArr = next[donorSlot];
+    if (!donorArr.length) return next;
+    const swapView = (donorSlot === 'right' ? next.rightActive : next.bottomActive) || donorArr[0];
+    const di = donorArr.indexOf(swapView);
+    if (di >= 0) donorArr.splice(di, 1);
+    next.main = [swapView];
+    next.mainActive = swapView;
+  } else {
+    const fromArr = next[fromSlot];
+    const fi = fromArr.indexOf(v);
+    if (fi >= 0) fromArr.splice(fi, 1);
+    if (fromSlot === 'main' && next.mainActive === v) {
+      next.mainActive = next.main[Math.min(fi, next.main.length - 1)] || next.main[0];
+    } else if (fromSlot === 'right' && next.rightActive === v) {
+      next.rightActive = next.right[Math.min(fi, next.right.length - 1)] || null;
+    } else if (fromSlot === 'bottom' && next.bottomActive === v) {
+      next.bottomActive = next.bottom[Math.min(fi, next.bottom.length - 1)] || null;
+    }
+  }
+
+  const dest = next[targetSlot];
+  if (insertIdx != null && Number.isFinite(insertIdx)) {
+    dest.splice(Math.max(0, Math.min(dest.length, insertIdx)), 0, v);
+  } else {
+    dest.push(v);
+  }
+  if (targetSlot === 'main') {
+    next.mainActive = v;
+  } else if (targetSlot === 'right') {
+    next.rightActive = v;
+    next.rightCollapsed = false;
+    next.lastRightView = v;
+  } else if (targetSlot === 'bottom') {
+    next.bottomActive = v;
+    next.bottomCollapsed = false;
+    next.lastBottomView = v;
+  }
+  return normalizeLayout(next);
+}
+
+function layoutUndock(l, v, activateInMain = false) {
+  if (!CORE_VIEWS.includes(v)) return normalizeLayout(l);
+  const next = normalizeLayout(l);
+  const fromSlot = layoutSlotOf(next, v);
+  if (fromSlot === 'main') {
+    if (activateInMain) next.mainActive = v;
+    return next;
+  }
+  const prevMainActive = next.mainActive;
+  const fromArr = next[fromSlot];
+  const fi = fromArr.indexOf(v);
+  if (fi >= 0) fromArr.splice(fi, 1);
+  if (fromSlot === 'right' && next.rightActive === v) next.rightActive = next.right[Math.min(fi, next.right.length - 1)] || null;
+  if (fromSlot === 'bottom' && next.bottomActive === v) next.bottomActive = next.bottom[Math.min(fi, next.bottom.length - 1)] || null;
+  // 按原始默认顺序附近插回顶部 main，体验最自然
+  const defIdx = CORE_VIEWS.indexOf(v);
+  let ins = next.main.findIndex((x) => CORE_VIEWS.indexOf(x) > defIdx);
+  if (ins < 0) ins = next.main.length;
+  next.main.splice(ins, 0, v);
+  next.mainActive = activateInMain ? v : prevMainActive;
+  return normalizeLayout(next);
+}
+
+function layoutSwap(l, slot) {
+  if (slot !== 'right' && slot !== 'bottom') return normalizeLayout(l);
+  const next = normalizeLayout(l);
+  const arr = next[slot];
+  const dv = slot === 'right' ? next.rightActive : next.bottomActive;
+  if (!arr.length || !dv) return next;
+  const mv = CORE_VIEWS.includes(next.mainActive) ? next.mainActive : next.main[0];
+  const mi = next.main.indexOf(mv);
+  const di = arr.indexOf(dv);
+  if (mi < 0 || di < 0) return next;
+  next.main[mi] = dv;
+  arr[di] = mv;
+  next.mainActive = dv;
+  if (slot === 'right') { next.rightActive = mv; next.rightCollapsed = false; next.lastRightView = mv; }
+  else { next.bottomActive = mv; next.bottomCollapsed = false; next.lastBottomView = mv; }
+  return normalizeLayout(next);
+}
+
+function layoutToggleDock(l, slot = 'right') {
+  const next = normalizeLayout(l);
+  if (slot !== 'right' && slot !== 'bottom') return next;
+  const arr = next[slot];
+  if (arr.length) {
+    if (slot === 'right') next.rightCollapsed = !next.rightCollapsed;
+    else next.bottomCollapsed = !next.bottomCollapsed;
+    return normalizeLayout(next);
+  }
+  // 槽位为空时：自动把偏好的视图（右侧默认笔记，底部默认会话监控）停靠进去
+  const pref = slot === 'right' ? next.lastRightView : next.lastBottomView;
+  const candidates = [pref, slot === 'right' ? 'notes' : 'wall', ...CORE_VIEWS];
+  const pick = candidates.find((v) => next.main.includes(v) && v !== next.mainActive && next.main.length > 1)
+    || candidates.find((v) => next.main.includes(v) && next.main.length > 1);
+  if (!pick) return next;
+  return layoutDock(next, pick, slot);
+}
+
+function layoutReset() {
+  return normalizeLayout(LAYOUT_DEFAULTS);
+}
+// ---------- 工作台可拖拽布局状态机结束 ----------
+
+let layout = normalizeLayout(loadJSON('mashu.layout.v1', null));
+if (!load('mashu.layout.v1', '') && CORE_VIEWS.includes(view)) {
+  layout = layoutActivate(layout, view);
+}
+function saveLayout() { save('mashu.layout.v1', layout); }
+function visibleViews() { return layoutVisibleViews(layout); }
+function isViewVisible(v) { return visibleViews().has(v); }
+function slotOfView(v) { return layoutSlotOf(layout, v); }
+
+function pulsePane(slot) {
+  const el = slot === 'right' ? $('#dockRight') : (slot === 'bottom' ? $('#dockBottom') : $('#mainViews'));
+  if (!el) return;
+  el.classList.remove('pane-pulse');
+  void el.offsetWidth;
+  el.classList.add('pane-pulse');
+}
+
+function ensureViewVisible(v, noHash) {
+  if (isViewVisible(v)) return;
+  const slot = slotOfView(v);
+  layout = layoutActivate(layout, v);
+  applyLayout({ noHash, pulseSlot: slot !== 'main' ? slot : null });
+}
+
+function remeasureNotes() {
+  const wrap = $('.notes-wrap');
+  if (!wrap) return;
+  const w = wrap.clientWidth;
+  if (w > 0 && w <= 720) wrap.classList.remove('tree-collapsed');
+  if (w > 720) wrap.classList.remove('tree-drawer-open');
+  if (notesState?.editor?.view?.requestMeasure) {
+    requestAnimationFrame(() => notesState.editor?.view?.requestMeasure());
+  }
+}
+
+function clampLayoutForViewport() {
+  const stage = $('#wsStage');
+  const sideW = layout.sideCollapsed ? 0 : layout.sideWidth;
+  const availW = stage ? stage.clientWidth : Math.max(600, window.innerWidth - sideW);
+  const availH = stage ? stage.clientHeight : Math.max(400, window.innerHeight - 52);
+  const maxRW = Math.max(280, Math.min(availW - 280, Math.floor(availW * 0.72)));
+  const maxBH = Math.max(180, Math.min(availH - 200, Math.floor(availH * 0.65)));
+  const rw = Math.max(260, Math.min(layout.rightWidth, maxRW));
+  const bh = Math.max(160, Math.min(layout.bottomHeight, maxBH));
+  const sw = Math.max(200, Math.min(layout.sideWidth, Math.min(460, Math.floor(window.innerWidth * 0.36))));
+  document.documentElement.style.setProperty('--sw', `${sw}px`);
+  document.documentElement.style.setProperty('--dock-rw', `${rw}px`);
+  document.documentElement.style.setProperty('--dock-bh', `${bh}px`);
+}
+
+let prevVisibleSet = new Set();
+function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}) {
+  layout = normalizeLayout(layout);
+  saveLayout();
+  const prevVis = prevVisibleSet;
+  const nextVis = layoutVisibleViews(layout);
+  prevVisibleSet = nextVis;
+
+  const prevView = view;
+  view = layout.mainActive;
+  save('mashu.view', view);
+  document.body.dataset.page = view;
+  if (!noHash && prevView !== view) pushHash();
+
+  // 应用左右/底栏状态 class 和尺寸变量
+  const hasRight = layout.right.length > 0;
+  const hasBottom = layout.bottom.length > 0;
+  document.body.classList.toggle('side-off', layout.sideCollapsed);
+  document.body.classList.toggle('dock-right-on', hasRight);
+  document.body.classList.toggle('dock-right-collapsed', hasRight && layout.rightCollapsed);
+  document.body.classList.toggle('dock-bottom-on', hasBottom);
+  document.body.classList.toggle('dock-bottom-collapsed', hasBottom && layout.bottomCollapsed);
+
+  const rightDock = $('#dockRight'), rightGrip = $('#rightGrip');
+  const bottomDock = $('#dockBottom'), bottomGrip = $('#bottomGrip');
+  if (rightDock) rightDock.hidden = !hasRight;
+  if (rightGrip) rightGrip.hidden = !hasRight;
+  if (bottomDock) bottomDock.hidden = !hasBottom;
+  if (bottomGrip) bottomGrip.hidden = !hasBottom;
+  clampLayoutForViewport();
+
+  // 将真实 .view DOM 节点归位到对应容器（仅父节点不同时 appendChild，完整保留滚动条/编辑器/输入框状态）
+  const mainBox = $('#mainViews');
+  const rightBox = $('#dockRightBody');
+  const bottomBox = $('#dockBottomBody');
+  const place = (v, box) => {
+    const el = $(`#view-${v}`);
+    if (el && box && el.parentElement !== box) box.appendChild(el);
+  };
+  for (const v of layout.main) place(v, mainBox);
+  for (const v of AUX_VIEWS) place(v, mainBox);
+  place('mail', mainBox);
+  for (const v of layout.right) place(v, rightBox);
+  for (const v of layout.bottom) place(v, bottomBox);
+
+  document.querySelectorAll('.view').forEach((s) => {
+    const v = s.id.replace(/^view-/, '');
+    s.classList.toggle('show', nextVis.has(v));
+  });
+
+  if (enterSlot) {
+    const el = enterSlot === 'right' ? rightDock : (enterSlot === 'bottom' ? bottomDock : null);
+    if (el) { el.classList.remove('dock-enter'); void el.offsetWidth; el.classList.add('dock-enter'); }
+  }
+  if (pulseSlot) pulsePane(pulseSlot);
+
+  renderTabs();
+  if (typeof applyProjMode === 'function' && $('#wfDash')) applyProjMode();
+
+  // 视图生命周期：进入可见时加载，离开可见时清理
+  if (prevVis.has('notes') && !nextVis.has('notes') && typeof leaveNotesView === 'function') leaveNotesView();
+  if (nextVis.has('notes') && !prevVis.has('notes') && typeof renderNotes === 'function') renderNotes();
+  else if (nextVis.has('notes')) remeasureNotes();
+  if (nextVis.has('board') && !prevVis.has('board') && typeof renderBoard === 'function') renderBoard();
+  if (nextVis.has('wall') && !prevVis.has('wall') && typeof renderWall === 'function') renderWall();
+  if (nextVis.has('accounts') && !prevVis.has('accounts') && typeof renderAccounts === 'function') renderAccounts();
+  if (nextVis.has('decisions') && !prevVis.has('decisions') && typeof renderDecisions === 'function') renderDecisions();
+  if (nextVis.has('budget') && !prevVis.has('budget') && typeof renderBudget === 'function') renderBudget();
+  if (nextVis.has('library') && !prevVis.has('library') && typeof renderLibrary === 'function') renderLibrary();
+  if (nextVis.has('selfiter') && !prevVis.has('selfiter') && typeof renderSelfIter === 'function') renderSelfIter();
+  if (nextVis.has('schedules') && !prevVis.has('schedules') && typeof renderSchedules === 'function') renderSchedules();
+  if (nextVis.has('chat') && !prevVis.has('chat')) {
+    if (typeof syncToBottom === 'function') requestAnimationFrame(syncToBottom);
+  }
+  if ($('#layoutPop')) $('#layoutPop').innerHTML = layoutPopHtml();
+}
+
 function go(ch, focus, fromHash) {
   if (ch !== current) { $('#input').value = drafts[ch] || ''; autosize(); closeSlash(); }
   if (!focus && !fromHash) { const u = unreadList(ch)[0]; if (u) focus = `m-${u.id}`; }   // 有未读就停在第一条未读
@@ -438,7 +819,7 @@ function go(ch, focus, fromHash) {
     if (reports[rid] && reports[rid].status === 'open' && reports[rid].holder !== 'executive') expanded.add(rid);
   }
   delete docsCache[current];
-  setView('chat', true);
+  ensureViewVisible('chat', true);
   renderAll(!focus);
   if (!fromHash) pushHash();
   if (focus) flashTo(focus);
@@ -473,50 +854,99 @@ function nextPending(afterId) {
 }
 function setView(v, noHash) {
   if (v === 'mail') v = 'chat';
-  const prev = view;
-  if (prev === 'notes' && v !== 'notes' && typeof leaveNotesView === 'function') leaveNotesView();
-  view = v; save('mashu.view', v);
-  document.body.dataset.page = v;
-  if (!noHash) pushHash();
-  document.querySelectorAll('#tabs button[data-view]').forEach((b) => b.classList.toggle('active', b.dataset.view === v));
-  requestAnimationFrame(moveTabInd);
-  document.querySelectorAll('.view').forEach((s) => s.classList.toggle('show', s.id === `view-${v}`));
-  if (typeof applyProjMode === 'function' && $('#wfDash')) applyProjMode();
-  if (v === 'notes') renderNotes();
-  if (v === 'board') renderBoard();
-  if (v === 'wall') renderWall();
-  if (v === 'accounts') renderAccounts();
-  if (v === 'decisions') renderDecisions();
-  if (v === 'budget') renderBudget();
-  if (v === 'library') renderLibrary();
-  if (v === 'selfiter') renderSelfIter();
-  if (v === 'schedules') renderSchedules();
+  const slot = slotOfView(v);
+  layout = layoutActivate(layout, v);
+  applyLayout({ noHash, pulseSlot: slot !== 'main' ? slot : null });
 }
 
-// ---------- 标签页角标 ----------
+// ---------- 标签页角标与停靠栏头部 ----------
+function viewBadgeHtml(v) {
+  if (v === 'chat') {
+    const n = (state.inbox || []).length;
+    return n ? ` <span class="badge gold">${n}</span>` : '';
+  }
+  if (v === 'decisions') {
+    const d = state.decisions_pending || 0;
+    return d ? ` <span class="badge dim">${d}</span>` : '';
+  }
+  if (v === 'selfiter') {
+    const p = state.self_iterate_pending || 0;
+    return p ? ` <span class="badge gold">${p}</span>` : '';
+  }
+  return '';
+}
+
+function renderDockHeader(slot) {
+  const head = slot === 'right' ? $('#dockRightHead') : $('#dockBottomHead');
+  if (!head) return;
+  const list = layout[slot] || [];
+  const active = slot === 'right' ? layout.rightActive : layout.bottomActive;
+  const tabsHtml = list.map((v) => {
+    const m = VIEW_META[v] || { ic: 'circle', label: v };
+    return `<button class="dock-tab${v === active ? ' active' : ''}" data-dock-tab="${esc(v)}" data-slot="${slot}" draggable="false" title="${esc(m.label)}（拖动可移回顶部或切换停靠位置）">${icon('grip', 11, 'drag-grip')}${icon(m.ic, 14)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}<span class="dt-x" data-undock="${esc(v)}" title="放回顶部标签栏">×</span></button>`;
+  }).join('');
+  const otherSlot = slot === 'right' ? 'bottom' : 'right';
+  const otherLabel = slot === 'right' ? '移到底部' : '移到右侧';
+  const otherIc = slot === 'right' ? 'panel-bottom' : 'panel';
+  const actsHtml = `<div class="dock-acts">
+    <button class="dock-act" data-dock-swap="${slot}" title="与主区互换位置">${icon('swap', 13)}</button>
+    <button class="dock-act" data-dock-move="${esc(active || '')}" data-to-slot="${otherSlot}" title="${otherLabel}">${icon(otherIc, 13)}</button>
+    <button class="dock-act" data-undock-focus="${esc(active || '')}" title="回到主区全屏查看">${icon('undock', 13)}</button>
+    <button class="dock-act" data-dock-collapse="${slot}" title="${slot === 'right' ? '收起右侧栏（⌘\\）' : '收起底部栏'}">${icon(slot === 'right' ? 'chev-r' : 'chev-d', 14)}</button>
+  </div>`;
+  const full = `<div class="dock-tabs" data-dock-tabs="${slot}">${tabsHtml}</div>${actsHtml}`;
+  if (head._html !== full) { head.innerHTML = full; head._html = full; }
+}
+
 function renderTabs() {
-  const n = (state.inbox || []).length;
-  const d = state.decisions_pending || 0;
-  const badge = (x, cls = '') => (x ? ` <span class="badge ${cls}">${x}</span>` : '');
-  const tab = (v, ic, t, extra = '') => { const b = document.querySelector(`#tabs [data-view="${v}"]`); if (!b) return; const h = `${icon(ic, 16)}<span>${t}</span>${extra}`; if (b._html !== h) { b.innerHTML = h; b._html = h; } };
-  tab('chat', 'chat', '聊天', badge(n, 'gold'));
-  tab('notes', 'notes', '笔记');
-  tab('board', 'board', '看板');
-  tab('wall', 'monitor', '会话监控');
-  tab('accounts', 'wallet', '模型池');
-  tab('decisions', 'notebook', '决策记录', badge(d, 'dim'));
-  tab('library', 'library', '资料库');
-  tab('budget', 'wallet', '用量');
-  tab('selfiter', 'refresh', '自迭代', badge(state.self_iterate_pending || 0, 'gold'));
-  moveTabInd();
+  const bar = $('#tabsBar');
+  if (bar) {
+    // 保留或重建 #tabsBar 按钮顺序，尽量复用节点以保持动画流畅
+    const existing = {};
+    bar.querySelectorAll('button[data-view]').forEach((b) => { existing[b.dataset.view] = b; });
+    const want = layout.main;
+    const curOrder = [...bar.querySelectorAll('button[data-view]')].map((b) => b.dataset.view);
+    const orderChanged = curOrder.length !== want.length || curOrder.some((v, i) => v !== want[i]);
+    if (orderChanged) {
+      for (const b of Object.values(existing)) {
+        if (!want.includes(b.dataset.view)) b.remove();
+      }
+      for (const v of want) {
+        let b = existing[v];
+        if (!b) {
+          b = document.createElement('button');
+          b.dataset.view = v;
+        }
+        bar.appendChild(b);
+      }
+    }
+    for (const v of want) {
+      const b = bar.querySelector(`button[data-view="${v}"]`);
+      if (!b) continue;
+      const m = VIEW_META[v] || { ic: 'circle', label: v };
+      b.draggable = false;
+      b.classList.toggle('active', layout.mainActive === v);
+      b.title = `${m.label}（可拖动排序，或拖到右侧 / 底部作为动态侧边栏）`;
+      const h = `${icon('grip', 11, 'drag-grip')}${icon(m.ic, 16)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}`;
+      if (b._html !== h) { b.innerHTML = h; b._html = h; }
+    }
+  }
+  renderDockHeader('right');
+  renderDockHeader('bottom');
+  const lb = $('[data-layout-menu]');
+  if (lb) lb.classList.toggle('active', layout.right.length > 0 || layout.bottom.length > 0);
+  requestAnimationFrame(moveTabInd);
 }
 function moveTabInd() {
-  const tabs = $('#tabs');
-  let ind = tabs.querySelector('.tab-ind');
-  if (!ind) { ind = document.createElement('i'); ind.className = 'tab-ind'; tabs.prepend(ind); }
-  const b = tabs.querySelector('button.active');
+  const bar = $('#tabsBar');
+  if (!bar) return;
+  let ind = bar.querySelector('.tab-ind');
+  if (!ind) { ind = document.createElement('i'); ind.className = 'tab-ind'; bar.prepend(ind); }
+  const b = bar.querySelector('button.active');
   if (!b) { ind.style.opacity = 0; return; }
-  ind.style.opacity = 1; ind.style.left = `${b.offsetLeft - tabs.scrollLeft}px`; ind.style.width = `${b.offsetWidth}px`;
+  ind.style.opacity = 1;
+  ind.style.left = `${b.offsetLeft}px`;
+  ind.style.width = `${b.offsetWidth}px`;
 }
 
 // ---------- 左侧：状态 ----------
@@ -524,20 +954,23 @@ function moveTabInd() {
 // 会话状态：空闲 / 执行中 / 阻塞 / 待回复 / 待审批 / 等待后台任务 / 已完成（待查看带小点）/ 已归档（手点归档）
 const ST = {
   approve: '待审批', answer: '待回复', relay: '待回复', busy: '执行中', queued: '排队中', waiting: '等后台', peer: '等会话',
+  followup: '收尾后追加中', close_pending: '等结单审核',
   idle: '空闲', blocked: '阻塞', done: '已完成', archived: '已归档', off: '空闲', rest: '空闲',
   stuck: '可能卡住', apierr: 'API 报错',
 };
 const ST_TIP = { relay: '在等子脑回复', queued: '排队等空位', waiting: '等待后台任务完成', peer: '发了点对点消息，在等对方会话回复', off: '还没启动', rest: '会话在休息，有事会自动叫醒',
+  followup: '功能已完成或归档，但仍有会话在运行或被唤起追加修改', close_pending: '已提交结单请求或刚被打回，等结单审核（不自动归档）',
   stuck: '忙碌中但很久没有任何进展，可能卡住了', apierr: '调用接口报错，麻薯会自动让它继续' };
-const SEQ_ST = { stuck: 'stuck', apierr: 'apierr', sign: 'answer', asking: 'relay', queued: 'queued', shooting: 'busy', waiting: 'waiting', peer: 'peer', idle: 'idle', blocked: 'blocked',
+const SEQ_ST = { stuck: 'stuck', apierr: 'apierr', sign: 'answer', asking: 'relay', queued: 'queued', shooting: 'busy', waiting: 'waiting', peer: 'peer',
+  followup: 'followup', close_pending: 'close_pending', idle: 'idle', blocked: 'blocked',
   done: 'done', closed: 'done', archived: 'archived', stopped: 'off' };
 // 左侧筛选胶囊：每类对应哪些状态（已归档只在「全部」底下的折叠组里）
-const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'answer', 'blocked']], ['busy', '执行中', ['busy', 'relay', 'queued', 'waiting', 'peer']],
+const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'answer', 'blocked']], ['busy', '执行中', ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer', 'close_pending']],
   ['idle', '空闲', ['idle', 'off', 'rest']], ['done', '已完成', ['done']]];
 let sideFilter = null;   // 只看某类
 function inFilter(k, f = sideFilter) { const x = FILTERS.find((y) => y[0] === f); return !x || !x[2] || x[2].includes(k); }
 // 侧栏功能排序：需要我 → 执行中 → 等后台 / 等会话回复 → 已完成 → 空闲（已归档另收进折叠组）
-const ST_RANK = { approve: 0, answer: 0, blocked: 1, relay: 2, busy: 2, queued: 3, waiting: 3, peer: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
+const ST_RANK = { approve: 0, answer: 0, blocked: 1, relay: 2, busy: 2, followup: 2, close_pending: 3, queued: 3, waiting: 3, peer: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
 const unseenDone = (s) => s.seen === false && SEQ_ST[s.status] === 'done';   // 老服务没有 seen 字段时不显示小点
 function needOf(list) {
   if (!list.length) return null;
@@ -644,7 +1077,7 @@ function formatStatusDetail(rawDetail, since, k, ch, waits, waitedBy) {
 function compactSideDetail(rawDetail, since, k, ch, waits, waitedBy) {
   const mins = ageMinutes(since);
   const full = formatStatusDetail(rawDetail, since, k, ch, waits, waitedBy);
-  const age = ['busy', 'peer', 'waiting', 'queued', 'stuck', 'apierr', 'approve', 'answer', 'relay', 'idle'].includes(k) ? ageCompact(mins) : '';
+  const age = ['busy', 'followup', 'peer', 'waiting', 'queued', 'stuck', 'apierr', 'approve', 'answer', 'relay', 'idle'].includes(k) ? ageCompact(mins) : '';
   if (ch && liveBusy(ch) && !['approve', 'answer'].includes(k)) {
     let text = liveText(ch);
     const suf = waitSuffixes(waits, waitedBy, 'busy', true);
@@ -657,6 +1090,8 @@ function compactSideDetail(rawDetail, since, k, ch, waits, waitedBy) {
   if (k === 'blocked') text = text.replace(/^阻塞[：:]\s*/, '');
   else if (k === 'queued') text = text.replace(/^排队[：:]\s*/, '').replace(/已满\s*/, '满 ').replace(/^本项目已有\s*/, '本项目 ');
   else if (k === 'waiting') text = text.replace(/^后台[：:]\s*/, '');
+  else if (k === 'followup') text = text.replace(/^收尾后追加中(?:\s*[·・]\s*)?/, '');
+  else if (k === 'close_pending') text = text.replace(/^等结单审核(?:\s*[·・]\s*)?/, '');
   else if (k === 'done') text = text.replace(/^已完成(?:\s*[·・]\s*)?/, '');
   else if (k === 'idle') text = text.replace(/^空闲(?:\s*\d+\s*分钟)?(?:\s*[·・]\s*)?/, '');
   else if (k === 'relay') text = text.replace(/^等子脑回复\s*/, '等子脑 ');
@@ -669,7 +1104,7 @@ function compactSideDetail(rawDetail, since, k, ch, waits, waitedBy) {
 }
 function detailTone(k, isLive) {
   if (k === 'blocked' || k === 'stuck' || k === 'apierr') return 'bad';
-  if (isLive || k === 'busy' || k === 'approve' || k === 'answer') return 'em';
+  if (isLive || k === 'busy' || k === 'followup' || k === 'approve' || k === 'answer') return 'em';
   return '';
 }
 function workingLine() { return `<div class="working">工作中 <span class="dots"><i></i><i></i><i></i></span></div>`; }
@@ -985,7 +1420,7 @@ function renderGeminiCard(data) {
   if (!data.available || !geminiQuotaReal(data)) {
     const lastAt = data.at || (gmAcct && gmAcct.last_check) || null;
     const ageStr = lastAt ? quotaAgeLong(lastAt) : '';
-    const reason = data.reason || err || (data.source === 'api_placeholder' ? '未能从 agy /quota 获取真实额度（旧接口仅返回占位值）' : 'agy /quota 暂无额度数据');
+    const reason = data.reason || err || (data.source === 'api_placeholder' ? '旧数据是占位值，不是真实额度' : '麻薯不再查 Gemini 额度，没有上次记下的数据');
     const txt = `额度未知${ageStr ? ` · ${ageStr}` : ''}`;
     return qfCard('gemini', 'Gemini', slots, '', '', `<div class="qf-empty">${esc(txt)}</div>`, `<span class="qf-empty">${esc(txt)}</span>`, `Gemini：${reason}\n点击查看详情`);
   }
@@ -1122,7 +1557,7 @@ function quotaPopHtml(prov) {
         body = head + geminiQuotaBars(gq.models || []);
       }
     } else {
-      body = head + `<div class="hint">额度未知（未能从 agy /quota 获取真实额度${err ? `：${esc(err)}` : ''}）</div>`;
+      body = head + `<div class="hint">额度未知（麻薯不再查 Gemini 额度${err ? `：${esc(err)}` : ''}）</div>`;
     }
   } else if (prov === 'opencode') {
     const oc = L.opencode || {};
@@ -1222,7 +1657,7 @@ function renderSide() {
     const bk = brainState(f);
     if ((q || sideFilter) && !seqs.length && !(pass(bk) && hit(f.title, f.id))) continue;
     const open = !collapsed[f.id] || !!sideFilter;
-    const nRun = all.filter(([, k]) => ['busy', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
+    const nRun = all.filter(([, k]) => ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
     const nLive = all.filter(([, , k]) => k !== 'archived').length;   // 已归档的不计数、不算未读
     const nDone = all.filter(([s, , k]) => k === 'done' && !s.blocker && (!s.check_review || s.check_review.status !== 'pending')).length;
     const subChs = all.filter(([, , k]) => k !== 'archived').map(([s]) => `${f.id}/${s.key}`);
@@ -1314,28 +1749,90 @@ function renderSide() {
   const tmuxCmd = `tmux attach -t ${state.tmux || 'mashu-studio'}`;
   const rt = state.runtime || null;
   const shortSha = rt && rt.sha ? String(rt.sha).slice(0, 7) : '';
+  const headSha = rt && rt.head ? String(rt.head).slice(0, 7) : shortSha;
   const ahead = Number((rt && rt.ahead) || 0);
   const dirty = !!(rt && rt.dirty);
   const stale = !!state.server?.stale;       // 只看服务进程比快照旧；有新提交不算（按钮只重启不换版本，用户 #402）
-  const verText = shortSha ? (ahead > 0 ? `线上 ${shortSha} · 待发布 ${ahead}` : `线上 ${shortSha}`) : '';
-  const verTitle = shortSha
-    ? `线上版本：${rt.sha}${rt.released_at ? `\n发布时间：${rt.released_at}` : ''}${rt.released_by ? `\n发布人：${rt.released_by}` : ''}${ahead > 0 ? `\n工作区已领先 ${ahead} 个提交：由主脑跑检查后发布，「重启服务」不换版本` : ''}${dirty ? '\n工作区有未提交改动（不影响线上快照）' : ''}`
+  const inProg = (rt && rt.in_progress) || null;
+  const busy = restartBusy || !!inProg;
+  const lr = (rt && rt.last_result) || null;
+  const rb = (rt && rt.last_rollback) || null;
+  const verText = shortSha
+    ? (ahead > 0 ? `线上 ${shortSha}｜仓库 ${headSha}，${ahead} 个提交未上线` : `线上 ${shortSha}｜仓库 ${headSha}`)
     : '';
-  // 按钮只重启、不换版本（用户 #402）：发布新版本由主脑 mashu-dev release 做
-  const btnText = restartBusy ? '重启中…' : (stale ? '有更新，重启生效' : '重启服务');
-  const btnTitle = restartBusy
-    ? '正在重启网页服务与调度器…'
-    : `只重启网页服务与调度器，几秒钟，不换版本（各会话不受影响）${stale ? '；服务进程比快照旧，重启后生效' : ''}${ahead > 0 ? `；还有 ${ahead} 个新提交等主脑发布` : ''}`;
-  const trKey = `${tmuxCmd}|${shortSha}|${ahead}|${dirty}|${stale}|${restartBusy}`;
+  const verTitle = shortSha
+    ? `线上版本：${rt.sha}${rt.head ? `\n仓库 HEAD：${rt.head}` : ''}${rt.released_at ? `\n发布时间：${rt.released_at}` : ''}${rt.released_by ? `\n发布人：${rt.released_by}` : ''}${ahead > 0 ? `\n仓库领先 ${ahead} 个提交未上线：由主脑 mashu-dev release 发布，「重启服务」只重启不换版本` : ''}${rt.quarantined_head ? '\n注意：仓库最新提交上次自检失败已隔离，需修复后提交新版本' : ''}${dirty ? '\n工作区有未提交改动（不影响线上快照）' : ''}`
+    : '';
+  const resView = runtimeResultView(rt, busy);
+  // 按钮只重启、不换版本（用户 #402）：发布新版本由主脑 mashu-dev release 做；重启或发布进行中禁点（#91）
+  const btnText = busy
+    ? ((inProg && (inProg.kind === 'release' || inProg.kind === 'checking')) ? (inProg.kind === 'checking' ? '检查中…' : '发布中…') : '重启中…')
+    : (stale ? '有更新，仅重启' : '重启服务');
+  const btnTitle = busy
+    ? ((inProg && inProg.label) ? `${inProg.label}，请稍候…` : '重启或发布正在进行中，请稍候…')
+    : `只重启，不换版本（各会话不受影响）；换版本请等主脑发布${stale ? '；当前进程比线上快照旧，重启后生效' : ''}${ahead > 0 ? `；仓库有 ${ahead} 个提交未上线` : ''}`;
+  const resKey = resView ? `${resView.cls}|${resView.text}|${resView.title}` : '';
+  const trKey = `${tmuxCmd}|${shortSha}|${headSha}|${ahead}|${dirty}|${stale}|${busy}|${btnText}|${resKey}|${rb ? rb.at : ''}`;
   if (tr._cmd !== trKey) {
     tr._cmd = trKey;
     tr.innerHTML = `${verText ? `<span class="runtime-ver${ahead > 0 ? ' ahead' : ''}" title="${esc(verTitle)}">${esc(verText)}</span>` : ''}
-      <button class="ghost-btn restart-btn ${stale ? 'stale' : ''}${restartBusy ? ' busy' : ''}" data-restart ${restartBusy ? 'disabled' : ''} title="${esc(btnTitle)}">${icon('restart', 14)}<span>${esc(btnText)}</span></button>
+      ${resView ? `<span class="runtime-res ${esc(resView.cls)}" title="${esc(resView.title)}">${esc(resView.text)}</span>` : ''}
+      <button class="ghost-btn restart-btn ${stale ? 'stale' : ''}${busy ? ' busy' : ''}" data-restart ${busy ? 'disabled' : ''} title="${esc(btnTitle)}">${icon('restart', 14)}<span>${esc(btnText)}</span></button>
       <span class="tmux" data-copy="${esc(tmuxCmd)}" title="点击复制：${esc(tmuxCmd)}">${icon('terminal', 13)}<span class="tmux-text">${esc(tmuxCmd)}</span></span>
       <button class="ghost-btn bell" data-feed title="动态：各项目的进展和交互">${icon('bell', 16)}<span id="feedBadge"></span></button>
       <button class="ghost-btn" data-palette title="跳转 / 命令（⌘K）"><span class="kbd">⌘K</span></button>
-      <button class="ghost-btn" data-panel-toggle title="收起 / 展开右侧栏（⌘\\）">${icon('panel', 16)}</button>`;
+      <button class="ghost-btn layout-btn${layout.right.length || layout.bottom.length ? ' active' : ''}" data-layout-menu title="网页布局 / 分屏（也可直接拖动顶部标签到右侧或底部；⌘\\ 开关右侧栏）">${icon('layout', 16)}</button>`;
   }
+  const modalSame = $('#restartSameBtn');
+  if (modalSame) modalSame.disabled = busy;
+  const modalRel = $('[data-release]');
+  if (modalRel) modalRel.disabled = busy;
+}
+function runtimeResultView(rt, busy) {
+  if (busy) {
+    const ip = rt && rt.in_progress;
+    const label = (ip && ip.label) || '重启进行中';
+    return { cls: 'checking', text: `${label}…`, title: `${label}，期间重启与发布按钮禁用` };
+  }
+  const lr = rt && rt.last_result;
+  if (!lr || !lr.status) return null;
+  const sha7 = lr.sha ? String(lr.sha).slice(0, 7) : '';
+  const back7 = lr.rollback_to ? String(lr.rollback_to).slice(0, 7) : '';
+  const at = lr.at ? `\n时间：${lr.at}` : '';
+  if (lr.status === 'rollback') {
+    const why = String(lr.reason || '上线自检未通过').split('\n')[0];
+    const shortWhy = why.length > 24 ? `${why.slice(0, 24)}…` : why;
+    return {
+      cls: 'bad',
+      text: `上次已回滚：${shortWhy}`,
+      title: `${sha7 || '新版本'} 已回滚${back7 ? `，线上仍是 ${back7}` : ''}\n原因：${why}${at}`,
+    };
+  }
+  if (lr.status === 'failed') {
+    const why = String(lr.reason || '检查未通过').split('\n')[0];
+    const shortWhy = why.length > 24 ? `${why.slice(0, 24)}…` : why;
+    return {
+      cls: 'bad',
+      text: `上次发布失败：${shortWhy}`,
+      title: `发布 ${sha7 || ''} 未通过\n原因：${why}${at}`,
+    };
+  }
+  if (lr.status === 'checking') {
+    return { cls: 'checking', text: '检查中…', title: `正在验证 ${sha7 || '新版本'} 上线状态（检查中）${at}` };
+  }
+  if (lr.status === 'ok') {
+    const isRestart = lr.kind === 'restart';
+    const sum = lr.summary ? `\n详情：${lr.summary}` : '';
+    const rb = rt && rt.last_rollback;
+    const rbNote = (isRestart && rt && rt.quarantined_head && rb && rb.reason)
+      ? `\n注意：仓库最新提交 ${(rb.sha || '').slice(0, 7)} 上次已回滚（${rb.reason}）` : '';
+    return {
+      cls: 'ok',
+      text: isRestart ? '上次重启成功' : '上次发布成功',
+      title: `${isRestart ? '同版本重启成功（未换版本）' : '发布成功'}${sha7 ? `（${sha7}）` : ''}${sum}${rbNote}${at}`,
+    };
+  }
+  return null;
 }
 async function loadCandidates() {
   if (loadCandidates.busy) return;
@@ -1564,10 +2061,7 @@ function renderHead() {
       ${s.stages.length > 1 && s.playbook && s.playbook.name ? `<span class="tag">工作流 ${esc(s.playbook.name)} v${esc(s.playbook.version)}</span>` : ''}
       ${c ? `<span class="sub">${esc(roleName(c.crew_role))}「${esc(c.name)}」</span>` : ''}`, sDet)}</div>
     <div class="head-acts">${sessCtl(ref, 'crew', c, false)}
-    ${k !== 'archived' ? `<button class="btn ${k === 'done' ? 'primary' : ''}" data-cam="archive" data-ref="${esc(ref)}" title="归档：左栏收进「已归档」，之后有新进展会自动回来">${icon('archive', 14)}<span class="bt">归档</span></button>` : ''}
     ${k === 'archived' ? `<button class="btn" data-cam="unarchive" data-ref="${esc(ref)}" title="移回左栏列表">${icon('undo', 14)}<span class="bt">取消归档</span></button>` : ''}
-    <button class="btn" data-cam="action" data-ref="${esc(ref)}" title="启动执行者">${icon('play', 14)}<span class="bt">启动</span></button>
-    <button class="btn danger" data-cam="cut" data-ref="${esc(ref)}" title="结束这个执行者会话">${icon('stop', 14)}<span class="bt">停止</span></button>
     <button class="btn" data-cam="retake" data-ref="${esc(ref)}" title="换一个新执行者重来">${icon('restart', 14)}<span class="bt">重启</span></button></div>`;
   input.placeholder = `直接对这个功能的执行者说…（没有在运行的会自动启动）`;
 }
@@ -1632,7 +2126,7 @@ function kickModelOpts(prov, cur, aid) {
     + list.map((x) => `<option value="${esc(x)}" ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
 }
 const kickSel = {};       // 卡片上改过但还没批的执行配置：重画消息时保留
-const kickBudgetSel = {}; // 卡片上改过但还没批的 token 预算（单位：万）：{ total, session }
+const kickBudgetSel = {}; // 卡片上改过但还没批的功能合计 token 预算（单位：万）：{ total }（单会话预算已取消）
 const batchKickChecked = {}; // 批量开工勾选项：rid -> boolean
 function tokToWan(n) {
   if (n == null || n === '' || Number.isNaN(Number(n)) || Number(n) <= 0) return '';
@@ -1652,27 +2146,23 @@ function kickBudgetInit(r) {
   const f = r.film_id ? filmOf(r.film_id) : null;
   const s = f && r.seq_key ? (f.sequences || []).find((x) => x.key === r.seq_key) : null;
   const b = (full.meta || {}).budget || (r.meta || {}).budget || (s && s.budget) || {};
-  return { total: tokToWan(b.total), session: tokToWan(b.session || 80000000) || '8000' };
+  return { total: tokToWan(b.total) };
 }
 function kickBudgetHtml(r, compact = false) {
   const b = kickBudgetInit(r);
-  return `<div class="kick-budget ${compact ? 'compact' : ''}" data-kick-budget="${r.id}" title="token 预算（含缓存读写，单位：万；功能合计留空表示不限，单会话默认 8000 万）">
+  return `<div class="kick-budget ${compact ? 'compact' : ''}" data-kick-budget="${r.id}" title="功能合计 token 预算（含缓存读写，单位：万；留空表示不限；单会话不限制）">
     ${compact ? '' : `<span class="ke-l">${icon('inbox', 13)}token 预算</span>`}
     <label><span>合计</span><input type="number" min="1" step="100" data-kb-total="${r.id}" value="${esc(b.total)}" placeholder="不限"><em>万</em></label>
-    <label><span>单会话</span><input type="number" min="1" step="100" data-kb-session="${r.id}" value="${esc(b.session)}" placeholder="3000"><em>万</em></label>
     ${compact ? '' : '<span class="kb-hint">含缓存读写</span>'}
   </div>`;
 }
 function kickBudgetOf(rid, el) {
   const box = (el && el.querySelector(`[data-kick-budget="${rid}"]`)) || document.querySelector(`[data-kick-budget="${rid}"]`);
   const tEl = box?.querySelector('[data-kb-total]');
-  const sEl = box?.querySelector('[data-kb-session]');
   const saved = kickBudgetSel[rid];
   const tRaw = tEl ? tEl.value.trim() : (saved?.total ?? '');
-  const sRaw = sEl ? sEl.value.trim() : (saved?.session ?? '3000');
   const total = tRaw && Number(tRaw) > 0 ? Math.round(Number(tRaw) * 10000) : null;
-  const session = sRaw && Number(sRaw) > 0 ? Math.round(Number(sRaw) * 10000) : 80000000;
-  return { total, session };
+  return { total };
 }
 function execMatchesPreset(ex, pr) {
   if (!pr) return false;
@@ -1761,22 +2251,17 @@ document.addEventListener('change', (ev) => {
   kickSel[box.dataset.kick] = kickExecOf(box.dataset.kick, box.parentElement);
 });
 document.addEventListener('input', (ev) => {
-  const inp = ev.target.closest('input[data-kb-total],input[data-kb-session]');
+  const inp = ev.target.closest('input[data-kb-total]');
   if (!inp) return;
   const box = inp.closest('[data-kick-budget]');
   if (!box) return;
   const rid = box.dataset.kickBudget;
-  kickBudgetSel[rid] = {
-    total: box.querySelector('[data-kb-total]')?.value.trim() || '',
-    session: box.querySelector('[data-kb-session]')?.value.trim() || '',
-  };
+  kickBudgetSel[rid] = { total: box.querySelector('[data-kb-total]')?.value.trim() || '' };
   // 同步另一处（批量区与卡片区）相同 rid 的预算输入
   document.querySelectorAll(`[data-kick-budget="${rid}"]`).forEach((other) => {
     if (other === box) return;
     const ot = other.querySelector('[data-kb-total]');
-    const os = other.querySelector('[data-kb-session]');
     if (ot && ot.value !== kickBudgetSel[rid].total) ot.value = kickBudgetSel[rid].total;
-    if (os && os.value !== kickBudgetSel[rid].session) os.value = kickBudgetSel[rid].session;
   });
 });
 function muteBtn(r) { return `<button class="btn ghost mute" data-mute="${r.id}" title="静默：不处理这件事、不叫醒任何人，维持现状">${icon('moon', 13)}静默</button>`; }
@@ -1958,7 +2443,24 @@ function renderEvent(m) {
     <div class="card-main"><div class="ch"><span class="tag k-ev">${label}</span><span class="origin">${f ? `${esc(f.title)}${s ? ` #${esc(s.num ?? '')} ${esc(s.title)}` : ''}` : ''}</span><span class="time">${timeText(m.ts)}</span></div>
       <div class="ct-title">${esc(text)}</div></div>${ch ? goLink(`data-go="${esc(ch)}"`) : ''}</div>`;
 }
+// 阻塞型用户卡等满 6 小时的聚合提示（调度器 stale_blocking_banner）：可收起；收起后同一批卡不再弹，有新卡再出现
+function renderStaleBanner() {
+  const bar = $('#pendingBar');
+  let el = $('#staleBanner');
+  const list = state.stale_blocking_banner || [];
+  const sig = list.map((x) => x.report_id).join(',');
+  let hid = '';
+  try { hid = localStorage.getItem('mashu.staleBanner') || ''; } catch { /* 忽略 */ }
+  if (!bar || !list.length || hid === sig) { if (el) el.remove(); return; }
+  if (!el) { el = document.createElement('div'); el.id = 'staleBanner'; el.className = 'stale-banner'; bar.parentNode.insertBefore(el, bar); }
+  el.dataset.sig = sig;
+  el.innerHTML = `<span class="sb-title">${icon('clock', 15)}${list.length} 个功能卡在等你超 6 小时</span>
+    <div class="sb-list">${list.slice(0, 4).map((x) => `<button class="sb-item" data-go="${esc(x.seq_key ? `${x.film}/${x.seq_key}` : (x.film || MAIN))}" data-focus="${x.seq_key ? 'raised' : 'card'}-${x.report_id}" title="${esc(x.summary)}">
+      <span class="sb-feat">${esc(x.feature || x.film || '')}</span>${esc(x.summary)}<span class="sb-age">已等 ${x.age_hours} 小时${x.crew_stopped ? ' · 执行者已停' : ''}</span></button>`).join('')}${list.length > 4 ? `<span class="sb-more">…还有 ${list.length - 4} 件</span>` : ''}</div>
+    <button class="btn small ghost" data-stale-dismiss title="收起（有新的卡等满 6 小时才会再出现）">收起</button>`;
+}
 function renderPendingBar() {
+  renderStaleBanner();
   const bar = $('#pendingBar');
   let list = state.inbox || [];
   if (current !== MAIN) list = list.filter((r) => current === r.film_id || current === `${r.film_id}/${r.seq_key}`);
@@ -2101,15 +2603,64 @@ function trackLive() {
     else if (!t && last && !last.done) last.done = true;
   }
 }
+function msgTsSec(m) {
+  if (!m || m.ts == null) return 0;
+  if (typeof m.ts === 'number') return m.ts > 1e12 ? m.ts / 1000 : m.ts;
+  const t = Date.parse(String(m.ts));
+  return Number.isFinite(t) ? t / 1000 : 0;
+}
+function liveGotText(l) {
+  if (!l) return '';
+  if (l.turn_trigger) return firstLine(l.turn_trigger, 80);
+  const all = channelMessages(current);
+  let cut = -1;
+  for (let i = all.length - 1; i >= 0; i -= 1) {
+    if (all[i].kind === 'handover') { cut = i; break; }
+  }
+  const slice = cut >= 0 ? all.slice(cut + 1) : all;
+  const turnStart = Number(l.turn_start) || 0;
+  const nowSec = Date.now() / 1000;
+  for (let i = slice.length - 1; i >= 0; i -= 1) {
+    const x = slice[i];
+    if (x.sender !== 'executive') continue;
+    const ts = msgTsSec(x);
+    if (turnStart > 0) {
+      if (ts >= turnStart - 15) return firstLine(x.text, 80);
+      break;
+    }
+    if (cut >= 0 && (l.waiting || (ts > 0 && nowSec - ts <= 900))) {
+      return firstLine(x.text, 80);
+    }
+    break;
+  }
+  return '';
+}
+function livePendingHtml(l) {
+  const list = Array.isArray(l?.pending_inputs) ? l.pending_inputs.filter((x) => x && x.text) : [];
+  if (!list.length) return '';
+  const last = list[list.length - 1];
+  const wait = Number(last.wait_sec) || 0;
+  const countTag = list.length > 1 ? `（${list.length} 条）` : '';
+  const waitTag = wait >= 20 ? ` · 已等 ${fmtDur(wait)}` : '';
+  return `<div class="lv-pending">${icon('loader', 13, 'spin')}<div class="lv-pending-body"><b>待下步读入${countTag}：</b><span class="lv-pending-msg">${esc(firstLine(last.text, 80))}</span><span class="lv-pending-hint">约几秒内看到${waitTag}，若在跑长命令且急需中断可点 Esc</span></div></div>`;
+}
+function liveThinkingHtml(l) {
+  const tp = String(l?.thinking_preview || '').trim();
+  if (!tp) return '';
+  if (!l.text) {
+    return `<div class="lv-think"><span class="lv-think-tag">当前思路</span><span class="lv-think-body">${esc(tp)}</span></div>`;
+  }
+  return `<div class="lv-think sub"><span class="lv-think-tag">思路</span><span class="lv-think-body">${esc(tp)}</span></div>`;
+}
 function liveHtml(l) {
   if (!l) return '';
   const m = { sender: l.role, film_id: l.film_id, camera_name: l.name };
   const [name] = l.role === 'crew' ? [`「${l.name || ''}」`] : whoOf(m);
   const st = liveText(current);
-  const mine = channelMessages(current).filter((x) => x.sender === 'executive');
-  const got = mine.length ? firstLine(mine[mine.length - 1].text, 80) : '';
+  const got = liveGotText(l);
   const hasServerTools = Array.isArray(l.tools) && l.tools.length > 0;
-  const shown = detailOn ? [] : (hasServerTools
+  const hasDetailPanel = !!(detailOn && detailData && camOfChannel(current)?.id === detailFor);
+  const shown = hasDetailPanel ? [] : (hasServerTools
     ? l.tools.slice(-8).map((t) => ({ name: toolName(t.name), detail: t.detail || '', state: t.state || 'done' }))
     : (liveTools[current] || []).slice(-8).map((t) => ({ name: t.name, detail: '', state: t.done ? 'done' : 'doing' })));
   const totalTools = hasServerTools ? Math.max(l.tools_total || 0, shown.length) : (liveTools[current] || []).length;
@@ -2122,8 +2673,10 @@ function liveHtml(l) {
       <div class="lv-title"><span>${esc(st)}</span><span class="dots"><i></i><i></i><i></i></span>
         ${l.waiting ? '' : `<button class="live-stop" data-interrupt title="打断这一轮，会话不关">${icon('stop', 11)}打断 <span class="kbd">Esc</span></button>`}</div>
       ${got ? `<div class="lv-got">收到：${esc(got)}</div>` : ''}
+      ${livePendingHtml(l)}
       ${shown.length ? `<div class="lv-tools">${totalTools > shown.length ? `<div class="lv-more">前面还用过 ${totalTools - shown.length} 次工具</div>` : ''}${shown.map((t) =>
         `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}
+      ${liveThinkingHtml(l)}
       ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
     </div></div></div>`;
 }
@@ -2190,7 +2743,7 @@ function detailHtml(d) {
               ? [gmWin.h5 ? `5 小时剩 ${Math.round(gmWin.h5.remaining * 100)}%` : '', gmWin.wk ? `周剩 ${Math.round(gmWin.wk.remaining * 100)}%` : ''].filter(Boolean).join(' · ')
               : `剩 ${Math.round(L.remaining * 100)}%`,
             geminiQuotaTip(L, L.error) || [L.low_model ? `最低 ${L.low_model}` : '', L.reset ? resetText(L.reset) : ''].filter(Boolean).join(' · '))
-        : L.source === 'api_placeholder' ? chip('额度', '额度未知', '未能从 agy /quota 获取真实额度') : '']
+        : L.source === 'api_placeholder' ? chip('额度', '额度未知', '麻薯不再查 Gemini 额度，没有上次记下的数据') : '']
     : (d.provider === 'opencode'
       ? [L.today != null ? chip('今日花费', `$${(+L.today).toFixed(2)}`, L.week != null ? `本周 $${(+L.week).toFixed(2)}` : '') : '',
         L.week != null ? chip('本周花费', `$${(+L.week).toFixed(2)}`) : '']
@@ -2332,15 +2885,8 @@ function brainMailHtml(box, cam) {
     <div class="pm-list">${list.map(panelMailRow).join('') || '<div class="kv"><span class="k">这次会话还没有收发</span></div>'}</div>`;
 }
 
-// ---------- 右侧面板 ----------
+// ---------- 右侧面板（#25 已移除旧右侧信息侧边栏，改由可拖拽分屏停靠栏替代） ----------
 function renderPanel() {
-  const real = $('#panel');
-  const p = { innerHTML: '' };
-  panelInto(p);
-  if (real._html !== p.innerHTML) {
-    const top = real.scrollTop;
-    real.innerHTML = p.innerHTML; real._html = p.innerHTML; real.scrollTop = top;
-  }
   renderPanel.seen = new Set((state.inbox || []).map((r) => r.id));
 }
 function panelInto(p) {
@@ -2409,7 +2955,7 @@ function panelInto(p) {
     <h3>改动范围</h3><div class="kv">${(s.claims || []).map((g) => `<code>${esc(g)}</code>`).join(' ') || '<span class="k">还没声明</span>'}
       ${(s.claims_extra || []).length ? `<div class="k" style="margin-top:4px">范围外写过：${s.claims_extra.map((g) => `<code>${esc(g)}</code>`).join(' ')}</div>` : ''}</div>
     ${(s.commits || []).length ? `<div class="kv"><span class="k">提交</span><div class="v">${s.commits.map((x) => `<code>${esc(x)}</code>`).join(' ')}</div></div>` : ''}
-    ${s.budget ? `<div class="kv"><span class="k">token 预算</span><div class="v">合计 ${esc(fmtTokCn(s.budget.total))} · 单会话 ${esc(fmtTokCn(s.budget.session || 80000000))}（累计已用 ${esc(fmtTokCn(s.tokens || 0))}）</div></div>` : ''}
+    ${s.budget ? `<div class="kv"><span class="k">token 预算</span><div class="v">合计 ${esc(fmtTokCn(s.budget.total))}（累计已用 ${esc(fmtTokCn(s.tokens || 0))}）</div></div>` : ''}
     ${(s.checks || []).map((ck) => `<div class="kv"><span class="k">阶段 ${ck.stage} 自动检查</span> ${ck.unconfigured ? '<span class="ck">未配置</span>' : (ck.ok ? `<span class="ck ok">${icon('check-c', 13)}通过</span>` : `<span class="ck bad">${icon('x-c', 13)}失败</span>${ck.waived_by ? ` <span class="k">（${esc(ck.waived_by)}放行：${esc(ck.waived_reason || '')}）</span>` : ''}`)}</div>`).join('')}
     ${s.check_review && s.check_review.status === 'pending' ? `<div class="kv"><span class="ck bad">⚠ 自动检查失败，待子脑复核</span></div>` : ''}
     ${s.check_review && s.check_review.status === 'approved' ? `<div class="kv"><span class="k">检查放行</span><div class="v">${esc(s.check_review.by || '子脑')}：${esc(s.check_review.reason || '')}</div></div>` : ''}
@@ -2470,7 +3016,7 @@ let wfTab = loadJSON('mashu.wftab', {});           // 项目 id → 选中的工
 const wfArch = new Set();                          // 展开了「已归档」的工作流
 const dash = {};                                   // 项目 id → { data, at, sig, busy }
 function isFilmCh(ch) { return ch !== MAIN && !ch.includes('/') && !!filmOf(ch); }
-function wfOn() { return view === 'chat' && isFilmCh(current) && projMode[current] === 'wf'; }
+function wfOn() { return isViewVisible('chat') && isFilmCh(current) && projMode[current] === 'wf'; }
 function setProjMode(fid, mode) {
   if (mode === 'wf') projMode[fid] = 'wf'; else delete projMode[fid];
   save('mashu.projmode', projMode);
@@ -3019,6 +3565,7 @@ function mountNotesView() {
   const root = $('#view-notes');
   if (!root) return;
   root.innerHTML = `<div class="notes-wrap">
+    <div class="notes-backdrop" data-note-act="close-tree"></div>
     <aside class="notes-side">
       <div class="notes-side-head">
         <span class="notes-side-title">${icon('notes', 15)}<b>笔记</b></span>
@@ -3026,6 +3573,7 @@ function mountNotesView() {
           <button class="ghost-btn" data-note-act="new-file" title="新建笔记">${icon('file-plus', 15)}</button>
           <button class="ghost-btn" data-note-act="new-dir" title="新建文件夹">${icon('folder-plus', 15)}</button>
           <button class="ghost-btn" data-note-act="refresh" title="刷新目录">${icon('refresh', 14)}</button>
+          <button class="ghost-btn notes-drawer-close" data-note-act="close-tree" title="收起目录">${icon('x', 14)}</button>
         </div>
       </div>
       <div class="notes-search-box">
@@ -3036,6 +3584,7 @@ function mountNotesView() {
     </aside>
     <div class="notes-main">
       <div class="notes-bar">
+        <button class="ghost-btn notes-tree-toggle" data-note-act="toggle-tree" title="展开 / 收起笔记目录">${icon('panel-left', 15)}</button>
         <div class="notes-crumb" id="notesCrumb" title="点击重命名"></div>
         <span class="notes-todo-stat" id="notesTodoStat" hidden></span>
         <span class="notes-status" id="notesStatus"></span>
@@ -3184,6 +3733,19 @@ function mountNotesView() {
       ev.stopPropagation();
       const act = actBtn.dataset.noteAct;
       const target = actBtn.dataset.noteTarget || '';
+      if (act === 'toggle-tree') {
+        const wrap = root.querySelector('.notes-wrap');
+        if (wrap) {
+          if (wrap.clientWidth <= 720) wrap.classList.toggle('tree-drawer-open');
+          else wrap.classList.toggle('tree-collapsed');
+          remeasureNotes();
+        }
+        return;
+      }
+      if (act === 'close-tree') {
+        root.querySelector('.notes-wrap')?.classList.remove('tree-drawer-open');
+        return;
+      }
       if (act === 'new-file') return openNoteModal('create', target);
       if (act === 'new-dir') return openNoteModal('mkdir', target);
       if (act === 'rename') return openNoteModal('rename', target || notesState.active);
@@ -3227,6 +3789,7 @@ function mountNotesView() {
 
     const fileRow = ev.target.closest('[data-note-open]');
     if (fileRow) {
+      root.querySelector('.notes-wrap')?.classList.remove('tree-drawer-open');
       openNote(fileRow.dataset.noteOpen);
       return;
     }
@@ -3648,7 +4211,7 @@ function deleteNoteTarget(path) {
 }
 
 async function pollNotesExternal() {
-  if (view !== 'notes' || document.hidden || notesState.polling) return;
+  if (!isViewVisible('notes') || document.hidden || notesState.polling) return;
   notesState.polling = true;
   try {
     if (notesState.active && !notesState.saving) {
@@ -3724,8 +4287,8 @@ document.addEventListener('click', async (ev) => {
     const d = await api('/api/camera', { action: b.dataset.ocrefresh !== undefined ? 'opencode-models' : 'gemini-models' });
     toast(d.result);
     await refresh();
-    if (view === 'accounts') renderAccounts();
-    if (view === 'wall') renderWall();
+    if (isViewVisible('accounts')) renderAccounts();
+    if (isViewVisible('wall')) renderWall();
   } catch (e) { toast(e.message); } finally { b.disabled = false; }
 });
 // ---------- 模型池（#4 + #14）：预设管理、角色默认 + 各家账号与额度 ----------
@@ -3777,7 +4340,7 @@ function acctRow(a) {
     <span class="ac-t" title="最近续期 / 体检">${a.last_refresh ? `续期 ${ago(a.last_refresh)}前` : ''}${a.last_check ? ` · 体检 ${ago(a.last_check)}前` : ''}</span>
     <span class="ac-acts">
       ${a.default || a.platform === 'gemini' ? '' : btn('default', '设为默认', '没指定号、额度又差不多时优先用它；左下角显示默认号的额度')}
-      ${btn('check', '体检', a.platform === 'gemini' ? '用 RT 续期并查一次额度' : '读登录状态；池里的号超过 7 天没续期会用 RT 续一次')}
+      ${btn('check', '体检', a.platform === 'gemini' ? '不再主动查询：麻薯不起 agy、不续期、不查额度，只保留上次记下的值' : '读登录状态；池里的号超过 7 天没续期会用 RT 续一次')}
       ${a.platform === 'codex' && a.source !== 'local' && a.kind !== 'api' ? btn('relogin', '重新登录', '在这个号目录里重新跑 codex login（设备码）') : ''}
       ${a.platform === 'gemini' ? '' : btn(a.disabled ? 'enable' : 'disable', a.disabled ? '启用' : '禁用', a.disabled ? '重新参与自动选号' : '自动选号不再选它（指定了也会改为自动）')}
       ${btn('remove', '删除', a.source === 'local' && a.platform === 'codex' ? '只取消登记，不动 ~/.codex 里你自己的登录' : '删掉这个号的登录文件和记录', 'danger')}
@@ -3951,8 +4514,8 @@ function acctPageHtml() {
   const gmBody = !g ? '<div class="hint">还没登记：点「登记 / 同步本机 agy 登录」</div>'
     : acctRow(g) + (gmReal && (gq.models || []).length
       ? `<details class="vd-models" open><summary>各组剩余额度（${gq.models.length} 个窗口，最低的是 ${esc(gq.low_model || '')}${gmAge ? ` · ${esc(gmAge)}` : ''}）</summary>${geminiQuotaBars(gq.models)}</details>`
-      : `<div class="hint">额度未知${g.error ? `（${esc(g.error)}）` : '（未能从 agy /quota 获取真实额度）'}</div>`);
-  const gemini = vendCard('gemini', 'Gemini（agy）', '只管本机 agy 当前登录的这一个号：后台用 RT 续期，通过 agy /quota 查各组剩余额度；不加第二个号、不切号（Google 在封第三方工具走 Antigravity 登录、多号轮换的号）。要换号就自己在终端运行 agy 重新登录，麻薯会自动跟上',
+      : `<div class="hint">额度未知${g.error ? `（${esc(g.error)}）` : '（麻薯不再查 Gemini 额度，没有上次记下的数据）'}</div>`);
+  const gemini = vendCard('gemini', 'Gemini（agy）', '只管本机 agy 当前登录的这一个号。麻薯已停用对 agy 的一切调用：不起 agy、不续期、不切号、不直连 Google，额度只显示上次手动登记时记下的值，不会自动刷新。要换号就自己在终端运行 agy 重新登录；麻薯不会替它切号',
     gmBody,
     `<button class="btn small" data-acct-add="gemini-local" title="把本机 agy 现在的登录（钥匙串）登记进来；已经登记过的会换成现在这个号">登记 / 同步本机 agy 登录</button>`);
   const opencode = vendCard('opencode', 'OpenCode', '按量付费，没有账号额度；提供方和密钥在 OpenCode 自己的配置里',
@@ -3961,7 +4524,7 @@ function acctPageHtml() {
   const rules = vendCard('rules', '预设、选号与体检', '',
     `<ul class="vd-rules"><li><b>预设与备选</b>：优先级为「对话单改字段 &gt; 对话选的预设 &gt; 功能开工配置 &gt; 角色默认预设 &gt; CLI 默认」。开新会话时若 CLI 不可用、指定号异常或已知额度 ≥ ${esc(String(state.preset_fallback_pct ?? 95))}%，自动按备选链切换（最多 3 跳，不改对话偏好，恢复会话不换）。</li>
       <li><b>Codex 选号</b>：预设/对话指定的号 &gt; 自动（状态正常、没禁用、额度剩得最多；一样多时默认号优先）。API 号仅手动选择或设为默认时使用。只在新会话开工时选，会话中途不换号。</li>
-      <li><b>体检</b>：后台每 10 分钟（Gemini）/ 30 分钟（Codex）一次：Gemini 快过期前用 RT 续期并查额度；Codex 读登录状态，麻薯自己持有的号超过 7 天没续期就续一次（本机号让 Codex 自己续）。</li>
+      <li><b>体检</b>：Gemini 不再体检（不起 agy、不续期、不查额度，额度保留上次的值）；Codex 后台每 30 分钟一次读登录状态，麻薯自己持有的号超过 7 天没续期就续一次（本机号让 Codex 自己续）。</li>
       <li><b>凭据</b>：统一存在 <code>state/studio.json</code>（0600）与各号运行时目录里，页面和日志里不显示。</li></ul>`,
     `<button class="btn small" data-acct-checkall title="马上给所有号体检一次（续期 + 查额度）">${icon('refresh', 13)}全部体检</button>`);
   return `<div id="acctPage"><h2>模型池</h2><p class="hint">管理模型预设、各角色默认预设，以及各家 CLI 的账号与额度。</p>
@@ -3984,7 +4547,7 @@ async function acctApi(body) {
 }
 async function acctRefresh() {
   await refresh();
-  if (view === 'accounts') renderAccounts();
+  if (isViewVisible('accounts')) renderAccounts();
 }
 async function acctPoll() {
   if (!acctJob) return;
@@ -4216,7 +4779,7 @@ document.addEventListener('click', (ev) => {
 });
 async function refreshScreens() {
   clearTimeout(wallTimer);
-  if (view !== 'wall' && !zoomCam) return;
+  if (!isViewVisible('wall') && !zoomCam) return;
   const ids = zoomCam ? [zoomCam] : state.cameras.filter((c) => c.state !== 'queued').map((c) => c.id);
   await Promise.all(ids.map(async (id) => {
     try {
@@ -4469,15 +5032,15 @@ async function renderSelfIter() {
       ${effHtml}
       ${(rep.followups || []).length ? `<h3>已采纳改动的效果（${rep.followups.length}）</h3>${rep.followups.map((x) => `<div class="dec"><div class="dh"><span class="tag ${x.status === '生效' ? 'si-ok' : 'gold'}">${esc(x.status)}</span><b>${esc(x.item)}</b></div>${x.evidence ? `<div class="dt">${md(x.evidence)}</div>` : ''}</div>`).join('')}` : ''}
       <h3>会话 review（${(rep.sessions || []).length}）</h3>
-      <table><tr><th>会话</th><th>角色</th><th>项目</th><th>目的</th><th>链路</th><th>效果</th><th>说明</th></tr>
-      ${(rep.sessions || []).map((s) => `<tr><td>${esc(s.session)}</td><td>${esc(s.role)}</td><td>${esc(s.project)}</td><td>${esc(s.purpose)}</td><td>${esc(s.chain)}</td><td>${esc(s.effect)}</td><td>${esc(s.comment)}</td></tr>`).join('')}</table>` : ''}
+      <div class="si-table-wrap"><table><tr><th>会话</th><th>角色</th><th>项目</th><th>目的</th><th>链路</th><th>效果</th><th>说明</th></tr>
+      ${(rep.sessions || []).map((s) => `<tr><td>${esc(s.session)}</td><td>${esc(s.role)}</td><td>${esc(s.project)}</td><td>${esc(s.purpose)}</td><td>${esc(s.chain)}</td><td>${esc(s.effect)}</td><td>${esc(s.comment)}</td></tr>`).join('')}</table></div>` : ''}
     ${incHtml}`;
   el.querySelectorAll('[data-siday]').forEach((b) => { b.onclick = () => { siDay = b.dataset.siday; renderSelfIter(); }; });
 }
 
 // ---------- 弹窗 ----------
 function openModal(html) { $('#modalBox').innerHTML = html; $('#modal').hidden = false; }
-function closeModal() { $('#modal').hidden = true; zoomCam = null; $('#modalBox').innerHTML = ''; $('#modalBox').classList.remove('wide', 'api-dialog'); if (view === 'wall') refreshScreens(); }
+function closeModal() { $('#modal').hidden = true; zoomCam = null; $('#modalBox').innerHTML = ''; $('#modalBox').classList.remove('wide', 'api-dialog'); if (isViewVisible('wall')) refreshScreens(); }
 function greenlightModal() {
   openModal(`<h2>登记项目：把一个工程文件夹交给麻薯电脑秘书</h2>
     <div class="form"><input id="glPath" placeholder="工程文件夹路径，例如 ~/workspace/my-app"><input id="glTitle" placeholder="项目名（可选，默认用文件夹名）">
@@ -4827,7 +5390,7 @@ function addFiles(files) {
     }).catch((e) => { a.status = 'err'; toast(`${a.name} 上传失败：${e.message}`); }).finally(renderTray);
   }
   renderTray();
-  if (view !== 'chat') setView('chat');
+  ensureViewVisible('chat');
   $('#input').focus();
 }
 function busyHere() { const l = live[current]; return !!(l && !l.waiting); }
@@ -4917,81 +5480,41 @@ async function sessAction(btn) {
   await camApi({ action: kind, channel: current });
   btn.disabled = false;
 }
-// 拖文件进窗口：切到聊天、遮罩提示发给谁，松手就加进附件
+// 拖文件进窗口：拖到笔记里交给笔记插图；拖到其余区域切到聊天并提示发给谁，松手就加进附件
 let dragDepth = 0;
 function hasFiles(ev) { return [...(ev.dataTransfer?.types || [])].includes('Files'); }
 document.addEventListener('dragenter', (ev) => {
   if (!hasFiles(ev)) return;
+  if (ev.target?.closest?.('#view-notes')) return;
   ev.preventDefault();
   if (dragDepth++ === 0) {
-    if (view !== 'chat') setView('chat');
+    ensureViewVisible('chat');
     $('#dropWho').textContent = chWho(current);
     $('#dropZone').hidden = false;
   }
 });
-document.addEventListener('dragover', (ev) => { if (hasFiles(ev)) { ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy'; } });
-document.addEventListener('dragleave', (ev) => { if (hasFiles(ev) && --dragDepth <= 0) { dragDepth = 0; $('#dropZone').hidden = true; } });
+document.addEventListener('dragover', (ev) => {
+  if (!hasFiles(ev)) return;
+  if (ev.target?.closest?.('#view-notes')) return;
+  ev.preventDefault(); ev.dataTransfer.dropEffect = 'copy';
+});
+document.addEventListener('dragleave', (ev) => {
+  if (!hasFiles(ev)) return;
+  if (ev.target?.closest?.('#view-notes')) return;
+  if (--dragDepth <= 0) { dragDepth = 0; $('#dropZone').hidden = true; }
+});
 document.addEventListener('drop', (ev) => {
   if (!hasFiles(ev)) return;
+  if (ev.target?.closest?.('#view-notes')) { dragDepth = 0; $('#dropZone').hidden = true; return; }
   ev.preventDefault();            // 别让浏览器直接打开文件
   dragDepth = 0; $('#dropZone').hidden = true;
   const entries = [...(ev.dataTransfer.items || [])].map((it) => it.webkitGetAsEntry?.()).filter(Boolean);
-  if (!entries.some((e) => e.isDirectory)) return addFiles([...ev.dataTransfer.files]);
+  const dirs = entries.filter((e) => e.isDirectory);
+  // 文件夹不复制：浏览器拿不到它的本机路径，只能提示用户用访达的「拷贝为路径名」
+  if (dirs.length) toast(`${dirs.map((e) => e.name).join('、')} 是文件夹，没有传。请在访达里选中它，按 ⌥⌘C 拷贝为路径名，粘贴到消息里`);
+  if (!dirs.length) return addFiles([...ev.dataTransfer.files]);
   addFiles(entries.filter((e) => e.isFile).map((e) => ev.dataTransfer.files[entries.indexOf(e)]).filter(Boolean));
-  entries.filter((e) => e.isDirectory).forEach(addFolder);
 });
-// 拖进来的文件夹：遍历出全部文件（跳过隐藏文件、node_modules 等），按原目录结构传到 uploads/<日期>/<组>/，消息里带这个文件夹的路径
-const SKIP_DIR = /^(\.|node_modules$|__pycache__$|venv$|\.venv$)/;
-function walkDir(dir, pre, out) {
-  return new Promise((done) => {
-    const rd = dir.createReader(), all = [];
-    const more = () => rd.readEntries(async (list) => {
-      if (list.length) { all.push(...list); return more(); }
-      for (const e of all) {
-        if (SKIP_DIR.test(e.name) || out.length > 2000) continue;
-        if (e.isDirectory) await walkDir(e, `${pre}${e.name}/`, out);
-        else out.push(await new Promise((ok) => e.file((f) => ok({ f, rel: pre + e.name }), () => ok(null))));
-      }
-      done(out);
-    }, () => done(out));
-    more();
-  });
-}
-async function addFolder(entry) {
-  const a = { id: ++attachSeq, name: entry.name, folder: true, size: 0, count: 0, done: 0, status: 'up' };
-  attach.push(a); renderTray();
-  if (view !== 'chat') setView('chat');
-  let files = (await walkDir(entry, '', [])).filter(Boolean);
-  const big = files.filter((x) => x.f.size > 50e6);
-  files = files.filter((x) => x.f.size <= 50e6);
-  const total = files.reduce((n, x) => n + x.f.size, 0);
-  if (!files.length || files.length > 2000 || total > 500e6) {
-    attach = attach.filter((x) => x !== a); renderTray();
-    return toast(!files.length ? `${entry.name} 里没有可传的文件` : `${entry.name} 太大（上限 2000 个文件、500MB），建议直接在消息里写文件夹路径`);
-  }
-  const group = `${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}-${Math.random().toString(16).slice(2, 6)}-${entry.name}`;
-  Object.assign(a, { size: total, count: files.length });
-  renderTray();
-  let i = 0, fail = 0;
-  const one = async () => {
-    while (i < files.length) {
-      const x = files[i++];
-      try {
-        const r = await fetch('/api/upload', { method: 'POST', body: x.f, headers: { 'X-Mashu-Token': TOKEN, 'X-File-Name': encodeURIComponent(x.f.name),
-          'X-Upload-Dir': encodeURIComponent(group), 'X-Rel-Path': encodeURIComponent(x.rel), 'Content-Type': x.f.type || 'application/octet-stream' } });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(d.error || r.statusText);
-        a.path = a.path || d.dir;
-      } catch (e) { fail++; }
-      a.done++; renderTray();
-    }
-  };
-  a.job = Promise.all([1, 2, 3, 4].map(one)).then(() => {
-    a.status = a.path && fail < files.length ? 'ok' : 'err';
-    if (fail || big.length) toast(`${entry.name}：${fail ? `${fail} 个文件没传上` : ''}${fail && big.length ? '，' : ''}${big.length ? `${big.length} 个超过 50MB 的跳过了` : ''}`);
-    renderTray();
-  });
-}
 function lightbox(p) {
   openModal(`<div class="lightbox"><img src="${esc(blobUrl(p))}" alt="${esc(baseName(p))}">
     <div class="lb-bar"><span class="path">${esc(p)}</span>
@@ -5070,7 +5593,7 @@ document.addEventListener('click', async (ev) => {
   if (t.dataset.mail) { mailOpen.has(t.dataset.mail) ? mailOpen.delete(t.dataset.mail) : mailOpen.add(t.dataset.mail); return drawMail(); }
   if (t.dataset.mbox) { mailBox = t.dataset.mbox; save('mashu.mailbox', mailBox); mailOpen.clear(); mailData = null; drawMail(); return loadMail(); }
   if (t.dataset.mtab) { mailTab = t.dataset.mtab; save('mashu.mailtab', mailTab); return drawMail(); }
-  if (t.dataset.go) { if (view !== 'chat') setView('chat'); return go(t.dataset.go, t.dataset.focus); }
+  if (t.dataset.go) { ensureViewVisible('chat'); return go(t.dataset.go, t.dataset.focus); }
   if (t.dataset.doc) return openDoc(t.dataset.doc, t.dataset.path);
   if (t.dataset.quick) {
     t.disabled = true;
@@ -5204,7 +5727,6 @@ window.addEventListener('resize', syncToBottom);
 new MutationObserver(syncToBottom).observe($('#messages'), { childList: true });
 $('#toBottom').addEventListener('click', () => { const box = $('#messages'); box.scrollTop = box.scrollHeight; syncToBottom(); });
 $('#search').addEventListener('input', (ev) => { query = ev.target.value; renderSide(); });
-document.querySelectorAll('#tabs button').forEach((b) => b.addEventListener('click', () => setView(b.dataset.view)));
 
 
 // ---------- 主题、命令面板、快捷键 ----------
@@ -5219,10 +5741,47 @@ function applyTheme() {
 darkMQ?.addEventListener?.('change', applyTheme);
 function cycleTheme() { themePref = { auto: 'light', light: 'dark', dark: 'auto' }[themePref]; save('mashu.theme', themePref); applyTheme(); toast(`主题：${{ auto: '跟随系统', light: '浅色', dark: '深色' }[themePref]}`); }
 let restartBusy = false;
+const REPEAT_RESTART_SECONDS = 600;
+function recentSameRestart(rt, curSha) {
+  const nowSec = Date.now() / 1000;
+  let best = null;
+  const pick = (rec) => {
+    if (!rec || !rec.sha || String(rec.sha) !== curSha) return;
+    const ts = Number(rec.ts || 0);
+    if (!ts || nowSec - ts >= REPEAT_RESTART_SECONDS || nowSec - ts < -60) return;
+    if (!best || ts > best.ts) best = { sha: curSha, ts, ageSec: Math.max(0, Math.round(nowSec - ts)) };
+  };
+  if (rt && rt.last_same_restart) pick(rt.last_same_restart);
+  try { pick(JSON.parse(load('mashu.lastSameRestart', ''))); } catch (e) {}
+  return best;
+}
+function confirmRepeatRestart(rt, recent, opts) {
+  const shortSha = (rt && rt.sha) ? String(rt.sha).slice(0, 7) : '未知';
+  const headSha = (rt && rt.head) ? String(rt.head).slice(0, 7) : shortSha;
+  const ahead = Number((rt && rt.ahead) || 0);
+  const mins = Math.max(1, Math.round(recent.ageSec / 60));
+  const ageText = recent.ageSec < 60 ? `${Math.max(1, recent.ageSec)} 秒前` : `${mins} 分钟前`;
+  const rv = runtimeResultView(rt, false);
+  const rb = rt && rt.last_rollback;
+  const rbHtml = (rt && rt.quarantined_head && rb && rb.reason)
+    ? `<p class="hint" style="margin-top:6px;color:var(--bad)">上次发版已回滚：${esc((rb.sha || '').slice(0, 7))}（${esc(rb.reason)}）</p>` : '';
+  openModal(`<h2>确认再次重启服务</h2>
+    <p style="margin:6px 0 0;color:var(--text-2)">刚重启过（${esc(ageText)}），版本仍是 <code>${esc(shortSha)}</code>，重启不会带上新代码。</p>
+    ${ahead > 0 ? `<p class="hint" style="margin-top:6px">仓库当前有 ${ahead} 个提交未上线（<code>${esc(headSha)}</code>）；要更新代码请等主脑发布。</p>` : ''}
+    ${rv ? `<p class="hint" style="margin-top:6px">上次结果：${esc(rv.text)}${rv.title ? `（${esc(rv.title.replace(/\n/g, ' · '))}）` : ''}</p>` : ''}
+    ${rbHtml}
+    <div class="api-actions" style="margin-top:14px">
+      <button class="btn" data-close>取消</button>
+      <button class="btn primary" id="confirmRepeatRestartBtn">仍要重启（不换版本）</button>
+    </div>`);
+  const okBtn = $('#confirmRepeatRestartBtn');
+  if (okBtn) okBtn.onclick = () => { closeModal(); restartServer({ ...opts, confirmed: true }); };
+}
 function showReleaseFailure(data, fallbackMsg) {
   const msg = (data && data.error) || fallbackMsg || '发布或重启失败';
   const detail = (data && data.check_output) || '';
   const fix = (data && data.fix) || '';
+  const busy = restartBusy || !!(state.runtime && state.runtime.in_progress);
   toast(`重启发布失败：${msg.split('\n')[0]}`);
   openModal(`<h2>发布 / 重启失败</h2>
     <p style="margin:6px 0 0;color:var(--text-2)">${esc(msg.split('\n')[0])}</p>
@@ -5232,24 +5791,35 @@ function showReleaseFailure(data, fallbackMsg) {
     ${fix ? `<p class="hint" style="margin-top:8px">建议：${esc(fix)}</p>` : ''}
     <div class="api-actions" style="margin-top:12px">
       <button class="btn" data-close>关闭</button>
-      <button class="btn" id="restartSameBtn">仅重启（不换版本）</button>
+      <button class="btn" id="restartSameBtn" ${busy ? 'disabled' : ''}>仅重启（不换版本）</button>
     </div>`);
   $('#modalBox').classList.add('wide');
   const sb = $('#restartSameBtn');
   if (sb) sb.onclick = () => { closeModal(); restartServer({ same: true }); };
 }
 async function restartServer(opts = {}) {
-  if (restartBusy) return;
+  const rt = state.runtime || null;
+  if (restartBusy || (rt && rt.in_progress)) {
+    toast('重启或发布正在进行中，请稍候');
+    return;
+  }
+  const curSha = (rt && rt.sha) ? String(rt.sha) : '';
+  if (opts && opts.same && !opts.confirmed && curSha) {
+    const recent = recentSameRestart(rt, curSha);
+    if (recent) return confirmRepeatRestart(rt, recent, opts);
+  }
   restartBusy = true;
   renderSide();
   toast('正在重启网页服务…');
   const oldStart = state.server?.started;
   let res, data = {};
   try {
+    const payload = { ...(opts || {}) };
+    delete payload.confirmed;
     res = await fetch('/api/restart-server', {
       method: 'POST',
       headers: { 'X-Mashu-Token': TOKEN, 'Content-Type': 'application/json' },
-      body: JSON.stringify(opts || {}),
+      body: JSON.stringify(payload),
     });
     data = await res.json().catch(() => ({}));
   } catch (e) {
@@ -5261,6 +5831,9 @@ async function restartServer(opts = {}) {
     restartBusy = false;
     renderSide();
     return showReleaseFailure(data, res.statusText);
+  }
+  if (data.mode === 'same' && (data.sha || curSha)) {
+    save('mashu.lastSameRestart', JSON.stringify({ sha: String(data.sha || curSha), ts: Date.now() / 1000 }));
   }
   const shortSha = data.sha ? String(data.sha).slice(0, 7) : '';
   toast(data.quarantined ? `${data.note || '最新提交已隔离'}正在重启网页服务…` : data.mode === 'same' ? '正在重启网页服务，马上自动刷新…' : `已切到最新代码${shortSha ? `（${shortSha}）` : ''}，正在重启网页服务…`);
@@ -5275,45 +5848,480 @@ async function restartServer(opts = {}) {
   };
   setTimeout(poll, 600);
 }
-function togglePanel(force) {
-  const off = force ?? !document.body.classList.contains('panel-off');
-  document.body.classList.toggle('panel-off', off); save('mashu.paneloff', off ? '1' : '');
-  setTimeout(moveTabInd, 300);
+// ---------- 工作台布局控制、三向分割条拖拽与 Tab 自由停靠拖拽 ----------
+function toggleSide(force) {
+  layout.sideCollapsed = force ?? !layout.sideCollapsed;
+  applyLayout();
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
 }
-if (load('mashu.paneloff', '')) document.body.classList.add('panel-off');
-// 右侧栏滑动：拖左边缘调宽度，拖到很窄松手就收起；收起后从右边缘往左拖、或点边上的小把手展开
-let panelW = Math.min(560, Math.max(260, Number(load('mashu.pw', '340')) || 340));
-document.documentElement.style.setProperty('--pw', `${panelW}px`);
-(() => {
-  const g = $('#panelGrip');
-  const setW = (w) => document.documentElement.style.setProperty('--pw', `${w}px`);
+
+function toggleDock(slot = 'right') {
+  const wasEmpty = layout[slot].length === 0;
+  layout = layoutToggleDock(layout, slot);
+  applyLayout({ enterSlot: wasEmpty && layout[slot].length ? slot : null });
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
+}
+
+function dockViewTo(v, slot, insertIdx = null) {
+  const prevSlot = slotOfView(v);
+  const wasEmpty = slot !== 'main' && layout[slot].length === 0;
+  layout = layoutDock(layout, v, slot, insertIdx);
+  applyLayout({
+    enterSlot: wasEmpty && slot !== 'main' ? slot : null,
+    pulseSlot: prevSlot !== slot ? slot : null,
+  });
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
+}
+
+function undockView(v, activateInMain = false) {
+  layout = layoutUndock(layout, v, activateInMain);
+  applyLayout();
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
+}
+
+function swapDockWithMain(slot) {
+  layout = layoutSwap(layout, slot);
+  applyLayout({ pulseSlot: slot });
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
+}
+
+function resetWorkspaceLayout() {
+  layout = layoutReset();
+  applyLayout();
+  toast('已恢复默认布局');
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
+}
+
+// 兼容外部或历史调用
+function togglePanel(force) {
+  if (typeof force === 'boolean') {
+    if (force && layout.right.length) { layout.rightCollapsed = true; applyLayout(); }
+    else if (!force) {
+      if (layout.right.length) { layout.rightCollapsed = false; applyLayout(); }
+      else toggleDock('right');
+    }
+    return;
+  }
+  toggleDock('right');
+}
+
+// 1) 左侧栏、右侧停靠栏、底部停靠栏三向分割条拖拽
+function wireSplitGrip(el, opts) {
+  if (!el) return;
   let drag = null;
-  g.addEventListener('pointerdown', (ev) => {
-    if (ev.button !== 0) return;
+  let raf = 0;
+  const scheduleSync = () => {
+    if (raf) return;
+    raf = requestAnimationFrame(() => {
+      raf = 0;
+      moveTabInd();
+      remeasureNotes();
+      syncToBottom();
+    });
+  };
+  el.addEventListener('dblclick', (ev) => {
+    if (ev.target.closest('.sg-btn')) return;
+    opts.onReset();
+    applyLayout();
+    scheduleSync();
+  });
+  el.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0 || ev.target.closest('.sg-btn')) return;
     ev.preventDefault();
-    drag = { x: ev.clientX, moved: false };
-    g.setPointerCapture(ev.pointerId);
+    drag = { x: ev.clientX, y: ev.clientY, moved: false, startSize: opts.getSize() };
+    el.setPointerCapture(ev.pointerId);
   });
-  g.addEventListener('pointermove', (ev) => {
+  el.addEventListener('pointermove', (ev) => {
     if (!drag) return;
-    if (!drag.moved && Math.abs(ev.clientX - drag.x) < 5) return;
-    if (!drag.moved) { drag.moved = true; document.body.classList.add('dragging-panel'); document.body.classList.remove('panel-off'); }
-    setW(Math.max(0, Math.min(560, window.innerWidth - ev.clientX)));
+    const dist = opts.axis === 'x' ? Math.abs(ev.clientX - drag.x) : Math.abs(ev.clientY - drag.y);
+    if (!drag.moved && dist < 4) return;
+    if (!drag.moved) {
+      drag.moved = true;
+      document.body.classList.add('dragging-split', opts.axis === 'x' ? 'dragging-col' : 'dragging-row');
+      opts.onStart?.();
+    }
+    const raw = opts.calc(ev, drag);
+    el.classList.toggle('will-collapse', raw < opts.collapseThreshold);
+    opts.applyPreview(raw);
+    scheduleSync();
   });
-  const end = (ev) => {
+  const finish = (ev) => {
     if (!drag) return;
     const d = drag; drag = null;
-    document.body.classList.remove('dragging-panel');
-    if (!d.moved) return togglePanel();
-    const w = window.innerWidth - ev.clientX;
-    if (w < 200) { setW(panelW); togglePanel(true); } else {
-      panelW = Math.max(260, Math.min(560, w)); setW(panelW); save('mashu.pw', String(panelW)); togglePanel(false);
-    }
-    setTimeout(moveTabInd, 300);
+    el.classList.remove('will-collapse');
+    document.body.classList.remove('dragging-split', 'dragging-col', 'dragging-row');
+    if (!d.moved) return;
+    const raw = opts.calc(ev, d);
+    opts.onEnd(raw);
+    applyLayout();
+    setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 240);
   };
-  g.addEventListener('pointerup', end);
-  g.addEventListener('pointercancel', end);
+  el.addEventListener('pointerup', finish);
+  el.addEventListener('pointercancel', finish);
+}
+
+wireSplitGrip($('#sideGrip'), {
+  axis: 'x',
+  collapseThreshold: 148,
+  getSize: () => (layout.sideCollapsed ? 0 : layout.sideWidth),
+  onStart: () => { if (layout.sideCollapsed) { layout.sideCollapsed = false; document.body.classList.remove('side-off'); } },
+  calc: (ev) => ev.clientX,
+  applyPreview: (w) => {
+    const clamped = Math.max(120, Math.min(460, w));
+    document.documentElement.style.setProperty('--sw', `${clamped}px`);
+  },
+  onEnd: (w) => {
+    if (w < 148) { layout.sideCollapsed = true; }
+    else { layout.sideCollapsed = false; layout.sideWidth = clampNum(w, 200, 460, 296); }
+  },
+  onReset: () => { layout.sideCollapsed = false; layout.sideWidth = LAYOUT_DEFAULTS.sideWidth; },
+});
+
+wireSplitGrip($('#rightGrip'), {
+  axis: 'x',
+  collapseThreshold: 180,
+  getSize: () => (layout.rightCollapsed ? 0 : layout.rightWidth),
+  onStart: () => { if (layout.rightCollapsed) { layout.rightCollapsed = false; document.body.classList.remove('dock-right-collapsed'); } },
+  calc: (ev) => {
+    const stage = $('#wsStage');
+    const r = stage ? stage.getBoundingClientRect().right : window.innerWidth;
+    return r - ev.clientX;
+  },
+  applyPreview: (w) => {
+    const stage = $('#wsStage');
+    const avail = stage ? stage.clientWidth : window.innerWidth;
+    const maxW = Math.max(280, Math.min(avail - 260, Math.floor(avail * 0.74)));
+    document.documentElement.style.setProperty('--dock-rw', `${Math.max(140, Math.min(maxW, w))}px`);
+  },
+  onEnd: (w) => {
+    const stage = $('#wsStage');
+    const avail = stage ? stage.clientWidth : window.innerWidth;
+    const maxW = Math.max(280, Math.min(avail - 260, Math.floor(avail * 0.74)));
+    if (w < 180) { layout.rightCollapsed = true; }
+    else { layout.rightCollapsed = false; layout.rightWidth = clampNum(w, 260, maxW, 460); }
+  },
+  onReset: () => {
+    const stage = $('#wsStage');
+    const half = stage ? Math.round(stage.clientWidth * 0.45) : 480;
+    layout.rightCollapsed = false;
+    layout.rightWidth = clampNum(half, 360, 680, 480);
+  },
+});
+
+wireSplitGrip($('#bottomGrip'), {
+  axis: 'y',
+  collapseThreshold: 110,
+  getSize: () => (layout.bottomCollapsed ? 0 : layout.bottomHeight),
+  onStart: () => { if (layout.bottomCollapsed) { layout.bottomCollapsed = false; document.body.classList.remove('dock-bottom-collapsed'); } },
+  calc: (ev) => {
+    const col = $('#wsCol');
+    const b = col ? col.getBoundingClientRect().bottom : window.innerHeight;
+    return b - ev.clientY;
+  },
+  applyPreview: (h) => {
+    const col = $('#wsCol');
+    const avail = col ? col.clientHeight : window.innerHeight;
+    const maxH = Math.max(180, Math.min(avail - 180, Math.floor(avail * 0.68)));
+    document.documentElement.style.setProperty('--dock-bh', `${Math.max(90, Math.min(maxH, h))}px`);
+  },
+  onEnd: (h) => {
+    const col = $('#wsCol');
+    const avail = col ? col.clientHeight : window.innerHeight;
+    const maxH = Math.max(180, Math.min(avail - 180, Math.floor(avail * 0.68)));
+    if (h < 110) { layout.bottomCollapsed = true; }
+    else { layout.bottomCollapsed = false; layout.bottomHeight = clampNum(h, 160, maxH, 300); }
+  },
+  onReset: () => { layout.bottomCollapsed = false; layout.bottomHeight = LAYOUT_DEFAULTS.bottomHeight; },
+});
+
+// 2) 顶部 / 停靠栏 Tab 拖拽引擎（支持排序、拖到右侧/底部作为动态侧边栏、拖回主区或互换）
+let suppressTabClick = false;
+(() => {
+  let d = null;
+  let ghost = null;
+  let insertLine = null;
+
+  function ensureInsertLine() {
+    if (!insertLine) {
+      insertLine = document.createElement('div');
+      insertLine.className = 'tab-insert-line';
+      document.body.appendChild(insertLine);
+    }
+    return insertLine;
+  }
+
+  function hideInsertLine() {
+    if (insertLine) insertLine.style.display = 'none';
+  }
+
+  function calcBarInsert(container, sel, clientX) {
+    const btns = [...container.querySelectorAll(sel)];
+    const cRect = container.getBoundingClientRect();
+    let idx = btns.length;
+    let lineX = btns.length ? btns[btns.length - 1].getBoundingClientRect().right + 1 : cRect.left + 8;
+    for (let i = 0; i < btns.length; i++) {
+      const r = btns[i].getBoundingClientRect();
+      if (clientX < r.left + r.width / 2) {
+        idx = i;
+        lineX = r.left - 1;
+        break;
+      }
+    }
+    const line = ensureInsertLine();
+    line.style.display = 'block';
+    line.style.left = `${Math.round(lineX)}px`;
+    line.style.top = `${Math.round(cRect.top + 5)}px`;
+    line.style.height = `${Math.max(20, Math.round(cRect.height - 10))}px`;
+    return idx;
+  }
+
+  function hitTest(ev) {
+    const x = ev.clientX, y = ev.clientY;
+    // 1. 顶部主 Tab 栏（含上下容差，方便拖回顶部重排）
+    const tabsBar = $('#tabsBar');
+    if (tabsBar) {
+      const r = tabsBar.getBoundingClientRect();
+      if (y >= r.top - 12 && y <= r.bottom + 18 && x >= r.left - 16 && x <= ($('#tabs')?.getBoundingClientRect().right || r.right)) {
+        const idx = calcBarInsert(tabsBar, 'button[data-view]', x);
+        return { kind: 'bar', slot: 'main', idx, label: d.fromSlot === 'main' ? '调整标签顺序' : '放回顶部标签栏' };
+      }
+    }
+    // 2. 右侧停靠栏头部
+    const rHead = $('#dockRightHead');
+    if (rHead && !$('#dockRight')?.hidden && !layout.rightCollapsed) {
+      const r = rHead.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top - 6 && y <= r.bottom + 8) {
+        const idx = calcBarInsert(rHead, '.dock-tab', x);
+        return { kind: 'bar', slot: 'right', idx, label: d.fromSlot === 'right' ? '调整右侧顺序' : '加入右侧栏' };
+      }
+    }
+    // 3. 底部停靠栏头部
+    const bHead = $('#dockBottomHead');
+    if (bHead && !$('#dockBottom')?.hidden && !layout.bottomCollapsed) {
+      const r = bHead.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top - 6 && y <= r.bottom + 8) {
+        const idx = calcBarInsert(bHead, '.dock-tab', x);
+        return { kind: 'bar', slot: 'bottom', idx, label: d.fromSlot === 'bottom' ? '调整底栏顺序' : '加入底部栏' };
+      }
+    }
+    hideInsertLine();
+
+    // 4. 工作区舞台热区（右 / 底 / 主区）
+    const stage = $('#wsStage');
+    if (!stage) return null;
+    const sr = stage.getBoundingClientRect();
+    if (x < sr.left - 24 || x > sr.right + 24 || y < sr.top - 10 || y > sr.bottom + 24) return null;
+
+    // 优先命中已展开的停靠区
+    const rd = $('#dockRight');
+    if (rd && !rd.hidden && !layout.rightCollapsed) {
+      const rr = rd.getBoundingClientRect();
+      if (x >= rr.left - 16 && x <= rr.right + 20 && y >= rr.top && y <= rr.bottom) {
+        const lbl = d.fromSlot === 'right' ? '保留在右侧栏' : '停靠到右侧栏';
+        return { kind: 'zone', slot: 'right', label: lbl };
+      }
+    }
+    const bd = $('#dockBottom');
+    if (bd && !bd.hidden && !layout.bottomCollapsed) {
+      const br = bd.getBoundingClientRect();
+      if (x >= br.left && x <= br.right && y >= br.top - 14 && y <= br.bottom + 20) {
+        const lbl = d.fromSlot === 'bottom' ? '保留在底部栏' : '停靠到底部栏';
+        return { kind: 'zone', slot: 'bottom', label: lbl };
+      }
+    }
+
+    const rx = (x - sr.left) / Math.max(1, sr.width);
+    const ry = (y - sr.top) / Math.max(1, sr.height);
+    const rightEdge = sr.right - x;
+    const bottomEdge = sr.bottom - y;
+
+    if (rx >= 0.62 || rightEdge <= Math.min(260, sr.width * 0.42)) {
+      const lbl = layout.right.length && d.fromSlot !== 'right' ? '添加到右侧栏' : (d.fromSlot === 'right' ? '保留在右侧栏' : '停靠到右侧栏');
+      return { kind: 'zone', slot: 'right', label: lbl };
+    }
+    if (ry >= 0.70 || bottomEdge <= Math.min(180, sr.height * 0.34)) {
+      const lbl = layout.bottom.length && d.fromSlot !== 'bottom' ? '添加到底部栏' : (d.fromSlot === 'bottom' ? '保留在底部栏' : '停靠到底部栏');
+      return { kind: 'zone', slot: 'bottom', label: lbl };
+    }
+    const lbl = d.fromSlot === 'main' ? '保持在主区（拖向右侧或底部可分屏）' : '移回主区';
+    return { kind: 'zone', slot: 'main', label: lbl };
+  }
+
+  function updateOverlay(hit) {
+    const ov = $('#dropOverlay');
+    if (!ov) return;
+    const showOv = !!(hit && hit.kind === 'zone') || !hit;
+    ov.hidden = !showOv;
+    const activeSlot = hit && hit.kind === 'zone' ? hit.slot : null;
+    const defaults = {
+      main: d.fromSlot === 'main' ? '主区' : '移回主区',
+      right: layout.right.length && d.fromSlot !== 'right' ? '添加到右侧栏' : '拖到这里作为右侧栏',
+      bottom: layout.bottom.length && d.fromSlot !== 'bottom' ? '添加到底部栏' : '拖到这里作为底部栏',
+    };
+    ov.querySelectorAll('.drop-zone-box').forEach((box) => {
+      const s = box.dataset.drop;
+      const isAct = s === activeSlot;
+      box.classList.toggle('active', isAct);
+      box.classList.toggle('subtle', !isAct && s !== d.fromSlot);
+      const badge = box.querySelector('.dz-badge');
+      if (badge) {
+        const ic = s === 'right' ? 'panel' : (s === 'bottom' ? 'panel-bottom' : 'layout');
+        badge.innerHTML = `${icon(ic, 16)}<span>${esc(isAct && hit ? hit.label : defaults[s])}</span>`;
+      }
+    });
+  }
+
+  function beginDrag(ev) {
+    d.active = true;
+    document.body.classList.add('is-tab-dragging');
+    d.sourceEl?.classList.add('is-drag-source');
+    const m = VIEW_META[d.view] || { ic: 'circle', label: d.view };
+    ghost = document.createElement('div');
+    ghost.className = 'drag-ghost';
+    ghost.innerHTML = `${icon(m.ic, 15)}<b>${esc(m.label)}</b><span class="dg-hint">拖到右侧或底部分屏</span>`;
+    document.body.appendChild(ghost);
+    moveGhost(ev);
+    updateOverlay(hitTest(ev));
+  }
+
+  function moveGhost(ev) {
+    if (!ghost) return;
+    ghost.style.transform = `translate3d(${Math.round(ev.clientX + 12)}px, ${Math.round(ev.clientY + 12)}px, 0)`;
+  }
+
+  function cleanup() {
+    document.body.classList.remove('is-tab-dragging');
+    d?.sourceEl?.classList.remove('is-drag-source');
+    if (ghost) { ghost.remove(); ghost = null; }
+    hideInsertLine();
+    const ov = $('#dropOverlay');
+    if (ov) ov.hidden = true;
+    d = null;
+  }
+
+  document.addEventListener('pointerdown', (ev) => {
+    if (ev.button !== 0) return;
+    if (ev.target.closest('.dt-x, .dock-act')) return;
+    const mainTab = ev.target.closest('#tabsBar button[data-view]');
+    const dockTab = ev.target.closest('.dock-tab[data-dock-tab]');
+    const dockHead = !dockTab && ev.target.closest('.dock-head[data-dock-head]');
+    let v = null, fromSlot = null, sourceEl = null;
+    if (mainTab && CORE_VIEWS.includes(mainTab.dataset.view)) {
+      v = mainTab.dataset.view; fromSlot = 'main'; sourceEl = mainTab;
+    } else if (dockTab && CORE_VIEWS.includes(dockTab.dataset.dockTab)) {
+      v = dockTab.dataset.dockTab; fromSlot = dockTab.dataset.slot; sourceEl = dockTab;
+    } else if (dockHead) {
+      const sl = dockHead.dataset.dockHead;
+      const act = sl === 'right' ? layout.rightActive : layout.bottomActive;
+      if (act && CORE_VIEWS.includes(act)) { v = act; fromSlot = sl; sourceEl = dockHead.querySelector(`.dock-tab[data-dock-tab="${act}"]`) || dockHead; }
+    }
+    if (!v) return;
+    d = { view: v, fromSlot, sourceEl, x0: ev.clientX, y0: ev.clientY, active: false, hit: null };
+  });
+
+  document.addEventListener('pointermove', (ev) => {
+    if (!d) return;
+    if (!d.active) {
+      if (Math.hypot(ev.clientX - d.x0, ev.clientY - d.y0) < 6) return;
+      beginDrag(ev);
+    }
+    ev.preventDefault();
+    moveGhost(ev);
+    const hit = hitTest(ev);
+    d.hit = hit;
+    if (ghost) {
+      const hint = ghost.querySelector('.dg-hint');
+      if (hint) hint.textContent = hit ? hit.label : '松手取消';
+    }
+    updateOverlay(hit);
+  });
+
+  document.addEventListener('pointerup', () => {
+    if (!d) return;
+    const cur = d;
+    if (!cur.active) { d = null; return; }
+    suppressTabClick = true;
+    setTimeout(() => { suppressTabClick = false; }, 0);
+    const hit = cur.hit;
+    cleanup();
+    if (!hit) return;
+    if (hit.kind === 'bar') {
+      dockViewTo(cur.view, hit.slot, hit.idx);
+    } else if (hit.kind === 'zone') {
+      if (hit.slot === cur.fromSlot) return;
+      dockViewTo(cur.view, hit.slot);
+    }
+  });
+
+  document.addEventListener('pointercancel', () => { if (d) cleanup(); });
+  document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && d?.active) cleanup(); });
 })();
+
+// 3) 右上角布局快捷浮层（一键在右侧 / 底部打开任意标签页，或恢复默认布局）
+function layoutPopHtml() {
+  const row = (v) => {
+    const m = VIEW_META[v];
+    const sl = slotOfView(v);
+    const badge = sl === 'right' ? '<span class="lp-tag on">右侧</span>' : (sl === 'bottom' ? '<span class="lp-tag on">底部</span>' : '<span class="lp-tag">主区</span>');
+    return `<div class="lp-row">
+      <span class="lp-name">${icon(m.ic, 14)}<span>${esc(m.label)}</span>${badge}</span>
+      <span class="lp-btns">
+        <button class="lp-btn${sl === 'right' ? ' active' : ''}" data-lp-dock="${esc(v)}" data-lp-slot="right" title="${sl === 'right' ? '移回顶部主标签栏' : '停靠到右侧栏'}">${icon('panel', 13)}右侧</button>
+        <button class="lp-btn${sl === 'bottom' ? ' active' : ''}" data-lp-dock="${esc(v)}" data-lp-slot="bottom" title="${sl === 'bottom' ? '移回顶部主标签栏' : '停靠到底部栏'}">${icon('panel-bottom', 13)}底部</button>
+      </span>
+    </div>`;
+  };
+  const hasDock = layout.right.length > 0 || layout.bottom.length > 0;
+  return `<div class="lp-hd"><b>工作台布局</b><span class="lp-sub">拖动顶部标签也可直接分屏</span></div>
+    <div class="lp-list">${CORE_VIEWS.map(row).join('')}</div>
+    <div class="lp-foot">
+      <button class="lp-act" data-side-toggle>${icon('panel-left', 13)}${layout.sideCollapsed ? '展开左侧栏' : '收起左侧栏'}<span class="kbd">⌘B</span></button>
+      ${layout.right.length ? `<button class="lp-act" data-dock-swap="right">${icon('swap', 13)}互换主区与右侧</button>` : ''}
+      ${hasDock || layout.sideCollapsed ? `<button class="lp-act" data-layout-reset>${icon('refresh', 13)}恢复默认布局</button>` : ''}
+    </div>`;
+}
+function closeLayoutPop() { $('#layoutPop')?.remove(); }
+function openLayoutPop() {
+  if ($('#layoutPop')) return closeLayoutPop();
+  const pop = document.createElement('div');
+  pop.id = 'layoutPop';
+  pop.className = 'layout-pop';
+  pop.innerHTML = layoutPopHtml();
+  document.body.appendChild(pop);
+}
+
+// 顶部 Tab 栏与停靠栏点击委托
+document.addEventListener('click', (ev) => {
+  if (suppressTabClick) return;
+  const tabBtn = ev.target.closest('#tabsBar button[data-view]');
+  if (tabBtn) return setView(tabBtn.dataset.view);
+  const undockBtn = ev.target.closest('[data-undock]');
+  if (undockBtn) { ev.stopPropagation(); return undockView(undockBtn.dataset.undock, false); }
+  const undockFocus = ev.target.closest('[data-undock-focus]');
+  if (undockFocus && undockFocus.dataset.undockFocus) { ev.stopPropagation(); return undockView(undockFocus.dataset.undockFocus, true); }
+  const dockTab = ev.target.closest('.dock-tab[data-dock-tab]');
+  if (dockTab) return setView(dockTab.dataset.dockTab);
+  const swapBtn = ev.target.closest('[data-dock-swap]');
+  if (swapBtn) { ev.stopPropagation(); return swapDockWithMain(swapBtn.dataset.dockSwap); }
+  const moveBtn = ev.target.closest('[data-dock-move]');
+  if (moveBtn && moveBtn.dataset.dockMove) { ev.stopPropagation(); return dockViewTo(moveBtn.dataset.dockMove, moveBtn.dataset.toSlot); }
+  const colBtn = ev.target.closest('[data-dock-collapse]');
+  if (colBtn) { ev.stopPropagation(); return toggleDock(colBtn.dataset.dockCollapse); }
+  const sideBtn = ev.target.closest('[data-side-toggle]');
+  if (sideBtn) { ev.stopPropagation(); return toggleSide(); }
+  const lm = ev.target.closest('[data-layout-menu]');
+  if (lm) { ev.stopPropagation(); return openLayoutPop(); }
+  const lpd = ev.target.closest('[data-lp-dock]');
+  if (lpd) {
+    ev.stopPropagation();
+    const v = lpd.dataset.lpDock, sl = lpd.dataset.lpSlot;
+    if (slotOfView(v) === sl) undockView(v, false);
+    else dockViewTo(v, sl);
+    return;
+  }
+  if (ev.target.closest('[data-layout-reset]')) { ev.stopPropagation(); closeLayoutPop(); return resetWorkspaceLayout(); }
+  if ($('#layoutPop') && !ev.target.closest('#layoutPop')) closeLayoutPop();
+});
 
 // 顶部只留用户常看的几页（2026-11-30：邮箱 tab 换成笔记）；隐藏页的视图代码和后端接口仍保留
 const VIEWS = [['chat', 'chat', '聊天'], ['notes', 'notes', '笔记'], ['wall', 'monitor', '会话监控'], ['accounts', 'wallet', '模型池'], ['selfiter', 'refresh', '自迭代']];
@@ -5332,11 +6340,15 @@ function paletteItems() {
   }
   VIEWS.forEach(([v, ic, t], i) => out.push({ sec: '页面', ic, t, s: `⌥${i + 1}`, run: () => setView(v) }));
   out.push({ sec: '页面', ic: 'clock', t: '定时任务', s: '', run: () => setView('schedules') });
+  out.push({ sec: '布局', ic: 'panel', t: '右侧分屏打开笔记（或收起右侧栏）', s: '⌘\\', run: () => (slotOfView('notes') === 'right' ? toggleDock('right') : dockViewTo('notes', 'right')) });
+  out.push({ sec: '布局', ic: 'monitor', t: '右侧分屏打开会话监控', s: '', run: () => dockViewTo('wall', 'right') });
+  out.push({ sec: '布局', ic: 'panel-bottom', t: '底部分屏打开会话监控', s: '', run: () => dockViewTo('wall', 'bottom') });
+  out.push({ sec: '布局', ic: 'panel-left', t: '收起 / 展开左侧栏', s: '⌘B', run: () => toggleSide() });
+  out.push({ sec: '布局', ic: 'refresh', t: '恢复默认网页布局', s: '', run: () => resetWorkspaceLayout() });
   for (const f of state.films) out.push({ sec: '操作', ic: 'plus', t: `给 ${f.title} 开新功能`, s: '', run: () => pitchModal(f.id) });
   out.push({ sec: '操作', ic: 'plus', t: '登记一个项目', s: '', run: () => greenlightModal() });
   if (inbox.length) out.push({ sec: '操作', ic: 'arrow-d', t: '逐件处理等你的事', s: '⌘J', run: () => nextPending(0) });
   out.push({ sec: '操作', ic: 'contrast', t: '切换主题（跟随系统 / 浅色 / 深色）', s: '', run: cycleTheme });
-  out.push({ sec: '操作', ic: 'panel', t: '收起 / 展开右侧栏', s: '⌘\\', run: () => togglePanel() });
   if (window.Notification && Notification.permission === 'default') out.push({ sec: '操作', ic: 'bell', t: '开启桌面提醒（有事等你时通知）', s: '', run: () => Notification.requestPermission().then((p) => toast(p === 'granted' ? '已开启桌面提醒' : '没有开启桌面提醒')) });
   if (Object.values(live).some((l) => !l.waiting)) out.push({ sec: '操作', ic: 'stop', t: '打断所有正在忙的会话', s: '/stopall', run: () => camApi({ action: 'interrupt-all' }) });
   out.push({ sec: '操作', ic: 'news', t: '现在要一份简报', s: '', run: () => api('/api/camera', { action: 'digest-now' }).then((d) => toast(d.result)).catch((e) => toast(e.message)) });
@@ -5382,18 +6394,22 @@ $('#palette').addEventListener('keydown', (ev) => {
 document.addEventListener('keydown', (ev) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.tagName) || ev.target.isContentEditable;
   const mod = ev.metaKey || ev.ctrlKey;
+  if (ev.key === 'Escape' && $('#layoutPop')) closeLayoutPop();
   if (mod && ev.key.toLowerCase() === 'k') { ev.preventDefault(); return $('#palette').hidden ? openPalette() : closePalette(); }
-  if (mod && ev.key.toLowerCase() === 'e' && view === 'notes') { ev.preventDefault(); return toggleNotesMode(); }
-  if (mod && ev.key.toLowerCase() === 's' && view === 'notes') { ev.preventDefault(); return saveNoteNow(); }
-  if (mod && ev.key === '\\') { ev.preventDefault(); return togglePanel(); }
+  const inNotes = isViewVisible('notes') && (ev.target.closest?.('#view-notes') || layout.mainActive === 'notes');
+  if (mod && ev.key.toLowerCase() === 'e' && inNotes) { ev.preventDefault(); return toggleNotesMode(); }
+  if (mod && ev.key.toLowerCase() === 's' && inNotes) { ev.preventDefault(); return saveNoteNow(); }
+  if (mod && ev.key === '\\') { ev.preventDefault(); return toggleDock('right'); }
+  if (mod && ev.key.toLowerCase() === 'b' && !ev.target.closest?.('.cm-editor')) { ev.preventDefault(); return toggleSide(); }
   if (mod && ev.key.toLowerCase() === 'j') { ev.preventDefault(); return nextPending(focusEl && /^card-/.test(focusEl) ? Number(focusEl.split('-')[1]) : 0); }
   if (ev.altKey && /^Digit[1-8]$/.test(ev.code) && VIEWS[Number(ev.code.slice(5)) - 1]) { ev.preventDefault(); return setView(VIEWS[Number(ev.code.slice(5)) - 1][0]); }
-  if (!typing && !mod && ev.key === '/') { ev.preventDefault(); if (view !== 'chat') setView('chat'); return $('#input').focus(); }
+  if (!typing && !mod && ev.key === '/') { ev.preventDefault(); ensureViewVisible('chat'); return $('#input').focus(); }
 });
 document.addEventListener('click', (ev) => {
   if (ev.target.closest('[data-theme-toggle]')) return cycleTheme();
   if (ev.target.closest('[data-restart]')) return restartServer({ same: true });     // 只重启不换版本（用户 #402）；restart_auto 留给 CLI / 测试
-  if (ev.target.closest('[data-panel-toggle]')) return togglePanel();
+  if (ev.target.closest('[data-panel-toggle]')) return toggleDock('right');
+  if (ev.target.closest('[data-stale-dismiss]')) { try { localStorage.setItem('mashu.staleBanner', $('#staleBanner')?.dataset.sig || ''); } catch { /* 忽略 */ } return $('#staleBanner')?.remove(); }
   if (ev.target.closest('[data-palette]')) return openPalette();
   const cp = ev.target.closest('[data-copy]');
   if (cp) navigator.clipboard?.writeText(cp.dataset.copy).then(() => toast('已复制'), () => {});
@@ -5424,8 +6440,8 @@ document.addEventListener('click', (ev) => {
   const sl = ev.target.closest('[data-slash]');
   if (sl) return runSlash(Number(sl.dataset.slash));
 });
-window.addEventListener('resize', () => moveTabInd());
-$('#tabs').addEventListener('scroll', () => moveTabInd());
+window.addEventListener('resize', () => { clampLayoutForViewport(); moveTabInd(); remeasureNotes(); });
+$('#tabsBar')?.addEventListener('scroll', () => moveTabInd());
 applyTheme();
 
 
@@ -5514,7 +6530,7 @@ function feedOnNew(newMsgs) {
   for (const m of newMsgs) {
     const x = feedItem(m);
     if (!x) continue;
-    if (view === 'chat' && x.ch === current && !document.hidden) continue;   // 正在看的对话不重复提醒
+    if (isViewVisible('chat') && x.ch === current && !document.hidden) continue;   // 正在看的对话不重复提醒
     notifyPop(x);
   }
   renderFeedBadge();
@@ -5531,7 +6547,7 @@ document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') $('#feed
 // ---------- 同步 ----------
 // 打开已完成的功能 = 看过结果：去掉左栏的小点
 function markDoneSeen() {
-  if (view !== 'chat' || document.hidden) return;
+  if (!isViewVisible('chat') || document.hidden) return;
   const [f, s] = seqOf(current);
   const fail = markDoneSeen.fail || (markDoneSeen.fail = {});
   if (!f || !s || !unseenDone(s) || markDoneSeen.busy === current || Date.now() - (fail[current] || 0) < 60000) return;
@@ -5612,8 +6628,8 @@ async function refresh() {
         state = s;
         live = s.live || {};
         trackLive();
-        if (view === 'wall' && !renderWall.ready && state.platforms) renderWall();   // 第一次画时状态还没到（平台表、账号池是空的）：到了重画一次
-        if (view === 'accounts') {     // 账号池页跟着状态更新（额度、体检结果）；正在点按钮 / 展开时不重画
+        if (isViewVisible('wall') && !renderWall.ready && state.platforms) renderWall();   // 第一次画时状态还没到（平台表、账号池是空的）：到了重画一次
+        if (isViewVisible('accounts')) {     // 账号池页跟着状态更新（额度、体检结果）；正在点按钮 / 展开时不重画
           const ap = $('#view-accounts'), h = acctPageHtml();
           if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('details[open]')) { ap.innerHTML = h; acctPageLast = h; }
         }
@@ -5636,7 +6652,7 @@ async function refresh() {
       }
       renderAll(false);
       feedOnNew(newMsgs);
-      if (view === 'board') renderBoard();
+      if (isViewVisible('board')) renderBoard();
     } catch (e) { console.error(e); }
   })();
   await refreshing;
@@ -5655,8 +6671,8 @@ function startEvents() {
 function poll() { clearInterval(pollTimer); pollTimer = setInterval(refresh, 1500); }
 setInterval(refresh, 10000);   // 兜底：tmux 层面的变化
 const initial = readHash();
-if (initial) { current = initial.channel; view = initial.view; focusEl = initial.focus; }
-setView(view, true);
+if (initial) { current = initial.channel; focusEl = initial.focus; layout = layoutActivate(layout, initial.view); }
+applyLayout({ noHash: true });
 history.replaceState(null, '', hashOf());
 $('#input').value = drafts[current] || ''; autosize();
 refresh().then(() => { renderMessages(true); if (focusEl) flashTo(focusEl); pollDetail(); });

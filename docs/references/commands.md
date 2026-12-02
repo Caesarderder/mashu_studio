@@ -35,7 +35,7 @@ related:
 | --- | --- |
 | `mashu me [--json]` | 我是谁：角色、项目、功能、可发送对象地址与手头待办计数 |
 | `mashu inbox [--all] [--json]` | 收件箱：发给我的待处理、已过时（标建议 `close`）与用户挂久提醒；纯通报类（`fyi`/`done`）看过自动结案 |
-| `mashu send <对象> "…"\|- [--type ask\|approve\|fyi\|done\|blocked\|handoff] [--options "A\|B" --recommend A --why "…"] [--gate …] [--re <id>] [--supersedes <id>] [--key <去重键>]` | 按地址发消息：`user`、`boss`、`lead`、`up`、`#N`、`<项目>`、`<项目>#N`、`@crew`。`--supersedes` 和同功能新建同类卡会自动把旧卡标为「已被 #N 取代」并结案；`--key` 重试去重；权限由调度器按层级校验 |
+| `mashu send <对象> "…"\|- [--type ask\|approve\|fyi\|done\|blocked\|handoff] [--options "A\|B" --recommend A --why "…"] [--gate …] [--re <id>] [--supersedes <id>] [--key <去重键>] [--release-sha <sha>]` | 按地址发消息：`user`、`boss`、`lead`、`up`、`#N`、`<项目>`、`<项目>#N`、`@crew`。`--supersedes` 和同功能新建同类卡会自动把旧卡标为「已被 #N 取代」并结案；`--key` 重试去重；`--release-sha` 为子脑发给主脑的麻薯发布请求登记目标提交（该提交上线后自动结案）；权限由调度器按层级校验 |
 | `mashu reply <id> [--choice A] ["补充"\|-]` | 回答 / 批复上报；用选项编号（`A`/`B`/`1`/`2`）精准匹配选项，可另附补充说明 |
 | `mashu forward <id> <user\|up\|boss> "一句意见" [--recommend A --why "…"] [--confirm]` | 转交上报（原 `pass`）；审批卡转交用户需确认信封 `--confirm` |
 | `mashu close <id> --why "过时：…" [--silent] [--confirm]` | 结案（含过时清理与静默结案）；结案用户手上的卡需 `--confirm` |
@@ -79,19 +79,20 @@ related:
 | `mashu preset list [--json]` | 只读列出模型池预设（id、名字、CLI、模型、思考、账号、备选、哪些角色默认在用）；增删改在网页「模型池」页做 |
 | `mashu config export --out <文件> [--with-secrets]` / `import <文件> [--dry-run] [--yes]` / `migrate` | 主配置文件（`state/studio.json`）导出、差异预览导入与迁移；`--with-secrets` 交互输口令加密，默认省略密钥。详见 [平台说明](platforms.md) |
 | `mashu playbook list / show / check / commit / apply / restore` | 工作流管理；目标写 `film:<项目>`（项目默认工作流）、`template:<项目>/<id>`（项目专用模板，在 `<工程>/.mashu/playbooks/`）或 `template:<id>`（麻薯通用模板）。见 [项目资料制作规范](../workflows/project-assets.md) |
-| `mashu retro [项目]` / `mashu digest` / `mashu self-iterate …` | 复盘数据 / 简报数据 / 每日自迭代（`effects` 看采纳后的效果，`adopt/cover --signal` 写生效信号） |
+| `mashu retro [项目]` / `mashu digest` / `mashu self-iterate …` | 复盘数据 / 简报数据 / 每日自迭代（`effects` 看采纳后的效果，`adopt/cover --signal` 写生效信号，SQL 信号支持 `{{default_session_budget}}` 动态阈值，`supersede <旧编号…> --by <新编号>` 关联被接替条目从接替条目落实时间起算） |
 
 ## 子脑
 
 | 命令 | 用途 |
 | --- | --- |
-| `mashu new-feature <项目> <英文slug> --brief "需求原文" --plan <方案文件> [--title "中文标题"] [--workflow] [--touches <glob…>] [--account <id>] [--workdir <子目录>] [--preset <名或id>] [--cli claude\|gemini\|codex\|opencode] [--cli-account <id>] [--model <模型>] [--effort low\|medium\|high\|xhigh\|max] [--budget <合计>] [--session-budget <单会话>]` | 新建功能（默认直接做）；`--budget`（功能合计 token）和 `--session-budget`（单会话 token，默认 8000 万，口径含缓存读写）存进 `state.budget`，未传时自动从 `--plan` 里的「token 上限：合计 N 万 / 单会话 M 万」行解析，麻薯开的功能两处都没有合计就拒绝开卡（`missing_budget`，补开工卡 `mashu send … --gate kickoff` 同样要先有合计），开工审批卡上可改，同一项目 ≥2 张待批开工卡可在网页顶部合并批量批准；优先用 `--preset <名或id>` 指定模型池预设（`mashu preset list` 可查，不能和 `--cli / --cli-account` 同时给），也可用 `--cli / --model / --effort` 单独指定，写进开工审批卡，用户可以在卡上改了再批准；批准时的配置存进 state.json 的 `exec`，执行者按它启动；`--workdir` 让执行者在工程里的某个已存在子目录里启动（项目适配器也可能在开功能时自己设，见 [项目资料制作规范](../workflows/project-assets.md)「项目适配器」）；麻薯开的功能必须带 `--plan`（需求 + 技术方案，已和用户谈清楚），开好后自动申请用户「批准开工」，批准后执行者才启动；`--touches` 预先声明改动范围，重叠时通知双方和子脑；`--account` 归哪个账号（项目有 `.mashu/accounts.json` 时，id 不存在会报错并列出可选；不写按 accounts.json 推，见 [项目资料制作规范](../workflows/project-assets.md)「accounts.json」）；有账号的项目 `mashu status` 的功能行带账号名 |
+| `mashu new-feature <项目> <英文slug> --brief "需求原文" --plan <方案文件> [--title "中文标题"] [--workflow] [--touches <glob…>] [--account <id>] [--workdir <子目录>] [--preset <名或id>] [--cli claude\|gemini\|codex\|opencode] [--cli-account <id>] [--model <模型>] [--effort low\|medium\|high\|xhigh\|max] [--budget <合计>]` | 新建功能（默认直接做）；`--budget`（功能合计 token，含缓存读写）存进 `state.budget`（单会话预算已于 12-02 取消，`--session-budget` 仅兼容旧命令、被忽略）；未传时自动从 `--plan` 里的「token 预算」行解析，开工审批卡上可改，同一项目 ≥2 张待批开工卡可在网页顶部合并批量批准；优先用 `--preset <名或id>` 指定模型池预设（`mashu preset list` 可查，不能和 `--cli / --cli-account` 同时给），也可用 `--cli / --model / --effort` 单独指定，写进开工审批卡，用户可以在卡上改了再批准；批准时的配置存进 state.json 的 `exec`，执行者按它启动；`--workdir` 让执行者在工程里的某个已存在子目录里启动（项目适配器也可能在开功能时自己设，见 [项目资料制作规范](../workflows/project-assets.md)「项目适配器」）；麻薯开的功能必须带 `--plan`（需求 + 技术方案，已和用户谈清楚），开好后自动申请用户「批准开工」，批准后执行者才启动；`--touches` 预先声明改动范围，重叠时通知双方和子脑；`--account` 归哪个账号（项目有 `.mashu/accounts.json` 时，id 不存在会报错并列出可选；不写按 accounts.json 推，见 [项目资料制作规范](../workflows/project-assets.md)「accounts.json」）；有账号的项目 `mashu status` 的功能行带账号名 |
 | `mashu preset list [--json]` | 只读列出模型池预设，供 `new-feature --preset` 选用 |
 | `mashu start / stop / restart <项目>/<编号>` | 启动 / 停止 / 换新执行者（restart 会换一个新名字；有生效批准时 stop 需 `--confirm`） |
 | `mashu send #<编号> "…"`（旧 `note`） | 给执行者补充指令 |
 | `mashu feature status --ref <项目>/<编号>` | 看某个功能的状态 |
-| `mashu feature budget --ref <项目>/<编号> [--budget <合计>] [--session-budget <单会话>] [--confirm-over]` | 给功能设置或补写结构化 token 预算（存量无预算功能下次拉起执行者前需补写或 `--confirm-over` 确认超额，并自动结案缺预算提醒卡） |
+| `mashu feature budget --ref <项目>/<编号> [--budget <合计>] [--confirm-over] [--reason <原因> --remaining <剩余工作量>]` | 给功能设置或补写结构化 token 预算（第 2 次起追加必须带 `--reason` 和 `--remaining`，缺一拒收；存量无预算功能下次拉起执行者前需补写或 `--confirm-over` 确认超额，并自动结案缺预算提醒卡） |
 | `mashu feature block --ref <项目>/<编号> --text "暂停：等…"` / `--clear` | 标阻塞 / 暂停：执行者 finish 时不自动申请下一阶段、直接收工；解除后发消息再拉起 |
+| `mashu feature block --until-done '#30,#32' --text "等…"` | 等同项目其他功能：全部完成 / 归档或相对登记时有新提交后，调度器（`feature_wait_tick`，约 15 秒一拍）自动清阻塞、写审计与频道通知并唤醒等待方；依赖已满足时拒收（`already_satisfied`）。执行者 `sleep` 超 300 秒 / `watch` / cron 类排程会被 PreToolUse 拦截并记 `poll-detected` 事件 |
 | `mashu inbox` / `reply` / `forward` / `close` | 处理收件箱；`forward <id> user` 发到项目对话给用户；`close` 清理过时卡 |
 | `mashu waive <项目>/<编号> --reason "…"` | 自动检查失败但不是这个功能造成的，豁免一次 |
 | `mashu send boss "…"`（旧 `report`） | 跨项目的事交给主脑 |
