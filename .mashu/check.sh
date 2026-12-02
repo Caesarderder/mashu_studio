@@ -84,11 +84,27 @@ for name, rc, out in results:
     if rc != 0:
         failed.append((name, out))
 
+def fail_blocks(out):
+    """#127：每个失败用例的 unittest 块（FAIL/ERROR 头 + 断言全文），不截断；拿不到块时返回空列表。"""
+    sep = '=' * 70
+    parts = ('\n' + out).split('\n' + sep + '\n')     # 前补换行：第一个块前面没有空行也能切到
+    blocks = []
+    for p in parts[1:]:
+        if not re.match(r'(FAIL|ERROR): ', p):
+            continue
+        blocks.append(sep + '\n' + re.split(r'\n-{70}\nRan ', p)[0].rstrip('\n'))
+    return blocks
+
 if failed:
     for name, out in failed:
         print(f'---------- {name} ----------')
-        lines = out.splitlines()
-        print('\n'.join(lines[-60:]))
+        blocks = fail_blocks(out)
+        if blocks:
+            print('\n'.join(blocks))
+            print(f'---------- {name} 失败用例 {len(blocks)} 个（全文如上）----------')
+        else:
+            lines = out.splitlines()
+            print('\n'.join(lines[-60:]))
     print('ERROR 麻薯单测失败：' + ' '.join(n for n, _ in failed))
     raise SystemExit(1)
 

@@ -63,6 +63,21 @@ def migrate_known_items(conn):
             if r and not r.get('superseded_by') and ('2FA' in (r['title'] or '') or '验证码' in (r['title'] or '')):
                 conn.execute('UPDATE self_iterate_items SET superseded_by=47 WHERE id=?', (iid,))
                 changed = True
+    # 12-02（#114 修补）：#29/#46/#59 的挂久 SQL 原先统计所有 executive 上报，完成通报等告知类也算进来，只统计请示与申请审批（ask/gate/confirm）；
+    # #57 的信号「代批」改为 event:card-human-autostop/info（人工卡自动阻塞的次数）
+    for iid in (29, 46, 59):
+        r = one(conn, 'SELECT id, signal FROM self_iterate_items WHERE id=?', iid)
+        sig = (r or {}).get('signal') or ''
+        old = "WHERE holder='executive' AND (answered_by"
+        if old in sig and "kind IN ('ask'" not in sig:
+            conn.execute('UPDATE self_iterate_items SET signal=? WHERE id=?',
+                         (sig.replace(old, "WHERE holder='executive' AND kind IN ('ask','gate','confirm') AND (answered_by"), iid))
+            changed = True
+    r57 = one(conn, 'SELECT id, title, signal FROM self_iterate_items WHERE id=57')
+    if r57 and '代批' in (r57.get('signal') or '') and 'card-human-autostop' not in (r57.get('signal') or ''):
+        conn.execute('UPDATE self_iterate_items SET signal=? WHERE id=57',
+                     (json.dumps(dict(kind='event', query='card-human-autostop/info', expect='下降'), ensure_ascii=False),))
+        changed = True
     if changed:
         conn.commit()
 

@@ -2413,6 +2413,8 @@ def budget_hold_on_handoff(conn, c, f):
         return False
     used, lim = over
     ref = f'{f["id"]}/{seq_num(key) if seq_num(key) is not None else key}'
+    # #115：功能已完成或已并入时，超预算卡不再给「归档」选项
+    can_archive = not seq_done(data) and '并入' not in (data.get('blocker') or '')
     data['blocker'] = (f'{BUDGET_HOLD_PREFIX}（{fmt_tokens(used)} / {fmt_tokens(lim)}），等子脑追加预算'
                        f'（mashu feature budget --ref {ref} --budget <新合计> 或 --confirm-over）后再续')
     data['budget_hold'] = True
@@ -2422,7 +2424,8 @@ def budget_hold_on_handoff(conn, c, f):
         create_report(conn, 'ask', None, f['id'], key,
                       f'{seq_label(f, key)} 功能累计已用 {fmt_tokens(used)}，超过合计预算 {fmt_tokens(lim)}；执行者要交接换会话，'
                       f'调度器先不拉起接班会话、功能已挂起。\n追加预算：`mashu feature budget --ref {ref} --budget <新合计>`；'
-                      f'确认超额继续：`mashu feature budget --ref {ref} --confirm-over`；不做了就 `mashu stop` / 归档。',
+                      f'确认超额继续：`mashu feature budget --ref {ref} --confirm-over`' +
+                      ('；不做了就 `mashu stop` / 归档。' if can_archive else '。'),
                       summary=f'{seq_label(f, key)} 功能 token 超预算，交接前等追加', options=['追加预算继续', '暂停功能'],
                       holder='producer', dedupe_key=f'budget-hold:{f["id"]}/{key}:{lim}', auto_supersede=False)
     if not wrote_handoff(c):
@@ -5114,6 +5117,45 @@ def ask_unpark(conn, r, reply_text='', notified=False):
         post(conn, 'system', ch, 'note', f'[系统] 请示 #{r["id"]} 有结果了' + (f'：{ans}' if ans else '') +
              '。挂起已解除，先读 handoff.md，从断点继续。', target=f'crew:{ch}', report_id=r['id'])
     return True
+
+
+DONE_NOTICE_CLOSE_HOURS = 2     # #114：完成通报在功能完成、无未结请求、无活动会话满这么久后自动结案
+
+
+def auto_close_done_notices(conn, now=None):
+    """#114：功能完成通报（sequence-done）自动结案，answered_by=调度器，why=「完成通报已知会」。
+    条件：功能已完成；没有未结请求（ask/approve/gate，告知类不算）；没有活动会话；
+    且完成时间、通报创建时间、执行者最后活动三者中的最晚者已满 DONE_NOTICE_CLOSE_HOURS 小时。"""
+    now = time.time() if now is None else now
+    limit = DONE_NOTICE_CLOSE_HOURS * 3600
+    closed = []
+    for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND kind="sequence-done" AND film_id IS NOT NULL AND seq_key IS NOT NULL ORDER BY id'):
+        f = film(conn, r['film_id'])
+        data = seq_state(f, r['seq_key']) if f else None
+        if not data or not seq_done(data):
+            continue
+        if active_crew(conn, f['id'], r['seq_key']):
+            continue
+        marks = _seq_done_timestamp(data), r.get('created_at')
+        last = one(conn, 'SELECT MAX(last_active) AS t FROM cameras WHERE film_id=? AND seq_key=?', f['id'], r['seq_key'])
+        try:
+            marks = marks + (float((last or {}).get('t') or 0) or None,)
+        except (TypeError, ValueError):
+            pass
+        quiet = max([float(t) for t in marks if t] or [0])
+        if not quiet or now - quiet < limit:
+            continue
+        open_req = one(conn, 'SELECT id FROM reports WHERE film_id=? AND seq_key=? AND status="open" AND id!=? '
+                             f'AND kind NOT IN ({",".join("?" * len(NOTIFY_KINDS))}) LIMIT 1',
+                       f['id'], r['seq_key'], r['id'], *NOTIFY_KINDS)
+        if open_req:
+            continue
+        close_report(conn, r['id'], '完成通报已知会', '调度器', status='closed')
+        add_route(conn, r['id'], action='close', who='调度器', level='system', note='完成通报已知会（完成后满 2 小时无未结请求、无活动会话，自动结案）')
+        audit(conn, 'system', 'done-notice-close', f['id'], r['seq_key'], f'完成通报 #{r["id"]} 已知会，调度器自动结案')
+        log_event(conn, 'done-notice-close', film=f['id'], seq=r['seq_key'], report=r['id'])
+        closed.append(r['id'])
+    return closed
 
 
 def triage_reports(conn, notify_remind=True, now=None):
@@ -8493,6 +8535,7 @@ def _tick(conn, steps=None):
     _run('report_timeouts', report_timeouts, conn)
     _run('release_intent', release_intent_safe, conn)          # #110：麻薯功能合入 main 后替主脑请发布（每个 HEAD 一次）
     _run('triage_reports', triage_reports, conn)
+    _run('done_notice_close', auto_close_done_notices, conn)   # #114：完成通报满 2 小时无未结请求、无活动会话则自动结案
     _run('stale_blocking_tick', stale_blocking_tick, conn)
     _run('crew_ask_park', crew_ask_park, conn)
     _run('peer_wait_tick', peer_wait_tick, conn)
@@ -10824,6 +10867,57 @@ def _git_push_risk(rest, f):
     return None
 
 
+def push_range_lines(f, requester_key, path, limit=30):
+    """#119：待推送范围清单（origin/<分支>..HEAD --oneline），标出不属于申请人功能（[编号#序号] 标签不符）的提交。"""
+    if not path or not is_git(path):
+        return []
+    branch = git(path, 'rev-parse', '--abbrev-ref', 'HEAD', check=False)
+    if not branch or branch == 'HEAD':
+        return []
+    out = git(path, 'log', f'origin/{branch}..HEAD', '--format=%h %s', check=False)
+    mine = feature_tag(f, requester_key) if (f and requester_key) else ''
+    lines = []
+    for ln in out.splitlines()[:limit]:
+        if ln.strip():
+            lines.append(f'- {ln}' + ('' if mine and mine in ln else '  ⚠ 不属于申请人功能'))
+    return lines
+
+
+def push_scope_verdict(f, approved, cmd, path):
+    """#119：受保护分支推送的批复范围核对。放行返回空串；拒绝返回原因。
+    推送的提交（裸 git push 取 HEAD，<sha>:<分支> 取 sha）与批复的提交一致才放行；
+    批复的提交仍是它的祖先、本次推送多出批复以外的提交时，裸 push 被拒并提示改用 git push origin <批复sha>:<分支>。"""
+    m = re.search(r'\bgit\s+push\b([^\n;&|]*)', cmd or '')
+    if not m:
+        return ''
+    try:
+        toks = shlex.split(m.group(1))
+    except ValueError:
+        toks = m.group(1).split()
+    refs = [t for t in toks if not t.startswith('-')][1:]
+    first = refs[0] if refs else ''
+    bare = ':' not in first                         # 裸 push（无参数或只有远端名）→ 推 HEAD 之上积压的全部提交
+    src_name = (first.split(':')[0] or 'HEAD') if not bare else 'HEAD'
+    if not path or not is_git(path):
+        return ''
+    pushed = git(path, 'rev-parse', '--verify', '-q', f'{src_name}^{{commit}}', check=False)
+    branch = git(path, 'rev-parse', '--abbrev-ref', 'HEAD', check=False) or 'main'
+    if not pushed or pushed == approved:
+        return ''
+    ancestor = subprocess.run(['git', '-C', str(path), 'merge-base', '--is-ancestor', approved, pushed],
+                              capture_output=True).returncode == 0
+    if ancestor:
+        extra = git(path, 'log', f'{approved}..{pushed}', '--format=%h %s', check=False).splitlines()
+        extra_txt = '\n'.join(f'- {x}' for x in extra[:20]) or '（无）'
+        if bare:
+            return (f'推送范围超出批复：裸 git push 会推送 {pushed[:8]}，比批复的 {approved[:8]} 多 {len(extra)} 个提交：\n{extra_txt}\n'
+                    f'改用 `git push origin {approved[:8]}:{branch}` 只推批复范围；多出的提交另行 `mashu ask --gate prod` 批复。')
+        return (f'推送范围超出批复：{src_name} 比批复的 {approved[:8]} 多 {len(extra)} 个提交：\n{extra_txt}\n'
+                f'只推批复的提交（`git push origin {approved[:8]}:{branch}`），多出的提交另行批复。')
+    return (f'推送内容与批复不一致：批复的是 {approved[:8]}，本次是 {pushed[:8]}，审批失效。'
+            f'重新 mashu ask --gate prod 说明要推的提交。')
+
+
 def _rm_project(a, path):
     opts = [w for w in a[1:] if w.startswith('-')]
     if not any(o == '--recursive' or (not o.startswith('--') and ('r' in o or 'R' in o)) for o in opts):
@@ -11904,6 +11998,13 @@ def _pretool(tool, ti):
     if ap:
         head = git_head(f['path']) if f else None
         if ap.get('payload') and head and head != ap['payload']:
+            if label == '推送到受保护分支':     # #119：推送按范围核对，不再因 HEAD 动过就一刀切
+                verdict = push_scope_verdict(f, ap['payload'], (ti or {}).get('command') or '', f['path'])
+                if verdict:
+                    audit(conn, actor_label(c), 'blocked-push-scope', c['film_id'], c['seq_key'], f'{label}：{verdict[:300]}')
+                    return deny(verdict)
+                audit(conn, actor_label(c), 'use-approval', c['film_id'], c['seq_key'], f'{label}：推送范围与批复一致')
+                return
             audit(conn, actor_label(c), 'blocked-stale', c['film_id'], c['seq_key'], f'{label}：审批时 {ap["payload"][:8]}，现在 {head[:8]}')
             return deny(f'审批时代码是 {ap["payload"][:8]}，现在是 {head[:8]}：代码变了，审批失效。重新 mashu ask --gate {gate} "…"')
         audit(conn, actor_label(c), 'use-approval', c['film_id'], c['seq_key'], f'{label}：{detail}')
@@ -11917,8 +12018,16 @@ def _pretool(tool, ti):
     who = '用户' if user_gate else '子脑'
     audit(conn, actor_label(c), 'blocked', c['film_id'], c['seq_key'], f'{label}：{detail}')
     notice(conn, channel_of(c), f'安全拦截：{label}，需要{who}审批')
+    range_txt = ''
+    if label == '推送到受保护分支' and f:       # #119：审批卡要带上待推送提交清单（不属于本功能的标出来）
+        try:
+            lines = push_range_lines(f, c['seq_key'], f['path'])
+        except (OSError, RuntimeError):
+            lines = []
+        if lines:
+            range_txt = '\n待推送提交（origin/<分支>..HEAD，申请时自动附上）：\n' + '\n'.join(lines)
     deny(f'安全拦截：{label}（{GATES.get(gate, gate)}）需要{who}审批。先运行 `mashu ask --gate {gate} "要做的操作、影响范围、回滚方式"'
-         f' --recommend 审批 --why "…"`，然后结束本轮；审批后 {cfg("approval_ttl_hours")} 小时内可执行（代码变了要重新审批）。')
+         f' --recommend 审批 --why "…"`，然后结束本轮；审批后 {cfg("approval_ttl_hours")} 小时内可执行（代码变了要重新审批）。' + range_txt)
 
 
 def session_context(conn, c):
@@ -12558,13 +12667,64 @@ def _last_user_message_ts(conn, channel):
         return None
 
 
+ARCHIVE_PAUSE_WORDS = ('暂停', '并入', '不做', '停止')     # #115：阻塞原因含这些词 = 已不再推进，空闲满 24 小时可自动归档
+
+
+def paused_archive_candidate(data):
+    blk = str((data or {}).get('blocker') or '')
+    return bool(blk) and any(w in blk for w in ARCHIVE_PAUSE_WORDS) and not blk.startswith(BUDGET_HOLD_PREFIX)
+
+
+def _state_updated_ts(data):
+    try:
+        return datetime.datetime.fromisoformat((data or {}).get('updated_at') or '').timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def paused_archive_eligible(conn, f, key, data, now):
+    """#115：阻塞且原因含「暂停 / 并入 / 不做 / 停止」的功能：没有未结请求、没有活动会话，
+    且最后一次用户消息、执行者活动、状态更新、上次取消归档中最晚的那个已满 auto_archive_hours 小时，才自动归档。"""
+    if seq_flag(conn, f, key, 'archive', data):
+        return False
+    if one(conn, 'SELECT id FROM reports WHERE film_id=? AND seq_key=? AND status="open" '
+                 f'AND kind NOT IN ({",".join("?" * len(NOTIFY_KINDS))}) LIMIT 1', f['id'], key, *NOTIFY_KINDS):
+        return False
+    if active_crew(conn, f['id'], key):
+        return False
+    last_cam = one(conn, 'SELECT MAX(last_active) AS t FROM cameras WHERE film_id=? AND seq_key=?', f['id'], key)
+    try:
+        cam_t = float((last_cam or {}).get('t') or 0) or None
+    except (TypeError, ValueError):
+        cam_t = None
+    ts_list = [t for t in (
+        _last_user_message_ts(conn, f'{f["id"]}/{key}'),
+        cam_t,
+        _state_updated_ts(data),
+        float(meta_get(conn, f'unarchived_at:{f["id"]}/{key}') or 0) or None,
+    ) if t]
+    if not ts_list:
+        return False
+    return now - max(ts_list) >= float(cfg('auto_archive_hours') or 24) * 3600
+
+
+def auto_archive_reason(data):
+    """#115：自动归档时在功能频道留的一句原因。"""
+    if paused_archive_candidate(data):
+        return f'自动归档：阻塞「{str(data.get("blocker"))[:60]}」，空闲满 {cfg("auto_archive_hours") or 24} 小时、无活动会话，已归档'
+    return f'自动归档：功能已完成，{cfg("auto_archive_hours") or 24} 小时内无新消息，已归档'
+
+
 def auto_archive_eligible(conn, f, key, data, now=None, skip_age=False):
     """判断一个功能是否满足全部自动归档条件：
     1) 已完成且无待复核的检查失败（子脑已放行的检查失败允许归档，#80），且不在等结单审核（#76）；
     2) 完成通报（sequence-done）已结（或子脑已放行 check_review）；
     3) 没有未结卡、没有阻塞、会话已退出（#86）；
-    4) 24 小时内没有新的用户消息（且完成/上次取消归档已满 24 小时）。"""
+    4) 24 小时内没有新的用户消息（且完成/上次取消归档已满 24 小时）。
+    #115：阻塞且原因含「暂停 / 并入 / 不做 / 停止」的功能走 paused_archive_eligible（不要求已完成）。"""
     now = time.time() if now is None else now
+    if paused_archive_candidate(data):
+        return paused_archive_eligible(conn, f, key, data, now)
     if not data or not done_stamp(data) or not seq_done(data) or seq_check_failed(data) or seq_close_pending(data):
         return False
     if seq_flag(conn, f, key, 'archive', data):
@@ -12623,6 +12783,7 @@ def auto_archive_tick(conn, now=None):
             else:
                 audit(conn, 'system', 'auto-archive', f['id'], s['key'], f'来源=auto 批次={batch} state_cat={cat} {seq_label(f, s["key"])}')
                 log_event(conn, 'auto-archive', film=f['id'], seq=s['key'], source='auto', batch=batch, state_cat=cat)
+                notice(conn, f'{f["id"]}/{s["key"]}', auto_archive_reason(data))     # #115：频道留一句原因
             archived.append(f'{f["id"]}/{s["key"]}')
     return archived
 
@@ -12682,18 +12843,23 @@ def _slow_state_notify(conn, text):
     return True
 
 
-def record_state_timing(conn, secs, source, features=None):
-    """#67：生成状态数据的耗时。单次超过 5 秒记 slow-state（warn）；网页来源连续 2 次超阈值通知主脑。
-    CLI 来源（mashu status，每次新进程、缓存冷）只记日志不通知，也不计入连续次数。"""
-    notify = source in NOTIFY_STATE_SOURCES
+def record_state_timing(conn, secs, source, features=None, cold=False):
+    """#67：生成状态数据的耗时。运行中单次超过 5 秒记 slow-state（warn，带耗时、sha、功能数）；
+    网页来源连续 2 次超阈值通知主脑。#122：进程内第一次计时是冷启动（缓存空、模块刚加载），只记 info、不计入连续次数也不通知；
+    CLI 来源（mashu status，每次新进程，永远是冷启动）同样不计入。"""
+    notify = source in NOTIFY_STATE_SOURCES and not cold
     if secs <= SLOW_STATE_SECONDS:
         if notify:
             _SLOW_STATE['run'] = 0
         return
+    if cold:
+        log_event(conn, 'slow-state', level='info', value=round(secs, 2), sha=(runtime_info().get('sha') or '')[:12],
+                  features=features, source=source, cold=True, notify=False)
+        return
     if notify:
         _SLOW_STATE['run'] += 1
     sha = runtime_info().get('sha') or ''
-    log_event(conn, 'slow-state', level='warn' if notify else 'info', value=round(secs, 2), sha=sha[:12], features=features,
+    log_event(conn, 'slow-state', level='warn', value=round(secs, 2), sha=sha[:12], features=features,
               source=source, run=_SLOW_STATE['run'] if notify else None, notify=notify)
     if notify and _SLOW_STATE['run'] >= 2:
         _slow_state_notify(conn, f'连续 {_SLOW_STATE["run"]} 次超过 {SLOW_STATE_SECONDS} 秒，最近一次 {secs:.1f}s（{source}）')
@@ -12701,13 +12867,16 @@ def record_state_timing(conn, secs, source, features=None):
 
 def timed_status_data(conn, source='api', fn=None, conn_factory=None):
     """status_data 加计时（#67）：网页 /api/state、CLI status 都走这里，其中的缓存刷新（嵌套仓库扫描等）一并计入。
-    网页来源超过 5 秒还没返回时看门线程先通知主脑（不等它返回），返回后按耗时记 slow-state；CLI 来源只记日志。"""
+    网页来源超过 5 秒还没返回时看门线程先通知主脑（不等它返回），返回后按耗时记 slow-state；CLI 来源只记日志。
+    #122：进程内第一次调用是冷启动，看门线程不通知，记录时也不计入。"""
     fn = fn or status_data
     done = threading.Event()
     limit = SLOW_STATE_SECONDS
+    cold = not _SLOW_STATE.get('warm')
+    _SLOW_STATE['warm'] = True
 
     def watchdog():
-        if done.wait(limit) or source not in NOTIFY_STATE_SOURCES:
+        if done.wait(limit) or source not in NOTIFY_STATE_SOURCES or cold:
             return
         try:
             c2 = (conn_factory or db)()
@@ -12729,7 +12898,7 @@ def timed_status_data(conn, source='api', fn=None, conn_factory=None):
         n = sum(len(f.get('seqs') or f.get('sequences') or []) for f in (d.get('films') or []))
     except Exception:
         n = None
-    record_state_timing(conn, secs, source, features=n)
+    record_state_timing(conn, secs, source, features=n, cold=cold)
     return d
 
 
@@ -13563,17 +13732,17 @@ def release_failures(out):
             continue
         name, where = m.group(2), m.group(3)
         tid = where if where.endswith('.' + name) else f'{where}.{name}'
-        first, body = '', False          # 跳过测试的说明行，从 ---- 分隔线后的 Traceback 之后取首个异常行
+        msg, body = [], False            # 跳过测试的说明行，从 ---- 分隔线后的 Traceback 之后取全部异常行（#127 不截断）
         for x in lines[i + 1:]:
-            if x.startswith('=' * 20) or UNITTEST_FAIL_RE.match(x):
+            if x.startswith('=' * 20) or UNITTEST_FAIL_RE.match(x) or x.startswith(('Ran ', 'FAILED (')) or x == 'OK':
                 break
             if x.startswith('-' * 20):
                 body = True
                 continue
-            if body and x and not x.startswith((' ', 'Traceback')):
-                first = x.strip()
-                break
-        items.append(f'{tid}：{first[:200]}' if first else tid)
+            if body and x.strip() and not x.startswith((' ', 'Traceback')):
+                msg.append(x.strip())
+        text = ' / '.join(msg)
+        items.append(f'{tid}：{text[:800]}' if text else tid)
     if not items:
         items = [x.strip()[:200] for x in lines if 'ERROR' in x][:5]
     return items
@@ -15018,6 +15187,13 @@ def cmd_ask(args):
     conn = db()
     c = my_camera(conn)
     q = read_text_arg(args.question, label='请示正文')
+    if args.gate == 'prod':                  # #119：推送受保护分支的审批卡自动附上待推送提交清单
+        try:
+            lines = push_range_lines(film(conn, c['film_id']), c['seq_key'], os.getcwd())
+        except (OSError, RuntimeError):
+            lines = []
+        if lines and '待推送提交' not in q:
+            q = q.rstrip() + '\n\n待推送提交（origin/<分支>..HEAD，自动附上）：\n' + '\n'.join(lines)
     mt = 'approve' if (args.gate or args.confirm_stage) else 'ask'
     res = send_message(
         conn, c, 'up', q, msg_type=mt, options=args.options, recommend=args.recommend, why=args.why,

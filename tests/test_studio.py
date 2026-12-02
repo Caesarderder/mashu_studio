@@ -558,11 +558,14 @@ class TestStudio(Base):
         (self.repo / 'new.txt').write_text('x')
         subprocess.run(['git', '-C', str(self.repo), 'add', 'new.txt'], check=True)
         subprocess.run(['git', '-C', str(self.repo), '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'more'], check=True)
-        self.assertIn('代码变了', self.hook('hook-pretool', crew, payload))
+        # #119：裸 push 比批复多出提交 → 按推送范围拒绝，提示改用 <批复sha>:<分支>；只推批复的提交放行
+        approved = subprocess.run(['git', '-C', str(self.repo), 'rev-parse', 'HEAD~1'], capture_output=True, text=True).stdout.strip()
+        self.assertIn('推送范围超出批复', self.hook('hook-pretool', crew, payload))
+        self.assertEqual(self.hook('hook-pretool', crew, {'tool_name': 'Bash', 'tool_input': {'command': f'git push origin {approved}:main'}}), '')
         acts = [x['action'] for x in studio.rows(self.conn, 'SELECT action FROM audit')]
         self.assertIn('blocked', acts)
         self.assertIn('sign', acts)
-        self.assertIn('blocked-stale', acts)
+        self.assertIn('blocked-push-scope', acts)
         self.assertIn('use-approval', acts)
 
     def test_stop_hook_reply_and_forward_to_superior(self):
