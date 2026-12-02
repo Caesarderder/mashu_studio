@@ -67,9 +67,17 @@ class DocsGovernanceTests(Base):
             self.assertEqual(entries['another'], {'version': 'keep'})
             self.assertEqual(entries[skill_sync.NAME]['files'], skill_sync.digest(skill_sync.SOURCE))
             (target / 'SKILL.md').write_text('local changes')
-            _, errors = skill_sync.sync(*options, apply=True)
-            self.assertIn('未覆盖', errors[0])
+            preview, errors = skill_sync.sync(*options)     # 只预览：不写任何文件
+            self.assertFalse(errors)
+            self.assertTrue(any('本地改过' in c for c in preview))
             self.assertEqual((target / 'SKILL.md').read_text(), 'local changes')
+            _, errors = skill_sync.sync(*options, apply=True)   # #180：先存 diff 与副本，再覆盖
+            self.assertFalse(errors)
+            self.assertEqual((target / 'SKILL.md').read_text(), skill_sync.SOURCE.joinpath('SKILL.md').read_text())
+            diff = next((studio.HOME / 'skill-host' / 'merge-back').glob('*/*.diff'))
+            self.assertIn('+local changes', diff.read_text())
+            saved = next((studio.HOME / 'skill-host' / 'merge-back').glob('*/copy/*/SKILL.md'))
+            self.assertEqual(saved.read_text(), 'local changes')
 
     def test_source_stays_in_worktree_when_running_snapshot(self):
         work = self.tmp / 'work'

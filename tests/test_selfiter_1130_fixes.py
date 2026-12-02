@@ -204,16 +204,16 @@ class TestUnifiedBudgetValidation(SelfIter1130Base):
         self.assertIsNone(cam)
         st = studio.seq_state(f, key)
         self.assertNotIn('session', st['budget'])   # 单会话预算已取消（12-02）
-        self.assertEqual(st['budget']['total'], 160_000_000)
+        self.assertEqual(st['budget']['total'], studio.DEFAULT_BUDGET_BY_KIND['doc'])   # #175：「小需求」算调研/文档类，默认 2000 万
         self.assertTrue(st['budget'].get('default_total'))
         self.assertTrue(studio.validate_feature_budget(st)[0])
         r = studio.one(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND gate="kickoff"', key)
-        self.assertIn('1.6 亿（默认）', r['text'])
+        self.assertIn('2000 万（默认）', r['text'])
 
         # 2) 网页直开（by=None）同样写入完整结构化预算（不会出现 mashu #22-#24 的 total=None）
         _, wk, _ = studio.pitch(self.conn, 'demo', 'web-feat', '网页新功能')
         wst = studio.seq_state(f, wk)
-        self.assertEqual(wst['budget']['total'], 160_000_000)
+        self.assertEqual(wst['budget']['total'], studio.DEFAULT_BUDGET_BY_KIND['doc'])
         self.assertTrue(studio.validate_feature_budget(wst)[0])
 
         # 3) 模拟旧功能 total=None（如历史网页开的 #22-#24）→ 统一校验拦截所有拉起路径
