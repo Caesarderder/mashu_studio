@@ -1,6 +1,6 @@
 # 麻薯电脑管家工程法典
 
-> 子脑维护。最后更新 2026-11-30（星期一）。这个工程就是正在运行的麻薯系统本身，规则见 `.mashu/rules.md`（不重启服务、不动 `state/`、测试只用 `python3 -m unittest discover -s tests`）。
+> 子脑维护。最后更新 2026-12-01（星期二）。这个工程就是正在运行的麻薯系统本身，规则见 `.mashu/rules.md`（不重启服务、不动 `state/`、测试只用 `python3 -m unittest discover -s tests`）。
 
 ## 共同目标与验收
 
@@ -23,6 +23,17 @@
 **验收**：每个功能的 AC 写在方案里；交付后由子脑请主脑跑 `bin/mashu-dev release` 过检查发布上线（网页「重启服务」只重启不换版本），上线后子脑用 HTTP/curl 核对接口才算上线。
 
 **待决**：
+- **#29 ↔ #30 并行分工（2026-12-01 星期二）**：#29 已完成（代码主体 `a10f083` 已合入 main；测试修复 `759c2e4` 待合入；上线待主脑 `mashu-dev release`）。下列分界对 #30 仍有效：#29 的函数不再由 #29 改，但它们的改动以 main 上的 `a10f083` 为准，#30 改前先读最新代码。
+  - `#29`（自迭代 12-01 调度器闭环，`--worktree` 隔离在 `state/worktrees/mashu/29-selfiter-1201-harness`，分支 `mashu/29-selfiter-1201-harness`，已结束）负责 `mashu/studio.py` 里的预算与用量（`refresh_running_usage`、`budget_guard`、`_pretool` 的预算/定时拦截、`pitch`/`cmd_pitch` 的历史中位数提示）、`_post_camera_reply`/`_hook_stop` 的英文回复拦截、`_tick` 里的 `feature_wait_tick`、`auto_archive_tick`、idle-nudge；另加 `mashu/selfiter.py`、`mashu/server.py`、`web/app.js` 与 `web/style.css` 的顶部轻提示、`mashu/prompts/crew.md` 与 `producer.md`、`docs/references/commands.md`。
+  - `#30`（codex 不能用了，主目录）负责 Codex 的版本闸门与实测（`VERIFIED_VERSIONS` / `platform_versions`）、`mashu/platforms.py` 的 codex 相关函数（`build_codex_home`、`codex_config_text`、`codex_hooks_toml`、`codex_rate_limits` 等）、`mashu/accounts.py` 的 Codex 账号部分、studio.py 的 Codex 专用函数（`codex_home`、`codex_acct_*`、`codex_import_local`、`codex_login_home`、`codex_finish_login`、`codex_cmd`、`codex_model_info`、`codex_local_used_pct`、`record_codex_usage`）。不改上面 #29 的函数。
+  - **交叉点**（先协商再改）：`refresh_running_usage` 里 Codex 用量的读取（#29 改缓存周期与文件签名，#30 若改 Codex 用量来源先 `mashu send #29`）；`_pretool` 里 Codex 的 stash/state/推送拦截（#30 只可加分支，不改 #29 已动的预算段）；`platform_status`/`VERIFIED_VERSIONS` 与 `pitch` 的模型与平台选择。
+  - **git 纪律**：#30 在主目录改 `studio.py` 时，尽早做窄提交（只 `git add -p` 自己的 hunk），别让 studio.py 长期未提交；#29 合回 main 前先 `git merge main` 到自己的 worktree 解冲突，不在主目录替它改 studio.py。
+  - 进度和接口变更走 `mashu send #29` / `mashu send #30` 点对点。
+- **#30 ↔ #31 并行分工（2026-12-01 星期二）**：#31（重启按钮与发布意图，`--worktree` 隔离在 `state/worktrees/mashu/31-restart-release-intent`，分支 `mashu/31-restart-release-intent`）与 #30 都会改 `mashu/studio.py`，分界如下：
+  - `#31` 负责：`cmd_restart_server`、`cmd_release`、`runtime_info`，`status_data` 里 runtime/上线提示那一段，发布意图上报（完成即请主脑 release 的 tick）、同版本 10 分钟内重启的 409 拦截、「只重启网页服务 / 连会话一起」的确认流程；`mashu/server.py` 的重启接口；`web/app.js` 与 `web/style.css` 的右上角重启区域与未上线提示；`mashu/prompts/producer.md` 发布那一条；`tests/test_restart_release_intent.py`。
+  - `#30` 负责：`VERIFIED_VERSIONS`（0.172 已实测五项，等提交）、`platforms.py` 与 `accounts.py` 的 codex 部分、studio.py 的 codex 专用函数（`codex_*` 一组），`tests/test_platforms.py`，`docs/references/platforms.md`。不碰上面 #31 的函数。
+  - **交叉点**（先 `mashu send` 协商）：`status_data` 只有 #31 改 runtime 段，#30 若要在里面加 codex 字段先告诉 #31；studio.py 的 argparse 段两边各加自己的子命令，用窄提交暂存。
+  - **git 纪律**：#30 的 0.172 改动在主目录未提交，可以现在窄提交（只 `git add` 三个文件的自己 hunk）；#31 只在自己 worktree 提交，合回 main 前先 `git merge main`。
 - **#25 ↔ #26 并行分工（2026-11-30 星期一）**：
   - `#25`（原来你什么都不要）负责 `web/index.html`、`web/app.js` 的顶栏 tab / `#panel` 撤除 / 拖拽分屏与停靠布局、`web/style.css` 的布局与容器响应式样式、`tests/test_web_layout.py`。**不碰** `liveHtml` / `renderLive` / `detailHtml` 实时气泡区、**不碰**右上角 `[data-restart]`（`.mashu/invariants.json` 保护）、**不碰** `mashu/*.py`。
   - `#26`（橄榄树）负责 `mashu/live_parsers.py`、`mashu/studio.py`、`docs/references/platforms.md`、`tests/test_agy_live_ux.py`；在 `web/app.js` **仅改** `liveHtml` / 实时气泡与本轮触发逻辑，在 `web/style.css` **仅改** `.live-*` / `.lv-*` 样式。**不碰** `web/index.html`、顶栏 tab / 拖拽分屏布局、右上角 `[data-restart]`。
