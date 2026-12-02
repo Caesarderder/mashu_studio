@@ -2200,18 +2200,39 @@ def parse_plan_budget(plan_text):
     return {'total': total, 'session': session}
 
 
-DEFAULT_FEATURE_TOTAL = 160_000_000   # 功能合计预算的兜底值（1.6 亿，#77）
+# 功能默认合计预算按类型定（12-02 主脑 #175）：开发类 5000 万、调研/文档类 2000 万；配置 default_feature_budget 时对两类统一生效
+DEFAULT_BUDGET_BY_KIND = {'dev': 50_000_000, 'doc': 20_000_000}
+BUDGET_KIND_LABEL = {'dev': '开发类', 'doc': '调研/文档类'}
+_CODE_PATH_RX = re.compile(r'\.(py|js|jsx|mjs|ts|tsx|css|html|sh|swift|gd|go|rs|java|kt|c|cc|cpp|h|vue|rb|php|sql)$'
+                           r'|(^|/)(mashu|web|src|lib|tests?|scripts?|bin|server|backend|frontend)/', re.I)
+_DEV_TEXT_RX = re.compile(r'代码|开发|实现|修复|修\s*bug|重构|接口|单测|部署|脚本|编译|构建|依赖|\bbug\b|refactor', re.I)
 
 
-def default_feature_budget_tokens(sess=None):
-    """功能默认合计预算：配置了 default_feature_budget 就取配置，否则 1.6 亿（#77）。单会话预算已于 12-02 取消，sess 参数忽略。"""
+def budget_kind(touches=None, title=None, brief=None, workdir=None, worktree=False):
+    """功能是开发类还是调研 / 文档类（决定默认合计预算）：改代码路径、指定工作目录、隔离 worktree，或标题 / 需求里有开发词，算开发类；其余算调研 / 文档类。"""
+    if workdir or worktree or any(_CODE_PATH_RX.search(str(t)) for t in (touches or [])):
+        return 'dev'
+    return 'dev' if _DEV_TEXT_RX.search(f'{title or ""} {brief or ""}') else 'doc'
+
+
+def budget_kind_of(data):
+    """已有功能的状态（claims / workdir / worktree_mode / 标题 / 需求）判开发类还是调研 / 文档类。"""
+    d = data or {}
+    return budget_kind((d.get('claims') or {}).get('touches'), d.get('title'), d.get('brief'), d.get('workdir'),
+                       d.get('worktree_mode') == 'on')
+
+
+def default_feature_budget_tokens(sess=None, kind='dev'):
+    """功能默认合计预算：配置了 default_feature_budget 就统一取配置，否则按类型取 DEFAULT_BUDGET_BY_KIND（#175）。单会话预算已于 12-02 取消，sess 参数忽略。"""
     explicit = int(cfg('default_feature_budget') or 0)
-    return explicit if explicit > 0 else DEFAULT_FEATURE_TOTAL
+    if explicit > 0:
+        return explicit
+    return DEFAULT_BUDGET_BY_KIND.get(kind, DEFAULT_BUDGET_BY_KIND['dev'])
 
 
-def normalize_budget(raw=None, plan=None, budget=None, default_total=False):
+def normalize_budget(raw=None, plan=None, budget=None, default_total=False, kind='dev', fallback=None):
     """归一化功能 token 预算：{total: int|None}。CLI 参数 > 显式 raw > 方案解析；
-    default_total=True 时，合计未指定则写入默认合计并标 default_total=True（#77）。
+    default_total=True 时，合计未指定则写入默认合计并标 default_total=True（#77）：先取项目 rules.md 的「token 上限」（fallback），否则按类型 kind 取默认（#175）。
     单会话预算已取消（12-02）：旧状态里的 session 字段不再读也不再写。"""
     parsed = parse_plan_budget(plan) if plan else {'total': None, 'session': None}
     raw = raw if isinstance(raw, dict) else {}
@@ -2227,13 +2248,14 @@ def normalize_budget(raw=None, plan=None, budget=None, default_total=False):
         explicit_total = total is not None
     used_default_total = False
     if default_total and not total:
-        total = default_feature_budget_tokens()
+        total = fallback or default_feature_budget_tokens(kind=kind)
         used_default_total = True
     elif raw.get('default_total') and not explicit_total:
         used_default_total = True
     out = dict(total=total)
     if used_default_total:
         out['default_total'] = True
+        out['default_kind'] = kind
     if raw.get('confirmed_over_at'):
         out['confirmed_over_at'] = raw['confirmed_over_at']
     if raw.get('confirmed_tokens') is not None:
@@ -2356,7 +2378,7 @@ def set_feature_budget(conn, f, key, budget=None, confirm_over=False, actor='子
     if not data:
         raise ValueError(f'{seq_label(f, key)} 还没有状态文件')
     cur = data.get('budget') if isinstance(data.get('budget'), dict) else {}
-    b = normalize_budget(cur, budget=budget, default_total=True)
+    b = normalize_budget(cur, budget=budget, default_total=True, kind=budget_kind_of(data), fallback=project_budget_total(f))
     appends = list(cur.get('appends') or [])
     raised = bool(confirm_over) or bool(cur.get('total') and b.get('total') and int(b['total']) > int(cur['total']))
     if raised and appends:
@@ -2637,7 +2659,8 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     if workdir and not set_dir_ok(f, workdir):
         raise ValueError(f'工作目录 {workdir} 必须是工程文件夹里已存在的子目录（相对 {f["path"]}）')
     exec_cfg = check_exec(exec_cfg) if exec_cfg else None
-    budget_cfg = normalize_budget(plan=plan, budget=budget, default_total=True)
+    kind = budget_kind(touches, title or slug, brief, workdir, worktree)      # 没写预算的功能按类型补默认（#175）
+    budget_cfg = normalize_budget(plan=plan, budget=budget, default_total=True, kind=kind, fallback=project_budget_total(f))
     ok_b, why_b = validate_feature_budget({'budget': budget_cfg})
     if not ok_b:
         raise ValueError(f'token 预算无效：{why_b}')
@@ -2683,6 +2706,9 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     flow = (f'工作流「{pb.get("name")}」v{pb.get("version")}：{" → ".join(x["name"] for x in pb["stages"])}' if staged(pb)
             else '直接做，不分阶段')
     notice(conn, channel, f'{seq_label(f, key)}已创建：{title or slug}。{flow}。')
+    if budget_cfg.get('default_total') and not budget:       # 没写预算、方案里也没有：按类型补了默认，频道说一句（#175）
+        notice(conn, channel, f'已按默认补预算 {fmt_tokens(budget_cfg["total"])}（{BUDGET_KIND_LABEL.get(kind, kind)}默认），可改：'
+                              f'`mashu feature budget --ref {f["id"]}/{seq_num(key)} --budget <合计>`')
     post(conn, 'system', channel, 'brief', brief)
     pre = adapter_call(conn, f, 'kickoff_confirmed', feature_view(conn, f, key)) if by else None
     if by and isinstance(pre, dict) and pre.get('confirmed'):
@@ -3017,9 +3043,9 @@ def grant_kickoff(conn, f, key, who, exec_cfg=None, budget_cfg=None):
     if exec_cfg:
         data['exec'] = check_exec(exec_cfg)
     if budget_cfg is not None:
-        data['budget'] = normalize_budget(budget_cfg, default_total=True)
+        data['budget'] = normalize_budget(budget_cfg, default_total=True, kind=budget_kind_of(data), fallback=project_budget_total(f))
     elif feature_budget_missing(data):
-        data['budget'] = normalize_budget(rmeta.get('budget'), default_total=True)
+        data['budget'] = normalize_budget(rmeta.get('budget'), default_total=True, kind=budget_kind_of(data), fallback=project_budget_total(f))
     data['kickoff'] = 'approved'
     save_state(f, key, data)
     if exec_cfg:
@@ -9713,6 +9739,38 @@ def exec_usable(ex, limit_pct=None):
     return True, ''
 
 
+def model_source(conn, c, launch_ex, fb_info, st):
+    """新会话的模型来源（#179）：额度降级（原预设或平台不能用、换了备选）> 用户选择（对话或开工卡上选的）> 配置（角色默认或预设）> 默认（什么都没定，用 CLI 自己的默认）。"""
+    if (fb_info and fb_info.get('switched')) or not st.get('ok'):
+        return '额度降级'
+    p = get_pref(conn, channel_of(c))
+    if p.get('preset') or any(p.get(k) for k in ('provider', *MODEL_KEY.values())) or feature_exec(conn, c):
+        return '用户选择'
+    if (launch_ex or {}).get('preset') or (launch_ex or {}).get('model'):
+        return '配置'
+    return '默认'
+
+
+def _exec_key(ex):
+    ex = ex or {}
+    return (ex.get('cli') or 'claude', ex.get('preset') or '', ex.get('model') or '', ex.get('effort') or '')
+
+
+def previous_session_exec(conn, c):
+    """同一项目、同一角色上一个新会话的执行配置（session-exec 事件）；没有返回 None（#179，目前只用于子脑）。"""
+    if not c.get('film_id'):
+        return None
+    r = one(conn, 'SELECT detail FROM events WHERE kind="session-exec" AND film_id=? AND role=? ORDER BY id DESC LIMIT 1',
+            c['film_id'], c['role'])
+    if not r:
+        return None
+    try:
+        d = json.loads(r.get('detail') or '{}')
+    except ValueError:
+        return None
+    return dict(cli=d.get('cli') or 'claude', model=d.get('model') or '', effort=d.get('effort') or '', preset=d.get('preset') or '')
+
+
 def launch_exec_note(conn, c, prov, launch_ex, fb_info, st):
     """自迭代 #174：新会话启动时记下实际用的平台 / 模型和选择原因；执行者实际配置和开工卡批的不一样时在功能频道说一句。"""
     ex = dict(launch_ex or {}, cli=prov)
@@ -9724,8 +9782,14 @@ def launch_exec_note(conn, c, prov, launch_ex, fb_info, st):
         why = f'额度回退：主预设「{fb_info["from_name"]}」不能用（{fb_info["reason"]}），用备选「{fb_info["to_name"]}」'
     else:
         why = exec_source(conn, c)
+    src = model_source(conn, c, launch_ex, fb_info, st)
+    prev = previous_session_exec(conn, c)
     log_event(conn, 'session-exec', c, cli=prov, model=ex.get('model') or '', effort=ex.get('effort') or '',
-              preset=ex.get('preset') or '', why=why)
+              preset=ex.get('preset') or '', why=why, source=src)
+    if c['role'] == 'producer' and c['film_id'] and prev is not None and _exec_key(prev) != _exec_key(ex):
+        # #179：同一项目的子脑，这次的模型和上一个会话不一样：项目对话说一句原因
+        notice(conn, channel_of(c), f'「{c["name"]}」这次用{exec_brief(ex)}，上一个会话用的是{exec_brief(prev)}。'
+                                   f'原因：{why}（来源：{src}）')
     if c['role'] != 'crew' or not c['film_id'] or not c['seq_key']:
         return
     card = kickoff_card_exec(conn, c['film_id'], c['seq_key'])
@@ -14867,11 +14931,7 @@ def cmd_pitch(args):
         pfile = Path(args.plan).expanduser()
         if not pfile.is_file():
             fail('not_found', f'找不到方案文件：{pfile}', fix='检查 --plan 路径是否存在', exit_code=EXIT_NOT_FOUND)
-        plan = pfile.read_text()
-        if not getattr(args, 'budget', None) and not parse_plan_budget(plan)['total']:      # 自迭代 #171：开工卡上必须有合计预算
-            fail('missing_budget', '方案缺 token 预算：写一行「token 上限：合计 N 万 / 单会话 M 万」（含缓存读写），或加 --budget <合计>',
-                 fix=f'在 {pfile} 里补「token 上限：合计 3000万 / 单会话 8000万」后重试，或 mashu new-feature … --budget 3000万',
-                 exit_code=EXIT_RULE)
+        plan = pfile.read_text()     # 方案没写 token 预算不再拒发：pitch() 按类型补默认并在频道说明（#175）
     preset_arg = getattr(args, 'preset', None)
     if preset_arg and (args.cli or getattr(args, 'cli_account', None)):
         fail('usage_error', '--preset 不能和 --cli / --cli-account 同时使用',
