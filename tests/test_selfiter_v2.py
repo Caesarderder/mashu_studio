@@ -338,7 +338,8 @@ class TestMaterialV2(V2Base):
         text = selfiter.sec_usage_anomaly(self.conn, now - DAY)
         self.assertIn(f'#{cam["id"]}「{cam["name"]}」', text)
         self.assertIn('超过 5 倍的 1 个', text)
-        self.assertNotIn('预算', text)                                          # 12-02 用户定：用量报告不再对照预算
+        self.assertIn('预算 100 万（合计）', text)
+        self.assertIn('超出', text)
         self.assertIn('5.0 倍', text)                                            # 今天 5000 万 vs 前 3 天均 1000 万
 
     def test_user_ops_counts_and_cues(self):

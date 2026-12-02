@@ -172,6 +172,46 @@ class TestPausedArchive(SelfIter1202Base):
         self.assertIn('停止：客户取消', msg['text'])
 
 
+class TestBudgetHoldCardArchiveOption(SelfIter1202Base):
+    """#115：超预算挂起卡在功能已完成或已并入时不再给「归档」选项。"""
+
+    def _over_budget_card(self, slug, blocker=None, done=False):
+        f, key, cam = self.new_feature(slug)
+        data = studio.seq_state(f, key)
+        data['budget'] = {'total': 1000}
+        if blocker:
+            data['blocker'] = blocker
+        if done:
+            for st in data.get('stages') or []:
+                st['status'] = '已完成'
+            data['stages'] = data.get('stages') or [dict(id=1, title='做', status='已完成', updated_at=studio.now_iso(), note='')]
+        studio.save_state(f, key, data)
+        self.conn.execute('UPDATE cameras SET tokens_in=5000, state="ended" WHERE id=?', (cam['id'],))
+        self.conn.commit()
+        f = studio.film(self.conn, f['id'])
+        c = studio.camera(self.conn, cam['id'])
+        with mock.patch.object(studio, 'wrote_handoff', return_value=True), \
+                mock.patch.object(studio, 'end_camera'), mock.patch.object(studio, 'notice'):
+            held = studio.budget_hold_on_handoff(self.conn, c, f)
+        self.assertTrue(held)
+        card = studio.one(self.conn, 'SELECT text FROM reports WHERE dedupe_key LIKE "budget-hold:%" ORDER BY id DESC LIMIT 1')
+        self.assertIsNotNone(card)
+        return card['text']
+
+    def test_open_feature_keeps_archive_option(self):
+        text = self._over_budget_card('feat-over-open')
+        self.assertIn('不做了就 `mashu stop` / 归档', text)
+
+    def test_done_feature_drops_archive_option(self):
+        text = self._over_budget_card('feat-over-done', done=True)
+        self.assertNotIn('归档', text)
+        self.assertIn('--confirm-over', text)
+
+    def test_merged_feature_drops_archive_option(self):
+        text = self._over_budget_card('feat-over-merged', blocker='并入 #5')
+        self.assertNotIn('归档', text)
+
+
 class TestPushScope(SelfIter1202Base):
     """#119：受保护分支推送按批复范围核对。"""
 

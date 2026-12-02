@@ -110,15 +110,16 @@ class TestSessionBudget(Base):
         return key, cam
 
     def test_session_budget_removed_no_session_reminder_or_block(self):
-        # 12-02 用户定：预算不再提醒、不拦工具调用、不挂起（用量到 90% 也照常干活，没有 80% 提醒）
+        # 12-02 用户取消单会话预算：会话用量不再提醒、不拦工具调用，只看功能合计（合计 1 亿，用到 90% → 只发一次 80% 提醒）
         key, cam = self._crew_at(0.9)
-        self.assertFalse(hasattr(studio, 'budget_guard'))
+        studio.budget_guard(self.conn)
+        studio.budget_guard(self.conn)
         self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM events WHERE kind LIKE "budget-sess%"')['n'], 0)
         self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM messages WHERE instr(text, "单会话") > 0')['n'], 0)
         self.assertFalse(studio.meta_get(self.conn, f'budget_sess_stop:{cam["id"]}'))
         for tool, ti in (('Bash', {'command': 'ls -la'}), ('Edit', {'file_path': 'a.py'}), ('Read', {'file_path': 'a.py'})):
             self.assertEqual(self.pretool(cam, tool, ti), '', (tool, ti))
-        self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM reports WHERE instr(summary, "预算 80%") > 0')['n'], 0)
+        self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM reports WHERE instr(summary, "预算 80%") > 0')['n'], 1)
         # 旧的会话预算参数仍可传入但被忽略（兼容旧命令）
         f = studio.film(self.conn, 'demo')
         studio.set_feature_budget(self.conn, f, key, budget='1.2亿')
@@ -146,11 +147,8 @@ class TestSessionBudget(Base):
             studio.cmd_seq(args)
         self.assertEqual(cm.exception.code, 'reason_required')
 
-    def test_producer_prompt_has_no_token_budget_nudge(self):
-        # 12-02 用户定：子脑派执行者不再考虑 token 预算
-        text = (ROOT / 'mashu/prompts/producer.md').read_text()
-        self.assertNotIn('token 预算', text)
-        self.assertNotIn('--budget', text)
+    def test_producer_prompt_keeps_model_scale_guidance(self):
+        self.assertIn('Claude 与 Gemini 的 token 量级差别很大', (ROOT / 'mashu/prompts/producer.md').read_text())
 
 class TestReplyLanguage(Base):
     """#104：英文正文触发一次中文重发提醒；代码块 / 报错 / 中文 / （无）不误报；同轮不重复。"""

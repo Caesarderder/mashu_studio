@@ -1836,6 +1836,12 @@ def apply_idle_action(conn, f, c0, act):
                           summary=f'{channel} 交班空转（{n} 次），等子脑决定怎么收敛', holder='producer')
             log_event(conn, 'handoff-loop', c, level='warn', value=n)
             return
+        # #77：适配器交班拉起新会话也走同一个结构化预算校验，防止绕过
+        try:
+            ensure_crew_budget(conn, f, key)
+        except ValueError as exc:
+            notice(conn, channel, f'「{c["name"]}」交班后暂缓拉起新会话：{exc}')
+            return
         name = pick_song(conn, f['id'], key)
         create_camera(conn, 'crew', f['id'], key, continue_prompt(f, key, act.get('prompt') or ''), name=name)
         notice(conn, channel, f'「{c["name"]}」交班' + (f'：{note}' if note else '') + f'；由新会话「{name}」接手')
@@ -2302,7 +2308,7 @@ def camera_tokens(c):
 
 
 def feature_total_tokens(conn, film_id, key):
-    """功能累计 token（含缓存读写）：复用同一口径给用量展示与自迭代用量异常统计（#83）。
+    """功能累计 token（含缓存读写）：复用同一口径给 budget_guard 与自迭代用量异常统计（#83）。
     使用 COALESCE 防 NULL 列清零，并把未刷入 usage 表的进行中会话一并计入。"""
     tok_expr = 'COALESCE(tokens_in,0)+COALESCE(tokens_out,0)+COALESCE(cache_read,0)+COALESCE(cache_write,0)'
     r = one(conn, f'SELECT SUM({tok_expr}) AS tok FROM usage WHERE film_id=? AND seq_key=?', film_id, key)
@@ -2316,9 +2322,35 @@ def feature_total_tokens(conn, film_id, key):
     return max(c_tok, u_tok + live_unflushed)
 
 
+def notify_budget_missing(conn, f, key):
+    """无完整结构化预算：给子脑发卡（去重），避免静默卡死也避免默认放行。"""
+    used = feature_total_tokens(conn, f['id'], key)
+    ref = f'{f["id"]}/{seq_num(key) if seq_num(key) is not None else key}'
+    dk = f'budget-missing:{f["id"]}/{key}'
+    text = (f'功能 {seq_label(f, key)} 尚未设置完整的结构化 token 预算（累计已用 {fmt_tokens(used)}），'
+            f'调度器已暂缓拉起执行者。\n请补写预算（若已超额加 `--confirm-over`）：\n'
+            f'`mashu feature budget --ref {ref} --budget <合计>`')
+    return create_report(conn, 'ask', None, f['id'], key, text,
+                         summary=f'{seq_label(f, key)} 缺少 token 预算，拉起前请补写',
+                         options=['已补写预算', '暂不拉起'], holder='producer', dedupe_key=dk)
+
+
+def ensure_crew_budget(conn, f, key, *, notify=True):
+    """拉起执行者前的统一预算校验入口（request_crew / deliver / 交班 / relaunch / fresh_session 共用，#77）。"""
+    data = seq_state(f, key)
+    ok, why = validate_feature_budget(data)
+    if ok:
+        return data['budget']
+    if notify:
+        notify_budget_missing(conn, f, key)
+    ref = f'{f["id"]}/{seq_num(key) if seq_num(key) is not None else key}'
+    raise ValueError(f'{seq_label(f, key)} 尚未设置结构化 token 预算（{why}），拉起执行者前请先补写预算：'
+                     f'mashu feature budget --ref {ref} --budget <合计>')
+
+
 def set_feature_budget(conn, f, key, budget=None, confirm_over=False, actor='子脑',
                       reason=None, remaining=None):
-    """给功能写入结构化 token 预算（只记账，不提醒、不拦截、不挂起）。
+    """给功能写入结构化 token 预算，并自动结案挂着的缺预算提醒卡。
     追加（调高合计或确认超额）从第 2 次起必须写明原因（reason）和剩余工作量（remaining），否则拒收（#98）。"""
     data = seq_state(f, key)
     if not data:
@@ -2345,9 +2377,77 @@ def set_feature_budget(conn, f, key, budget=None, confirm_over=False, actor='子
         b['confirmed_tokens'] = used
     data['budget'] = b
     save_state(f, key, data)
+    # 自动结案对应的「缺少 token 预算」卡
+    dk = f'budget-missing:{f["id"]}/{key}'
+    for r in rows(conn, 'SELECT id FROM reports WHERE status="open" AND dedupe_key=?', dk):
+        close_report(conn, r['id'], f'已补写预算：{budget_label(b)}', actor, status='closed')
     audit(conn, actor, 'set-budget', f['id'], key, budget_label(b) + ('（已确认超额）' if confirm_over else ''))
     notice(conn, f'{f["id"]}/{key}', f'已设置 token 预算：{budget_label(b)}' + ('（已确认超额继续）' if confirm_over else ''))
+    if data.get('budget_hold') and not feature_over_budget(conn, f, key, data):
+        release_budget_hold(conn, f, key, data, f'{actor}已追加预算：{budget_label(b)}')
     return b
+
+
+BUDGET_HOLD_PREFIX = '功能累计 token 超预算'
+
+
+def feature_over_budget(conn, f, key, data=None):
+    """功能累计 token 达到合计预算（含 rules.md 默认）且子脑没对这个上限确认超额：返回 (已用, 上限)，否则 None。"""
+    data = seq_state(f, key) if data is None else data
+    b = (data or {}).get('budget') if isinstance((data or {}).get('budget'), dict) else {}
+    lim = feature_budget_total(f, b)
+    if not lim:
+        return None
+    used = feature_total_tokens(conn, f['id'], key)
+    if used < lim or (b.get('confirmed_over_at') and int(b.get('confirmed_tokens') or 0) >= lim):
+        return None
+    return used, lim
+
+
+def budget_hold_on_handoff(conn, c, f):
+    """执行者交接换会话前：功能累计超预算且没确认超额 → 不拉起接班会话，功能标阻塞，确保子脑手上有追加预算的卡。返回是否挂起。"""
+    key = c['seq_key']
+    data = seq_state(f, key)
+    over = feature_over_budget(conn, f, key, data) if data is not None else None
+    if not over:
+        return False
+    used, lim = over
+    ref = f'{f["id"]}/{seq_num(key) if seq_num(key) is not None else key}'
+    # #115：功能已完成或已并入时，超预算卡不再给「归档」选项
+    can_archive = not seq_done(data) and '并入' not in (data.get('blocker') or '')
+    data['blocker'] = (f'{BUDGET_HOLD_PREFIX}（{fmt_tokens(used)} / {fmt_tokens(lim)}），等子脑追加预算'
+                       f'（mashu feature budget --ref {ref} --budget <新合计> 或 --confirm-over）后再续')
+    data['budget_hold'] = True
+    save_state(f, key, data)
+    if not one(conn, 'SELECT id FROM reports WHERE status="open" AND film_id=? AND seq_key=? AND '
+                     '(dedupe_key LIKE "budget-total:%" OR dedupe_key LIKE "budget-hold:%")', f['id'], key):
+        create_report(conn, 'ask', None, f['id'], key,
+                      f'{seq_label(f, key)} 功能累计已用 {fmt_tokens(used)}，超过合计预算 {fmt_tokens(lim)}；执行者要交接换会话，'
+                      f'调度器先不拉起接班会话、功能已挂起。\n追加预算：`mashu feature budget --ref {ref} --budget <新合计>`；'
+                      f'确认超额继续：`mashu feature budget --ref {ref} --confirm-over`' +
+                      ('；不做了就 `mashu stop` / 归档。' if can_archive else '。'),
+                      summary=f'{seq_label(f, key)} 功能 token 超预算，交接前等追加', options=['追加预算继续', '暂停功能'],
+                      holder='producer', dedupe_key=f'budget-hold:{f["id"]}/{key}:{lim}', auto_supersede=False)
+    if not wrote_handoff(c):
+        auto_handoff(conn, c, '功能累计 token 超预算，交接时挂起')
+    end_camera(conn, c['id'], 'wrap', data['blocker'])
+    notice(conn, channel_of(c), f'「{c["name"]}」交接后不自动续会话：{data["blocker"]}')
+    log_event(conn, 'budget-hold', c, level='warn', value=used, limit=lim)
+    return True
+
+
+def release_budget_hold(conn, f, key, data, why):
+    """子脑追加预算 / 确认超额后：清掉超预算挂起，结案对应的卡，给功能发消息拉起执行者从 handoff 续做。"""
+    data.pop('budget_hold', None)
+    if (data.get('blocker') or '').startswith(BUDGET_HOLD_PREFIX):
+        data['blocker'] = ''
+    save_state(f, key, data)
+    for r in rows(conn, 'SELECT id FROM reports WHERE status="open" AND film_id=? AND seq_key=? AND '
+                        '(dedupe_key LIKE "budget-total:%" OR dedupe_key LIKE "budget-hold:%")', f['id'], key):
+        close_report(conn, r['id'], why, 'producer', status='closed')
+    ch = f'{f["id"]}/{key}'
+    if not data.get('blocker') and not seq_done(data) and not active_crew(conn, f['id'], key):
+        post(conn, 'system', ch, 'note', f'[系统] {why}。超预算挂起已解除，先读 handoff.md，按「下一步」续做。', target=f'crew:{ch}')
 
 
 _SLEEP_RX = re.compile(r'(?:^|[;&|\n(]\s*|\bdo\s+|\bthen\s+)sleep\s+(\d+(?:\.\d+)?)([smhd]?)\b')
@@ -2387,6 +2487,52 @@ def platform_of_model(model):
     if any(k in m for k in ('claude', 'opus', 'sonnet', 'haiku', 'fable')):
         return 'claude'
     return None
+
+
+def budget_guard(conn):
+    """功能合计 token 预算巡检（含缓存读写）。单会话 token 预算已取消（12-02 用户定：更自由），不再看会话用量：
+    - 功能累计到合计的 80%：给子脑发一条提醒（每个合计只一次）；
+    - 功能累计超合计：给子脑发一张卡（每档只发一次，不强杀）。"""
+    for c in rows(conn, f'SELECT * FROM cameras WHERE state IN {LIVE} AND wrap_reason IS NULL'):
+        if camera_tokens(c) <= 0:
+            continue
+        f = film(conn, c['film_id']) if c['film_id'] else None
+        data = seq_state(f, c['seq_key']) if (f and c['seq_key']) else None
+        b = (data or {}).get('budget') if isinstance((data or {}).get('budget'), dict) else {}
+        if c['role'] == 'crew' and f and c['seq_key']:
+            tot_lim = feature_budget_total(f, b)      # 没写合计就用项目 rules.md 的「token 上限」
+            if tot_lim and int(tot_lim) > 0:
+                feat_tok = feature_total_tokens(conn, f['id'], c['seq_key'])
+                if int(tot_lim) * 0.8 <= feat_tok < int(tot_lim):
+                    k80 = f'budget_80:{f["id"]}/{c["seq_key"]}'
+                    if meta_get(conn, k80) != str(int(tot_lim)):
+                        meta_set(conn, k80, str(int(tot_lim)))
+                        log_event(conn, 'budget-feature-80', c, value=feat_tok, limit=int(tot_lim))
+                        create_report(
+                            conn, 'tell', None, f['id'], c['seq_key'],
+                            f'{seq_label(f, c["seq_key"])} 功能累计已用 {fmt_tokens(feat_tok)}，到合计预算 {fmt_tokens(tot_lim)} 的 '
+                            f'{feat_tok / int(tot_lim):.0%}。超过 100% 后执行者交接时不再自动续会话，要追加的话提前 '
+                            f'`mashu feature budget --ref {f["id"]}/{seq_num(c["seq_key"])} --budget <新合计>`。',
+                            summary=f'{seq_label(f, c["seq_key"])} 功能 token 已用到预算 80%', holder='producer', msg_type='fyi',
+                            dedupe_key=f'budget-80:{f["id"]}/{c["seq_key"]}:{int(tot_lim)}',
+                        )
+                confirmed_tok = int(b.get('confirmed_tokens') or 0) if b.get('confirmed_over_at') else 0
+                if feat_tok >= int(tot_lim) and (not confirmed_tok or feat_tok > confirmed_tok):
+                    kt = f'budget_total:{f["id"]}/{c["seq_key"]}'
+                    stamp = f'{int(tot_lim)}:{b.get("confirmed_over_at", "")}'
+                    if meta_get(conn, kt) != stamp:
+                        meta_set(conn, kt, stamp)
+                        log_event(conn, 'budget-feature-exceeded', c, level='warn', value=feat_tok, limit=int(tot_lim))
+                        create_report(
+                            conn, 'ask', None, f['id'], c['seq_key'],
+                            f'{seq_label(f, c["seq_key"])} 功能累计已用 {fmt_tokens(feat_tok)}，'
+                            f'超过功能合计预算（{fmt_tokens(tot_lim)}）（不强杀；执行者下次交接时不自动续会话，等你决定）。'
+                            f'请决定追加预算（`mashu feature budget --ref {f["id"]}/{seq_num(c["seq_key"])} --budget <新合计>`，'
+                            f'或 `--confirm-over` 确认超额继续）或暂停。',
+                            summary=f'{seq_label(f, c["seq_key"])} 功能合计 token 超预算',
+                            options=['追加预算继续', '暂停功能'], holder='producer',
+                            dedupe_key=f'budget-total:{f["id"]}/{c["seq_key"]}:{stamp}',
+                        )
 
 
 _FEATURE_DIR_RE = re.compile(r'^(\d+)-([A-Za-z0-9][\w.-]*)$')
@@ -2897,6 +3043,7 @@ def request_crew(conn, f, key, prompt, resume_sid=None, last_from=None):
         return cur, False
     if kickoff_pending(f, key):
         raise ValueError(f'{seq_label(f, key)} 还没经用户批准开工，不能派执行者')
+    ensure_crew_budget(conn, f, key)
     data = seq_state(f, key)
     was_arch = bool(seq_flag(conn, f, key, 'archive', data))
     if was_arch:
@@ -3138,6 +3285,13 @@ def relaunch(conn, c, forced=False):
     elif c['role'] == 'producer':
         prompt = producer_prompt(f, f'[系统] 你是子脑换上的新会话。{tip}')
     else:
+        # #77：上下文交接换执行者会话前也走统一预算校验，防绕过
+        if f and c['seq_key']:
+            ok_b, _ = validate_feature_budget(seq_state(f, c['seq_key']))
+            if not ok_b:
+                notify_budget_missing(conn, f, c['seq_key'])
+                notice(conn, channel_of(c), f'「{c["name"]}」交接后因缺少结构化 token 预算暂缓拉起新会话，已发卡请子脑补写预算')
+                return None
         prompt = continue_prompt(f, c['seq_key'], f'[系统] {tip}')
     new = create_camera(conn, c['role'], c['film_id'], c['seq_key'], prompt, name=c['name'], quiet=True)
     post(conn, 'system', channel_of(c), 'handover',
@@ -5946,6 +6100,10 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
         meta['exec'] = ex
         if '执行者：' not in q:
             q = q + f'\n\n执行者：{exec_label(ex["cli"], ex["model"], ex["effort"])}'
+        bud = (seq_state(kf, key) or {}).get('budget')
+        if not (isinstance(bud, dict) and bud.get('total')):         # 自迭代 #171：没有合计预算不发开工卡
+            fail('missing_budget', f'{seq_label(kf, key)} 没有 token 合计预算，先补写再申请开工',
+                 fix=f'mashu feature budget --ref {kf["id"]}/{seq_num(key)} --budget <合计> --session-budget 8000万', exit_code=EXIT_RULE)
         plan = seq_dir(kf, key) / 'docs' / 'plan.md'
         if plan.exists() and 'plan.md' not in q:
             q = q + f'\n\n方案（docs/plan.md）：\n{plan.read_text()}'
@@ -7416,11 +7574,15 @@ def digest_text(conn, since):
     for r in dg:
         out.append(f'   - {r["summary"]}')
     out.append('4. 各项目进度：')
-    stuck = []
+    stuck, nobud = [], []
     for f in films(conn):
         cnt = {}
         for s in sequences(conn, f):
             data = seq_state(f, s['key'])
+            if data and not seq_done(data) and not seq_flag(conn, f, s['key'], 'archive', data) \
+                    and not feature_budget_total(f, data.get('budget')):        # 自迭代 #171：在办功能没有合计预算
+                nobud.append(f'{seq_label(f, s["key"])}（已用 {fmt_tokens(feature_total_tokens(conn, f["id"], s["key"]))}）：'
+                             f'`mashu feature budget --ref {f["id"]}/{seq_num(s["key"])} --budget <合计>`')
             k = done_label(data) if seq_done(data) else ('阻塞' if (data or {}).get('blocker') else '进行中')
             cnt[k] = cnt.get(k, 0) + 1
             if (data or {}).get('blocker'):
@@ -7442,6 +7604,9 @@ def digest_text(conn, since):
                          f'{tok / 1e6:.1f}M token（中位约 22 分钟、9M）：让子脑核对阶段进度，是否该拆小或换方向')
     out.append('5. 风险与停滞：' + ('无' if not stuck else ''))
     out += [f'   - {x}' for x in stuck[:15]]
+    if nobud:
+        out.append(f'   - 没写 token 合计预算的在办功能 {len(nobud)} 个：转给对应项目子脑当天补写（mashu send <项目子脑> …）')
+        out += [f'     · {x}' for x in nobud[:20]]
     closed = rows(conn, 'SELECT * FROM reports WHERE answered_by="executive" AND closed_at>? AND kind NOT IN '
                         '("tell","report","stage-done","sequence-done")', since)
     waits = sorted((r['closed_at'] - (r['holder_since'] or r['created_at'])) / 60 for r in closed)
@@ -7753,6 +7918,8 @@ def handle_wrap(conn, c):
             end_camera(conn, c['id'], 'wrap', reason)
             notice(conn, channel_of(c), f'「{c["name"]}」收工：{reason}')
             return
+        if budget_hold_on_handoff(conn, c, f):      # 功能累计超预算没确认：不续会话，等子脑追加
+            return
     if c['role'] == 'crew':
         # 换会话空转保护：198 曾在功能状态没标完成时，每 20 秒换一个新会话（每个都说「做完了」又 finish）
         n = one(conn, 'SELECT COUNT(*) AS n FROM cameras WHERE film_id=? AND seq_key IS ? AND ended_reason LIKE "handoff%" AND updated>?',
@@ -7839,7 +8006,7 @@ def idle_nudge_candidate(conn, c):
         return None
     f = film(conn, c['film_id'])
     data = seq_state(f, c['seq_key']) if f else None
-    if not data or seq_done(data) or data.get('blocker') or kickoff_pending(f, c['seq_key']):
+    if not data or seq_done(data) or data.get('blocker') or data.get('budget_hold') or kickoff_pending(f, c['seq_key']):
         return None
     srow = one(conn, 'SELECT archived FROM sequences WHERE film_id=? AND key=?', f['id'], c['seq_key'])
     if (srow or {}).get('archived'):
@@ -8106,6 +8273,10 @@ def deliver(conn):
                 continue
             if crash_looping(conn, 'crew', film_id, key) or kickoff_pending(f, key):
                 continue        # 没批准开工：消息留着，批准后执行者启动时一起收到
+            ok_b, _ = validate_feature_budget(seq_state(f, key))
+            if not ok_b:
+                notify_budget_missing(conn, f, key)
+                continue        # 无完整结构化预算：提醒子脑补写预算，不静默卡死也不默认放行（#77）
             d_held = seq_state(f, key)
             was_arch = bool(seq_flag(conn, f, key, 'archive', d_held))
             wake_reason = f'消息唤起（{last_from}）：{(msgs[-1]["text"] or "")[:80]}'
@@ -8360,6 +8531,7 @@ def _tick(conn, steps=None):
     _run('adapters_tick', adapters_tick, conn, threaded=ADAPTER_THREADED)
     _run('accounts_tick', accounts_tick, conn)
     _run('refresh_running_usage', refresh_running_usage, conn)
+    _run('budget_guard', budget_guard, conn)
     _run('report_timeouts', report_timeouts, conn)
     _run('release_intent', release_intent_safe, conn)          # #110：麻薯功能合入 main 后替主脑请发布（每个 HEAD 一次）
     _run('triage_reports', triage_reports, conn)
@@ -10079,6 +10251,8 @@ def fresh_session(conn, channel, by='用户'):
     role = 'assistant' if channel == 'assistant' else ('crew' if key else 'producer')
     if c and c['wrap_reason']:
         return f'「{c["name"]}」正在交接，等它换完再开'
+    if role == 'crew' and f and key:
+        ensure_crew_budget(conn, f, key)
     if c:
         conn.execute('UPDATE cameras SET state="ended", ended_reason="new", wrap_reason=NULL, updated=? WHERE id=?', (time.time(), c['id']))
         conn.commit()
@@ -12498,7 +12672,7 @@ ARCHIVE_PAUSE_WORDS = ('暂停', '并入', '不做', '停止')     # #115：阻�
 
 def paused_archive_candidate(data):
     blk = str((data or {}).get('blocker') or '')
-    return bool(blk) and any(w in blk for w in ARCHIVE_PAUSE_WORDS)
+    return bool(blk) and any(w in blk for w in ARCHIVE_PAUSE_WORDS) and not blk.startswith(BUDGET_HOLD_PREFIX)
 
 
 def _state_updated_ts(data):
@@ -14694,6 +14868,10 @@ def cmd_pitch(args):
         if not pfile.is_file():
             fail('not_found', f'找不到方案文件：{pfile}', fix='检查 --plan 路径是否存在', exit_code=EXIT_NOT_FOUND)
         plan = pfile.read_text()
+        if not getattr(args, 'budget', None) and not parse_plan_budget(plan)['total']:      # 自迭代 #171：开工卡上必须有合计预算
+            fail('missing_budget', '方案缺 token 预算：写一行「token 上限：合计 N 万 / 单会话 M 万」（含缓存读写），或加 --budget <合计>',
+                 fix=f'在 {pfile} 里补「token 上限：合计 3000万 / 单会话 8000万」后重试，或 mashu new-feature … --budget 3000万',
+                 exit_code=EXIT_RULE)
     preset_arg = getattr(args, 'preset', None)
     if preset_arg and (args.cli or getattr(args, 'cli_account', None)):
         fail('usage_error', '--preset 不能和 --cli / --cli-account 同时使用',

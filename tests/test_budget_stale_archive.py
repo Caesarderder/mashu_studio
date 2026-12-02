@@ -123,22 +123,39 @@ class BudgetStaleArchiveTest(unittest.TestCase):
         self.assertEqual(json.loads(r['meta'])['budget']['total'], 40_000_000)
         self.assertIn('token 预算', r['text'])
 
-    def test_over_budget_feature_sends_no_reminder_or_card(self):
-        # 12-02 用户定：预算不提醒、不发卡、不挂起。功能用量超合计（4000 万）、会话用量 2 亿，都只记账，子脑和执行者照常干活
+    def test_budget_guard_feature_total_80_and_over_card_no_session_limit(self):
+        # 12-02 取消单会话预算：只看功能合计（合计 4000 万：80% = 3200 万，超额 = 4000 万），会话用量再大也不提醒
         f, key, cam = studio.pitch(self.conn, 'demo', 'bg', '预算巡检', budget='4000万')
-        self.conn.execute('UPDATE cameras SET state="running", tokens_in=35000000, cache_read=6000000 WHERE id=?', (cam['id'],))
+        self.conn.execute('UPDATE cameras SET state="running", tokens_in=15000000, cache_read=6000000 WHERE id=?', (cam['id'],))
         self.conn.commit()
-        self.assertFalse(hasattr(studio, 'budget_guard'))
-        self._make_producer(state='running', tokens=200_000_000)
-        self._make_assistant(state='running', tokens=200_000_000)
+        studio.budget_guard(self.conn)          # 21M < 32M：什么都不发
         self.assertEqual(studio.rows(self.conn, 'SELECT * FROM messages WHERE target=? AND kind="notice"', f'crew:demo/{key}'), [])
         self.assertEqual(studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND holder="producer"', key), [])
+        # 到 80%（34M）：给子脑发一条功能 80% 提醒，只一次
+        self.conn.execute('UPDATE cameras SET tokens_in=25000000, cache_read=9000000 WHERE id=?', (cam['id'],))
+        self.conn.commit()
+        studio.budget_guard(self.conn)
+        studio.budget_guard(self.conn)
+        reps = studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND holder="producer"', key)
+        self.assertEqual(len(reps), 1)
+        self.assertIn('80%', reps[0]['summary'])
+        # 超过合计（41M）：再发一张超预算卡，不强杀
+        self.conn.execute('UPDATE cameras SET tokens_in=35000000, cache_read=6000000 WHERE id=?', (cam['id'],))
+        self.conn.commit()
+        studio.budget_guard(self.conn)
+        reps = studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND holder="producer"', key)
+        self.assertEqual(len(reps), 2)
+        self.assertTrue(any('合计 token 超预算' in r['summary'] for r in reps))
+        self.assertEqual(studio.camera(self.conn, cam['id'])['state'], 'running')
+        # 子脑和主脑会话用量 2 亿也不再提醒换会话
+        self._make_producer(state='running', tokens=200_000_000)
+        self._make_assistant(state='running', tokens=200_000_000)
+        studio.budget_guard(self.conn)
         self.assertEqual(studio.rows(self.conn, 'SELECT * FROM messages WHERE target="producer:demo" AND kind="notice"'), [])
         self.assertEqual(studio.rows(self.conn, 'SELECT * FROM messages WHERE target="assistant" AND kind="notice"'), [])
-        self.assertEqual(studio.camera(self.conn, cam['id'])['state'], 'running')
-        self.assertEqual(studio.feature_total_tokens(self.conn, 'demo', key), 41_000_000)   # 用量照常累计，只用于展示
+        self.assertEqual(len(studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND holder="producer"', key)), 2)
 
-    def test_legacy_feature_missing_budget_launches_without_gate(self):
+    def test_legacy_feature_missing_budget_requires_fill_before_launch(self):
         # 构造存量功能：state.json 没有 budget 字段，且累计已用 1.6 亿
         key = '9-legacy'
         d = studio.seq_dir(self.film, key)
@@ -152,11 +169,26 @@ class BudgetStaleArchiveTest(unittest.TestCase):
                           (studio.today(), 99, 'crew', 'demo', key, 'claude', 160_000_000, 0, 0, 0, 0))
         self.conn.commit()
 
-        # 12-02：缺预算不拦截拉起，也不发缺预算卡（预算只记账）
+        # 1) request_crew 拒绝静默放行，并发卡给子脑
+        with self.assertRaisesRegex(ValueError, '尚未设置结构化 token 预算'):
+            studio.request_crew(self.conn, self.film, key, '继续')
+        reps = studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND status="open" AND holder="producer"', key)
+        self.assertEqual(len(reps), 1)
+        self.assertIn('缺少 token 预算', reps[0]['summary'])
+
+        # 2) deliver 不静默卡死也不默认放行
+        studio.post(self.conn, 'executive', f'demo/{key}', 'chat', '继续吧', target=f'crew:demo/{key}')
+        with mock.patch.object(studio, 'alive_panes', return_value=set()):
+            studio.deliver(self.conn)
+        self.assertIsNone(studio.active_crew(self.conn, 'demo', key))
+
+        # 3) 子脑补写预算后，缺预算卡自动结案，且可以正常拉起执行者
+        studio.set_feature_budget(self.conn, self.film, key, budget='2亿', confirm_over=True)
+        open_reps = studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND status="open"', key)
+        self.assertEqual(len(open_reps), 0)
         cam, created = studio.request_crew(self.conn, self.film, key, '继续')
         self.assertTrue(created)
         self.assertIsNotNone(cam)
-        self.assertEqual(studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND status="open"', key), [])
 
     # ---------- 2. 阻塞卡 2 小时桌面通知 & 挂久按类型分流 ----------
 
@@ -444,26 +476,6 @@ class BudgetStaleArchiveTest(unittest.TestCase):
             self.assertIsNotNone(studio.active_crew(self.conn, 'demo', key))
             aud_actions = {a['action'] for a in studio.rows(self.conn, 'SELECT action FROM audit WHERE film_id="demo" AND seq_key=?', key)}
             self.assertTrue({'sign', 'kickoff', 'kickoff-exec', 'kickoff-budget'}.issubset(aud_actions))
-
-
-class TestBudgetNeverNudgesAgents(unittest.TestCase):
-    """12-02 用户定：子脑和执行者不考虑 token 预算。预算只记账，不提醒、不发卡、不挂起、不拦开工与拉起。"""
-
-    def test_budget_reminder_hold_and_gate_helpers_are_gone(self):
-        for name in ('budget_guard', 'budget_hold_on_handoff', 'release_budget_hold', 'feature_over_budget',
-                     'notify_budget_missing', 'ensure_crew_budget'):
-            self.assertFalse(hasattr(studio, name), name)
-
-    def test_budget_prompts_do_not_ask_agents_to_watch_tokens(self):
-        for rel in ('mashu/prompts/producer.md', 'mashu/prompts/self-iterate.md'):
-            text = (ROOT / rel).read_text()
-            self.assertNotIn('token 预算', text, rel)
-            self.assertNotIn('超预算', text, rel)
-
-    def test_plan_without_budget_line_gets_default_total_not_rejected(self):
-        # 开功能不再因为方案里缺「token 上限」而失败：缺的时候写入默认合计，只用于展示
-        self.assertIsNone(studio.parse_plan_budget('# 方案\n没有预算行\n')['total'])
-        self.assertEqual(studio.normalize_budget(plan='# 方案\n没有预算行\n', default_total=True)['total'], 160_000_000)
 
 
 if __name__ == '__main__':
