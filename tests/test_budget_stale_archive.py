@@ -105,12 +105,11 @@ class BudgetStaleArchiveTest(unittest.TestCase):
         # 默认值：无预算行 → total=None, session=3000万
         b_def = studio.normalize_budget(plan='# 方案\n只做一点小改动。\n')
         self.assertIsNone(b_def['total'])
-        self.assertEqual(b_def['session'], 30_000_000)
+        self.assertNotIn('session', b_def)          # 单会话预算已取消（12-02）
 
         # CLI 参数覆盖方案解析值
-        b_cli = studio.normalize_budget(plan=plan, budget='60M', session_budget='2000万')
+        b_cli = studio.normalize_budget(plan=plan, budget='60M')
         self.assertEqual(b_cli['total'], 60_000_000)
-        self.assertEqual(b_cli['session'], 20_000_000)
 
         # pitch 带方案自动写入 state.budget，且开工卡 meta 携带 budget
         prod = self._make_producer()
@@ -118,62 +117,43 @@ class BudgetStaleArchiveTest(unittest.TestCase):
         self.assertIsNone(cam)
         st = studio.seq_state(f, key)
         self.assertEqual(st['budget']['total'], 40_000_000)
-        self.assertEqual(st['budget']['session'], 25_000_000)
+        self.assertNotIn('session', st['budget'])
         r = studio.one(self.conn, 'SELECT * FROM reports WHERE film_id=? AND seq_key=? AND gate="kickoff"', 'demo', key)
         self.assertIsNotNone(r)
         self.assertEqual(json.loads(r['meta'])['budget']['total'], 40_000_000)
         self.assertIn('token 预算', r['text'])
 
-    def test_budget_guard_1x_once_and_15x_card_and_brains(self):
-        f, key, cam = studio.pitch(self.conn, 'demo', 'bg', '预算巡检', budget='4000万', session_budget='2000万')
+    def test_budget_guard_feature_total_80_and_over_card_no_session_limit(self):
+        # 12-02 取消单会话预算：只看功能合计（合计 4000 万：80% = 3200 万，超额 = 4000 万），会话用量再大也不提醒
+        f, key, cam = studio.pitch(self.conn, 'demo', 'bg', '预算巡检', budget='4000万')
         self.conn.execute('UPDATE cameras SET state="running", tokens_in=15000000, cache_read=6000000 WHERE id=?', (cam['id'],))
         self.conn.commit()
-        # 21M >= 20M (1.0x) → 发一次提醒，不发子脑卡
-        studio.budget_guard(self.conn)
-        msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target=? AND kind="notice"', f'crew:demo/{key}')
-        self.assertEqual(len(msgs), 1)
-        self.assertIn('已达预算', msgs[0]['text'])
-        self.assertIn('finish --reason 上下文交接', msgs[0]['text'])
-        reps = studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND holder="producer"', key)
-        self.assertEqual(len(reps), 0)
-
-        # 再次巡检不重复发 1.0x 提醒
-        studio.budget_guard(self.conn)
-        msgs2 = studio.rows(self.conn, 'SELECT * FROM messages WHERE target=? AND kind="notice"', f'crew:demo/{key}')
-        self.assertEqual(len(msgs2), 1)
-
-        # 达到 1.5x (31M >= 30M) → 给子脑发一张卡，不强杀
-        self.conn.execute('UPDATE cameras SET tokens_in=25000000, cache_read=6000000 WHERE id=?', (cam['id'],))
+        studio.budget_guard(self.conn)          # 21M < 32M：什么都不发
+        self.assertEqual(studio.rows(self.conn, 'SELECT * FROM messages WHERE target=? AND kind="notice"', f'crew:demo/{key}'), [])
+        self.assertEqual(studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND holder="producer"', key), [])
+        # 到 80%（34M）：给子脑发一条功能 80% 提醒，只一次
+        self.conn.execute('UPDATE cameras SET tokens_in=25000000, cache_read=9000000 WHERE id=?', (cam['id'],))
         self.conn.commit()
+        studio.budget_guard(self.conn)
         studio.budget_guard(self.conn)
         reps = studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND holder="producer"', key)
         self.assertEqual(len(reps), 1)
-        self.assertIn('1.5 倍', reps[0]['summary'])
-        self.assertEqual(studio.camera(self.conn, cam['id'])['state'], 'running')
-
-        # 再次巡检不重复发 1.5x 卡
-        studio.budget_guard(self.conn)
-        reps2 = studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND holder="producer"', key)
-        self.assertEqual(len(reps2), 1)
-
-        # 功能合计超过 40M → 给子脑发合计超预算卡
+        self.assertIn('80%', reps[0]['summary'])
+        # 超过合计（41M）：再发一张超预算卡，不强杀
         self.conn.execute('UPDATE cameras SET tokens_in=35000000, cache_read=6000000 WHERE id=?', (cam['id'],))
         self.conn.commit()
         studio.budget_guard(self.conn)
-        reps3 = studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND holder="producer"', key)
-        self.assertEqual(len(reps3), 2)
-        self.assertTrue(any('合计 token 超预算' in r['summary'] for r in reps3))
-
-        # 子脑和主脑同样适用单会话默认 3000 万提醒（不看上下文比例）
-        prod = self._make_producer(state='running', tokens=31_000_000)
-        asst = self._make_assistant(state='running', tokens=32_000_000)
+        reps = studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND holder="producer"', key)
+        self.assertEqual(len(reps), 2)
+        self.assertTrue(any('合计 token 超预算' in r['summary'] for r in reps))
+        self.assertEqual(studio.camera(self.conn, cam['id'])['state'], 'running')
+        # 子脑和主脑会话用量 2 亿也不再提醒换会话
+        self._make_producer(state='running', tokens=200_000_000)
+        self._make_assistant(state='running', tokens=200_000_000)
         studio.budget_guard(self.conn)
-        p_msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target="producer:demo" AND kind="notice"')
-        a_msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target="assistant" AND kind="notice"')
-        self.assertEqual(len(p_msgs), 1)
-        self.assertIn('不看上下文比例', p_msgs[0]['text'])
-        self.assertEqual(len(a_msgs), 1)
-        self.assertIn('换会话', a_msgs[0]['text'])
+        self.assertEqual(studio.rows(self.conn, 'SELECT * FROM messages WHERE target="producer:demo" AND kind="notice"'), [])
+        self.assertEqual(studio.rows(self.conn, 'SELECT * FROM messages WHERE target="assistant" AND kind="notice"'), [])
+        self.assertEqual(len(studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND holder="producer"', key)), 2)
 
     def test_legacy_feature_missing_budget_requires_fill_before_launch(self):
         # 构造存量功能：state.json 没有 budget 字段，且累计已用 1.6 亿
@@ -203,7 +183,7 @@ class BudgetStaleArchiveTest(unittest.TestCase):
         self.assertIsNone(studio.active_crew(self.conn, 'demo', key))
 
         # 3) 子脑补写预算后，缺预算卡自动结案，且可以正常拉起执行者
-        studio.set_feature_budget(self.conn, self.film, key, budget='2亿', session_budget='3000万', confirm_over=True)
+        studio.set_feature_budget(self.conn, self.film, key, budget='2亿', confirm_over=True)
         open_reps = studio.rows(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND status="open"', key)
         self.assertEqual(len(open_reps), 0)
         cam, created = studio.request_crew(self.conn, self.film, key, '继续')
@@ -262,7 +242,7 @@ class BudgetStaleArchiveTest(unittest.TestCase):
     def test_triage_human_only_split_autostop_and_resume_on_reply(self):
         now = 1_800_000_000.0
         old = now - 3 * 3600
-        f, key, cam = studio.pitch(self.conn, 'demo', 'human-wait', '真人卡分流测试', session_budget='3000万')
+        f, key, cam = studio.pitch(self.conn, 'demo', 'human-wait', '真人卡分流测试')
         self.conn.execute('UPDATE cameras SET state="idle", pane="%1", last_active=?, last_stop=? WHERE id=?',
                           (old - 10, old, cam['id']))
         self.conn.commit()
@@ -297,7 +277,7 @@ class BudgetStaleArchiveTest(unittest.TestCase):
         self.assertTrue(len(pending_crew_msgs) >= 1)
 
         # 3) 执行者有后台任务在跑时不自动停止
-        f3, k3, c3 = studio.pitch(self.conn, 'demo', 'human-bg', '后台任务不自动停', session_budget='3000万')
+        f3, k3, c3 = studio.pitch(self.conn, 'demo', 'human-bg', '后台任务不自动停')
         self.conn.execute('UPDATE cameras SET state="idle", pane="%3", last_active=?, last_stop=? WHERE id=?',
                           (old - 10, old, c3['id']))
         self.conn.commit()
@@ -345,7 +325,7 @@ class BudgetStaleArchiveTest(unittest.TestCase):
         sub2 = self.repo / 'game_a' / 'engine'
         subprocess.run(['git', 'clone', str(sub1), str(sub2)], check=True, capture_output=True)
 
-        f, key, cam = studio.pitch(self.conn, 'demo', 'nested', '嵌套仓库测试', touches=['engine/**'], session_budget='3000万')
+        f, key, cam = studio.pitch(self.conn, 'demo', 'nested', '嵌套仓库测试', touches=['engine/**'])
         commits = studio.feature_commits(f, key)
         self.assertEqual(len(commits), 2)
         self.assertEqual({c[0] for c in commits}, {sha1, sha2})
@@ -395,7 +375,7 @@ class BudgetStaleArchiveTest(unittest.TestCase):
     # ---------- 4. 并行同仓提交拦截 ----------
 
     def test_parallel_commit_guard(self):
-        f, k1, c1 = studio.pitch(self.conn, 'demo', 'p1', '功能1', session_budget='3000万')
+        f, k1, c1 = studio.pitch(self.conn, 'demo', 'p1', '功能1')
         self.conn.execute('UPDATE cameras SET state="running" WHERE id=?', (c1['id'],))
         self.conn.commit()
         c1 = studio.camera(self.conn, c1['id'])
@@ -404,7 +384,7 @@ class BudgetStaleArchiveTest(unittest.TestCase):
         self.assertIsNone(studio.parallel_commit_guard(self.conn, c1, f, 'git commit -m "[demo#1] single"'))
 
         # 同仓出现第二个活跃执行者时：不带路径的 commit 被拦，带 -- <路径> 放行
-        _, k2, c2 = studio.pitch(self.conn, 'demo', 'p2', '功能2', session_budget='3000万')
+        _, k2, c2 = studio.pitch(self.conn, 'demo', 'p2', '功能2')
         self.conn.execute('UPDATE cameras SET state="running" WHERE id=?', (c2['id'],))
         self.conn.commit()
 
@@ -419,7 +399,7 @@ class BudgetStaleArchiveTest(unittest.TestCase):
     # ---------- 5. 自动归档条件 & 发话取消归档 & 一键归档 ----------
 
     def test_auto_archive_and_unarchive_on_user_chat_and_archive_all(self):
-        f, key, cam = studio.pitch(self.conn, 'demo', 'arch', '自动归档测试', session_budget='3000万')
+        f, key, cam = studio.pitch(self.conn, 'demo', 'arch', '自动归档测试')
         studio.end_camera(self.conn, cam['id'], 'wrap', '完成')
         old_ts = time.time() - 30 * 3600
         old_iso = time.strftime('%Y-%m-%dT%H:%M:%S+00:00', time.gmtime(old_ts))

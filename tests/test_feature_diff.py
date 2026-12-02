@@ -52,7 +52,7 @@ class FeatureDiffTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_commits_mode(self):
-        f, key, _ = studio.pitch(self.conn, 'demo', 'c', '提交来源', session_budget='3000万')
+        f, key, _ = studio.pitch(self.conn, 'demo', 'c', '提交来源')
         tag = studio.feature_tag(f, key)
         _commit(self.repo, 'a.txt', 'one\nTWO\n', f'{tag} 改第二行')
         _commit(self.repo, 'b.txt', 'new\n', 'unrelated')
@@ -67,7 +67,7 @@ class FeatureDiffTest(unittest.TestCase):
         d = studio.film_docs(self.film)
         d.mkdir(parents=True, exist_ok=True)
         (d / 'worktree.json').write_text(json.dumps(dict(enabled=True)))
-        f, key, cam = studio.pitch(self.conn, 'demo', 'w', 'worktree 来源', session_budget='3000万')
+        f, key, cam = studio.pitch(self.conn, 'demo', 'w', 'worktree 来源')
         studio.prepare_worktree(self.conn, cam)
         wt = Path(studio.feature_worktree(studio.seq_state(f, key))['path'])
         _commit(wt, 'a.txt', 'one\nTWO\n', f'{studio.feature_tag(f, key)} x')

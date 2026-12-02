@@ -159,13 +159,13 @@ class WorktreeStudioTest(unittest.TestCase):
         (d / 'worktree.json').write_text(json.dumps(dict(enabled=True)))
 
     def test_disabled_keeps_old_behavior(self):
-        f, key, cam = studio.pitch(self.conn, 'demo', 'plain', '不开 worktree', session_budget='3000万')
+        f, key, cam = studio.pitch(self.conn, 'demo', 'plain', '不开 worktree')
         studio.prepare_worktree(self.conn, cam)
         self.assertNotIn('worktree', studio.seq_state(f, key))
         self.assertEqual(studio.set_dir(f, key), Path(f['path']))
 
     def test_old_feature_not_migrated(self):
-        f, key, cam = studio.pitch(self.conn, 'demo', 'old', '老功能', session_budget='3000万')
+        f, key, cam = studio.pitch(self.conn, 'demo', 'old', '老功能')
         self.conn.execute('INSERT INTO cameras(role, film_id, seq_key, name, stage_no, state, updated) VALUES(?,?,?,?,?,?,?)',
                           ('crew', f['id'], key, '后来者', 1, 'queued', time.time()))
         self.conn.commit()
@@ -176,7 +176,7 @@ class WorktreeStudioTest(unittest.TestCase):
 
     def test_full_cycle_prepare_finish_land_sweep(self):
         self._enable()
-        f, key, cam = studio.pitch(self.conn, 'demo', 'iso', '隔离功能', touches=['src/**'], session_budget='3000万')
+        f, key, cam = studio.pitch(self.conn, 'demo', 'iso', '隔离功能', touches=['src/**'])
         studio.prepare_worktree(self.conn, cam)
         w = studio.feature_worktree(studio.seq_state(f, key))
         self.assertIsNotNone(w)
@@ -216,7 +216,7 @@ class WorktreeStudioTest(unittest.TestCase):
 
     def test_finish_blocked_on_conflict(self):
         self._enable()
-        f, key, cam = studio.pitch(self.conn, 'demo', 'clash', '冲突功能', session_budget='3000万')
+        f, key, cam = studio.pitch(self.conn, 'demo', 'clash', '冲突功能')
         studio.prepare_worktree(self.conn, cam)
         wt = Path(studio.feature_worktree(studio.seq_state(f, key))['path'])
         tag = studio.feature_tag(f, key)
@@ -234,13 +234,13 @@ class WorktreeStudioTest(unittest.TestCase):
 
     def test_producer_decides_per_feature(self):
         # 工程没有 worktree.json：子脑开功能时 --worktree 就隔离
-        f, key, cam = studio.pitch(self.conn, 'demo', 'iso2', '要隔离', session_budget='3000万', worktree=True)
+        f, key, cam = studio.pitch(self.conn, 'demo', 'iso2', '要隔离', worktree=True)
         self.assertEqual(studio.seq_state(f, key)['worktree_mode'], 'on')
         studio.prepare_worktree(self.conn, cam)
         self.assertIsNotNone(studio.feature_worktree(studio.seq_state(f, key)))
         # 工程默认隔离，子脑对某个小功能 off：不隔离
         self._enable()
-        f, key2, cam2 = studio.pitch(self.conn, 'demo', 'small', '小改动', session_budget='3000万')
+        f, key2, cam2 = studio.pitch(self.conn, 'demo', 'small', '小改动')
         self.conn.execute('DELETE FROM cameras WHERE id=?', (cam2['id'],))
         self.conn.commit()
         studio.set_worktree_mode(self.conn, f, key2, studio.seq_state(f, key2), 'off')
@@ -255,7 +255,7 @@ class WorktreeStudioTest(unittest.TestCase):
         self.assertEqual(cm.exception.code, 'already_started')
 
     def test_off_refused_with_unlanded_work(self):
-        f, key, cam = studio.pitch(self.conn, 'demo', 'busy', '有活', session_budget='3000万', worktree=True)
+        f, key, cam = studio.pitch(self.conn, 'demo', 'busy', '有活', worktree=True)
         studio.prepare_worktree(self.conn, cam)
         wt = Path(studio.feature_worktree(studio.seq_state(f, key))['path'])
         _commit(wt, 'w.txt', 'w\n', f'{studio.feature_tag(f, key)} w')
@@ -265,7 +265,7 @@ class WorktreeStudioTest(unittest.TestCase):
 
     def test_recreate_when_dir_deleted(self):
         self._enable()
-        f, key, cam = studio.pitch(self.conn, 'demo', 'gone', '目录被删', session_budget='3000万')
+        f, key, cam = studio.pitch(self.conn, 'demo', 'gone', '目录被删')
         studio.prepare_worktree(self.conn, cam)
         wt = Path(studio.feature_worktree(studio.seq_state(f, key))['path'])
         _commit(wt, 'x.txt', 'x\n', f'{studio.feature_tag(f, key)} x')

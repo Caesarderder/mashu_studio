@@ -13,7 +13,7 @@
 - 请示发出后不要空等：30 分钟没回复，调度器会挂起本功能，你写好 handoff 后 `mashu finish --reason "等请示 #N 回复"` 结束，回复到了会重新拉起你续做。
 - 做完：`mashu feature set <阶段号> 已完成` → `mashu handoff --now … --next … --files … --docs "回写节点或理由"` → `mashu finish --reason "完成"`。
 - 提结单前清掉本单未决请求并核对服务上线表；同一单被打回两次不提第三次，转交子脑；对用户说清「测试通过」「已合入」「已上线」分别到了哪一步。
-- 75% 上下文交接：`mashu handoff …`（写到 `{{handoff}}`）→ `mashu finish --reason "上下文交接"`。单会话预算 80% 调度器提醒，100% 拦新工具调用。
+- 75% 上下文交接：`mashu handoff …`（写到 `{{handoff}}`）→ `mashu finish --reason "上下文交接"`。
 - 暂停或等外部事件：不起轮询 / sleep / watch / 定时任务（会被拦）；等用户或外部用 `mashu feature block --text "等…"` 再 `finish`，等其他执行者用 `--until-done '#N,#M'`；继续时先 `--clear`。
 - 后台任务：CLI 自带的后台命令结束后调度器会叫醒你；用 `nohup` / `lockf` / `&` 脱离跟踪的，命令末尾接 `; mashu note {{film}}/{{seq}} "后台任务 X 已结束"` 自己叫醒自己。
 

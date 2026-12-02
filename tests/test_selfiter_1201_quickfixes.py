@@ -63,7 +63,7 @@ class TestBudgetReportNoSupersedeCrew(SelfIter1201Base):
 
     def test_budget_card_does_not_supersede_crew_ask(self):
         f, key, crew = studio.pitch(self.conn, 'demo', 'f-budget', '预算不顶执行者卡',
-                                    budget=10_000_000, session_budget=5_000_000)
+                                    budget=10_000_000)
         # 1) 执行者发出一张界面确认 / 请示卡
         r_crew = studio.create_report(
             self.conn, 'ask', crew, 'demo', key,

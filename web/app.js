@@ -2130,7 +2130,7 @@ function kickModelOpts(prov, cur, aid) {
     + list.map((x) => `<option value="${esc(x)}" ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
 }
 const kickSel = {};       // 卡片上改过但还没批的执行配置：重画消息时保留
-const kickBudgetSel = {}; // 卡片上改过但还没批的 token 预算（单位：万）：{ total, session }
+const kickBudgetSel = {}; // 卡片上改过但还没批的功能合计 token 预算（单位：万）：{ total }（单会话预算已取消）
 const batchKickChecked = {}; // 批量开工勾选项：rid -> boolean
 function tokToWan(n) {
   if (n == null || n === '' || Number.isNaN(Number(n)) || Number(n) <= 0) return '';
@@ -2150,27 +2150,23 @@ function kickBudgetInit(r) {
   const f = r.film_id ? filmOf(r.film_id) : null;
   const s = f && r.seq_key ? (f.sequences || []).find((x) => x.key === r.seq_key) : null;
   const b = (full.meta || {}).budget || (r.meta || {}).budget || (s && s.budget) || {};
-  return { total: tokToWan(b.total), session: tokToWan(b.session || 80000000) || '8000' };
+  return { total: tokToWan(b.total) };
 }
 function kickBudgetHtml(r, compact = false) {
   const b = kickBudgetInit(r);
-  return `<div class="kick-budget ${compact ? 'compact' : ''}" data-kick-budget="${r.id}" title="token 预算（含缓存读写，单位：万；功能合计留空表示不限，单会话默认 8000 万）">
+  return `<div class="kick-budget ${compact ? 'compact' : ''}" data-kick-budget="${r.id}" title="功能合计 token 预算（含缓存读写，单位：万；留空表示不限；单会话不限制）">
     ${compact ? '' : `<span class="ke-l">${icon('inbox', 13)}token 预算</span>`}
     <label><span>合计</span><input type="number" min="1" step="100" data-kb-total="${r.id}" value="${esc(b.total)}" placeholder="不限"><em>万</em></label>
-    <label><span>单会话</span><input type="number" min="1" step="100" data-kb-session="${r.id}" value="${esc(b.session)}" placeholder="3000"><em>万</em></label>
     ${compact ? '' : '<span class="kb-hint">含缓存读写</span>'}
   </div>`;
 }
 function kickBudgetOf(rid, el) {
   const box = (el && el.querySelector(`[data-kick-budget="${rid}"]`)) || document.querySelector(`[data-kick-budget="${rid}"]`);
   const tEl = box?.querySelector('[data-kb-total]');
-  const sEl = box?.querySelector('[data-kb-session]');
   const saved = kickBudgetSel[rid];
   const tRaw = tEl ? tEl.value.trim() : (saved?.total ?? '');
-  const sRaw = sEl ? sEl.value.trim() : (saved?.session ?? '3000');
   const total = tRaw && Number(tRaw) > 0 ? Math.round(Number(tRaw) * 10000) : null;
-  const session = sRaw && Number(sRaw) > 0 ? Math.round(Number(sRaw) * 10000) : 80000000;
-  return { total, session };
+  return { total };
 }
 function execMatchesPreset(ex, pr) {
   if (!pr) return false;
@@ -2259,22 +2255,17 @@ document.addEventListener('change', (ev) => {
   kickSel[box.dataset.kick] = kickExecOf(box.dataset.kick, box.parentElement);
 });
 document.addEventListener('input', (ev) => {
-  const inp = ev.target.closest('input[data-kb-total],input[data-kb-session]');
+  const inp = ev.target.closest('input[data-kb-total]');
   if (!inp) return;
   const box = inp.closest('[data-kick-budget]');
   if (!box) return;
   const rid = box.dataset.kickBudget;
-  kickBudgetSel[rid] = {
-    total: box.querySelector('[data-kb-total]')?.value.trim() || '',
-    session: box.querySelector('[data-kb-session]')?.value.trim() || '',
-  };
+  kickBudgetSel[rid] = { total: box.querySelector('[data-kb-total]')?.value.trim() || '' };
   // 同步另一处（批量区与卡片区）相同 rid 的预算输入
   document.querySelectorAll(`[data-kick-budget="${rid}"]`).forEach((other) => {
     if (other === box) return;
     const ot = other.querySelector('[data-kb-total]');
-    const os = other.querySelector('[data-kb-session]');
     if (ot && ot.value !== kickBudgetSel[rid].total) ot.value = kickBudgetSel[rid].total;
-    if (os && os.value !== kickBudgetSel[rid].session) os.value = kickBudgetSel[rid].session;
   });
 });
 function muteBtn(r) { return `<button class="btn ghost mute" data-mute="${r.id}" title="静默：不处理这件事、不叫醒任何人，维持现状">${icon('moon', 13)}静默</button>`; }
@@ -2968,7 +2959,7 @@ function panelInto(p) {
     <h3>改动范围</h3><div class="kv">${(s.claims || []).map((g) => `<code>${esc(g)}</code>`).join(' ') || '<span class="k">还没声明</span>'}
       ${(s.claims_extra || []).length ? `<div class="k" style="margin-top:4px">范围外写过：${s.claims_extra.map((g) => `<code>${esc(g)}</code>`).join(' ')}</div>` : ''}</div>
     ${(s.commits || []).length ? `<div class="kv"><span class="k">提交</span><div class="v">${s.commits.map((x) => `<code>${esc(x)}</code>`).join(' ')}</div></div>` : ''}
-    ${s.budget ? `<div class="kv"><span class="k">token 预算</span><div class="v">合计 ${esc(fmtTokCn(s.budget.total))} · 单会话 ${esc(fmtTokCn(s.budget.session || 80000000))}（累计已用 ${esc(fmtTokCn(s.tokens || 0))}）</div></div>` : ''}
+    ${s.budget ? `<div class="kv"><span class="k">token 预算</span><div class="v">合计 ${esc(fmtTokCn(s.budget.total))}（累计已用 ${esc(fmtTokCn(s.tokens || 0))}）</div></div>` : ''}
     ${(s.checks || []).map((ck) => `<div class="kv"><span class="k">阶段 ${ck.stage} 自动检查</span> ${ck.unconfigured ? '<span class="ck">未配置</span>' : (ck.ok ? `<span class="ck ok">${icon('check-c', 13)}通过</span>` : `<span class="ck bad">${icon('x-c', 13)}失败</span>${ck.waived_by ? ` <span class="k">（${esc(ck.waived_by)}放行：${esc(ck.waived_reason || '')}）</span>` : ''}`)}</div>`).join('')}
     ${s.check_review && s.check_review.status === 'pending' ? `<div class="kv"><span class="ck bad">⚠ 自动检查失败，待子脑复核</span></div>` : ''}
     ${s.check_review && s.check_review.status === 'approved' ? `<div class="kv"><span class="k">检查放行</span><div class="v">${esc(s.check_review.by || '子脑')}：${esc(s.check_review.reason || '')}</div></div>` : ''}

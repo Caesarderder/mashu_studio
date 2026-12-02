@@ -64,20 +64,20 @@ class HarnessTest(unittest.TestCase):
         return studio.camera(self.conn, cur.lastrowid)
 
     def test_ask_length_ignores_image_links(self):
-        f, key, _ = studio.pitch(self.conn, 'demo', 'ui', '界面', session_budget='3000万')
+        f, key, _ = studio.pitch(self.conn, 'demo', 'ui', '界面')
         crew = self._cam('crew', key)
         imgs = '\n'.join(f'![第{i}页](/Users/someone/very/long/path/to/feature/docs/screenshot-{i}-with-a-long-name.jpg?v=1)' for i in range(6))
         self.assertGreater(len(imgs), studio.ASK_MAX_CHARS)
         res = studio.send_message(self.conn, crew, 'up', f'界面改好了，请看截图\n{imgs}', msg_type='ask', options=['确认', '还要改'])
         self.assertTrue(res)
-        crew2 = self._cam('crew', studio.pitch(self.conn, 'demo', 'ui2', '界面2', session_budget='3000万')[1])
+        crew2 = self._cam('crew', studio.pitch(self.conn, 'demo', 'ui2', '界面2')[1])
         with self.assertRaises(studio.MashuError) as cm:
             studio.send_message(self.conn, crew2, 'up', '这' * (studio.ASK_MAX_CHARS + 5), msg_type='ask')
         self.assertEqual(cm.exception.code, 'ask_too_long')
 
     def test_peer_cc_does_not_wake_or_launch_producer(self):
-        f, a, _ = studio.pitch(self.conn, 'demo', 'a', 'A', session_budget='3000万')
-        _, b, _ = studio.pitch(self.conn, 'demo', 'b', 'B', session_budget='3000万')
+        f, a, _ = studio.pitch(self.conn, 'demo', 'a', 'A')
+        _, b, _ = studio.pitch(self.conn, 'demo', 'b', 'B')
         self.conn.execute('UPDATE cameras SET state="ended"')
         self.conn.commit()
         ca, cb = self._cam('crew', a, '%1'), self._cam('crew', b, '%2')
@@ -101,7 +101,7 @@ class HarnessTest(unittest.TestCase):
 
     def test_empty_brief_says_so(self):
         with mock.patch.object(studio, 'request_crew', return_value=(None, None)) as rc:
-            studio.pitch(self.conn, 'demo', 'film', '', title='参考某工程改进', session_budget='3000万')
+            studio.pitch(self.conn, 'demo', 'film', '', title='参考某工程改进')
         prompt = rc.call_args[0][3]
         self.assertIn('没写需求', prompt)
         self.assertIn('参考某工程改进', prompt)

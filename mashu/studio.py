@@ -121,8 +121,8 @@ DEFAULTS = dict(
     stuck_minutes=15,             # 忙碌中的会话这么久屏幕和记录都没变化：标「可能卡住」并提醒用户
     api_retry_max=3,              # 屏幕出现 API 报错时自动发“继续”的最多次数
     preset_fallback_pct=95,       # 备选预设自动切换阈值：已知额度任一窗口已用 ≥ 该百分比时切到备选预设
-    default_session_budget=80_000_000,   # 单会话默认 token 预算（含缓存读写）；到线提醒带 handoff 换会话（11-29 用户定 3000 万→8000 万）
-    default_feature_budget=0,            # 功能默认合计预算（0 表示 2×default_session_budget，写进 state.budget 并在开工卡展示，#77）
+    default_session_budget=80_000_000,   # 只作自迭代 token 信号的观测阈值（12-02 用户取消单会话预算，不再拦截或提醒执行者）
+    default_feature_budget=0,            # 功能默认合计预算（0 = 1.6 亿，写进 state.budget 并在开工卡展示，#77）
     auto_archive_hours=24,        # 已完成且通报已结、无未结卡、无阻塞且这么久无新用户消息的功能自动归档
     trust_streak=20,              # 某类审批连续原样批准多少次后，提议交给麻薯                    # {"claude-opus-5-5": {"input": 每百万 token 单价, "output":…, "cache_read":…, "cache_write":…}}
 )
@@ -2189,18 +2189,19 @@ def parse_plan_budget(plan_text):
     return {'total': total, 'session': session}
 
 
+DEFAULT_FEATURE_TOTAL = 160_000_000   # 功能合计预算的兜底值（1.6 亿，#77）
+
+
 def default_feature_budget_tokens(sess=None):
-    """功能默认合计预算：若配置了 default_feature_budget 则取配置，否则为 2×单会话默认预算（#77）。"""
+    """功能默认合计预算：配置了 default_feature_budget 就取配置，否则 1.6 亿（#77）。单会话预算已于 12-02 取消，sess 参数忽略。"""
     explicit = int(cfg('default_feature_budget') or 0)
-    if explicit > 0:
-        return explicit
-    s = int(sess or cfg('default_session_budget') or 80_000_000)
-    return s * 2
+    return explicit if explicit > 0 else DEFAULT_FEATURE_TOTAL
 
 
-def normalize_budget(raw=None, plan=None, budget=None, session_budget=None, default_total=False):
-    """归一化功能 token 预算结构：{total: int|None, session: int}。CLI 参数 > 显式 raw > 方案解析 > 默认单会话 8000 万。
-    default_total=True 时，若合计预算未指定则写入明确的默认合计预算并标 default_total=True（#77）。"""
+def normalize_budget(raw=None, plan=None, budget=None, default_total=False):
+    """归一化功能 token 预算：{total: int|None}。CLI 参数 > 显式 raw > 方案解析；
+    default_total=True 时，合计未指定则写入默认合计并标 default_total=True（#77）。
+    单会话预算已取消（12-02）：旧状态里的 session 字段不再读也不再写。"""
     parsed = parse_plan_budget(plan) if plan else {'total': None, 'session': None}
     raw = raw if isinstance(raw, dict) else {}
     explicit_total = False
@@ -2213,18 +2214,13 @@ def normalize_budget(raw=None, plan=None, budget=None, session_budget=None, defa
     else:
         total = parsed['total']
         explicit_total = total is not None
-    sess = parse_token_amount(session_budget) if session_budget not in (None, '') else (
-        parse_token_amount(raw.get('session')) if raw.get('session') not in (None, '') else parsed['session']
-    )
-    if not sess:
-        sess = int(cfg('default_session_budget') or 80_000_000)
     used_default_total = False
     if default_total and not total:
-        total = default_feature_budget_tokens(sess)
+        total = default_feature_budget_tokens()
         used_default_total = True
     elif raw.get('default_total') and not explicit_total:
         used_default_total = True
-    out = dict(total=total, session=sess)
+    out = dict(total=total)
     if used_default_total:
         out['default_total'] = True
     if raw.get('confirmed_over_at'):
@@ -2238,8 +2234,7 @@ def budget_label(b):
     if not isinstance(b, dict):
         return '未设置'
     tot = (fmt_tokens(b.get('total')) + ('（默认）' if b.get('default_total') else '')) if b.get('total') else '不限'
-    ses = fmt_tokens(b.get('session') or cfg('default_session_budget') or 80_000_000)
-    return f'合计 {tot} / 单会话 {ses}（含缓存读写）'
+    return f'合计 {tot}（含缓存读写，单会话不限）'
 
 
 _RULES_BUDGET_RX = re.compile(r'token[ \t]*上限[ \t]*[:：][ \t]*' + _TOK_VAL_RX, re.I)
@@ -2276,16 +2271,13 @@ def feature_budget_total(f, b):
 
 def validate_feature_budget(data):
     """统一校验功能的结构化 token 预算（new-feature / pitch 与拉起会话共用，#77）。
-    返回 (ok, reason)。要求 state.budget 同时包含有效的正整数 total 与 session。"""
+    返回 (ok, reason)。要求 state.budget 包含有效的正整数 total（单会话预算已取消，12-02）。"""
     if not isinstance(data, dict):
         return False, '缺少状态文件'
     b = data.get('budget')
     if not isinstance(b, dict):
         return False, '尚未设置结构化 token 预算'
-    sess = b.get('session')
     tot = b.get('total')
-    if not isinstance(sess, (int, float)) or int(sess) <= 0:
-        return False, '缺少有效的单会话 token 预算'
     if not isinstance(tot, (int, float)) or int(tot) <= 0:
         return False, '缺少有效的功能合计 token 预算'
     return True, ''
@@ -2324,10 +2316,9 @@ def notify_budget_missing(conn, f, key):
     used = feature_total_tokens(conn, f['id'], key)
     ref = f'{f["id"]}/{seq_num(key) if seq_num(key) is not None else key}'
     dk = f'budget-missing:{f["id"]}/{key}'
-    sess_def = fmt_tokens(int(cfg('default_session_budget') or 80_000_000))
     text = (f'功能 {seq_label(f, key)} 尚未设置完整的结构化 token 预算（累计已用 {fmt_tokens(used)}），'
             f'调度器已暂缓拉起执行者。\n请补写预算（若已超额加 `--confirm-over`）：\n'
-            f'`mashu feature budget --ref {ref} --budget <合计> --session-budget {sess_def}`')
+            f'`mashu feature budget --ref {ref} --budget <合计>`')
     return create_report(conn, 'ask', None, f['id'], key, text,
                          summary=f'{seq_label(f, key)} 缺少 token 预算，拉起前请补写',
                          options=['已补写预算', '暂不拉起'], holder='producer', dedupe_key=dk)
@@ -2342,23 +2333,21 @@ def ensure_crew_budget(conn, f, key, *, notify=True):
     if notify:
         notify_budget_missing(conn, f, key)
     ref = f'{f["id"]}/{seq_num(key) if seq_num(key) is not None else key}'
-    sess_def = fmt_tokens(int(cfg('default_session_budget') or 80_000_000))
     raise ValueError(f'{seq_label(f, key)} 尚未设置结构化 token 预算（{why}），拉起执行者前请先补写预算：'
-                     f'mashu feature budget --ref {ref} --budget <合计> --session-budget {sess_def}')
+                     f'mashu feature budget --ref {ref} --budget <合计>')
 
 
-def set_feature_budget(conn, f, key, budget=None, session_budget=None, confirm_over=False, actor='子脑',
+def set_feature_budget(conn, f, key, budget=None, confirm_over=False, actor='子脑',
                       reason=None, remaining=None):
     """给功能写入结构化 token 预算，并自动结案挂着的缺预算提醒卡。
-    追加（调高合计 / 单会话预算或确认超额）从第 2 次起必须写明原因（reason）和剩余工作量（remaining），否则拒收（#98）。"""
+    追加（调高合计或确认超额）从第 2 次起必须写明原因（reason）和剩余工作量（remaining），否则拒收（#98）。"""
     data = seq_state(f, key)
     if not data:
         raise ValueError(f'{seq_label(f, key)} 还没有状态文件')
     cur = data.get('budget') if isinstance(data.get('budget'), dict) else {}
-    b = normalize_budget(cur, budget=budget, session_budget=session_budget, default_total=True)
+    b = normalize_budget(cur, budget=budget, default_total=True)
     appends = list(cur.get('appends') or [])
-    raised = bool(confirm_over) or any(
-        cur.get(k) and b.get(k) and int(b[k]) > int(cur[k]) for k in ('total', 'session'))
+    raised = bool(confirm_over) or bool(cur.get('total') and b.get('total') and int(b['total']) > int(cur['total']))
     if raised and appends:
         miss = [n for n, v in (('--reason 追加原因', reason), ('--remaining 剩余工作量', remaining)) if not (v or '').strip()]
         if miss:
@@ -2367,7 +2356,7 @@ def set_feature_budget(conn, f, key, budget=None, session_budget=None, confirm_o
     used = feature_total_tokens(conn, f['id'], key)
     if raised:
         appends.append(dict(at=now_iso(), by=actor, from_total=cur.get('total'), to_total=b.get('total'),
-                            from_session=cur.get('session'), to_session=b.get('session'), used=used,
+                            used=used,
                             reason=(reason or '').strip(), remaining=(remaining or '').strip(),
                             confirm_over=bool(confirm_over)))
     if appends:
@@ -2447,37 +2436,6 @@ def release_budget_hold(conn, f, key, data, why):
         post(conn, 'system', ch, 'note', f'[系统] {why}。超预算挂起已解除，先读 handoff.md，按「下一步」续做。', target=f'crew:{ch}')
 
 
-# ---------- 单会话预算实时拦截（#98） ----------
-# 80% 提醒一次；100% 打标，之后 _pretool 拦住继续开新工具回合，只放行交接 / 结束 / 沟通类命令。
-# Claude / Codex 的用量靠 refresh_running_usage 每 60 秒补记，Gemini 靠状态栏；OpenCode 只在回合结束才上报，回合中途拦不住。
-NO_MIDTURN_BUDGET = ('opencode',)
-MIDTURN_BUDGET_NOTE = '（该平台无法在单轮中途强制拦截预算：用量只在回合结束时上报，超预算要等本轮结束才发现）'
-_SESS_STOP_ALLOW = re.compile(
-    r'^\s*(?:(?:\S*/)?mashu(?:-dev)?\s+(?:handoff|finish|wrap|send|ask|tell|reply|inbox|me|reports|help)\b'
-    r'|(?:\S*/)?mashu(?:-dev)?\s+(?:feature|seq)\s+(?:status|set|block)\b'
-    r'|cd\b|git\s+(?:status|diff|log|add|commit|show)\b)')
-
-
-def camera_prov(conn, c):
-    return (meta_get(conn, f'camprov:{c["id"]}') or 'claude') if c else 'claude'
-
-
-def session_budget_limit(conn, c):
-    """执行者当前的单会话预算（功能 state.budget.session，没有就用默认）。"""
-    f = film(conn, c['film_id']) if c['film_id'] else None
-    data = seq_state(f, c['seq_key']) if (f and c['seq_key']) else None
-    b = (data or {}).get('budget') if isinstance((data or {}).get('budget'), dict) else {}
-    return int(b.get('session') or cfg('default_session_budget') or 80_000_000)
-
-
-def _bash_allowed_when_budget_stop(cmd):
-    """单会话预算用尽后允许的 Bash：每一段都是交接 / 结束 / 沟通 / 状态查询或提交自己改动的命令。"""
-    cmd = (cmd or '').split('<<', 1)[0]                       # heredoc 正文不看
-    cmd = re.sub(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'', '""', cmd)    # 引号里的内容（含多行说明）不看
-    segs = [x for x in re.split(r'&&|\|\||;|\n|\|', cmd) if x.strip()]
-    return bool(segs) and all(_SESS_STOP_ALLOW.match(x) for x in segs)
-
-
 _SLEEP_RX = re.compile(r'(?:^|[;&|\n(]\s*|\bdo\s+|\bthen\s+)sleep\s+(\d+(?:\.\d+)?)([smhd]?)\b')
 _WATCH_RX = re.compile(r'(?:^|[;&|\n(]\s*|\bdo\s+|\bthen\s+)watch\s')
 POLL_MAX_SECONDS = 300
@@ -2506,20 +2464,6 @@ def poll_guard(tool, ti):
     return None
 
 
-def session_budget_stop_reason(conn, c, tool, ti):
-    """这个执行者的单会话预算已用尽（>=100%）且调度器已打标：拦截除交接 / 结束外的工具调用，返回拒绝理由；否则 None。"""
-    if not c or c['role'] != 'crew' or not meta_get(conn, f'budget_sess_stop:{c["id"]}'):
-        return None
-    tok, lim = camera_tokens(c), session_budget_limit(conn, c)
-    if lim <= 0 or tok < lim:          # 子脑把单会话预算调高了：自动放行
-        return None
-    if tool == 'Bash' and _bash_allowed_when_budget_stop((ti or {}).get('command', '')):
-        return None
-    return (f'本会话 token 已达单会话预算（{fmt_tokens(tok)} / {fmt_tokens(lim)}），调度器不再放行新的工具调用。'
-            '现在只能做收尾：先 `mashu handoff --now "现状" --next "下一步" --files "…"`，再 `mashu finish --reason "上下文交接"`；'
-            '确需继续，用 `mashu send up --type ask` 说明剩余工作量，等子脑调高单会话预算后自动放行。')
-
-
 def platform_of_model(model):
     m = (model or '').lower()
     if 'gemini' in m:
@@ -2531,97 +2475,17 @@ def platform_of_model(model):
     return None
 
 
-def session_token_median(conn, prov, days=14):
-    """近 days 天该平台执行者会话的单会话 token 中位数（session-end 事件）：(中位数, 样本数)。"""
-    cut = time.time() - days * 86400
-    vals = []
-    for r in rows(conn, 'SELECT detail FROM events WHERE kind="session-end" AND role="crew" AND ts>=?', cut):
-        try:
-            d = json.loads(r['detail'] or '{}')
-        except ValueError:
-            continue
-        p = d.get('prov') or platform_of_model(d.get('model'))
-        tok = int(d.get('tokens') or 0)
-        if p == prov and tok > 0:
-            vals.append(tok)
-    if not vals:
-        return 0, 0
-    vals.sort()
-    n = len(vals)
-    return int(vals[n // 2] if n % 2 else (vals[n // 2 - 1] + vals[n // 2]) / 2), n
-
-
-def session_budget_hint(conn, ex, budget_cfg):
-    """开新功能 / 开工卡上的预算校准提示（不强拦）：单会话预算低于该平台近 14 天历史中位数（样本 ≥3）；OpenCode 另注明中途拦不住。"""
-    prov = (ex or {}).get('cli') or 'claude'
-    lines = []
-    sess = int((budget_cfg or {}).get('session') or 0)
-    med, n = session_token_median(conn, prov)
-    if sess and n >= 3 and sess < med:
-        lines.append(f'⚠ 单会话预算 {fmt_tokens(sess)} 低于 {PROV_LABEL.get(prov, prov)} 近 14 天执行者会话 token 中位数 '
-                     f'{fmt_tokens(med)}（样本 {n}）：按这个预算多半跑不完一个会话就被要求交接，请按所选预设的历史用量校准。')
-    if prov in NO_MIDTURN_BUDGET:
-        lines.append(f'ℹ {PROV_LABEL.get(prov, prov)}{MIDTURN_BUDGET_NOTE}')
-    return '\n'.join(lines)
-
-
 def budget_guard(conn):
-    """会话与功能 token 预算巡检（含缓存读写）：
-    - 执行者达单会话预算：发一次系统消息提醒写 handoff 并 finish；
-    - 子脑 / 主脑达单会话默认预算（8000 万）：提示带 handoff 换会话（不看上下文比例）；
-    - 执行者达 1.5 倍单会话预算，或功能合计超预算：给子脑发一张卡（每档只发一次，不强杀）。"""
-    default_sess = int(cfg('default_session_budget') or 80_000_000)
+    """功能合计 token 预算巡检（含缓存读写）。单会话 token 预算已取消（12-02 用户定：更自由），不再看会话用量：
+    - 功能累计到合计的 80%：给子脑发一条提醒（每个合计只一次）；
+    - 功能累计超合计：给子脑发一张卡（每档只发一次，不强杀）。"""
     for c in rows(conn, f'SELECT * FROM cameras WHERE state IN {LIVE} AND wrap_reason IS NULL'):
-        tok = camera_tokens(c)
-        if tok <= 0:
+        if camera_tokens(c) <= 0:
             continue
         f = film(conn, c['film_id']) if c['film_id'] else None
         data = seq_state(f, c['seq_key']) if (f and c['seq_key']) else None
         b = (data or {}).get('budget') if isinstance((data or {}).get('budget'), dict) else {}
-        sess_lim = int(b.get('session') or default_sess) if c['role'] == 'crew' else default_sess
-        if c['role'] == 'crew' and sess_lim > 0:
-            prov = camera_prov(conn, c)
-            if int(sess_lim * 0.8) <= tok < sess_lim and not meta_get(conn, f'budget_80_sess:{c["id"]}'):
-                meta_set(conn, f'budget_80_sess:{c["id"]}', str(tok))
-                log_event(conn, 'budget-sess-80', c, value=tok, limit=sess_lim)
-                post(conn, 'system', channel_of(c), 'notice',
-                     f'本会话 token 已用到单会话预算的 80%（{fmt_tokens(tok)} / {fmt_tokens(sess_lim)}）：'
-                     '做完当前小步就写 handoff（`mashu handoff`）并换会话（`mashu finish --reason "上下文交接"`），不要再开新的大块工作。'
-                     + (MIDTURN_BUDGET_NOTE if prov in NO_MIDTURN_BUDGET else '到 100% 调度器会拦住新的工具调用。'),
-                     target=target_of(c))
-            if tok >= sess_lim and prov not in NO_MIDTURN_BUDGET and not meta_get(conn, f'budget_sess_stop:{c["id"]}'):
-                meta_set(conn, f'budget_sess_stop:{c["id"]}', str(tok))
-                log_event(conn, 'budget-sess-stop', c, level='warn', value=tok, limit=sess_lim, prov=prov)
-        if sess_lim > 0 and tok >= sess_lim:
-            k1 = f'budget_1x:{c["id"]}'
-            if not meta_get(conn, k1):
-                meta_set(conn, k1, str(tok))
-                log_event(conn, 'budget-warn', c, value=tok, limit=sess_lim)
-                if c['role'] == 'crew':
-                    post(conn, 'system', channel_of(c), 'notice',
-                         f'本会话 token 已达预算（{fmt_tokens(tok)} / {fmt_tokens(sess_lim)}），'
-                         '做完当前小步后写 handoff 并 `finish --reason 上下文交接`；确需继续，send up 说明剩余工作量',
-                         target=target_of(c))
-                else:
-                    post(conn, 'system', channel_of(c), 'notice',
-                         f'本会话 token 已达单会话预算（{fmt_tokens(tok)} / {fmt_tokens(sess_lim)}，不看上下文比例），'
-                         f'请带 handoff 换会话：先 `mashu handoff --now "现状" --next "下一步"`（写到 {handoff_path(conn, c)}），'
-                         '再 `mashu finish --reason "上下文交接"`。',
-                         target=target_of(c))
         if c['role'] == 'crew' and f and c['seq_key']:
-            if sess_lim > 0 and tok >= int(sess_lim * 1.5):
-                k15 = f'budget_15x:{c["id"]}'
-                if not meta_get(conn, k15):
-                    meta_set(conn, k15, str(tok))
-                    log_event(conn, 'budget-exceeded', c, level='warn', value=tok, limit=sess_lim)
-                    create_report(
-                        conn, 'ask', None, f['id'], c['seq_key'],
-                        f'{seq_label(f, c["seq_key"])} 执行者「{c["name"]}」单会话已用 {fmt_tokens(tok)}，'
-                        f'达到单会话预算（{fmt_tokens(sess_lim)}）的 1.5 倍（不强杀，请你决定是否要求立即交接或继续）。',
-                        summary=f'{seq_label(f, c["seq_key"])} 单会话 token 超预算 1.5 倍',
-                        options=['要求立即交接', '允许继续本会话'], holder='producer',
-                        dedupe_key=f'budget-15x:{c["id"]}',
-                    )
             tot_lim = feature_budget_total(f, b)      # 没写合计就用项目 rules.md 的「token 上限」
             if tot_lim and int(tot_lim) > 0:
                 feat_tok = feature_total_tokens(conn, f['id'], c['seq_key'])
@@ -2748,7 +2612,7 @@ def sync_all_feature_dirs(conn, force=False):
 
 
 def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workflow=False, touches=None, plan=None, account=None,
-          workdir=None, exec_cfg=None, budget=None, session_budget=None, worktree=False):
+          workdir=None, exec_cfg=None, budget=None, worktree=False):
     """新建一个功能：默认直接做（不分阶段）；workflow=True 用项目的专门工作流，playbook=<模板id> 用指定模板。
     by=麻薯（主脑 / 子脑）开的功能先不派执行者：带着方案（plan，需求 + 技术方案）申请用户批准开工，批准后才启动。"""
     f = require_film(conn, film_id)
@@ -2759,7 +2623,7 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     if workdir and not set_dir_ok(f, workdir):
         raise ValueError(f'工作目录 {workdir} 必须是工程文件夹里已存在的子目录（相对 {f["path"]}）')
     exec_cfg = check_exec(exec_cfg) if exec_cfg else None
-    budget_cfg = normalize_budget(plan=plan, budget=budget, session_budget=session_budget, default_total=True)
+    budget_cfg = normalize_budget(plan=plan, budget=budget, default_total=True)
     ok_b, why_b = validate_feature_budget({'budget': budget_cfg})
     if not ok_b:
         raise ValueError(f'token 预算无效：{why_b}')
@@ -2838,7 +2702,6 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
         text = (f'申请开工 {seq_label(f, key)}：{title or slug}\n\n执行者：{exec_txt}\n'
                 f'工作区：{ws_txt}\n'
                 f'token 预算：{budget_label(budget_cfg)}'
-                + (f'\n{hint}' if (hint := session_budget_hint(conn, ex, budget_cfg)) else '')
                 + f'\n\n需求：{brief}'
                 + (f'\n\n方案（docs/plan.md）：\n{plan}' if plan else ''))
         create_report(conn, 'gate', by, f['id'], key, text, summary=f'批准开工 #{num}：{title or slug}',
@@ -11322,7 +11185,7 @@ USAGE_REFRESH_SECONDS = 60
 
 def refresh_running_usage(conn, every=USAGE_REFRESH_SECONDS):
     """一轮很长（几小时不结束）的会话：Stop hook 迟迟不来，token 一直记 0。每 60 秒从 transcript 补记一次，
-    transcript 的 (mtime_ns, size) 没变就跳过（单会话预算要能在回合中途拦住，#98）。"""
+    transcript 的 (mtime_ns, size) 没变就跳过（用量按回合中途补记，#98）。"""
     for c in rows(conn, 'SELECT * FROM cameras WHERE state="running" AND claude_sid IS NOT NULL AND claude_sid!=""'):
         prov = meta_get(conn, f'camprov:{c["id"]}') or 'claude'
         if prov in ('gemini', 'opencode'):      # Gemini 的由状态栏给；OpenCode 的由插件在每轮结束时给
@@ -11877,10 +11740,6 @@ def _pretool(tool, ti):
         if pcommit:
             audit(conn, actor_label(c), 'blocked-git', c['film_id'], c['seq_key'], ti.get('command', '')[:300])
             return deny(pcommit)
-    why_stop = session_budget_stop_reason(conn, c, tool, ti)
-    if why_stop:
-        audit(conn, actor_label(c), 'blocked-budget', c['film_id'], c['seq_key'], why_stop[:200])
-        return deny(why_stop)
     if c['role'] == 'crew':
         poll = poll_guard(tool, ti)
         if poll:
@@ -14617,8 +14476,7 @@ def cmd_pitch(args):
     try:
         f, key, cam = pitch(conn, args.film, args.slug, args.brief, args.title, by=c, playbook=args.playbook, workflow=args.workflow,
                             touches=args.touches, plan=plan, account=args.account, workdir=args.workdir, exec_cfg=ex or None,
-                            budget=getattr(args, 'budget', None), session_budget=getattr(args, 'session_budget', None),
-                            worktree=getattr(args, 'worktree', False))
+                            budget=getattr(args, 'budget', None), worktree=getattr(args, 'worktree', False))
     except ValueError as exc:
         fail('pitch_failed', str(exc), fix='mashu help new-feature', exit_code=EXIT_ERR)
     if c:
@@ -14630,13 +14488,6 @@ def cmd_pitch(args):
                    camera=dict(id=cam['id'], name=cam['name'], state=cam['state']) if cam else None,
                    worktree_advice=advice)
     adv_line = ''
-    try:      # 单会话预算低于该平台历史中位数 / 平台中途拦不住预算：只提示不强拦（#98）
-        hint = session_budget_hint(conn, kickoff_exec(conn, f, key), (seq_state(f, key) or {}).get('budget'))
-    except Exception:
-        hint = ''
-    if hint:
-        payload['budget_hint'] = hint
-        adv_line += '\n' + hint
     if advice:
         peer_str = '、'.join(f'#{p["num"]}' for p in advice['peers'])
         reason_str = '；'.join(advice['reasons'])
@@ -15474,14 +15325,13 @@ def cmd_seq(args):
             who_c = caller(conn)
             b = set_feature_budget(conn, f, s['key'],
                                    budget=getattr(args, 'budget', None),
-                                   session_budget=getattr(args, 'session_budget', None),
                                    confirm_over=bool(getattr(args, 'confirm_over', False)),
                                    actor=actor_label(who_c),
                                    reason=getattr(args, 'reason', None), remaining=getattr(args, 'remaining', None))
         except ValueError as exc:
             need_reason = '--reason' in str(exc)
             fail('reason_required' if need_reason else 'usage_error', str(exc),
-                 fix=f'mashu feature budget --ref {f["id"]}/{seq_num(s["key"])} --budget 4000万 --session-budget 8000万'
+                 fix=f'mashu feature budget --ref {f["id"]}/{seq_num(s["key"])} --budget 4000万'
                      + (' --reason "为什么超" --remaining "还剩哪些活"' if need_reason else ''), exit_code=EXIT_USAGE)
         txt = status_text(f, s['key'])
         out_ok(dict(film=f['id'], key=s['key'], budget=b, text=txt), txt, as_json=as_json)
@@ -16021,7 +15871,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('--model', help='执行者的模型（该 CLI 的模型名，mashu platforms 可查；不写 = 默认）')
     s.add_argument('--effort', choices=EFFORTS, help='执行者的思考程度（不写 = 默认）')
     s.add_argument('--budget', help='功能合计 token 预算（含缓存读写，支持 4000万 / 40M / 40000000；不写从方案自动解析）')
-    s.add_argument('--session-budget', help='单会话 token 预算（含缓存读写，默认 8000 万）')
+    s.add_argument('--session-budget', help=argparse.SUPPRESS)   # 已取消单会话预算，参数仅为兼容旧命令，忽略
     s = add('playbook', aliases=['workflow'], help='工作流（可复用流程）')
     s.add_argument('action', choices=['list', 'show', 'check', 'commit', 'apply', 'restore'])
     s.add_argument('target', nargs='?', help='template:<id> 或 film:<id>'); s.add_argument('--note'); s.add_argument('--template')
@@ -16073,7 +15923,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('--text'); s.add_argument('--clear', action='store_true')
     s.add_argument('--until-done', dest='until_done', help="block 用：等同项目其他功能完成 / 归档 / 有新提交后自动解除阻塞并唤醒，如 '#30,#32'")
     s.add_argument('--budget', help='功能合计 token 预算（如 4000万 / 40M）')
-    s.add_argument('--session-budget', help='单会话 token 预算（默认 8000万）')
+    s.add_argument('--session-budget', help=argparse.SUPPRESS)   # 已取消单会话预算，参数仅为兼容旧命令，忽略
     s.add_argument('--confirm-over', action='store_true', help='存量功能累计已超预算时确认继续')
     s.add_argument('--reason', help='追加预算的原因（第 2 次起追加必填，#98）')
     s.add_argument('--remaining', help='剩余工作量（第 2 次起追加必填，#98）')

@@ -689,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
                 ex = studio.check_exec({'cli': 'codex', 'account': aid}) if aid else None
             f, key, cam = studio.pitch(conn, data['film'], data['slug'], data['brief'], data.get('title') or None,
                                           workflow=bool(data.get('workflow')), exec_cfg=ex,
-                                          budget=data.get('budget'), session_budget=data.get('session_budget'))
+                                          budget=data.get('budget'))
             return {'key': key, 'crew': cam['name']}
         if path == '/api/reveal':      # 聊天里的文件 / 文件夹：在访达里打开（文件选中显示，文件夹直接打开）
             import subprocess

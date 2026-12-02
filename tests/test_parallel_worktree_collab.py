@@ -98,7 +98,6 @@ class ParallelWorktreeCollabBase(unittest.TestCase):
             effort=None,
             cli_account=None,
             budget='1.6亿',
-            session_budget='8000万',
             worktree=worktree,
             json=as_json,
         )

@@ -203,7 +203,7 @@ class TestUnifiedBudgetValidation(SelfIter1130Base):
                                    by=prod, plan='# 方案\n不写预算行。\n')
         self.assertIsNone(cam)
         st = studio.seq_state(f, key)
-        self.assertEqual(st['budget']['session'], 80_000_000)
+        self.assertNotIn('session', st['budget'])   # 单会话预算已取消（12-02）
         self.assertEqual(st['budget']['total'], 160_000_000)
         self.assertTrue(st['budget'].get('default_total'))
         self.assertTrue(studio.validate_feature_budget(st)[0])
@@ -217,7 +217,7 @@ class TestUnifiedBudgetValidation(SelfIter1130Base):
         self.assertTrue(studio.validate_feature_budget(wst)[0])
 
         # 3) 模拟旧功能 total=None（如历史网页开的 #22-#24）→ 统一校验拦截所有拉起路径
-        wst['budget'] = {'total': None, 'session': 80_000_000}
+        wst['budget'] = {'total': None}
         studio.save_state(f, wk, wst)
         ok, why = studio.validate_feature_budget(wst)
         self.assertFalse(ok)
@@ -509,10 +509,10 @@ class TestUsageAnomalyStructuredBudget(SelfIter1130Base):
         self.assertIn(f'demo #{num} 2000 万', before_txt)
 
         # 事后用 set_feature_budget（mashu feature budget 内核）补写预算 → 立即读到结构化预算
-        studio.set_feature_budget(self.conn, f, key, budget='5000万', session_budget='2000万')
+        studio.set_feature_budget(self.conn, f, key, budget='5000万')
         after_txt = selfiter.sec_usage_anomaly(self.conn, time.time() - 3600)
         self.assertNotIn('未写预算的功能', after_txt)
-        self.assertIn(f'demo #{num}：预算 5000 万（合计） / 单会话 2000 万；实际合计 2000 万', after_txt)
+        self.assertIn(f'demo #{num}：预算 5000 万（合计）；实际合计 2000 万', after_txt)   # 单会话预算已取消（12-02）
         self.assertIn('未超', after_txt)
 
 

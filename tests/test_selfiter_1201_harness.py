@@ -105,48 +105,29 @@ class TestSessionBudget(Base):
         self.assertEqual(cam['id'], crew['id'])
 
     def _crew_at(self, ratio, slug='budget'):
-        _, key, crew = self.feature(slug, budget=100_000_000, session_budget=10_000_000)
-        cam = self.set_cam(crew['id'], state='running', pane='%9', tokens_in=int(10_000_000 * ratio))
+        _, key, crew = self.feature(slug, budget=100_000_000)
+        cam = self.set_cam(crew['id'], state='running', pane='%9', tokens_in=int(100_000_000 * ratio))
         return key, cam
 
-    def test_80_percent_reminder_once_and_100_percent_stop(self):
-        key, cam = self._crew_at(0.85)
+    def test_session_budget_removed_no_session_reminder_or_block(self):
+        # 12-02 用户取消单会话预算：会话用量不再提醒、不拦工具调用，只看功能合计（合计 1 亿，用到 90% → 只发一次 80% 提醒）
+        key, cam = self._crew_at(0.9)
         studio.budget_guard(self.conn)
         studio.budget_guard(self.conn)
-        n = studio.one(self.conn, 'SELECT COUNT(*) n FROM messages WHERE instr(text, "预算的 80%") > 0 AND kind="notice"')['n']
-        self.assertEqual(n, 1)
-        self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM events WHERE kind="budget-sess-80"')['n'], 1)
+        self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM events WHERE kind LIKE "budget-sess%"')['n'], 0)
+        self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM messages WHERE instr(text, "单会话") > 0')['n'], 0)
         self.assertFalse(studio.meta_get(self.conn, f'budget_sess_stop:{cam["id"]}'))
-        self.assertEqual(self.pretool(cam, 'Bash', {'command': 'ls'}), '')          # 80% 不拦
-
-        cam = self.set_cam(cam['id'], tokens_in=10_500_000)
-        studio.budget_guard(self.conn)
-        self.assertTrue(studio.meta_get(self.conn, f'budget_sess_stop:{cam["id"]}'))
-        self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM events WHERE kind="budget-sess-stop"')['n'], 1)
-        # 继续开新工具回合：拦
-        for tool, ti in (('Bash', {'command': 'ls -la'}), ('Edit', {'file_path': 'a.py'}), ('Read', {'file_path': 'a.py'}),
-                         ('Bash', {'command': 'python3 build.py && mashu finish --reason x; rm -rf x'})):
-            self.assertIn('单会话预算', self.pretool(cam, tool, ti), (tool, ti))
-        # 收尾命令放行
-        for cmd in ('mashu handoff --now "做到一半\n多行" --next "继续"', '/x/bin/mashu finish --reason "上下文交接"',
-                    'mashu send up "需要追加" --type ask', 'mashu feature status', 'mashu feature set 1 已完成',
-                    'git status && git commit -m "x" -- a.py'):
-            self.assertEqual(self.pretool(cam, 'Bash', {'command': cmd}), '', cmd)
-        # 子脑调高单会话预算：自动放行
+        for tool, ti in (('Bash', {'command': 'ls -la'}), ('Edit', {'file_path': 'a.py'}), ('Read', {'file_path': 'a.py'})):
+            self.assertEqual(self.pretool(cam, tool, ti), '', (tool, ti))
+        self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM reports WHERE instr(summary, "预算 80%") > 0')['n'], 1)
+        # 旧的会话预算参数仍可传入但被忽略（兼容旧命令）
         f = studio.film(self.conn, 'demo')
-        studio.set_feature_budget(self.conn, f, key, session_budget='2000万')
-        self.assertEqual(self.pretool(cam, 'Bash', {'command': 'ls'}), '')
-
-    def test_opencode_cannot_be_stopped_midturn(self):
-        key, cam = self._crew_at(1.2, slug='oc')
-        studio.meta_set(self.conn, f'camprov:{cam["id"]}', 'opencode')
-        studio.budget_guard(self.conn)
-        self.assertFalse(studio.meta_get(self.conn, f'budget_sess_stop:{cam["id"]}'))
-        self.assertEqual(self.pretool(cam, 'Bash', {'command': 'ls'}), '')
-        self.assertIn('无法在单轮中途强制拦截预算', studio.session_budget_hint(self.conn, dict(cli='opencode'), dict(session=1)))
+        studio.set_feature_budget(self.conn, f, key, budget='1.2亿')
+        self.assertEqual(studio.seq_state(f, key)['budget']['total'], 120_000_000)
+        self.assertNotIn('session', studio.seq_state(f, key)['budget'])
 
     def test_second_append_requires_reason_and_remaining(self):
-        f, key, _ = self.feature('append', budget=50_000_000, session_budget=10_000_000)
+        f, key, _ = self.feature('append', budget=50_000_000)
         studio.set_feature_budget(self.conn, f, key, budget='6000万')               # 第 1 次追加：不要理由
         with self.assertRaises(ValueError) as cm:
             studio.set_feature_budget(self.conn, f, key, budget='7000万')
@@ -159,28 +140,15 @@ class TestSessionBudget(Base):
         self.assertEqual(b['total'], 70_000_000)
         self.assertEqual(len(b['appends']), 2)
         # CLI 返回结构化错误
-        args = argparse.Namespace(action='budget', ref=f'demo/{studio.seq_num(key)}', budget='8000万', session_budget=None,
+        args = argparse.Namespace(action='budget', ref=f'demo/{studio.seq_num(key)}', budget='8000万',
                                   confirm_over=False, reason=None, remaining=None, json=True)
         os.environ.pop('MASHU_SESSION', None)
         with mock.patch.object(studio, 'db', return_value=self.conn), self.assertRaises(studio.MashuError) as cm:
             studio.cmd_seq(args)
         self.assertEqual(cm.exception.code, 'reason_required')
 
-    def test_pitch_hint_when_below_history_median(self):
-        for i in range(4):
-            studio.log_event(self.conn, 'session-end', dict(id=900 + i, role='crew', film_id='demo', seq_key='1-x'),
-                             tokens=20_000_000 + i * 1_000_000, model='claude-opus-5-5', prov='claude')
-        studio.log_event(self.conn, 'session-end', dict(id=950, role='crew'), tokens=1_000_000, model='gemini-3-pro')
-        med, n = studio.session_token_median(self.conn, 'claude')
-        self.assertEqual(n, 4)
-        self.assertGreater(med, 20_000_000)
-        hint = studio.session_budget_hint(self.conn, dict(cli='claude'), dict(session=10_000_000))
-        self.assertIn('低于', hint)
-        self.assertEqual(studio.session_budget_hint(self.conn, dict(cli='claude'), dict(session=30_000_000)), '')
-        # 样本不足不提示
-        self.assertEqual(studio.session_budget_hint(self.conn, dict(cli='gemini'), dict(session=1)), '')
+    def test_producer_prompt_keeps_model_scale_guidance(self):
         self.assertIn('Claude 与 Gemini 的 token 量级差别很大', (ROOT / 'mashu/prompts/producer.md').read_text())
-
 
 class TestReplyLanguage(Base):
     """#104：英文正文触发一次中文重发提醒；代码块 / 报错 / 中文 / （无）不误报；同轮不重复。"""
