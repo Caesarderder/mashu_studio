@@ -1757,11 +1757,13 @@ function renderSide() {
   const busy = restartBusy || !!inProg;
   const lr = (rt && rt.last_result) || null;
   const rb = (rt && rt.last_rollback) || null;
+  const unreleased = !!shortSha && headSha !== shortSha;    // main HEAD 不是线上快照：有未上线提交（#110）
+  const requested = !!(rt && rt.release_requested);          // 这个 HEAD 已经替主脑排过发布请求
   const verText = shortSha
-    ? (ahead > 0 ? `线上 ${shortSha}｜仓库 ${headSha}，${ahead} 个提交未上线` : `线上 ${shortSha}｜仓库 ${headSha}`)
+    ? (unreleased ? `线上 ${shortSha}｜main 有未上线提交 ${headSha}${requested ? '，已请主脑发布' : ''}` : `线上 ${shortSha}`)
     : '';
   const verTitle = shortSha
-    ? `线上版本：${rt.sha}${rt.head ? `\n仓库 HEAD：${rt.head}` : ''}${rt.released_at ? `\n发布时间：${rt.released_at}` : ''}${rt.released_by ? `\n发布人：${rt.released_by}` : ''}${ahead > 0 ? `\n仓库领先 ${ahead} 个提交未上线：由主脑 mashu-dev release 发布，「重启服务」只重启不换版本` : ''}${rt.quarantined_head ? '\n注意：仓库最新提交上次自检失败已隔离，需修复后提交新版本' : ''}${dirty ? '\n工作区有未提交改动（不影响线上快照）' : ''}`
+    ? `线上版本：${rt.sha}${rt.head ? `\n仓库 HEAD：${rt.head}` : ''}${rt.released_at ? `\n发布时间：${rt.released_at}` : ''}${rt.released_by ? `\n发布人：${rt.released_by}` : ''}${unreleased ? `\nmain 有未上线提交 ${headSha}${requested ? '（已请主脑发布）' : ''}：由主脑 mashu-dev release 发布，「重启服务」只重启不换版本` : ''}${rt.quarantined_head ? '\n注意：仓库最新提交上次自检失败已隔离，需修复后提交新版本' : ''}${dirty ? '\n工作区有未提交改动（不影响线上快照）' : ''}`
     : '';
   const resView = runtimeResultView(rt, busy);
   // 按钮只重启、不换版本（用户 #402）：发布新版本由主脑 mashu-dev release 做；重启或发布进行中禁点（#91）
@@ -1770,12 +1772,12 @@ function renderSide() {
     : (stale ? '有更新，仅重启' : '重启服务');
   const btnTitle = busy
     ? ((inProg && inProg.label) ? `${inProg.label}，请稍候…` : '重启或发布正在进行中，请稍候…')
-    : `只重启，不换版本（各会话不受影响）；换版本请等主脑发布${stale ? '；当前进程比线上快照旧，重启后生效' : ''}${ahead > 0 ? `；仓库有 ${ahead} 个提交未上线` : ''}`;
+    : `只重启，不换版本（各会话不受影响）；换版本请等主脑发布${stale ? '；当前进程比线上快照旧，重启后生效' : ''}${unreleased ? `；main 有未上线提交 ${headSha}` : ''}`;
   const resKey = resView ? `${resView.cls}|${resView.text}|${resView.title}` : '';
-  const trKey = `${tmuxCmd}|${shortSha}|${headSha}|${ahead}|${dirty}|${stale}|${busy}|${btnText}|${resKey}|${rb ? rb.at : ''}`;
+  const trKey = `${tmuxCmd}|${shortSha}|${headSha}|${ahead}|${requested}|${dirty}|${stale}|${busy}|${btnText}|${resKey}|${rb ? rb.at : ''}`;
   if (tr._cmd !== trKey) {
     tr._cmd = trKey;
-    tr.innerHTML = `${verText ? `<span class="runtime-ver${ahead > 0 ? ' ahead' : ''}" title="${esc(verTitle)}">${esc(verText)}</span>` : ''}
+    tr.innerHTML = `${verText ? `<span class="runtime-ver${unreleased ? ' ahead' : ''}" title="${esc(verTitle)}">${esc(verText)}</span>` : ''}
       ${resView ? `<span class="runtime-res ${esc(resView.cls)}" title="${esc(resView.title)}">${esc(resView.text)}</span>` : ''}
       <button class="ghost-btn restart-btn ${stale ? 'stale' : ''}${busy ? ' busy' : ''}" data-restart ${busy ? 'disabled' : ''} title="${esc(btnTitle)}">${icon('restart', 14)}<span>${esc(btnText)}</span></button>
       <span class="tmux" data-copy="${esc(tmuxCmd)}" title="点击复制：${esc(tmuxCmd)}">${icon('terminal', 13)}<span class="tmux-text">${esc(tmuxCmd)}</span></span>
@@ -5804,41 +5806,25 @@ function applyTheme() {
 darkMQ?.addEventListener?.('change', applyTheme);
 function cycleTheme() { themePref = { auto: 'light', light: 'dark', dark: 'auto' }[themePref]; save('mashu.theme', themePref); applyTheme(); toast(`主题：${{ auto: '跟随系统', light: '浅色', dark: '深色' }[themePref]}`); }
 let restartBusy = false;
-const REPEAT_RESTART_SECONDS = 600;
-function recentSameRestart(rt, curSha) {
-  const nowSec = Date.now() / 1000;
-  let best = null;
-  const pick = (rec) => {
-    if (!rec || !rec.sha || String(rec.sha) !== curSha) return;
-    const ts = Number(rec.ts || 0);
-    if (!ts || nowSec - ts >= REPEAT_RESTART_SECONDS || nowSec - ts < -60) return;
-    if (!best || ts > best.ts) best = { sha: curSha, ts, ageSec: Math.max(0, Math.round(nowSec - ts)) };
-  };
-  if (rt && rt.last_same_restart) pick(rt.last_same_restart);
-  try { pick(JSON.parse(load('mashu.lastSameRestart', ''))); } catch (e) {}
-  return best;
-}
-function confirmRepeatRestart(rt, recent, opts) {
-  const shortSha = (rt && rt.sha) ? String(rt.sha).slice(0, 7) : '未知';
-  const headSha = (rt && rt.head) ? String(rt.head).slice(0, 7) : shortSha;
-  const ahead = Number((rt && rt.ahead) || 0);
-  const mins = Math.max(1, Math.round(recent.ageSec / 60));
-  const ageText = recent.ageSec < 60 ? `${Math.max(1, recent.ageSec)} 秒前` : `${mins} 分钟前`;
-  const rv = runtimeResultView(rt, false);
-  const rb = rt && rt.last_rollback;
-  const rbHtml = (rt && rt.quarantined_head && rb && rb.reason)
-    ? `<p class="hint" style="margin-top:6px;color:var(--bad)">上次发版已回滚：${esc((rb.sha || '').slice(0, 7))}（${esc(rb.reason)}）</p>` : '';
+function confirmRepeatRestart(data, opts) {
+  // 同版本 10 分钟内重复重启（#110）：服务端 409。重启不换版本、不会带走在跑的会话，确认框把它们列出来。
+  const shortSha = data.sha ? String(data.sha).slice(0, 7) : '未知';
+  const mins = Math.max(1, Number(data.minutes_ago || 1));
+  const sessions = Array.isArray(data.sessions) ? data.sessions : [];
+  const names = sessions.slice(0, 12).map(s => `${s.name || '未命名'}（${s.ref || s.role || ''}）`);
+  const more = sessions.length > names.length ? `…等 ${sessions.length} 个` : '';
   openModal(`<h2>确认再次重启服务</h2>
-    <p style="margin:6px 0 0;color:var(--text-2)">刚重启过（${esc(ageText)}），版本仍是 <code>${esc(shortSha)}</code>，重启不会带上新代码。</p>
-    ${ahead > 0 ? `<p class="hint" style="margin-top:6px">仓库当前有 ${ahead} 个提交未上线（<code>${esc(headSha)}</code>）；要更新代码请等主脑发布。</p>` : ''}
-    ${rv ? `<p class="hint" style="margin-top:6px">上次结果：${esc(rv.text)}${rv.title ? `（${esc(rv.title.replace(/\n/g, ' · '))}）` : ''}</p>` : ''}
-    ${rbHtml}
+    <p style="margin:6px 0 0;color:var(--text-2)">${esc(String(mins))} 分钟前刚重启过，版本仍是 <code>${esc(shortSha)}</code>，这次重启不会带上新代码。</p>
+    <p class="restart-kept" style="margin-top:8px">${sessions.length
+      ? `在跑的会话 ${sessions.length} 个（${esc(names.join('、'))}${esc(more)}）：只重启网页服务与调度器，它们不会退出或换手。`
+      : '当前没有在跑的会话，重启不影响任何会话。'}</p>
+    <p class="hint" style="margin-top:6px">要更新代码请等主脑发布，这里不换版本。</p>
     <div class="api-actions" style="margin-top:14px">
       <button class="btn" data-close>取消</button>
       <button class="btn primary" id="confirmRepeatRestartBtn">仍要重启（不换版本）</button>
     </div>`);
   const okBtn = $('#confirmRepeatRestartBtn');
-  if (okBtn) okBtn.onclick = () => { closeModal(); restartServer({ ...opts, confirmed: true }); };
+  if (okBtn) okBtn.onclick = () => { closeModal(); restartServer({ ...opts, force: true }); };
 }
 function showReleaseFailure(data, fallbackMsg) {
   const msg = (data && data.error) || fallbackMsg || '发布或重启失败';
@@ -5866,11 +5852,6 @@ async function restartServer(opts = {}) {
     toast('重启或发布正在进行中，请稍候');
     return;
   }
-  const curSha = (rt && rt.sha) ? String(rt.sha) : '';
-  if (opts && opts.same && !opts.confirmed && curSha) {
-    const recent = recentSameRestart(rt, curSha);
-    if (recent) return confirmRepeatRestart(rt, recent, opts);
-  }
   restartBusy = true;
   renderSide();
   toast('正在重启网页服务…');
@@ -5878,7 +5859,6 @@ async function restartServer(opts = {}) {
   let res, data = {};
   try {
     const payload = { ...(opts || {}) };
-    delete payload.confirmed;
     res = await fetch('/api/restart-server', {
       method: 'POST',
       headers: { 'X-Mashu-Token': TOKEN, 'Content-Type': 'application/json' },
@@ -5890,13 +5870,15 @@ async function restartServer(opts = {}) {
     renderSide();
     return showReleaseFailure(null, e.message);
   }
+  if (res.status === 409 && data.code === 'repeat_same_restart') {
+    restartBusy = false;
+    renderSide();
+    return confirmRepeatRestart(data, opts || {});
+  }
   if (!res.ok) {
     restartBusy = false;
     renderSide();
     return showReleaseFailure(data, res.statusText);
-  }
-  if (data.mode === 'same' && (data.sha || curSha)) {
-    save('mashu.lastSameRestart', JSON.stringify({ sha: String(data.sha || curSha), ts: Date.now() / 1000 }));
   }
   const shortSha = data.sha ? String(data.sha).slice(0, 7) : '';
   toast(data.quarantined ? `${data.note || '最新提交已隔离'}正在重启网页服务…` : data.mode === 'same' ? '正在重启网页服务，马上自动刷新…' : `已切到最新代码${shortSha ? `（${shortSha}）` : ''}，正在重启网页服务…`);

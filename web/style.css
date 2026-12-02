@@ -1327,6 +1327,7 @@ table { border-radius: var(--r-card); box-shadow: var(--shadow-card); border: 1p
 .film-head .fc .fl { color: var(--accent); }
 .runtime-ver { flex: 0 0 auto; font-family: var(--mono); font-size: 11px; color: var(--muted); padding: 2px 6px; border-radius: 999px; background: var(--card); border: 1px solid var(--line); white-space: nowrap; }
 .runtime-ver.ahead { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.restart-kept { color: var(--text-2); font-size: 13px; line-height: 1.6; margin: 8px 0 0; }
 .runtime-res { flex: 0 1 auto; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--line); background: var(--card); color: var(--muted); }
 .runtime-res.ok { color: var(--ok, #2d8a4e); border-color: color-mix(in srgb, var(--ok, #2d8a4e) 35%, var(--line)); }
 .runtime-res.bad { color: var(--bad, #d14343); border-color: color-mix(in srgb, var(--bad, #d14343) 45%, var(--line)); background: color-mix(in srgb, var(--bad, #d14343) 8%, var(--card)); }
