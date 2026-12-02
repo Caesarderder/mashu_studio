@@ -1195,20 +1195,6 @@ def sec_user_ops(conn, since, since_iso):
     return '\n'.join(out)
 
 
-BUDGET_RE = re.compile(r'token[^\n]{0,12}?(?:预算|目标|上限)[^\n\d]{0,20}?(\d+(?:\.\d+)?)\s*(亿|万|[KkMmBbGg])?', re.I)
-UNIT = {'亿': 1e8, '万': 1e4, 'k': 1e3, 'm': 1e6, 'b': 1e9, 'g': 1e9}
-
-
-def parse_budget(text):
-    """方案里的「token 预算 / 目标 / 上限」行 → (token 数, 是否按单个会话, 原文行)；没有返回 None。"""
-    for line in (text or '').splitlines():
-        m = BUDGET_RE.search(line)
-        if m:
-            n = float(m.group(1)) * UNIT.get((m.group(2) or '').lower(), 1)
-            return int(n), '会话' in line[:m.end()], line.strip()   # 「会话 token 目标 30M」按单会话；「预算 20M，单会话超 30M 交接」按合计
-    return None
-
-
 def plan_text(f, key):
     d = studio.seq_dir(f, key)
     parts = []
@@ -1231,30 +1217,6 @@ def sec_usage_anomaly(conn, since):
     out.append(f'- 会话 {len(cams)} 个，token 中位数 {fmt_tok(med)}；超过 5 倍的 {len(big)} 个'
                + ('：' + '，'.join(f'#{c["id"]}「{c["name"]}」{studio.LEVEL_LABEL.get(c["role"], c["role"])} {where(c)} '
                                   f'{fmt_tok(c["t"])}（{c["t"] / med:.0f} 倍）' for c in big[:10]) if big else ''))
-    feats = {}
-    for c in cams:
-        if c['film_id'] and c['seq_key']:
-            feats.setdefault((c['film_id'], c['seq_key']), 0)
-    rows_b, nobudget = [], []
-    for (fid, key) in feats:
-        tot = one(conn, 'SELECT COUNT(*) n FROM cameras WHERE film_id=? AND seq_key=?', fid, key)
-        actual_total = studio.feature_total_tokens(conn, fid, key)
-        n_cams = int((tot or {}).get('n') or 0)
-        f = studio.film(conn, fid)
-        # #83：预算只读结构化字段（与 budget_guard 同源），不再从方案正文猜数字。12-02 起只有功能合计预算，单会话预算已取消
-        data = studio.seq_state(f, key) if f else None
-        b = (data or {}).get('budget') if isinstance((data or {}).get('budget'), dict) else None
-        tot_lim = int(b['total']) if (b and isinstance(b.get('total'), (int, float)) and b['total'] > 0) else None
-        label = f'{fid} #{studio.seq_num(key)}'
-        if not tot_lim:
-            nobudget.append((actual_total, label))
-            continue
-        over_tot = f' → **超出 {actual_total / tot_lim:.1f} 倍**' if actual_total > tot_lim else ' → 未超'
-        rows_b.append(f'- {label}：预算 {fmt_tok(tot_lim)}（合计）；实际合计 {fmt_tok(actual_total)}，{n_cams} 个会话{over_tot}')
-    out += rows_b
-    if nobudget:
-        nobudget.sort(reverse=True)
-        out.append(f'- 未写预算的功能 {len(nobudget)} 个（按累计 token）：' + '，'.join(f'{lb} {fmt_tok(t)}' for t, lb in nobudget[:10]))
     today = datetime.date.today()
     days = [(today - datetime.timedelta(days=i)).isoformat() for i in range(5, -1, -1)]
     us = rows(conn, 'SELECT COALESCE(film_id, "全局") f, day, SUM(COALESCE(tokens_in,0)+COALESCE(tokens_out,0)+COALESCE(cache_read,0)'

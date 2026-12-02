@@ -311,14 +311,6 @@ class TestMaterialV2(V2Base):
         seen = selfiter.claude_docs_usage(tr, self.tmp)
         self.assertEqual(seen.get('code_edits'), 2)
 
-    def test_budget_parse(self):
-        pb = selfiter.parse_budget
-        self.assertEqual(pb('- 执行者会话 token 目标 ≤ 30M，超了先交接')[:2], (30_000_000, True))
-        self.assertEqual(pb('- token 预算约 20M，单会话超过 30M 就写 handoff')[:2], (20_000_000, False))
-        self.assertEqual(pb('Token 上限：3000 万')[:2], (30_000_000, False))
-        self.assertEqual(pb('token 预算 1.5亿')[:2], (150_000_000, False))
-        self.assertIsNone(pb('没有预算这一说'))
-
     def test_usage_anomaly(self):
         f, key, cam = self.seed()
         # #83：用量异常只读结构化 state['budget']，不从 plan.md 猜数字
@@ -338,8 +330,7 @@ class TestMaterialV2(V2Base):
         text = selfiter.sec_usage_anomaly(self.conn, now - DAY)
         self.assertIn(f'#{cam["id"]}「{cam["name"]}」', text)
         self.assertIn('超过 5 倍的 1 个', text)
-        self.assertIn('预算 100 万（合计）', text)
-        self.assertIn('超出', text)
+        self.assertNotIn('预算', text)                                          # 12-02 用户定：用量报告不再对照预算
         self.assertIn('5.0 倍', text)                                            # 今天 5000 万 vs 前 3 天均 1000 万
 
     def test_user_ops_counts_and_cues(self):
