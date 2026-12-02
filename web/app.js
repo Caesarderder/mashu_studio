@@ -5509,62 +5509,12 @@ document.addEventListener('drop', (ev) => {
   ev.preventDefault();            // 别让浏览器直接打开文件
   dragDepth = 0; $('#dropZone').hidden = true;
   const entries = [...(ev.dataTransfer.items || [])].map((it) => it.webkitGetAsEntry?.()).filter(Boolean);
-  if (!entries.some((e) => e.isDirectory)) return addFiles([...ev.dataTransfer.files]);
+  const dirs = entries.filter((e) => e.isDirectory);
+  // 文件夹不复制：浏览器拿不到它的本机路径，只能提示用户用访达的「拷贝为路径名」
+  if (dirs.length) toast(`${dirs.map((e) => e.name).join('、')} 是文件夹，没有传。请在访达里选中它，按 ⌥⌘C 拷贝为路径名，粘贴到消息里`);
+  if (!dirs.length) return addFiles([...ev.dataTransfer.files]);
   addFiles(entries.filter((e) => e.isFile).map((e) => ev.dataTransfer.files[entries.indexOf(e)]).filter(Boolean));
-  entries.filter((e) => e.isDirectory).forEach(addFolder);
 });
-// 拖进来的文件夹：遍历出全部文件（跳过隐藏文件、node_modules 等），按原目录结构传到 uploads/<日期>/<组>/，消息里带这个文件夹的路径
-const SKIP_DIR = /^(\.|node_modules$|__pycache__$|venv$|\.venv$)/;
-function walkDir(dir, pre, out) {
-  return new Promise((done) => {
-    const rd = dir.createReader(), all = [];
-    const more = () => rd.readEntries(async (list) => {
-      if (list.length) { all.push(...list); return more(); }
-      for (const e of all) {
-        if (SKIP_DIR.test(e.name) || out.length > 2000) continue;
-        if (e.isDirectory) await walkDir(e, `${pre}${e.name}/`, out);
-        else out.push(await new Promise((ok) => e.file((f) => ok({ f, rel: pre + e.name }), () => ok(null))));
-      }
-      done(out);
-    }, () => done(out));
-    more();
-  });
-}
-async function addFolder(entry) {
-  const a = { id: ++attachSeq, name: entry.name, folder: true, size: 0, count: 0, done: 0, status: 'up' };
-  attach.push(a); renderTray();
-  ensureViewVisible('chat');
-  let files = (await walkDir(entry, '', [])).filter(Boolean);
-  const big = files.filter((x) => x.f.size > 50e6);
-  files = files.filter((x) => x.f.size <= 50e6);
-  const total = files.reduce((n, x) => n + x.f.size, 0);
-  if (!files.length || files.length > 2000 || total > 500e6) {
-    attach = attach.filter((x) => x !== a); renderTray();
-    return toast(!files.length ? `${entry.name} 里没有可传的文件` : `${entry.name} 太大（上限 2000 个文件、500MB），建议直接在消息里写文件夹路径`);
-  }
-  const group = `${new Date().toTimeString().slice(0, 8).replace(/:/g, '')}-${Math.random().toString(16).slice(2, 6)}-${entry.name}`;
-  Object.assign(a, { size: total, count: files.length });
-  renderTray();
-  let i = 0, fail = 0;
-  const one = async () => {
-    while (i < files.length) {
-      const x = files[i++];
-      try {
-        const r = await fetch('/api/upload', { method: 'POST', body: x.f, headers: { 'X-Mashu-Token': TOKEN, 'X-File-Name': encodeURIComponent(x.f.name),
-          'X-Upload-Dir': encodeURIComponent(group), 'X-Rel-Path': encodeURIComponent(x.rel), 'Content-Type': x.f.type || 'application/octet-stream' } });
-        const d = await r.json().catch(() => ({}));
-        if (!r.ok) throw new Error(d.error || r.statusText);
-        a.path = a.path || d.dir;
-      } catch (e) { fail++; }
-      a.done++; renderTray();
-    }
-  };
-  a.job = Promise.all([1, 2, 3, 4].map(one)).then(() => {
-    a.status = a.path && fail < files.length ? 'ok' : 'err';
-    if (fail || big.length) toast(`${entry.name}：${fail ? `${fail} 个文件没传上` : ''}${fail && big.length ? '，' : ''}${big.length ? `${big.length} 个超过 50MB 的跳过了` : ''}`);
-    renderTray();
-  });
-}
 function lightbox(p) {
   openModal(`<div class="lightbox"><img src="${esc(blobUrl(p))}" alt="${esc(baseName(p))}">
     <div class="lb-bar"><span class="path">${esc(p)}</span>
