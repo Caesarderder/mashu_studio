@@ -7824,7 +7824,8 @@ def watch_stages(conn):
                     _create_check_review_card(conn, f, s['key'], st_no, cr.get('code') or 1, ev, cr.get('tail') or '')
                     event(conn, f['id'], s['key'], f'warn|「{data.get("title", "")}」自动检查失败，待子脑复核')
                 else:
-                    create_report(conn, 'sequence-done', None, f['id'], s['key'], f'{label}「{data.get("title", "")}」' + ('已关闭（跳过，没有做）。' if done_label(data) == '已关闭' else '全部阶段完成。'),
+                    create_report(conn, 'sequence-done', None, f['id'], s['key'], f'{label}「{data.get("title", "")}」' + ('已关闭（跳过，没有做）。' if done_label(data) == '已关闭' else '全部阶段完成。')
+                                  + (release_pending_line() if f['id'] == 'mashu' else ''),
                                   summary=f'{label} {done_label(data)}', holder='digest')
                     event(conn, f['id'], s['key'], f'done|「{data.get("title", "")}」全部完成')
             elif newly:
@@ -8479,6 +8480,7 @@ def _tick(conn, steps=None):
     _run('refresh_running_usage', refresh_running_usage, conn)
     _run('budget_guard', budget_guard, conn)
     _run('report_timeouts', report_timeouts, conn)
+    _run('release_intent', release_intent_safe, conn)          # #110：麻薯功能合入 main 后替主脑请发布（每个 HEAD 一次）
     _run('triage_reports', triage_reports, conn)
     _run('stale_blocking_tick', stale_blocking_tick, conn)
     _run('crew_ask_park', crew_ask_park, conn)
@@ -13177,6 +13179,8 @@ def runtime_info():
         last_same_restart=meta.get('last_same_restart') if isinstance(meta.get('last_same_restart'), dict) else None,
         in_progress=_release_in_progress(meta),
         quarantined_head=bool(head and sha and head != sha and quarantined(head, meta)),
+        intent_head=meta.get(INTENT_HEAD_KEY) or '',
+        release_requested=bool(head and head != sha and meta.get(INTENT_HEAD_KEY) == head),   # 这个 HEAD 已请主脑发布（#110）
     )
 
 
@@ -13951,7 +13955,67 @@ def _listen_pid(port):
         return None
 
 
-RUNTIME_KEEP_KEYS = ('last_healthy_sha', 'last_healthy_at', 'quarantine', 'last_result', 'last_same_restart', 'last_rollback')
+RUNTIME_KEEP_KEYS = ('last_healthy_sha', 'last_healthy_at', 'quarantine', 'last_result', 'last_same_restart', 'last_rollback', 'intent_head')
+REPEAT_SAME_RESTART_SECONDS = 600     # #110：同版本 10 分钟内重复重启服务端，拦一次（网页 409 确认框 / CLI 退出码 4，带 force 放行）
+INTENT_HEAD_KEY = 'intent_head'       # #110 第 1 条：已经请主脑发布过的 main HEAD（同一个 HEAD 只请一次）
+
+
+def _set_runtime_meta(**kv):
+    """只改 runtime.json 里的几个字段（不影响快照、健康版本和隔离清单）；和发布共用 .release.lock 做读改写。"""
+    try:
+        HOME.mkdir(parents=True, exist_ok=True)
+        with open(HOME / '.release.lock', 'a') as lf:
+            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                meta = dict(read_runtime_meta())
+                meta.update(kv)
+                write_runtime_meta(meta)
+            finally:
+                fcntl.flock(lf, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+def live_sessions(conn):
+    """此刻在跑的执行者 / 子脑（重启网页服务不会动它们）：给同版本重启确认框列出来，让用户看清楚。"""
+    if conn is None:
+        return []
+    out = []
+    for c in rows(conn, 'SELECT id, name, role, film_id, seq_key FROM cameras WHERE state IN (?, ?) ORDER BY id', *LIVE):
+        ref = 'assistant' if c['role'] == 'assistant' else (f'{c["film_id"]}/{c["seq_key"]}' if c['seq_key'] else c['film_id'] or '')
+        out.append(dict(name=c['name'] or '', role=c['role'] or '', ref=ref))
+    return out
+
+
+def repeat_same_restart(meta, target_sha, conn=None, now=None):
+    """同版本重复重启（#110）：目标 sha 等于上次同版本重启的 sha，且距上次不足 REPEAT_SAME_RESTART_SECONDS。
+    返回 dict(minutes, sha, last_at, sessions)，否则 None。"""
+    last = meta.get('last_same_restart') if isinstance(meta.get('last_same_restart'), dict) else None
+    if not last or not target_sha or str(last.get('sha') or '') != target_sha:
+        return None
+    now = time.time() if now is None else now
+    ts = float(last.get('ts') or 0)
+    if not ts or now - ts >= REPEAT_SAME_RESTART_SECONDS or now - ts < -60:
+        return None
+    return dict(minutes=max(1, round((now - ts) / 60)), sha=target_sha, last_at=last.get('at') or '',
+                sessions=live_sessions(conn))
+
+
+def _repeat_same_guard(conn, meta, sha, *, force, actor):
+    """同版本重复重启的闸门：不带 force 直接拒绝（网页 409，弹确认框列出在跑的会话）；带 force 放行并记 audit。"""
+    rep = repeat_same_restart(meta, sha, conn)
+    if not rep:
+        return None
+    if not force:
+        names = '、'.join(s['name'] for s in rep['sessions'][:8]) or '无'
+        fail('repeat_same_restart', f'{rep["minutes"]} 分钟前刚重启过，版本没变（线上 {sha[:7]}），重启不会带上新代码；'
+             f'在跑的会话 {len(rep["sessions"])} 个（{names}）重启后不受影响',
+             fix='确认后带 --force 重试（网页：确认框里点「仍要重启」）', exit_code=EXIT_CONFIRM,
+             data=dict(sha=sha, minutes_ago=rep['minutes'], last_at=rep['last_at'], sessions=rep['sessions'],
+                       sessions_kept=len(rep['sessions']), repeat=True))
+    audit(conn, actor, 'restart-repeat-allow', None, None,
+          f'{rep["minutes"]} 分钟前刚重启过，版本 {sha[:7]} 未变；用户确认后强制放行，在跑会话 {len(rep["sessions"])} 个不受影响')
+    return rep
 
 
 def _keep_runtime_meta(meta, rec):
@@ -13991,8 +14055,10 @@ def _state_counts(conn):
 
 
 def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False,
-                    actor=None, reason='', restart=True, restart_fn=None, check=True, entry='cli', health_fn=None):
+                    actor=None, reason='', restart=True, restart_fn=None, check=True, entry='cli', health_fn=None,
+                    force=False):
     """发布已提交快照到 state/runtime/ 并重启服务（或 --rollback / --same / --dry-run）。
+    force：同版本 10 分钟内重复重启时放行（#110；不带 force 会被拒绝，错误码 repeat_same_restart）。
     check=True（mashu release）跑完整门禁；check=False（网页「重启服务」、mashu restart-server）跑快速门禁：
     换版本查语法和状态接口测速，同版本全免（见 release_gate）。entry=web/cli 决定审计里的入口和会话。
     换版本并重启后由 health_fn（网页和 CLI 入口传 spawn_release_health；不传就不做）做上线后健康检查，不过自动切回。"""
@@ -14026,6 +14092,9 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 if dry_run:
                     return dict(mode='same', dry_run=True, sha=info['sha'], prev_sha=meta.get('prev_sha') or '',
                                 restarting=False, reason=reason or '')
+                if restart:
+                    _repeat_same_guard(conn, meta, info['sha'], force=force, actor=actor)
+                kept = live_sessions(conn)
                 ts = now_iso()
                 now_ts = time.time()
                 _record_runtime_result(
@@ -14035,11 +14104,11 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 )
                 audit(conn, actor, 'restart-server', None, None,
                       _release_detail(ident, info['sha'], info['sha'], dict(ran=[], skipped=['全部（同版本重启）']),
-                                      reason=reason or '保持当前版本重启服务'))
+                                      reason=(reason or '保持当前版本重启服务') + f'；在跑会话 {len(kept)} 个不受影响'))
                 if restart:
                     (restart_fn or schedule_server_restart)()
                 return dict(mode='same', dry_run=False, sha=info['sha'], prev_sha=meta.get('prev_sha') or '',
-                            restarting=bool(restart), reason=reason or '')
+                            restarting=bool(restart), reason=reason or '', sessions_kept=len(kept))
 
             if not is_git(repo):
                 fail('not_git_repo', f'工作区不是 git 仓库：{repo}',
@@ -14370,7 +14439,7 @@ def release_logged(conn, **kw):
     try:
         res = release_runtime(conn, **kw)
     except MashuError as exc:
-        if exc.code != 'usage_error' and not kw.get('dry_run'):
+        if exc.code not in ('usage_error', 'repeat_same_restart') and not kw.get('dry_run'):   # 重复重启是确认拦截，不是发布失败
             d = exc.data if isinstance(exc.data, dict) else {}
             target = d.get('sha') or ''
             if not target and not kw.get('rollback') and is_git(CONTENT):
@@ -14421,6 +14490,64 @@ def restart_auto(conn, **kw):
                     note=f'最新提交 {head[:7]} 上次没通过上线后检查、被自动回滚，已隔离；这次保持当前版本重启。')
     res = release_logged(conn, **kw) if ahead > 0 else release_logged(conn, same=True, **kw)
     return dict(res, ahead_before=ahead)
+
+
+def _live_runtime_sha():
+    """线上快照正在跑的 sha（不做 status 那一套 git 扫描，调度器每拍都能调）。"""
+    rdir = runtime_dir()
+    if rdir.is_dir() and (rdir / 'mashu' / 'studio.py').is_file():
+        rc, out, _ = _git_output(rdir, 'rev-parse', 'HEAD')
+        if rc == 0 and out:
+            return out
+    return read_runtime_meta().get('sha') or ''
+
+
+def release_intent_tick(conn):
+    """完成即请发布（#110 第 1 条）：麻薯仓库 main 上有 [mashu#N] 功能合入、而线上 sha 落后于 HEAD 时，
+    替主脑排一条带 release_sha 的发布请求（主脑收件箱里有，发布后自动结案）。同一个 HEAD 只请一次。
+    只看麻薯仓库（CONTENT）的 [mashu#N] 提交：别的项目的功能不会触发。"""
+    if not is_git(CONTENT):
+        return None
+    head = git_head(CONTENT) or ''
+    live = _live_runtime_sha()
+    if not head or not live or head == live:
+        return None
+    if read_runtime_meta().get(INTENT_HEAD_KEY) == head:
+        return None
+    rc, out, _ = _git_output(CONTENT, 'log', '--format=%s', f'{live}..{head}')
+    if rc != 0:
+        rc, out, _ = _git_output(CONTENT, 'log', '--format=%s', '-n', '50', head)
+    subjects = out.splitlines() if rc == 0 else []
+    nums = sorted({int(m) for s in subjects for m in re.findall(r'\[mashu#(\d+)\]', s)})
+    if not nums:
+        return None
+    tags = '、'.join(f'#{n}' for n in nums)
+    lines = [f'功能 {tags} 已合入 main（{head[:7]}），线上仍是 {live[:7]}，等发布。',
+             '· ' + '\n· '.join(subjects[:8]) + ('\n· …' if len(subjects) > 8 else ''),
+             '请执行 `mashu-dev release` 上线（网页「重启服务」只重启、不换版本）。']
+    create_report(conn, 'report', None, None, None, '\n'.join(lines), summary=f'请发布麻薯 {head[:7]}（功能 {tags}）',
+                  meta=dict(release_sha=head, release_request=True, release_intent=True),
+                  msg_type='report', holder='assistant', to_addr='boss')
+    _set_runtime_meta(**{INTENT_HEAD_KEY: head})
+    log_event(conn, 'release-intent', level='info', sha=head, live=live, features=nums)
+    return head
+
+
+def release_intent_safe(conn):
+    """调度器里调用：请发布出错只记运行日志，不影响调度的其他步骤。"""
+    try:
+        return release_intent_tick(conn)
+    except Exception as exc:
+        log_event(conn, 'error', level='warn', where='release_intent_tick', err=f'{type(exc).__name__}: {exc}'[:300])
+        return None
+
+
+def release_pending_line():
+    """功能完成通报卡末尾的一行（#110 第 3 条）：麻薯功能完成后线上仍是哪个版本，等主脑发布，点重启不换版本。"""
+    live = _live_runtime_sha()
+    if not live:
+        return ''
+    return f'\n线上仍是 {live[:7]}，等主脑发布；点「重启服务」只重启、不换版本。'
 
 
 def _require_release_actor(conn, dry_run=False):
@@ -14504,6 +14631,7 @@ def cmd_restart_server(args):
         reason=args.reason or '',
         check=False,
         health_fn=spawn_release_health,
+        force=bool(getattr(args, 'force', False)),     # 同版本 10 分钟内重复重启：带 --force 才放行（#110）
     )
     out_ok(res, _release_summary(res), as_json=getattr(args, 'json', False))
 
@@ -16054,6 +16182,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('--same', action='store_true', help='不换版本，仅重启服务')
     s.add_argument('--sha', help='指定发布的提交（默认 HEAD）')
     s.add_argument('--dry-run', action='store_true', help='只跑检查并预览结果，不切换快照也不重启')
+    s.add_argument('--force', action='store_true', help='同版本 10 分钟内重复重启时放行（确认已知道版本没变）')
     s = add('invariants', help='核对 .mashu/invariants.json 登记的不可回退的用户决定（合并上游后、发布前跑）；有违反返回非 0')
     s.add_argument('--root', help='仓库根目录（默认工作区）')
     s = add('state-probe', help='状态接口测速：用指定代码和真实数据只读副本跑一次 status_data，超限 / 出错 / 未验证返回非 0')

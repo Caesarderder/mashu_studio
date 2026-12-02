@@ -581,6 +581,7 @@ class Handler(BaseHTTPRequestHandler):
                     reason=(data.get('reason') or '').strip() or '网页按钮重启服务',
                     restart_fn=restart_later,
                     health_fn=studio.spawn_release_health,
+                    force=bool(data.get('force')),     # 同版本 10 分钟内重复重启：确认框点「仍要重启」后带 force 放行（#110）
                 )
                 return self.send_json({'ok': True, **res})
             except (BrokenPipeError, ConnectionResetError):     # 页面等不及先断开了：发布照常，不再回写
@@ -589,7 +590,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {'ok': False, 'code': exc.code, 'error': exc.message, 'fix': exc.fix}
                 if exc.data:
                     payload.update(exc.data)
-                return self.send_json(payload, 400)
+                # 同版本重复重启：409 让网页弹确认框（列出在跑的会话），不是请求出错
+                return self.send_json(payload, 409 if exc.code == 'repeat_same_restart' else 400)
             except (ValueError, RuntimeError) as exc:
                 return self.send_json({'ok': False, 'code': 'release_failed', 'error': str(exc)}, 400)
             except Exception as exc:

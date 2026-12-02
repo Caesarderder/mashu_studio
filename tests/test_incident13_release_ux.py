@@ -201,12 +201,12 @@ class TestIncident13ReleaseUX(StableRuntimeBase):
         self.assertIn('--release-sha', prod)
 
         js = (ROOT / 'web' / 'app.js').read_text()
-        self.assertIn('线上 ${shortSha}｜仓库 ${headSha}，${ahead} 个提交未上线', js)
+        self.assertIn('main 有未上线提交 ${headSha}', js)     # #110：提示改为 main 未上线提交（#31）
         self.assertIn('runtimeResultView', js)
-        self.assertIn('REPEAT_RESTART_SECONDS = 600', js)
+        self.assertIn("data.code === 'repeat_same_restart'", js)   # #110：10 分钟重复重启改由服务端 409 拦（#31），不再前端判断
         self.assertIn('刚重启过', js)
         self.assertIn('重启不会带上新代码', js)
-        self.assertIn('confirmed: true', js)
+        self.assertIn('force: true', js)
         # 仍严格满足 .mashu/invariants.json
         n, bad = studio.check_invariants(ROOT)
         self.assertGreater(n, 0)
