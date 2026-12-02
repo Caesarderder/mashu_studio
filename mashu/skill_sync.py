@@ -1,5 +1,6 @@
 """caesar-docs distribution and drift detection."""
 
+import difflib
 import fcntl
 import hashlib
 import json
@@ -7,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 
 
 NAME = 'caesar-docs'
@@ -161,10 +163,30 @@ def status_row(target, wanted, source, root=None, project=None):
                 status=status, linked=linked)
 
 
-def sync_copy(root, target, source, wanted, apply):
+def save_drift(home, target, source, stamp):
+    """本地改过的副本覆盖前：把它和来源的统一 diff 与整份副本存进 home/skill-host/merge-back/<时间>/，由主脑核对后再合回来源（#180）。返回 diff 文件路径。"""
+    label = str(target).strip('/').replace('/', '__')[-180:]
+    out = home / 'skill-host' / 'merge-back' / stamp
+    out.mkdir(parents=True, exist_ok=True)
+    local, ref = digest(target), digest(source)
+    lines = []
+    for rel in sorted(set(local) | set(ref)):
+        if local.get(rel) == ref.get(rel):
+            continue
+        a = (source / rel).read_text(errors='replace').splitlines(keepends=True) if rel in ref else []
+        b = (target / rel).read_text(errors='replace').splitlines(keepends=True) if rel in local else []
+        lines.extend(difflib.unified_diff(a, b, fromfile=f'来源/{rel}', tofile=f'本地/{rel}'))
+    diff = out / f'{label}.diff'
+    atomic_text(diff, ''.join(lines) or '（只有二进制文件或仅元数据不同）\n')
+    shutil.copytree(target, out / 'copy' / label, symlinks=True, dirs_exist_ok=True,
+                    ignore=shutil.ignore_patterns(*IGNORED, '*.pyc'))
+    return diff
+
+
+def sync_copy(root, target, source, wanted, apply, home=None, stamp=None):
+    """工程副本同步：返回空（无需改）或本次动作的标签。本地改过的先存 diff 与副本（#180），再覆盖。"""
     row = status_row(target, wanted, source, root)
-    if (row['status'] == '本地改过' or target.is_symlink() or target.exists() and not target.is_dir()
-            or root not in target.parent.resolve().parents):
+    if (target.is_symlink() or target.exists() and not target.is_dir() or root not in target.parent.resolve().parents):
         raise ValueError(f'工程副本需人工复核，未覆盖：{target}')
     lock = load_lock(root)
     entry = dict(category='docs', index='docs/indexes/docs.md', version=version(source),
@@ -172,9 +194,12 @@ def sync_copy(root, target, source, wanted, apply):
     entries = lock.setdefault('skills', {})
     prior = entries.get(NAME, {})
     if row['status'] == '一致' and prior.get('files') == wanted:
-        return False
+        return None
+    label = {'缺失': '补副本', '落后': '更新副本', '本地改过': '本地改过·已存 diff 后覆盖', '一致': '更新登记'}.get(row['status'], '更新副本')
     if not apply:
-        return True
+        return label
+    if row['status'] == '本地改过' and home is not None:
+        save_drift(home, target, source, stamp or time.strftime('%Y%m%d-%H%M%S'))
     if row['status'] != '一致':
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=target.parent, prefix='.mashu-skill-') as tmp:
@@ -195,7 +220,7 @@ def sync_copy(root, target, source, wanted, apply):
     else:
         entries[NAME] = entry
         atomic_text(lock_path(root), json.dumps(lock, ensure_ascii=False, indent=2) + '\n')
-    return True
+    return label
 
 
 def installations(home, user_home, codex_homes):
@@ -236,13 +261,28 @@ def sync(home, user_home, codex_homes, projects, *, apply=False, managed_only=Fa
 
 
 def sync_targets(home, user_home, codex_homes, projects, source, wanted, apply, managed_only, project_filter):
+    """漂移同步（#180）分三类：缺失 → 补软链；该是软链却是副本 → 改软链（本地改过的先存 diff，再覆盖，原件进备份）；
+    软链指向别处 → 重指软链。工程副本按锁文件同步，本地改过的同样先存 diff 再覆盖。只预览时不写任何文件。"""
     changes, errors = [], []
+    stamp = time.strftime('%Y%m%d-%H%M%S')
     paths = installations(home, user_home, codex_homes)
     for target in paths[4:] if managed_only else paths:
         try:
-            if not target.is_symlink() or target.resolve() != source.resolve():
-                saved = link_skill(target, source, home / 'backup') if apply else None
-                changes.append(f'{target}' + (f'（原件备份 {saved}）' if saved else ''))
+            if target.is_symlink() and target.resolve() == source.resolve():
+                continue
+            if not target.exists() and not target.is_symlink():
+                label, drift = '补软链', False
+            elif target.is_symlink():
+                label, drift = '重指软链', False
+            else:
+                drift = digest(target) != wanted
+                label = '改软链' + ('·本地改过，已存 diff' if drift else '')
+            saved_diff = save_drift(home, target, source, stamp) if apply and drift else None
+            saved = link_skill(target, source, home / 'backup') if apply else None
+            extra = [f'原件备份 {saved}'] if saved else []
+            if saved_diff:
+                extra.append(f'diff {saved_diff}')
+            changes.append(f'[{label}] {target}' + (f'（{"；".join(extra)}）' if extra else ''))
         except (ValueError, OSError) as exc:
             errors.append(f'{target}：{exc}')
     if apply:
@@ -251,8 +291,9 @@ def sync_targets(home, user_home, codex_homes, projects, source, wanted, apply, 
         if project_filter and project != project_filter:
             continue
         try:
-            if sync_copy(root, target, source, wanted, apply):
-                changes.append(str(target))
+            label = sync_copy(root, target, source, wanted, apply, home=home, stamp=stamp)
+            if label:
+                changes.append(f'[{label}] {target}')
         except (ValueError, OSError, TypeError) as exc:
             errors.append(f'{target}：{exc}')
     return changes, errors
