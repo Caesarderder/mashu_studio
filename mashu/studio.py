@@ -6910,11 +6910,14 @@ def feature_git_repos(f, key, deep=True):
         _git_disk_load()
     hit = _GIT_REPOS_CACHE.get(ck)
     if hit and time.time() - hit[0] < _GIT_REPOS_TTL:
+        _trace_cache('repos', True)
         return list(hit[1])
+    t0 = time.time()
     found = _feature_git_repos(root, work, touches, deep)
     if work.is_dir() and work != root and feature_worktree(seq_state(f, key) if key else None):
         found = [r for r in found if r != root]     # #23：代码在 worktree 里，主检出里别人的未提交改动不算这个功能的
     _GIT_REPOS_CACHE[ck] = (time.time(), list(found))
+    _trace_cache('repos', False, time.time() - t0)
     if not deep:
         _git_disk_save()
     return found
@@ -7144,10 +7147,13 @@ def all_feature_commits(f, key, deep=True):
         ck = (f['id'], key, deep)
         hit = _FEATURE_COMMITS_CACHE.get(ck)
         if hit and time.time() - hit[0] < _FEATURE_COMMITS_TTL:
+            _trace_cache('commits', True)
             return list(hit[1])
+        t0 = time.time()
         shas = [x[0] for x in feature_commits(f, key, deep=deep)]
         _FEATURE_COMMITS_CACHE[ck] = (time.time(), list(shas))
         _git_disk_save()
+        _trace_cache('commits', False, time.time() - t0)
     return shas
 
 
@@ -12739,37 +12745,90 @@ def _slow_state_notify(conn, text):
     return True
 
 
-def record_state_timing(conn, secs, source, features=None, cold=False):
+class _StateTrace:
+    """slow-state 插桩（#1180 后续）：一次状态接口计算里各段耗时与 git 缓存命中/未命中。只在超过阈值时随 slow-state 事件落库。
+    每段耗时 = 上一个标记到本标记之间的时间；最后一个标记之后剩下的部分记为 unmarked。"""
+
+    def __init__(self):
+        self.t_last = time.time()
+        self.last_mark = 'start'
+        self.segs = {}
+        self.cache = {}
+
+    def mark(self, name):
+        now = time.time()
+        self.segs[name] = round(self.segs.get(name, 0.0) + now - self.t_last, 3)
+        self.t_last = now
+        self.last_mark = name
+
+    def cache_add(self, name, hit, secs=0.0):
+        c = self.cache.setdefault(name, dict(hit=0, miss=0, miss_secs=0.0))
+        if hit:
+            c['hit'] += 1
+        else:
+            c['miss'] += 1
+            c['miss_secs'] = round(c['miss_secs'] + secs, 3)
+
+    def summary(self, total=None):
+        segs = dict(self.segs)
+        if total is not None:
+            segs['unmarked'] = round(max(0.0, total - sum(self.segs.values())), 3)
+        return dict(segs=segs, cache=self.cache, last_mark=self.last_mark)
+
+    def where(self):
+        return f'已完成到「{self.last_mark}」，之后 {time.time() - self.t_last:.1f} 秒仍未返回'
+
+
+_STATE_TRACE = threading.local()
+
+
+def _trace_mark(name):
+    tr = getattr(_STATE_TRACE, 'cur', None)
+    if tr is not None:
+        tr.mark(name)
+
+
+def _trace_cache(name, hit, secs=0.0):
+    tr = getattr(_STATE_TRACE, 'cur', None)
+    if tr is not None:
+        tr.cache_add(name, hit, secs)
+
+
+def record_state_timing(conn, secs, source, features=None, cold=False, trace=None):
     """#67：生成状态数据的耗时。运行中单次超过 5 秒记 slow-state（warn，带耗时、sha、功能数）；
     网页来源连续 2 次超阈值通知主脑。#122：进程内第一次计时是冷启动（缓存空、模块刚加载），只记 info、不计入连续次数也不通知；
-    CLI 来源（mashu status，每次新进程，永远是冷启动）同样不计入。"""
+    CLI 来源（mashu status，每次新进程，永远是冷启动）同样不计入。
+    慢的那次还带 trace（分段耗时、缓存命中/未命中与未命中耗时），用来判断是哪一步慢。"""
     notify = source in NOTIFY_STATE_SOURCES and not cold
+    detail = trace.summary(total=secs) if trace is not None else None
     if secs <= SLOW_STATE_SECONDS:
         if notify:
             _SLOW_STATE['run'] = 0
         return
     if cold:
         log_event(conn, 'slow-state', level='info', value=round(secs, 2), sha=(runtime_info().get('sha') or '')[:12],
-                  features=features, source=source, cold=True, notify=False)
+                  features=features, source=source, cold=True, notify=False, trace=detail)
         return
     if notify:
         _SLOW_STATE['run'] += 1
     sha = runtime_info().get('sha') or ''
     log_event(conn, 'slow-state', level='warn', value=round(secs, 2), sha=sha[:12], features=features,
-              source=source, run=_SLOW_STATE['run'] if notify else None, notify=notify)
+              source=source, run=_SLOW_STATE['run'] if notify else None, notify=notify, trace=detail)
     if notify and _SLOW_STATE['run'] >= 2:
         _slow_state_notify(conn, f'连续 {_SLOW_STATE["run"]} 次超过 {SLOW_STATE_SECONDS} 秒，最近一次 {secs:.1f}s（{source}）')
 
 
 def timed_status_data(conn, source='api', fn=None, conn_factory=None):
     """status_data 加计时（#67）：网页 /api/state、CLI status 都走这里，其中的缓存刷新（嵌套仓库扫描等）一并计入。
-    网页来源超过 5 秒还没返回时看门线程先通知主脑（不等它返回），返回后按耗时记 slow-state；CLI 来源只记日志。
+    网页来源超过 5 秒还没返回时看门线程先通知主脑（不等它返回），并记一条 pending 的 slow-state（带到当时为止的分段）；
+    返回后按耗时记 slow-state；CLI 来源只记日志。
     #122：进程内第一次调用是冷启动，看门线程不通知，记录时也不计入。"""
     fn = fn or status_data
     done = threading.Event()
     limit = SLOW_STATE_SECONDS
     cold = not _SLOW_STATE.get('warm')
     _SLOW_STATE['warm'] = True
+    tr = _StateTrace()
 
     def watchdog():
         if done.wait(limit) or source not in NOTIFY_STATE_SOURCES or cold:
@@ -12777,7 +12836,12 @@ def timed_status_data(conn, source='api', fn=None, conn_factory=None):
         try:
             c2 = (conn_factory or db)()
             try:
-                _slow_state_notify(c2, f'{limit} 秒还没返回（{source}）')
+                try:    # 看门线程与主线程并发读 trace：摘要失败只少一条 pending 事件，不能挡住通知
+                    log_event(c2, 'slow-state-pending', level='warn', value=float(limit),
+                              sha=(runtime_info().get('sha') or '')[:12], source=source, trace=tr.summary())
+                except Exception:
+                    pass
+                _slow_state_notify(c2, f'{limit} 秒还没返回（{source}，{tr.where()}）')
             finally:
                 c2.close()
         except Exception:
@@ -12785,24 +12849,28 @@ def timed_status_data(conn, source='api', fn=None, conn_factory=None):
 
     threading.Thread(target=watchdog, daemon=True, name='state-watchdog').start()
     t0 = time.time()
+    _STATE_TRACE.cur = tr
     try:
         d = fn(conn)
     finally:
+        _STATE_TRACE.cur = None
         done.set()
     secs = time.time() - t0
     try:
         n = sum(len(f.get('seqs') or f.get('sequences') or []) for f in (d.get('films') or []))
     except Exception:
         n = None
-    record_state_timing(conn, secs, source, features=n, cold=cold)
+    record_state_timing(conn, secs, source, features=n, cold=cold, trace=tr)
     return d
 
 
 def status_data(conn):
     alive = alive_panes()
+    _trace_mark('tmux')
     out_films = []
     day = today()
     live_map = live_replies(conn)
+    _trace_mark('live')
     qreasons = {r['k'][8:]: r['v'] for r in rows(conn, 'SELECT k, v FROM meta WHERE k LIKE "qreason:%"')}
     last_replies = {
         r['channel']: r['text']
@@ -12825,6 +12893,7 @@ def status_data(conn):
                                                  'SUM(cost) cost FROM usage WHERE day=? GROUP BY film_id', day)}
     today_tokens = sum(int(r.get('tokens') or 0) for r in spend.values())
     today_cost = round(sum(float(r.get('cost') or 0) for r in spend.values()), 4)
+    _trace_mark('db')
     for f in films(conn):
         seqs = []
         acc = film_accounts(f)
@@ -12904,6 +12973,7 @@ def status_data(conn):
                               trust=rows(conn, 'SELECT category, streak, total, delegated FROM trust WHERE film_id=?', f['id']),
                               check_configured='MASHU_CHECK_UNCONFIGURED' not in ((film_docs(f) / 'check.sh').read_text()
                                                                                   if (film_docs(f) / 'check.sh').exists() else 'MASHU_CHECK_UNCONFIGURED')))
+    _trace_mark('films')
     cams = [cam_view(c, alive) | dict(title=camera_title(conn, c), film_id=c['film_id'], seq_key=c['seq_key'], provider=cam_provider(conn, c),
                                      account=meta_get(conn, f'camacct:{c["id"]}') or '')
             for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("queued","running","idle") ORDER BY role="crew", role="producer", id')]
@@ -12919,6 +12989,7 @@ def status_data(conn):
     if asst:
         asst['detail'] = a_det
         asst['detail_since'] = a_det_since
+    _trace_mark('cams_asst')
     ps, rp = presets_state()
     role_defs = {r: role_default_exec(r) for r in ROLES}
     pref_defaults = dict(
@@ -12930,6 +13001,11 @@ def status_data(conn):
         efforts={r: role_defs[r]['effort'] for r in ROLES if role_defs[r]['effort']},
         codes={r: 'on' for r in ROLES if role_defs[r]['cli'] == 'claude' and role_defs[r]['code']},
     )
+    _trace_mark('presets')
+    plat = platforms_view()
+    _trace_mark('platforms')
+    sbb = stale_blocking_banner(conn)
+    _trace_mark('banner')
     return dict(
         assistant=asst, assistant_detail=a_det, assistant_detail_since=a_det_since, films=out_films, cameras=cams,
         stages=dict(used=crew_slots(conn)[0], max=0,
@@ -12946,8 +13022,8 @@ def status_data(conn):
         pref_defaults=pref_defaults,
         presets=ps, role_presets=rp, preset_fallback_pct=cfg('preset_fallback_pct'),
         model_choices=MODELS, effort_choices=EFFORTS, gemini_model_choices=gemini_models(), provider_choices=PROVIDERS,
-        gemini_models_cached=(HOME / 'gemini-models.json').exists(), platforms=platforms_view(),
-        runtime=runtime_info(), stale_blocking_banner=stale_blocking_banner(conn))
+        gemini_models_cached=(HOME / 'gemini-models.json').exists(), platforms=plat,
+        runtime=runtime_info(), stale_blocking_banner=sbb)
 
 
 def platforms_view():
