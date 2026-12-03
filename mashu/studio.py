@@ -11603,6 +11603,14 @@ def _active_crews_in_repo(conn, repo_root, film_id=None):
     return found
 
 
+def _git_partial_commit_forbidden(repo_root):
+    for name in ('MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD'):
+        rel = git(repo_root, 'rev-parse', '--git-path', name, check=False)
+        if rel and (Path(repo_root) / rel).exists():
+            return True
+    return False
+
+
 def parallel_commit_guard(conn, c, f, cmd, workdir=None):
     """同一仓库有 ≥2 个活跃执行者时，拦下不带 `-- <路径>` 的 `git commit`，返回正确写法。"""
     if not cmd or 'git' not in cmd or 'commit' not in cmd:
@@ -11645,6 +11653,8 @@ def parallel_commit_guard(conn, c, f, cmd, workdir=None):
             else:
                 i += 1
         repo_root = _git_repo_root(target_dir) or (_git_repo_root(f['path']) if f else None)
+        if repo_root and _git_partial_commit_forbidden(repo_root):
+            continue          # 合并 / cherry-pick / revert 进行中，git 不允许带路径的部分提交，拦了也没有可行写法（#1267）
         peers = _active_crews_in_repo(conn, repo_root, film_id=f['id'] if f else None)
         if len(peers) >= 2:
             others = '、'.join(f'#{seq_num(cm["seq_key"])}「{cm["name"]}」' for _, cm in peers
@@ -11776,7 +11786,10 @@ def cmd_hook_pretool(args):
     elif fmt == 'opencode':
         calls = opencode_tool_calls(payload)
     else:
-        calls = [(payload.get('tool_name', ''), payload.get('tool_input') or {})]
+        ti0 = dict(payload.get('tool_input') or {})
+        if payload.get('cwd') and not ti0.get('workdir'):   # Claude 的 Bash 会话 cwd 是持久的，不带 cd 的 git commit 要按真实 cwd 判仓库（#1267）
+            ti0['workdir'] = payload['cwd']
+        calls = [(payload.get('tool_name', ''), ti0)]
     for tool, ti in calls:          # 一次补丁改多个文件：逐个过检查，有一个被拦就整次拦下
         _pretool(tool, ti)
         if _HOOK['denied']:
