@@ -1661,14 +1661,12 @@ details.sd-sec summary { cursor: pointer; }
 .kick-exec { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: 10px 0 2px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card-2); }
 .kick-exec .ke-l { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); margin-right: 2px; }
 .kick-exec select { height: 28px; padding: 0 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--text); font-size: 12.5px; font-weight: 600; max-width: 220px; }
-.kick-budget { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 6px 0 4px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card-2); font-size: 12px; }
-.kick-budget .ke-l { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); margin-right: 2px; }
-.kick-budget label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
-.kick-budget input { width: 76px; height: 26px; padding: 0 7px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--text); font-size: 12.5px; font-weight: 600; }
-.kick-budget em { font-style: normal; color: var(--muted); font-size: 12px; }
-.kick-budget .kb-hint { color: var(--faint); font-size: 11.5px; }
-.kick-budget.compact { margin: 0; padding: 0; border: 0; background: transparent; gap: 6px; }
-.kick-budget.compact input { width: 64px; height: 24px; font-size: 12px; }
+.kick-note { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 4px; padding: 7px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card-2); }
+.kick-note .ke-l { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; color: var(--muted); }
+.kick-note textarea { width: 100%; box-sizing: border-box; min-height: 34px; padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--text); font: inherit; font-size: 12.5px; line-height: 1.5; resize: vertical; }
+.kick-note.compact { margin: 0; padding: 0; border: 0; background: transparent; }
+.kick-note.compact textarea { min-height: 28px; font-size: 12px; }
+.bk-note { flex: 1 1 100%; }
 .film-bulk { padding: 4px 10px 4px 26px; border-bottom: 1px dashed var(--line); }
 .bulk-arch-btn { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 7px; border: 1px solid var(--line); background: var(--card); color: var(--muted); font-size: 11.5px; cursor: pointer; transition: border-color .15s, color .15s, background .15s; }
 .bulk-arch-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }

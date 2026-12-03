@@ -2258,13 +2258,6 @@ def normalize_budget(raw=None, plan=None, budget=None, default_total=False, kind
     return out
 
 
-def budget_label(b):
-    if not isinstance(b, dict):
-        return '未设置'
-    tot = (fmt_tokens(b.get('total')) + ('（默认）' if b.get('default_total') else '')) if b.get('total') else '不限'
-    return f'合计 {tot}（含缓存读写，单会话不限）'
-
-
 _RULES_BUDGET_RX = re.compile(r'token[ \t]*上限[ \t]*[:：][ \t]*' + _TOK_VAL_RX, re.I)
 _RULES_BUDGET_CACHE = {}    # rules.md 路径 → (mtime, 合计预算)
 
@@ -2297,27 +2290,6 @@ def feature_budget_total(f, b):
     return project_budget_total(f) if f else None
 
 
-def validate_feature_budget(data):
-    """统一校验功能的结构化 token 预算（new-feature / pitch 与拉起会话共用，#77）。
-    返回 (ok, reason)。要求 state.budget 包含有效的正整数 total（单会话预算已取消，12-02）。"""
-    if not isinstance(data, dict):
-        return False, '缺少状态文件'
-    b = data.get('budget')
-    if not isinstance(b, dict):
-        return False, '尚未设置结构化 token 预算'
-    tot = b.get('total')
-    if not isinstance(tot, (int, float)) or int(tot) <= 0:
-        return False, '缺少有效的功能合计 token 预算'
-    return True, ''
-
-
-def feature_budget_missing(data):
-    """功能是否缺少结构化 token 预算（与 validate_feature_budget 同源，#77）。"""
-    if not isinstance(data, dict):
-        return False
-    return not validate_feature_budget(data)[0]
-
-
 def camera_tokens(c):
     if not c:
         return 0
@@ -2337,40 +2309,6 @@ def feature_total_tokens(conn, film_id, key):
                    film_id, key, film_id, key)
     live_unflushed = int((live_row or {}).get('tok') or 0)
     return max(c_tok, u_tok + live_unflushed)
-
-
-def set_feature_budget(conn, f, key, budget=None, confirm_over=False, actor='子脑',
-                      reason=None, remaining=None):
-    """给功能写入结构化 token 预算（只记账，不提醒、不拦截、不挂起）。
-    追加（调高合计或确认超额）从第 2 次起必须写明原因（reason）和剩余工作量（remaining），否则拒收（#98）。"""
-    data = seq_state(f, key)
-    if not data:
-        raise ValueError(f'{seq_label(f, key)} 还没有状态文件')
-    cur = data.get('budget') if isinstance(data.get('budget'), dict) else {}
-    b = normalize_budget(cur, budget=budget, default_total=True, kind=budget_kind_of(data), fallback=project_budget_total(f))
-    appends = list(cur.get('appends') or [])
-    raised = bool(confirm_over) or bool(cur.get('total') and b.get('total') and int(b['total']) > int(cur['total']))
-    if raised and appends:
-        miss = [n for n, v in (('--reason 追加原因', reason), ('--remaining 剩余工作量', remaining)) if not (v or '').strip()]
-        if miss:
-            raise ValueError(f'{seq_label(f, key)} 这是第 {len(appends) + 1} 次追加预算（此前已追加 {len(appends)} 次）：'
-                             f'必须同时写明{"、".join(miss)}，缺一不收（先说清为什么超、还剩多少活，再追加）')
-    used = feature_total_tokens(conn, f['id'], key)
-    if raised:
-        appends.append(dict(at=now_iso(), by=actor, from_total=cur.get('total'), to_total=b.get('total'),
-                            used=used,
-                            reason=(reason or '').strip(), remaining=(remaining or '').strip(),
-                            confirm_over=bool(confirm_over)))
-    if appends:
-        b['appends'] = appends
-    if confirm_over:
-        b['confirmed_over_at'] = now_iso()
-        b['confirmed_tokens'] = used
-    data['budget'] = b
-    save_state(f, key, data)
-    audit(conn, actor, 'set-budget', f['id'], key, budget_label(b) + ('（已确认超额）' if confirm_over else ''))
-    notice(conn, f'{f["id"]}/{key}', f'已设置 token 预算：{budget_label(b)}' + ('（已确认超额继续）' if confirm_over else ''))
-    return b
 
 
 _SLEEP_RX = re.compile(r'(?:^|[;&|\n(]\s*|\bdo\s+|\bthen\s+)sleep\s+(\d+(?:\.\d+)?)([smhd]?)\b')
@@ -2505,7 +2443,8 @@ def sync_all_feature_dirs(conn, force=False):
 def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workflow=False, touches=None, plan=None, account=None,
           workdir=None, exec_cfg=None, budget=None, worktree=False):
     """新建一个功能：默认直接做（不分阶段）；workflow=True 用项目的专门工作流，playbook=<模板id> 用指定模板。
-    by=麻薯（主脑 / 子脑）开的功能先不派执行者：带着方案（plan，需求 + 技术方案）申请用户批准开工，批准后才启动。"""
+    by=麻薯（主脑 / 子脑）开的功能先不派执行者：带着方案（plan，需求 + 技术方案）申请用户批准开工，批准后才启动。
+    budget 参数已于 12-03 取消（功能不再有 token 预算），保留只为兼容旧调用，忽略。"""
     f = require_film(conn, film_id)
     acc = film_accounts(f)
     if account and acc and account not in {a['id'] for a in acc['accounts']}:
@@ -2514,8 +2453,6 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     if workdir and not set_dir_ok(f, workdir):
         raise ValueError(f'工作目录 {workdir} 必须是工程文件夹里已存在的子目录（相对 {f["path"]}）')
     exec_cfg = check_exec(exec_cfg) if exec_cfg else None
-    kind = budget_kind(touches, title or slug, brief, workdir, worktree)      # 没写预算的功能按类型补默认，只作展示，不校验拦截（#175）
-    budget_cfg = normalize_budget(plan=plan, budget=budget, default_total=True, kind=kind, fallback=project_budget_total(f))
     pb = load_template(playbook.rpartition('/')[2], f) if playbook else (film_playbook(f) if workflow else load_template(DEFAULT_PLAYBOOK))
     slug = slugify(slug)
     sync_feature_dirs(conn, f, force=True)
@@ -2526,7 +2463,6 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     (d / 'docs').mkdir(exist_ok=True)
     (d / 'tests').mkdir(exist_ok=True)
     data = new_seq_state(key, title or slug, brief, pb)
-    data['budget'] = budget_cfg
     if touches:
         data['claims'] = dict(touches=list(touches), declared_at=now_iso())
     elif not by:       # 用户从网页开的功能 / 会话没写范围：先只认领自己的资料夹，不和别的功能互相排队；写了别的文件会自动记进范围
@@ -2558,9 +2494,6 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     flow = (f'工作流「{pb.get("name")}」v{pb.get("version")}：{" → ".join(x["name"] for x in pb["stages"])}' if staged(pb)
             else '直接做，不分阶段')
     notice(conn, channel, f'{seq_label(f, key)}已创建：{title or slug}。{flow}。')
-    if budget_cfg.get('default_total') and not budget:       # 没写预算、方案里也没有：按类型补了默认，频道说一句（#175）
-        notice(conn, channel, f'已按默认补预算 {fmt_tokens(budget_cfg["total"])}（{BUDGET_KIND_LABEL.get(kind, kind)}默认），可改：'
-                              f'`mashu feature budget --ref {f["id"]}/{seq_num(key)} --budget <合计>`')
     post(conn, 'system', channel, 'brief', brief)
     pre = adapter_call(conn, f, 'kickoff_confirmed', feature_view(conn, f, key)) if by else None
     if by and isinstance(pre, dict) and pre.get('confirmed'):
@@ -2592,8 +2525,7 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
             else:
                 ws_txt = '主工作区'
         text = (f'申请开工 {seq_label(f, key)}：{title or slug}\n\n执行者：{exec_txt}\n'
-                f'工作区：{ws_txt}\n'
-                f'token 预算：{budget_label(budget_cfg)}'
+                f'工作区：{ws_txt}'
                 + f'\n\n需求：{brief}'
                 + (f'\n\n方案（docs/plan.md）：\n{plan}' if plan else ''))
         if by.get('role') == 'producer' and by.get('film_id') == f['id'] and f['id'] in (cfg('producer_kickoff_projects') or []):
@@ -2606,7 +2538,7 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
                 f, key, f'[系统] {who}已批准开工。需求：\n{data2.get("summary") or brief}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
             return f, key, None
         create_report(conn, 'gate', by, f['id'], key, text, summary=f'批准开工 #{num}：{title or slug}',
-                      options=['批准开工', '先别'], gate='kickoff', meta=dict(exec=ex, budget=budget_cfg))
+                      options=['批准开工', '先别'], gate='kickoff', meta=dict(exec=ex))
         return f, key, None
     existing_crews = []
     if not by:
@@ -2713,9 +2645,6 @@ def status_text(f, key):
     shas = all_feature_commits(f, key)
     if shas:
         lines.append('本功能的提交：' + ' '.join(x[:8] for x in shas[:12]) + f'（提交信息以 {feature_tag(f, key)} 开头）')
-    if data.get('budget'):
-        dflt = None if not isinstance(data['budget'], dict) or data['budget'].get('total') else project_budget_total(f)
-        lines.append(f'token 预算：{budget_label(data["budget"])}' + (f'（合计按项目 rules.md 默认 {fmt_tokens(dflt)}）' if dflt else ''))
     if seq_close_pending(data):
         cr_c = data.get('close_review') or {}
         st_lbl = f'被打回（第 {cr_c.get("bounces") or 1} 次）' if cr_c.get('status') == 'bounced' else '已提交结单请求'
@@ -2885,10 +2814,19 @@ def kickoff_exec(conn, f, key):
     return out
 
 
-def grant_kickoff(conn, f, key, who, exec_cfg=None, budget_cfg=None):
+KICKOFF_NOTE_MAX = 500
+
+
+def kickoff_note_block(note):
+    """开工提示里的「用户开工备注」段（12-03）：备注为空时不加这一段。"""
+    note = (note or '').strip()
+    return f'\n\n用户开工备注（批准开工时用户附给你的话，照做）：\n{note}' if note else ''
+
+
+def grant_kickoff(conn, f, key, who, exec_cfg=None, note=None):
     """用户批准开工（批复开工审批，或在网页上亲手启动）：解除闸门，关掉还开着的开工审批。
     exec_cfg：卡片上最后选定的 CLI / 模型 / 思考程度，存进 state.json 的 exec，执行者按它启动；没给就用开工卡上写的。
-    budget_cfg：卡片上修改后的 token 预算 {total, session}，存进 state.json 的 budget。"""
+    note：开工卡上用户写的备注（给执行者的话），存进 state.json 的 kickoff_note。不替代批准，也不改 exec。"""
     data = seq_state(f, key)
     if not data or data.get('kickoff') != 'pending':
         return
@@ -2903,10 +2841,8 @@ def grant_kickoff(conn, f, key, who, exec_cfg=None, budget_cfg=None):
             exec_cfg = None
     if exec_cfg:
         data['exec'] = check_exec(exec_cfg)
-    if budget_cfg is not None:
-        data['budget'] = normalize_budget(budget_cfg, default_total=True, kind=budget_kind_of(data), fallback=project_budget_total(f))
-    elif feature_budget_missing(data):
-        data['budget'] = normalize_budget(rmeta.get('budget'), default_total=True, kind=budget_kind_of(data), fallback=project_budget_total(f))
+    if note and note.strip():
+        data['kickoff_note'] = note.strip()
     data['kickoff'] = 'approved'
     save_state(f, key, data)
     if exec_cfg:
@@ -2915,8 +2851,6 @@ def grant_kickoff(conn, f, key, who, exec_cfg=None, budget_cfg=None):
             msg = f'批准开工时执行者从{exec_brief(rmeta["exec"])}改成了{exec_brief(data["exec"])}，执行者按后者启动'
             notice(conn, f'{f["id"]}/{key}', msg)
             notice(conn, f['id'], f'{seq_label(f, key)}：{msg}')
-    if budget_cfg is not None:
-        audit(conn, 'executive', 'kickoff-budget', f['id'], key, budget_label(data['budget']))
     for r in rows(conn, 'SELECT id FROM reports WHERE film_id=? AND seq_key=? AND gate="kickoff" AND status="open"', f['id'], key):
         close_report(conn, r['id'], '批准开工', 'executive')
         add_route(conn, r['id'], action='answer', who=who, level='executive', note='亲手启动，视同批准开工')
@@ -5473,19 +5407,22 @@ def is_approval(r, text):
     return bool(opts) and text.strip() == opts[0]
 
 
-def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, budget_cfg=None):
+def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=None):
     """批复上报：cam 为 None 表示用户（只能来自网页）。
     exec_cfg：开工审批卡上改过的执行配置（CLI / 模型 / 思考程度）。
-    budget_cfg：开工审批卡上改过的 token 预算 {total, session}。"""
+    note：开工审批卡上用户写的备注（给执行者的话，≤500 字）；批准时带进执行者的开工提示，空备注照常批准。"""
     r = report(conn, rid)
     if exec_cfg:
         if r['gate'] != 'kickoff':
             fail('invalid_exec_cfg', '只有开工审批能带执行配置', fix=f'mashu reply {rid} "…"', exit_code=EXIT_USAGE)
         exec_cfg = check_exec(exec_cfg)
-    if budget_cfg is not None:
+    note = (str(note).strip() if note is not None else '') or None
+    if note:
         if r['gate'] != 'kickoff':
-            fail('invalid_budget_cfg', '只有开工审批能带 token 预算配置', fix=f'mashu reply {rid} "…"', exit_code=EXIT_USAGE)
-        budget_cfg = normalize_budget(budget_cfg)
+            fail('invalid_note', '只有开工审批能带备注', fix=f'mashu reply {rid} "…"', exit_code=EXIT_USAGE)
+        if len(note) > KICKOFF_NOTE_MAX:
+            fail('note_too_long', f'开工备注最多 {KICKOFF_NOTE_MAX} 字（这条 {len(note)} 字）', fix=f'mashu reply {rid} --choice A --note "…（精简些）"',
+                 exit_code=EXIT_USAGE)
     check_holder(conn, r, cam)
     if cam is None and re.fullmatch(r'\s*\d{6}\s*', text or '') and text.strip() not in (json.loads(r.get('options') or '[]') or []):
         fail('otp_rejected', '这像是一次性验证码：请在要验证码的那个网页里输入，不要发在批复里（这条没有记为批复）',
@@ -5561,11 +5498,15 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, budget_c
             conn.commit()
         audit(conn, level, 'sign' if approved else 'reject', r['film_id'], r['seq_key'], f'#{rid} {r["gate"]}：{text}')
     if r['gate'] == 'kickoff' and f:
+        if note:      # 备注记在开工卡自己的 meta 上：网页卡片与审计都能看到
+            m_note = dict(m, kickoff_note=note)
+            conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(m_note, ensure_ascii=False), rid))
+            conn.commit()
         if approved:
-            grant_kickoff(conn, f, r['seq_key'], who, exec_cfg or None, budget_cfg=budget_cfg)
+            grant_kickoff(conn, f, r['seq_key'], who, exec_cfg or None, note=note)
             data = seq_state(f, r['seq_key'])
             request_crew(conn, f, r['seq_key'], continue_prompt(
-                f, r['seq_key'], f'[系统] {who}已批准开工。需求：\n{data.get("summary") or r["text"]}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
+                f, r['seq_key'], f'[系统] {who}已批准开工。需求：\n{data.get("summary") or r["text"]}{kickoff_note_block(note)}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
         else:
             post(conn, 'system', f['id'], 'report', f'[系统] {who}没有批准 {seq_label(f, r["seq_key"])} 开工：{text}。'
                  f'和用户把需求、技术方案谈清楚后改 docs/plan.md，再 `mashu send user "申请开工 …" --type approve --gate kickoff --ref {f["id"]}/{seq_num(r["seq_key"])}` 重新申请；'
@@ -5632,7 +5573,7 @@ def batch_approve_kickoff(conn, items):
         try:
             updated = answer_report(conn, rid, None, yes_text,
                                     exec_cfg=it.get('exec') or None,
-                                    budget_cfg=it.get('budget') if 'budget' in it and it.get('budget') is not None else None)
+                                    note=it.get('note') or None)      # 每张卡的备注只进它自己的功能
             approved.append(dict(report_id=rid, film_id=updated['film_id'], seq_key=updated['seq_key'], status=updated['status']))
         except Exception as exc:
             failed.append(dict(report_id=rid, error=str(exc)))
@@ -5990,7 +5931,7 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
                 superseded=r.get('_superseded') or [])
 
 
-def reply_report(conn, rid, cam, text='', choice=None):
+def reply_report(conn, rid, cam, text='', choice=None, note=None):
     rid = int(str(rid).lstrip('#'))
     r = report(conn, rid)
     ans, extra = resolve_choice(r, choice, text or '')
@@ -5998,7 +5939,7 @@ def reply_report(conn, rid, cam, text='', choice=None):
         opts = json.loads(r.get('options') or '[]')
         fix = f'mashu reply {rid} --choice A' if opts else f'mashu reply {rid} "批复内容"'
         fail('empty_text', '回复内容不能为空（传文本或 --choice）', fix=fix, exit_code=EXIT_USAGE)
-    updated = answer_report(conn, rid, cam, ans, extra_note=extra or None)
+    updated = answer_report(conn, rid, cam, ans, extra_note=extra or None, note=note)
     return dict(id=updated['id'], status=updated['status'], answer=updated['answer'],
                 extra=extra, answered_by=updated['answered_by'], msg_type=infer_msg_type(updated))
 
@@ -12879,7 +12820,7 @@ def status_data(conn):
                 archived_at=float(meta_get(conn, f'archived_at:{f["id"]}/{s["key"]}') or 0),
                 ac=load_ac(f, s['key']), claims=claims_of(f, s['key'], extra=False),
                 exec=(data or {}).get('exec') if isinstance((data or {}).get('exec'), dict) else None,
-                budget=(data or {}).get('budget') if isinstance((data or {}).get('budget'), dict) else None,
+                kickoff_note=(data or {}).get('kickoff_note') or None,
                 tokens=feature_total_tokens(conn, f['id'], s['key']),
                 check_review=(data or {}).get('check_review') if isinstance((data or {}).get('check_review'), dict) else None,
                 close_review=(data or {}).get('close_review') if isinstance((data or {}).get('close_review'), dict) else None,
@@ -15036,7 +14977,8 @@ def cmd_reply(args):
     if c and c['role'] not in ('producer', 'assistant'):
         fail('permission_denied', '执行者不能批复上报', fix='mashu inbox', exit_code=EXIT_RULE)
     text = read_text_arg(args.text, allow_empty=True, label='回复正文')
-    res = reply_report(conn, args.id, c, text=text, choice=getattr(args, 'choice', None))
+    note = read_text_arg(args.note, allow_empty=True, label='开工备注') if getattr(args, 'note', None) else None
+    res = reply_report(conn, args.id, c, text=text, choice=getattr(args, 'choice', None), note=note)
     out_ok(res, f'#{res["id"]} 已批复（{res["answer"]}）并结案', as_json=getattr(args, 'json', False))
 
 
@@ -15648,21 +15590,9 @@ def cmd_seq(args):
         else:
             data['blocker'] = args.text or ''
             data.pop('wait_for', None)
-    elif args.action == 'budget':
-        try:
-            who_c = caller(conn)
-            b = set_feature_budget(conn, f, s['key'],
-                                   budget=getattr(args, 'budget', None),
-                                   confirm_over=bool(getattr(args, 'confirm_over', False)),
-                                   actor=actor_label(who_c),
-                                   reason=getattr(args, 'reason', None), remaining=getattr(args, 'remaining', None))
-        except ValueError as exc:
-            need_reason = '--reason' in str(exc)
-            fail('reason_required' if need_reason else 'usage_error', str(exc),
-                 fix=f'mashu feature budget --ref {f["id"]}/{seq_num(s["key"])} --budget 4000万'
-                     + (' --reason "为什么超" --remaining "还剩哪些活"' if need_reason else ''), exit_code=EXIT_USAGE)
-        txt = status_text(f, s['key'])
-        out_ok(dict(film=f['id'], key=s['key'], budget=b, text=txt), txt, as_json=as_json)
+    elif args.action == 'budget':      # token 预算已于 12-03 取消：旧命令只给个说明，不写状态
+        txt = 'token 预算已取消（12-03），功能不再有预算，这条命令不写任何东西'
+        out_ok(dict(film=f['id'], key=s['key'], text=txt), txt, as_json=as_json)
         return
     save_state(f, s['key'], data)
     txt = status_text(f, s['key'])
@@ -16012,6 +15942,7 @@ CMD_EXAMPLES = {
         'mashu reply 380 --choice A',
         'mashu reply 380 --choice A "按方案一继续推进"',
         'mashu reply 380 "放 tests/ 目录下"',
+        'mashu reply 380 --choice A --note "先别动预算段，测试只跑 test_ask"',
     ],
     'forward': [
         'mashu forward 380 user "涉及对外接口，建议方案 A" --recommend A --why "改动小"',
@@ -16163,6 +16094,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('id', help='上报编号（如 380 或 #380）')
     s.add_argument('text', nargs='?', default='', help='回复文本或补充说明（写 - 从标准输入读取）')
     s.add_argument('--choice', help='按选项编号作答（A/B/1/2 或选项文本）')
+    s.add_argument('--note', help='开工卡专用：给执行者的备注，批准时带进开工提示（≤500 字；写 - 从标准输入读取）')
     reply_parser = s
     s = add('forward', help='转交上报给上级或主脑（原 pass）')
     s.add_argument('id', help='上报编号')

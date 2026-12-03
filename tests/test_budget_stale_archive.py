@@ -111,17 +111,16 @@ class BudgetStaleArchiveTest(unittest.TestCase):
         b_cli = studio.normalize_budget(plan=plan, budget='60M')
         self.assertEqual(b_cli['total'], 60_000_000)
 
-        # pitch 带方案自动写入 state.budget，且开工卡 meta 携带 budget
+        # 12-03 起功能不再有 token 预算：pitch 不写 state.budget，开工卡 meta 与正文都不带预算
         prod = self._make_producer()
         f, key, cam = studio.pitch(self.conn, 'demo', 'feat-b', '测试预算', title='测试预算', by=prod, plan=plan)
         self.assertIsNone(cam)
         st = studio.seq_state(f, key)
-        self.assertEqual(st['budget']['total'], 40_000_000)
-        self.assertNotIn('session', st['budget'])
+        self.assertNotIn('budget', st)
         r = studio.one(self.conn, 'SELECT * FROM reports WHERE film_id=? AND seq_key=? AND gate="kickoff"', 'demo', key)
         self.assertIsNotNone(r)
-        self.assertEqual(json.loads(r['meta'])['budget']['total'], 40_000_000)
-        self.assertIn('token 预算', r['text'])
+        self.assertNotIn('budget', json.loads(r['meta']))
+        self.assertNotIn('token 预算', r['text'])
 
     def test_over_budget_feature_sends_no_reminder_or_card(self):
         # 12-02 用户定：预算不提醒、不发卡、不挂起。功能用量超合计（4000 万）、会话用量 2 亿，都只记账，子脑和执行者照常干活
@@ -429,21 +428,20 @@ class BudgetStaleArchiveTest(unittest.TestCase):
 
         with mock.patch.object(studio, 'platform_status', return_value={'ok': True}):
             res = studio.batch_approve_kickoff(self.conn, [
-                {'report_id': r1['id'], 'exec': {'cli': 'claude', 'model': '', 'effort': 'high'},
-                 'budget': {'total': 35_000_000, 'session': 25_000_000}},
-                {'report_id': r2['id'], 'exec': {'cli': 'claude', 'model': '', 'effort': 'medium'},
-                 'budget': {'total': 60_000_000, 'session': 30_000_000}},
+                {'report_id': r1['id'], 'exec': {'cli': 'claude', 'model': '', 'effort': 'high'}, 'note': '先别动 studio.py 的预算段'},
+                {'report_id': r2['id'], 'exec': {'cli': 'claude', 'model': '', 'effort': 'medium'}},
             ])
         self.assertTrue(res['ok'])
         self.assertEqual(len(res['approved']), 2)
-        # 两张卡均已批准、各自写入预算与执行配置、各自创建执行者、各自记录审计
-        for key, exp_tot in ((k1, 35_000_000), (k2, 60_000_000)):
+        # 两张卡均已批准、各自写入执行配置、各自创建执行者、各自记录审计；备注只进各自的功能（12-03）
+        for key, exp_note in ((k1, '先别动 studio.py 的预算段'), (k2, None)):
             st = studio.seq_state(self.film, key)
             self.assertEqual(st['kickoff'], 'approved')
-            self.assertEqual(st['budget']['total'], exp_tot)
+            self.assertNotIn('budget', st)
+            self.assertEqual(st.get('kickoff_note'), exp_note)
             self.assertIsNotNone(studio.active_crew(self.conn, 'demo', key))
             aud_actions = {a['action'] for a in studio.rows(self.conn, 'SELECT action FROM audit WHERE film_id="demo" AND seq_key=?', key)}
-            self.assertTrue({'sign', 'kickoff', 'kickoff-exec', 'kickoff-budget'}.issubset(aud_actions))
+            self.assertTrue({'sign', 'kickoff', 'kickoff-exec'}.issubset(aud_actions))
 
 
 class TestBudgetNeverNudgesAgents(unittest.TestCase):

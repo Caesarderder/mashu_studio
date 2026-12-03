@@ -119,32 +119,8 @@ class TestSessionBudget(Base):
         for tool, ti in (('Bash', {'command': 'ls -la'}), ('Edit', {'file_path': 'a.py'}), ('Read', {'file_path': 'a.py'})):
             self.assertEqual(self.pretool(cam, tool, ti), '', (tool, ti))
         self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM reports WHERE instr(summary, "预算 80%") > 0')['n'], 0)
-        # 旧的会话预算参数仍可传入但被忽略（兼容旧命令）
-        f = studio.film(self.conn, 'demo')
-        studio.set_feature_budget(self.conn, f, key, budget='1.2亿')
-        self.assertEqual(studio.seq_state(f, key)['budget']['total'], 120_000_000)
-        self.assertNotIn('session', studio.seq_state(f, key)['budget'])
-
-    def test_second_append_requires_reason_and_remaining(self):
-        f, key, _ = self.feature('append', budget=50_000_000)
-        studio.set_feature_budget(self.conn, f, key, budget='6000万')               # 第 1 次追加：不要理由
-        with self.assertRaises(ValueError) as cm:
-            studio.set_feature_budget(self.conn, f, key, budget='7000万')
-        self.assertIn('--reason', str(cm.exception))
-        with self.assertRaises(ValueError):
-            studio.set_feature_budget(self.conn, f, key, budget='7000万', reason='做得比预期多')
-        with self.assertRaises(ValueError):
-            studio.set_feature_budget(self.conn, f, key, confirm_over=True, remaining='还剩两个页面')
-        b = studio.set_feature_budget(self.conn, f, key, budget='7000万', reason='多了两个页面', remaining='还剩测试')
-        self.assertEqual(b['total'], 70_000_000)
-        self.assertEqual(len(b['appends']), 2)
-        # CLI 返回结构化错误
-        args = argparse.Namespace(action='budget', ref=f'demo/{studio.seq_num(key)}', budget='8000万',
-                                  confirm_over=False, reason=None, remaining=None, json=True)
-        os.environ.pop('MASHU_SESSION', None)
-        with mock.patch.object(studio, 'db', return_value=self.conn), self.assertRaises(studio.MashuError) as cm:
-            studio.cmd_seq(args)
-        self.assertEqual(cm.exception.code, 'reason_required')
+        # 12-03：功能预算也取消了，旧的 feature budget 命令只给说明、不写状态
+        self.assertFalse(hasattr(studio, 'set_feature_budget'))
 
     def test_producer_prompt_has_no_token_budget_nudge(self):
         # 12-02 用户定：子脑派执行者不再考虑 token 预算

@@ -36,7 +36,7 @@ related:
 | `mashu me [--json]` | 我是谁：角色、项目、功能、可发送对象地址与手头待办计数 |
 | `mashu inbox [--all] [--json]` | 收件箱：发给我的待处理、已过时（标建议 `close`）与用户挂久提醒；纯通报类（`fyi`/`done`）看过自动结案 |
 | `mashu send <对象> "…"\|- [--type ask\|approve\|fyi\|done\|blocked\|handoff] [--options "A\|B" --recommend A --why "…"] [--gate …] [--re <id>] [--supersedes <id>] [--key <去重键>] [--release-sha <sha>]` | 按地址发消息：`user`、`boss`、`lead`、`up`、`#N`、`<项目>`、`<项目>#N`、`@crew`。`--supersedes` 和同功能新建同类卡会自动把旧卡标为「已被 #N 取代」并结案；`--key` 重试去重；`--release-sha` 为子脑发给主脑的麻薯发布请求登记目标提交（该提交上线后自动结案）；权限由调度器按层级校验 |
-| `mashu reply <id> [--choice A] ["补充"\|-]` | 回答 / 批复上报；用选项编号（`A`/`B`/`1`/`2`）精准匹配选项，可另附补充说明 |
+| `mashu reply <id> [--choice A] ["补充"\|-] [--note "备注"\|-]` | 回答 / 批复上报；用选项编号（`A`/`B`/`1`/`2`）精准匹配选项，可另附补充说明。`--note` 只给开工卡用：批准时随开工提示交给执行者（≤500 字，空备注照常批准） |
 | `mashu forward <id> <user\|up\|boss> "一句意见" [--recommend A --why "…"] [--confirm]` | 转交上报（原 `pass`）；审批卡转交用户需确认信封 `--confirm` |
 | `mashu close <id> --why "过时：…" [--silent] [--confirm]` | 结案（含过时清理与静默结案）；结案用户手上的卡需 `--confirm` |
 

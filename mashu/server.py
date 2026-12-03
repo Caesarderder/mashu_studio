@@ -642,7 +642,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError('批复内容为空')
             r = studio.answer_report(conn, int(data['report_id']), None, text,
                                      exec_cfg=data.get('exec') or None,
-                                     budget_cfg=data.get('budget') if 'budget' in data and data.get('budget') is not None else None)
+                                     note=data.get('note') or None)      # 开工卡备注（12-03）；token 预算已取消，不再读 budget
             return {'ok': True, 'status': r['status']}
         if path == '/api/batch-kickoff':
             return studio.batch_approve_kickoff(conn, data.get('items') or [])
@@ -690,8 +690,7 @@ class Handler(BaseHTTPRequestHandler):
                 aid = (data.get('cli_account') or '').strip()
                 ex = studio.check_exec({'cli': 'codex', 'account': aid}) if aid else None
             f, key, cam = studio.pitch(conn, data['film'], data['slug'], data['brief'], data.get('title') or None,
-                                          workflow=bool(data.get('workflow')), exec_cfg=ex,
-                                          budget=data.get('budget'))
+                                          workflow=bool(data.get('workflow')), exec_cfg=ex)
             return {'key': key, 'crew': cam['name']}
         if path == '/api/reveal':      # 聊天里的文件 / 文件夹：在访达里打开（文件选中显示，文件夹直接打开）
             import subprocess
@@ -1122,6 +1121,7 @@ def report_view(conn, r):
     r['route'] = json.loads(r['route'] or '[]')
     r['options'] = json.loads(r['options'] or '[]')
     r['meta'] = json.loads(r.get('meta') or '{}')
+    r['meta'].pop('budget', None)       # token 预算已于 12-03 取消：旧开工卡上的预算字段不再透出
     r['required'] = studio.required_level(r)
     r['gate_label'] = studio.GATES.get(r['gate'] or '', r['gate'])
     r['msg_type'] = studio.infer_msg_type(r)

@@ -197,29 +197,26 @@ class TestUnifiedBudgetValidation(SelfIter1130Base):
     """#77：new-feature/pitch 与所有拉起会话路径共用 validate_feature_budget；信号阈值动态读 default_session_budget。"""
 
     def test_pitch_sets_default_total_and_all_launch_paths_enforce_same_validator(self):
-        # 1) 缺 --budget 开功能时写入明确的默认合计预算并在开工卡上展示
+        # 12-03：功能不再有 token 预算；缺预算不写默认、不发「缺预算」卡，开工卡正文也不带预算行
         prod = studio.create_camera(self.conn, 'producer', 'demo', None, 'hi')
         f, key, cam = studio.pitch(self.conn, 'demo', 'no-budget-line', '小需求', title='默认预算测试',
                                    by=prod, plan='# 方案\n不写预算行。\n')
         self.assertIsNone(cam)
         st = studio.seq_state(f, key)
-        self.assertNotIn('session', st['budget'])   # 单会话预算已取消（12-02）
-        self.assertEqual(st['budget']['total'], studio.DEFAULT_BUDGET_BY_KIND['doc'])   # #175：「小需求」算调研/文档类，默认 2000 万
-        self.assertTrue(st['budget'].get('default_total'))
-        self.assertTrue(studio.validate_feature_budget(st)[0])
+        self.assertNotIn('budget', st)
+        self.assertFalse(hasattr(studio, 'validate_feature_budget'))
+        self.assertFalse(hasattr(studio, 'feature_budget_missing'))
         r = studio.one(self.conn, 'SELECT * FROM reports WHERE film_id="demo" AND seq_key=? AND gate="kickoff"', key)
-        self.assertIn('2000 万（默认）', r['text'])
+        self.assertNotIn('token 预算', r['text'])
+        self.assertNotIn('budget', json.loads(r['meta']))
 
         # 2) 网页直开（by=None）同样写入完整结构化预算（不会出现 mashu #22-#24 的 total=None）
         _, wk, _ = studio.pitch(self.conn, 'demo', 'web-feat', '网页新功能')
         wst = studio.seq_state(f, wk)
-        self.assertEqual(wst['budget']['total'], studio.DEFAULT_BUDGET_BY_KIND['doc'])
-        self.assertTrue(studio.validate_feature_budget(wst)[0])
+        self.assertNotIn('budget', wst)     # 12-03 起功能不再有 token 预算，网页直开也不写
 
-        # 3) 12-02 起预算不再拦截拉起路径：合计为空的功能照常拉起，不发缺预算卡（统一校验函数只剩记账用途）
-        wst['budget'] = {'total': None}
-        studio.save_state(f, wk, wst)
-        self.assertFalse(studio.validate_feature_budget(wst)[0])
+        # 3) 12-02 / 12-03 起预算不拦截拉起路径：没有预算的功能照常拉起，不发缺预算卡
+        self.assertFalse(hasattr(studio, 'validate_feature_budget'))
         self.assertFalse(hasattr(studio, 'ensure_crew_budget'))
         self.assertFalse(hasattr(studio, 'notify_budget_missing'))
         old_c = studio.active_crew(self.conn, 'demo', wk)
@@ -476,15 +473,12 @@ class TestUsageAnomalyStructuredBudget(SelfIter1130Base):
         text = selfiter.sec_usage_anomaly(self.conn, time.time() - 3600)
         self.assertNotIn('预算', text)     # 12-02：用量报告不再列预算，方案里的数字不会被当成预算
 
-    def test_backfill_budget_via_feature_budget_and_reuse_budget_guard_total(self):
+    def test_usage_anomaly_has_no_budget_comparison(self):
         f, key, _ = self._make_legacy_feature('fback', '# 方案\n不含预算\n', cam_tokens=8_000_000, usage_tokens=12_000_000)
-        num = studio.seq_num(key)
-        # 补写前：未写预算；累计用量 = 历史 usage (12M) + 进行中会话 (8M) = 20M（与 feature_total_tokens 同源）
+        # 累计用量 = 历史 usage (12M) + 进行中会话 (8M) = 20M（与 feature_total_tokens 同源）
         self.assertEqual(studio.feature_total_tokens(self.conn, 'demo', key), 20_000_000)
-        # 事后用 set_feature_budget（mashu feature budget 内核）补写预算 → 立即读到结构化预算
-        studio.set_feature_budget(self.conn, f, key, budget='5000万')
         after_txt = selfiter.sec_usage_anomaly(self.conn, time.time() - 3600)
-        self.assertNotIn('预算', after_txt)     # 12-02：用量报告不再对照预算
+        self.assertNotIn('预算', after_txt)     # 12-02：用量报告不再对照预算；12-03 功能预算也已取消
 
 
 class TestPostDoneFollowupAndExitBeforeArchive(SelfIter1130Base):

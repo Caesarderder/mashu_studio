@@ -2128,43 +2128,20 @@ function kickModelOpts(prov, cur, aid) {
     + list.map((x) => `<option value="${esc(x)}" ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
 }
 const kickSel = {};       // 卡片上改过但还没批的执行配置：重画消息时保留
-const kickBudgetSel = {}; // 卡片上改过但还没批的功能合计 token 预算（单位：万）：{ total }（单会话预算已取消）
+const kickNoteSel = {};   // 开工卡上写了还没批的备注（给执行者的话）：rid -> 文字；重画消息时保留（12-03）
 const batchKickChecked = {}; // 批量开工勾选项：rid -> boolean
-function tokToWan(n) {
-  if (n == null || n === '' || Number.isNaN(Number(n)) || Number(n) <= 0) return '';
-  const w = Number(n) / 10000;
-  return Math.abs(w - Math.round(w)) < 0.05 ? String(Math.round(w)) : String(Number(w.toFixed(1)));
-}
-function fmtTokCn(n) {
-  if (n == null || n === '' || Number(n) <= 0) return '不限';
-  const v = Number(n);
-  if (v >= 1e8) return `${(v / 1e8).toFixed(2).replace(/\.?0+$/, '')} 亿`;
-  if (v >= 1e4) { const w = v / 1e4; return `${Math.abs(w - Math.round(w)) < 0.05 ? Math.round(w) : w.toFixed(1)} 万`; }
-  return v.toLocaleString();
-}
-function kickBudgetInit(r) {
-  if (kickBudgetSel[r.id]) return kickBudgetSel[r.id];
-  const full = reports[r.id] || r;
-  const f = r.film_id ? filmOf(r.film_id) : null;
-  const s = f && r.seq_key ? (f.sequences || []).find((x) => x.key === r.seq_key) : null;
-  const b = (full.meta || {}).budget || (r.meta || {}).budget || (s && s.budget) || {};
-  return { total: tokToWan(b.total) };
-}
-function kickBudgetHtml(r, compact = false) {
-  const b = kickBudgetInit(r);
-  return `<div class="kick-budget ${compact ? 'compact' : ''}" data-kick-budget="${r.id}" title="功能合计 token 预算（含缓存读写，单位：万；留空表示不限；单会话不限制）">
-    ${compact ? '' : `<span class="ke-l">${icon('inbox', 13)}token 预算</span>`}
-    <label><span>合计</span><input type="number" min="1" step="100" data-kb-total="${r.id}" value="${esc(b.total)}" placeholder="不限"><em>万</em></label>
-    ${compact ? '' : '<span class="kb-hint">含缓存读写</span>'}
+const KICK_NOTE_MAX = 500;
+function kickNoteHtml(r, compact = false) {
+  const v = kickNoteSel[r.id] ?? '';
+  return `<div class="kick-note ${compact ? 'compact' : ''}" data-kick-note-box="${r.id}" title="批准时随开工一起交给执行者，执行者按它做（可空，最多 ${KICK_NOTE_MAX} 字）">
+    ${compact ? '' : `<span class="ke-l">${icon('pen', 13)}备注（给执行者）</span>`}
+    <textarea data-kick-note="${r.id}" rows="${compact ? 1 : 2}" maxlength="${KICK_NOTE_MAX}" placeholder="有话要跟执行者说就写在这里，可空">${esc(v)}</textarea>
   </div>`;
 }
-function kickBudgetOf(rid, el) {
-  const box = (el && el.querySelector(`[data-kick-budget="${rid}"]`)) || document.querySelector(`[data-kick-budget="${rid}"]`);
-  const tEl = box?.querySelector('[data-kb-total]');
-  const saved = kickBudgetSel[rid];
-  const tRaw = tEl ? tEl.value.trim() : (saved?.total ?? '');
-  const total = tRaw && Number(tRaw) > 0 ? Math.round(Number(tRaw) * 10000) : null;
-  return { total };
+function kickNoteOf(rid, el) {
+  const box = (el && el.querySelector(`[data-kick-note="${rid}"]`)) || document.querySelector(`[data-kick-note="${rid}"]`);
+  const v = box ? box.value : (kickNoteSel[rid] ?? '');
+  return v.trim();
 }
 function execMatchesPreset(ex, pr) {
   if (!pr) return false;
@@ -2253,17 +2230,13 @@ document.addEventListener('change', (ev) => {
   kickSel[box.dataset.kick] = kickExecOf(box.dataset.kick, box.parentElement);
 });
 document.addEventListener('input', (ev) => {
-  const inp = ev.target.closest('input[data-kb-total]');
-  if (!inp) return;
-  const box = inp.closest('[data-kick-budget]');
-  if (!box) return;
-  const rid = box.dataset.kickBudget;
-  kickBudgetSel[rid] = { total: box.querySelector('[data-kb-total]')?.value.trim() || '' };
-  // 同步另一处（批量区与卡片区）相同 rid 的预算输入
-  document.querySelectorAll(`[data-kick-budget="${rid}"]`).forEach((other) => {
-    if (other === box) return;
-    const ot = other.querySelector('[data-kb-total]');
-    if (ot && ot.value !== kickBudgetSel[rid].total) ot.value = kickBudgetSel[rid].total;
+  const ta = ev.target.closest('textarea[data-kick-note]');
+  if (!ta) return;
+  const rid = ta.dataset.kickNote;
+  kickNoteSel[rid] = ta.value;
+  // 同一张卡在批量区和卡片区各有一处备注框：同步内容
+  document.querySelectorAll(`[data-kick-note="${rid}"]`).forEach((other) => {
+    if (other !== ta && other.value !== ta.value) other.value = ta.value;
   });
 });
 function muteBtn(r) { return `<button class="btn ghost mute" data-mute="${r.id}" title="静默：不处理这件事、不叫醒任何人，维持现状">${icon('moon', 13)}静默</button>`; }
@@ -2288,7 +2261,7 @@ function cardActions(r) {
         <div class="acts reject" id="rej-${r.id}" hidden><input data-reject-input="${r.id}" placeholder="理由（可选，会转给提出的人）">
         <button class="btn danger" data-reject-go="${r.id}" data-label="${esc(opts[1])}">确认${esc(opts[1])}</button></div>`;
     }
-    return `${r.gate === 'kickoff' ? kickExecHtml(r) + kickBudgetHtml(r) : ''}<div class="acts">
+    return `${r.gate === 'kickoff' ? kickExecHtml(r) + kickNoteHtml(r) : ''}<div class="acts">
       <button class="btn primary" data-answer="${r.id}" data-text="${esc(opts[0])}">${yes}</button>
       <button class="btn danger" data-reject="${r.id}" data-label="${esc(opts[1])}">${esc(opts[1])}…</button>
       ${muteBtn(r)}<span class="hint-inline">${r.gate ? `审批后 ${esc(String(state.approval_ttl_hours || 2))} 小时内有效` : ''}</span></div>
@@ -2524,7 +2497,7 @@ function renderBatchKickoff() {
   if (!groups.length) { box.hidden = true; box._sig = ''; return; }
   box.hidden = false;
   const sig = `${current}|${groups.map(([fid, arr]) => `${fid}:${arr.map((r) => r.id).join(',')}`).join(';')}`;
-  if (box._sig === sig && box.contains(document.activeElement)) return;   // 正在编辑预算或下拉框时不打断焦点
+  if (box._sig === sig && box.contains(document.activeElement)) return;   // 正在编辑备注或下拉框时不打断焦点
   if (box._sig === sig) {
     // 只更新选中计数
     groups.forEach(([fid, arr]) => {
@@ -2548,8 +2521,8 @@ function renderBatchKickoff() {
       return `<div class="bk-row" data-bk-row="${r.id}" data-bk-film="${esc(fid)}">
         <label class="bk-chk"><input type="checkbox" data-bk-check="${r.id}" data-bk-film="${esc(fid)}" ${checked ? 'checked' : ''}></label>
         <div class="bk-title"><a class="bk-link" data-go="${esc(goCh)}" title="${esc(r.summary || '')}">${esc(title)}</a><span class="bk-rid">#${r.id}</span></div>
-        <div class="bk-budget">${kickBudgetHtml(r, true)}</div>
         <div class="bk-exec">${kickExecHtml(r)}</div>
+        <div class="bk-note">${kickNoteHtml(r, true)}</div>
       </div>`;
     }).join('');
     return `<div class="bk-group" data-bk-group="${esc(fid)}">
@@ -2557,7 +2530,7 @@ function renderBatchKickoff() {
         <div class="bk-ht">
           <label class="bk-all"><input type="checkbox" data-bk-all="${esc(fid)}" ${nChecked === arr.length ? 'checked' : ''}><span>全选</span></label>
           <b>${current === MAIN ? `${esc(fTitle)} · ` : ''}待批开工（${arr.length} 张）</b>
-          <span class="bk-sub">可逐行调整预算与执行配置，逐张记审计</span>
+          <span class="bk-sub">可逐行调整执行配置、写备注给执行者，逐张记审计</span>
         </div>
         <button class="btn primary small" data-bk-approve="${esc(fid)}" ${nChecked === 0 ? 'disabled' : ''}>批准所选（${nChecked}）</button>
       </div>
@@ -2573,12 +2546,12 @@ async function batchApproveKickoff(fid, btn) {
   if (!rows.length) return toast('请先勾选要批准的开工卡');
   const items = rows.map((row) => {
     const rid = Number(row.dataset.bkRow);
-    return { report_id: rid, exec: kickExecOf(rid, row), budget: kickBudgetOf(rid, row) };
+    return { report_id: rid, exec: kickExecOf(rid, row), note: kickNoteOf(rid, row) };
   });
   if (btn) btn.disabled = true;
   try {
     const res = await api('/api/batch-kickoff', { items });
-    items.forEach((it) => { delete batchKickChecked[it.report_id]; delete kickSel[it.report_id]; delete kickBudgetSel[it.report_id]; });
+    items.forEach((it) => { delete batchKickChecked[it.report_id]; delete kickSel[it.report_id]; delete kickNoteSel[it.report_id]; });
     const box = $('#batchKickoff');
     if (box) box._sig = '';
     await refresh();
@@ -2993,7 +2966,7 @@ function panelInto(p) {
   const kv = (k, v) => (v ? `<div class="kv"><span class="k">${k}</span><div class="v">${md(v)}</div></div>` : '');
   p.innerHTML = `<h3>功能状态 <span class="h3-sub">${esc((s.playbook || {}).name || '')} v${esc((s.playbook || {}).version || '')}</span></h3>${stages}
     ${s.blocker ? kv(`${icon('ban', 12)}阻塞`, s.blocker) : ''}
-    ${kv('做到', h.progress)}${kv('下一步', h.next)}${kv('待确认', h.confirm)}${kv('事实', h.context)}${kv('注意', h.risk)}
+    ${kv('开工备注', s.kickoff_note)}${kv('做到', h.progress)}${kv('下一步', h.next)}${kv('待确认', h.confirm)}${kv('事实', h.context)}${kv('注意', h.risk)}
     ${s.reports.length ? `<h3>未结上报单</h3>${s.reports.map((r) => `<div class="inbox-item" data-go="${esc(current)}" data-focus="raised-${r.id}"><div class="o">#${r.id} · ${esc(KIND[r.kind] || r.kind)} · 在${LEVEL[r.holder]}手上</div>${esc(r.summary)}</div>`).join('')}` : ''}
     <h3>执行者</h3>
     ${c ? `<div class="kv">${esc(roleName(c.crew_role))}「${esc(c.name)}」· ${s.crew ? camText(c) : '已结束'}</div>
@@ -3004,7 +2977,6 @@ function panelInto(p) {
     <h3>改动范围</h3><div class="kv">${(s.claims || []).map((g) => `<code>${esc(g)}</code>`).join(' ') || '<span class="k">还没声明</span>'}
       ${(s.claims_extra || []).length ? `<div class="k" style="margin-top:4px">范围外写过：${s.claims_extra.map((g) => `<code>${esc(g)}</code>`).join(' ')}</div>` : ''}</div>
     ${(s.commits || []).length ? `<div class="kv"><span class="k">提交</span><div class="v">${s.commits.map((x) => `<code>${esc(x)}</code>`).join(' ')}</div></div>` : ''}
-    ${s.budget ? `<div class="kv"><span class="k">token 预算</span><div class="v">合计 ${esc(fmtTokCn(s.budget.total))}（累计已用 ${esc(fmtTokCn(s.tokens || 0))}）</div></div>` : ''}
     ${(s.checks || []).map((ck) => `<div class="kv"><span class="k">阶段 ${ck.stage} 自动检查</span> ${ck.unconfigured ? '<span class="ck">未配置</span>' : (ck.ok ? `<span class="ck ok">${icon('check-c', 13)}通过</span>` : `<span class="ck bad">${icon('x-c', 13)}失败</span>${ck.waived_by ? ` <span class="k">（${esc(ck.waived_by)}放行：${esc(ck.waived_reason || '')}）</span>` : ''}`)}</div>`).join('')}
     ${s.check_review && s.check_review.status === 'pending' ? `<div class="kv"><span class="ck bad">⚠ 自动检查失败，待子脑复核</span></div>` : ''}
     ${s.check_review && s.check_review.status === 'approved' ? `<div class="kv"><span class="k">检查放行</span><div class="v">${esc(s.check_review.by || '子脑')}：${esc(s.check_review.reason || '')}</div></div>` : ''}
@@ -5237,8 +5209,9 @@ async function answer(rid, text, el = null) {
     const rr = reports[rid];
     const isKickYes = rr && rr.gate === 'kickoff' && (rr.options || [])[0] === text;
     const exec = isKickYes ? kickExecOf(rid, card) : null;
-    const budget = isKickYes ? kickBudgetOf(rid, card) : null;
-    await api('/api/answer', { report_id: Number(rid), text, ...(exec ? { exec } : {}), ...(budget ? { budget } : {}) });
+    const note = isKickYes ? kickNoteOf(rid, card) : '';
+    await api('/api/answer', { report_id: Number(rid), text, ...(exec ? { exec } : {}), ...(note ? { note } : {}) });
+    delete kickNoteSel[rid];
     expanded.delete(Number(rid));
     await refresh();
     if (view === 'mail') await loadMail();
