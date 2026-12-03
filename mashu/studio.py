@@ -108,7 +108,7 @@ DEFAULTS = dict(
     check_timeout_minutes=20,
     release_status_max_seconds=5,  # 发布前用真实数据副本跑一次状态接口，超过这个秒数拒发（0 = 不查）
     digest_times=['09:00', '18:00'],
-    producer_kickoff_projects=['cysj'],  # 这些项目的开工闸门由子脑批（用户 12-03 #1243「开工也交给子脑」，cysj 除上线外全由子脑批）
+    producer_kickoff_projects=[],  # 这些项目的开工闸门由子脑批；cysj 曾放开（#1243），用户 12-02 22:26 改回「开工也需要人确认」（#1247）
     user_gates=['irreversible'],  # 只有这些要用户审批（闸门名，或 'stage-entry' = 工作流里标为用户批准的阶段进入）；其余由麻薯批
     strict_checks=False,          # True：自动检查、验收标准、未提交改动、范围冲突不过就打回；False：只提醒，交给子脑判断
     batch_seconds=90,             # 低优先级的 agent 间消息（转呈回复、通报）攒这么久再一起投，少打断对方

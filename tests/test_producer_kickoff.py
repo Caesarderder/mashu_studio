@@ -25,7 +25,7 @@ class ProducerKickoffTest(base.BudgetStaleArchiveTest):
         self.assertEqual(r['holder'], 'executive')
         self.assertEqual(studio.seq_state(f, key).get('kickoff'), 'pending')
 
-    def test_delegated_project_kicks_off_without_card(self):
+    def test_delegated_project_kicks_off_without_card(self):  # 机制保留，默认不放开任何项目（#1247）
         studio.CONFIG_OVERRIDES['producer_kickoff_projects'] = ['demo']
         f, key, r = self._kick('k-prod')
         self.assertIsNone(r)
@@ -40,3 +40,12 @@ for _n in [n for n in dir(base.BudgetStaleArchiveTest) if n.startswith('test_')]
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class DefaultEmptyTest(base.BudgetStaleArchiveTest):
+    def test_default_no_project_delegated(self):
+        self.assertEqual(studio.DEFAULTS['producer_kickoff_projects'], [])
+
+
+for _n in [n for n in dir(base.BudgetStaleArchiveTest) if n.startswith('test_')]:
+    setattr(DefaultEmptyTest, _n, None)
