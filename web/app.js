@@ -2278,6 +2278,7 @@ function cardActions(r) {
     return `<div class="acts">${m.url ? `<a class="btn primary" href="${esc(m.url)}" target="_blank" rel="noopener">${icon('arrow-r', 14)}去${esc(m.source || '外部')}网页处理</a>` : ''}
       ${muteBtn(r)}<span class="hint-inline">这件只能在${esc(m.source || '外部')}网页完成，麻薯不代答</span></div>`;
   }
+  if ((m.questions || []).length) return questionsHtml(r);   // 多问题请示（#37）：每题点选，全部选好一次提交
   const twoWay = (r.gate || r.kind === 'confirm') && opts.length >= 2;
   if (twoWay) {
     const yes = `${icon(r.gate ? 'pen' : 'check', 14)}${esc(opts[0])}`;
@@ -2299,6 +2300,89 @@ function cardActions(r) {
   const btns = opts.map((o) => `<button class="btn opt ${m.recommend === o ? 'rec' : ''}" data-answer="${r.id}" data-text="${esc(o)}">${m.recommend === o ? icon('star', 13) : ''}${esc(o)}</button>`).join('');
   return `<div class="acts">${btns}<input placeholder="${btns ? '或者直接写几句…' : '写下您的回复…'}" data-reply-input="${r.id}">
     <button class="btn primary" data-reply="${r.id}">回复</button>${muteBtn(r)}</div>`;
+}
+// 多问题请示（#37，像 Claude 的提问）：每题一块，选项可点、「其他」可写字；全部选好后「提交」一次发出。
+// 作答先记在 qPicks（按上报编号），消息重画时不丢；提交成功后清掉。
+const qPicks = {};
+function qPickOf(rid) { return qPicks[rid] || (qPicks[rid] = {}); }
+function qsOf(rid) { return (reports[rid]?.meta || {}).questions || []; }
+function qMissing(rid) {
+  const pk = qPickOf(rid);
+  return qsOf(rid).map((_, i) => i).filter((i) => !pk[i]?.a).map((i) => i + 1);
+}
+function questionsHtml(r) {
+  const qs = (r.meta || {}).questions || [];
+  const pk = qPickOf(r.id);
+  const miss = qMissing(r.id);
+  const blocks = qs.map((q, i) => {
+    const sel = pk[i] || {};
+    const opts = (q.options || []).map((o) => {
+      const on = sel.a === o.label && !sel.other;
+      const rec = q.recommend === o.label;
+      return `<button type="button" class="q-opt${on ? ' on' : ''}${rec ? ' rec' : ''}" data-q-pick="${r.id}" data-q="${i}" data-label="${esc(o.label)}">
+        <span class="q-opt-t">${rec ? icon('star', 12) : ''}${esc(o.label)}</span>${o.description ? `<span class="q-opt-d">${esc(o.description)}</span>` : ''}</button>`;
+    }).join('');
+    return `<div class="q-block${sel.a ? ' done' : ''}">
+      <div class="q-head">${q.header ? `<span class="q-chip">${esc(q.header)}</span>` : ''}<span class="q-no">${i + 1} / ${qs.length}</span></div>
+      <div class="q-title">${esc(q.question)}</div>
+      <div class="q-opts">${opts}</div>
+      <input class="q-other" data-q-other="${r.id}" data-q="${i}" placeholder="其他：自己写…" value="${sel.other ? esc(sel.a) : ''}"></div>`;
+  }).join('');
+  const left = miss.length ? `还差第 ${miss.join('、')} 题` : `${qs.length} 题已全部选好`;
+  return `<div class="q-wrap" data-q-card="${r.id}">${blocks}
+    <div class="q-submit"><span class="q-left">${esc(left)}</span>${muteBtn(r)}
+      <button class="btn primary" data-q-submit="${r.id}" ${miss.length ? 'disabled' : ''}>提交 ${qs.length} 题</button></div></div>`;
+}
+function paintQuestions(rid) {
+  const wrap = document.querySelector(`[data-q-card="${rid}"]`);
+  if (wrap && reports[rid]) wrap.outerHTML = questionsHtml(reports[rid]);
+}
+// 在「其他」里打字：不重画（保住输入焦点），只同步选项高亮与提交按钮
+function syncQuestions(rid) {
+  const wrap = document.querySelector(`[data-q-card="${rid}"]`);
+  if (!wrap) return;
+  const miss = qMissing(rid);
+  const pk = qPickOf(rid);
+  wrap.querySelectorAll('.q-block').forEach((b, i) => b.classList.toggle('done', !!pk[i]?.a));
+  const btn = wrap.querySelector('[data-q-submit]');
+  if (btn) btn.disabled = miss.length > 0;
+  const left = wrap.querySelector('.q-left');
+  if (left) left.textContent = miss.length ? `还差第 ${miss.join('、')} 题` : `${qsOf(rid).length} 题已全部选好`;
+}
+document.addEventListener('input', (ev) => {
+  const t = ev.target;
+  if (!t?.dataset || t.dataset.qOther === undefined) return;
+  const rid = t.dataset.qOther;
+  const i = Number(t.dataset.q);
+  const v = t.value.trim();
+  const pk = qPickOf(rid);
+  if (v) pk[i] = { a: v, other: true }; else delete pk[i];
+  t.closest('.q-block')?.querySelectorAll('.q-opt.on').forEach((b) => b.classList.remove('on'));
+  syncQuestions(rid);
+});
+async function answerQuestions(rid, el = null) {
+  const qs = qsOf(rid);
+  const miss = qMissing(rid);
+  if (miss.length) return toast(`还差第 ${miss[0]} 题`);
+  const pk = qPickOf(rid);
+  const answers = {};
+  qs.forEach((_, i) => { answers[i + 1] = pk[i].a; });
+  const card = el || document.getElementById(`card-${rid}`) || document.getElementById(`raised-${rid}`);
+  card?.classList.add('busy');
+  card?.querySelectorAll('button,input').forEach((x) => { x.disabled = true; });
+  try {
+    await api('/api/answer', { report_id: Number(rid), answers });
+    delete qPicks[rid];
+    expanded.delete(Number(rid));
+    await refresh();
+    if (view === 'mail') await loadMail();
+    const left = (state.inbox || []).length;
+    toast(`#${rid} 已回复（${qs.length} 题）${left ? `，还有 ${left} 件待处理` : '，待办清空'}`);
+  } catch (e) {
+    card?.classList.remove('busy');
+    card?.querySelectorAll('button,input').forEach((x) => { x.disabled = false; });
+    toast(e.message);
+  }
 }
 // 卡片 / 折叠块的展开状态：重画消息时保留
 const openDetails = new Set();
@@ -2873,10 +2957,11 @@ function needRow(r, showWhere) {
   const mtChip = `<span class="tag mt-${esc(mtType)}">${esc(r.msg_type_label || MSG_TYPE[mtType] || mtType)}</span>`;
   const chip = r.gate ? `<span class="tag k-gate">${esc(GATE[r.gate] || r.gate)}</span>` : (r.kind === 'confirm' ? '<span class="tag k-confirm">进下一阶段</span>' : '');
   const staleChip = r.stale_reason ? `<span class="tag k-stale" title="${esc(r.stale_reason)}">已过时</span>` : '';
+  const qn = (m.questions || []).length;             // 多问题请示：左栏只说有几题，作答在卡片里点（#37）
   return `<div class="need-item${r.stale_reason ? ' is-stale' : ''}${renderPanel.seen && !renderPanel.seen.has(r.id) ? ' enter' : ''}">
     <div class="need-main" ${go}><div class="need-subj">${staleChip}${mtChip}${chip}${esc(r.summary || r.text)}</div>
-      <div class="need-o">#${r.id}${showWhere ? ` · ${esc(r.origin || '')}` : ''} · ${esc(waited(r))}${r.stale_reason ? ` · ${esc(r.stale_reason)}` : ''}</div></div>
-    <div class="need-acts">${acts}<button class="btn small" ${go}>${r.gate === 'irreversible' ? '去审批' : (acts ? '详情' : '去回复')}${icon('arrow-ur', 12)}</button></div></div>`;
+      <div class="need-o">#${r.id}${showWhere ? ` · ${esc(r.origin || '')}` : ''}${qn ? ` · ${qn} 个问题` : ''} · ${esc(waited(r))}${r.stale_reason ? ` · ${esc(r.stale_reason)}` : ''}</div></div>
+    <div class="need-acts">${acts}<button class="btn small" ${go}>${r.gate === 'irreversible' ? '去审批' : (acts || qn ? '详情' : '去回复')}${icon('arrow-ur', 12)}</button></div></div>`;
 }
 function needsHtml(list, showWhere) {
   if (!list.length) return `<h3>麻薯需要你</h3><div class="need-all-clear">${icon('check-c', 16)}没有等你的事，麻薯在自己推进</div>`;
@@ -5631,7 +5716,7 @@ document.addEventListener('click', async (ev) => {
   }
   const ol = ev.target.closest('[data-open-lib]');
   if (ol) return openLib(ol.dataset.openLib, ol.dataset.path);
-  const t = ev.target.closest('[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn');
+  const t = ev.target.closest('[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-q-pick],[data-q-submit],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn');
   if (!t) { if (ev.target.id === 'modal') closeModal(); return; }
   if (t.dataset.bkApprove) return batchApproveKickoff(t.dataset.bkApprove, t);
   if (t.dataset.toggle) { ev.stopPropagation(); collapsed[t.dataset.toggle] = !collapsed[t.dataset.toggle]; save('mashu.collapsed', collapsed); renderSide(); return; }
@@ -5663,6 +5748,11 @@ document.addEventListener('click', async (ev) => {
     return answer(t.dataset.rejectGo, why ? `${t.dataset.label}：${why}` : t.dataset.label, t.closest('.card'));
   }
   if (t.dataset.cam) return camAction(t);
+  if (t.dataset.qPick) {                       // 多问题请示：点一个选项（只记本地，提交时才发）
+    qPickOf(t.dataset.qPick)[Number(t.dataset.q)] = { a: t.dataset.label, other: false };
+    return paintQuestions(t.dataset.qPick);
+  }
+  if (t.dataset.qSubmit) return answerQuestions(t.dataset.qSubmit, t.closest('.card'));
   if (t.dataset.answer) {
     if (t.dataset.need !== undefined) {
       const v = (t.closest('.card') || document).querySelector(`[data-confirm-input="${t.dataset.answer}"]`)?.value.trim();

@@ -638,11 +638,13 @@ class Handler(BaseHTTPRequestHandler):
             return {'ok': True, 'status': r['status']}
         if path == '/api/answer':
             text = (data.get('text') or '').strip()
-            if not text:
+            answers = data.get('answers')          # 多问题请示：整套作答 {题号: 选项或其他文字}，一次提交
+            if answers is None and not text:
                 raise ValueError('批复内容为空')
             r = studio.answer_report(conn, int(data['report_id']), None, text,
                                      exec_cfg=data.get('exec') or None,
-                                     budget_cfg=data.get('budget') if 'budget' in data and data.get('budget') is not None else None)
+                                     budget_cfg=data.get('budget') if 'budget' in data and data.get('budget') is not None else None,
+                                     answers=answers)
             return {'ok': True, 'status': r['status']}
         if path == '/api/batch-kickoff':
             return studio.batch_approve_kickoff(conn, data.get('items') or [])
