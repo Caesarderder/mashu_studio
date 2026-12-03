@@ -6853,6 +6853,12 @@ _FEATURE_COMMITS_TTL = 120
 _GIT_DISK = {'loaded': False}
 
 
+def _cache_stamp(ttl):
+    """缓存条目的写入时间：往前错开 0～40% 的 TTL。12-03 实测：86 条 commits 缓存在同一次计算里写入、同时到期，
+    下一个请求要整批重算（负载 10+ 时 3.8 秒，超过 5 秒就记 slow-state）；错开后每个请求只重算几条。"""
+    return time.time() - random.uniform(0, 0.4 * ttl)
+
+
 def _git_cache_file():
     return HOME / 'cache' / 'feature-git.json'
 
@@ -6916,7 +6922,7 @@ def feature_git_repos(f, key, deep=True):
     found = _feature_git_repos(root, work, touches, deep)
     if work.is_dir() and work != root and feature_worktree(seq_state(f, key) if key else None):
         found = [r for r in found if r != root]     # #23：代码在 worktree 里，主检出里别人的未提交改动不算这个功能的
-    _GIT_REPOS_CACHE[ck] = (time.time(), list(found))
+    _GIT_REPOS_CACHE[ck] = (_cache_stamp(_GIT_REPOS_TTL), list(found))
     _trace_cache('repos', False, time.time() - t0)
     if not deep:
         _git_disk_save()
@@ -7151,7 +7157,7 @@ def all_feature_commits(f, key, deep=True):
             return list(hit[1])
         t0 = time.time()
         shas = [x[0] for x in feature_commits(f, key, deep=deep)]
-        _FEATURE_COMMITS_CACHE[ck] = (time.time(), list(shas))
+        _FEATURE_COMMITS_CACHE[ck] = (_cache_stamp(_FEATURE_COMMITS_TTL), list(shas))
         _git_disk_save()
         _trace_cache('commits', False, time.time() - t0)
     return shas
@@ -9057,21 +9063,46 @@ VERIFIED_VERSIONS = dict(codex=('0.166', '0.172'), opencode=('1.18',))   # codex
 _PLAT_CACHE = {}
 
 
-def cli_version(prov):
-    """CLI 版本号（缓存 10 分钟）；没装或跑不起来是 None。"""
-    exe = cfg(PROV_EXE[prov])
-    hit = _PLAT_CACHE.get(('ver', exe))
-    if hit and time.time() - hit[0] < 600:
-        return hit[1]
-    v = None
+_PLAT_REFRESHING = set()
+_PLAT_LOCK = threading.Lock()
+
+
+def _cli_version_probe(exe):
     try:
         r = subprocess.run([exe, '--version'], capture_output=True, text=True, timeout=20)
         m = re.search(r'(\d+\.\d+\.\d+[\w.\-]*)', (r.stdout or '') + (r.stderr or ''))
-        v = m.group(1) if r.returncode == 0 and m else None
+        return m.group(1) if r.returncode == 0 and m else None
     except (OSError, subprocess.TimeoutExpired):
-        v = None
-    _PLAT_CACHE[('ver', exe)] = (time.time(), v)
-    return v
+        return None
+
+
+def cli_version(prov):
+    """CLI 版本号（缓存 10 分钟）；没装或跑不起来是 None。
+    12-03 实测：opencode --version 在负载 17 时要 0.4～1 秒，过期后若在状态接口请求线程里跑，与 12:34 那次 1.3 秒的 platforms 吻合。
+    所以过期后先返回旧值、后台刷新；只有从没查过时才同步查一次。MASHU_NO_BG_REFRESH（测试、测速）下保持同步。"""
+    exe = cfg(PROV_EXE[prov])
+    key = ('ver', exe)
+    hit = _PLAT_CACHE.get(key)
+    if hit is not None and time.time() - hit[0] < 600:
+        return hit[1]
+    if hit is None or os.environ.get('MASHU_NO_BG_REFRESH'):
+        v = _cli_version_probe(exe)
+        _PLAT_CACHE[key] = (time.time(), v)
+        return v
+    with _PLAT_LOCK:
+        if key in _PLAT_REFRESHING:
+            return hit[1]
+        _PLAT_REFRESHING.add(key)
+
+    def _refresh():
+        try:
+            _PLAT_CACHE[key] = (time.time(), _cli_version_probe(exe))
+        finally:
+            with _PLAT_LOCK:
+                _PLAT_REFRESHING.discard(key)
+
+    threading.Thread(target=_refresh, name=f'cli-version-{prov}', daemon=True).start()
+    return hit[1]
 
 
 def platform_status(prov):
