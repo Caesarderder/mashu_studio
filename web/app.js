@@ -1781,7 +1781,6 @@ function renderSide() {
       ${resView ? `<span class="runtime-res ${esc(resView.cls)}" title="${esc(resView.title)}">${esc(resView.text)}</span>` : ''}
       <button class="ghost-btn restart-btn ${stale ? 'stale' : ''}${busy ? ' busy' : ''}" data-restart ${busy ? 'disabled' : ''} title="${esc(btnTitle)}">${icon('restart', 14)}<span>${esc(btnText)}</span></button>
       <span class="tmux" data-copy="${esc(tmuxCmd)}" title="点击复制：${esc(tmuxCmd)}">${icon('terminal', 13)}<span class="tmux-text">${esc(tmuxCmd)}</span></span>
-      <button class="ghost-btn bell" data-feed title="动态：各项目的进展和交互">${icon('bell', 16)}<span id="feedBadge"></span></button>
       <button class="ghost-btn" data-palette title="跳转 / 命令（⌘K）"><span class="kbd">⌘K</span></button>
       <button class="ghost-btn layout-btn${layout.right.length || layout.bottom.length ? ' active' : ''}" data-layout-menu title="网页布局 / 分屏（也可直接拖动顶部标签到右侧或底部；⌘\\ 开关右侧栏）">${icon('layout', 16)}</button>`;
   }
@@ -6474,8 +6473,7 @@ $('#tabsBar')?.addEventListener('scroll', () => moveTabInd());
 applyTheme();
 
 
-// ---------- 动态：右上角铃铛 + 弹出通知 ----------
-let feedSeen = Number(load('mashu.feedseen', '0')) || 0;
+// ---------- 动态：右上角弹出通知（铃铛和下拉历史已删） ----------
 let feedReady = false;
 function chLabel(ch) {
   if (!ch || ch === MAIN) return '主对话';
@@ -6511,34 +6509,6 @@ function feedItem(m) {
   }
   return null;
 }
-function feedItems(limit = 60) {
-  const out = [];
-  for (let i = messages.length - 1; i >= 0 && out.length < limit; i--) { const it = feedItem(messages[i]); if (it) out.push(it); }
-  return out;
-}
-function renderFeedBadge() {
-  const n = feedItems(99).filter((x) => x.id > feedSeen).length;
-  const b = $('#feedBadge');
-  if (b) { b.className = n ? 'badge feed-n' : ''; b.textContent = n ? (n > 99 ? '99+' : n) : ''; }
-}
-function feedRow(x) {
-  return `<div class="feed-row c-${esc(x.cls)} ${x.id > feedSeen ? 'unseen' : ''}" data-go="${esc(x.ch)}"${x.focus ? ` data-focus="${esc(x.focus)}"` : ''}>
-    <span class="fr-ic">${icon(x.ic, 15)}</span><div class="fr-b"><div class="fr-t"><span>${esc(x.t)}</span><span class="time">${timeText(x.ts).slice(6)}</span></div>
-    <div class="fr-d">${esc(x.d)}</div></div></div>`;
-}
-function openFeed() {
-  let pop = $('#feedPop');
-  if (pop) { pop.remove(); return; }
-  pop = document.createElement('div');
-  pop.id = 'feedPop'; pop.className = 'feed-pop';
-  const items = feedItems(60);
-  pop.innerHTML = `<div class="fp-h"><b>动态</b><span>各项目的进展和交互</span><button class="ghost-btn" data-feed-read>全部已读</button></div>
-    <div class="fp-list">${items.map(feedRow).join('') || '<div class="hint" style="padding:16px">还没有动态</div>'}</div>`;
-  document.body.appendChild(pop);
-  feedSeen = Math.max(feedSeen, ...items.map((x) => x.id), 0);
-  save('mashu.feedseen', String(feedSeen));
-  renderFeedBadge();
-}
 function notifyPop(x) {
   let stack = $('#notifStack');
   if (!stack) { stack = document.createElement('div'); stack.id = 'notifStack'; stack.className = 'notif-stack'; document.body.appendChild(stack); }
@@ -6551,27 +6521,14 @@ function notifyPop(x) {
   setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 300); }, x.cls === 'need' || x.cls === 'warn' ? 12000 : 6000);
 }
 function feedOnNew(newMsgs) {
-  if (!feedReady) {
-    feedReady = true;
-    if (!feedSeen && messages.length) { feedSeen = messages[messages.length - 1].id; save('mashu.feedseen', String(feedSeen)); }
-    renderFeedBadge(); return;
-  }
+  if (!feedReady) { feedReady = true; return; }   // 首次加载的旧消息不弹
   for (const m of newMsgs) {
     const x = feedItem(m);
     if (!x) continue;
     if (isViewVisible('chat') && x.ch === current && !document.hidden) continue;   // 正在看的对话不重复提醒
     notifyPop(x);
   }
-  renderFeedBadge();
 }
-document.addEventListener('click', (ev) => {
-  if (ev.target.closest('[data-feed-read]')) { feedSeen = messages.length ? messages[messages.length - 1].id : feedSeen; save('mashu.feedseen', String(feedSeen)); $('#feedPop')?.remove(); renderFeedBadge(); return; }
-  if (ev.target.closest('[data-feed]')) { ev.stopPropagation(); return openFeed(); }
-  const pop = $('#feedPop');
-  if (pop && !ev.target.closest('#feedPop')) pop.remove();
-  else if (pop && ev.target.closest('[data-go]')) setTimeout(() => pop.remove(), 0);
-}, true);
-document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') $('#feedPop')?.remove(); });
 
 // ---------- 同步 ----------
 // 打开已完成的功能 = 看过结果：去掉左栏的小点
