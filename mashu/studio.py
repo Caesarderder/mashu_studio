@@ -9745,6 +9745,48 @@ def previous_session_exec(conn, c):
     return dict(cli=d.get('cli') or 'claude', model=d.get('model') or '', effort=d.get('effort') or '', preset=d.get('preset') or '')
 
 
+_DEPLOY_RX = re.compile(r'prod|release|部署|正式服|上线', re.I)
+_TIER_RANK = (('opus', 3), ('sonnet', 2), ('haiku', 1))
+
+
+def model_tier(ex):
+    """模型档位：opus 3 > sonnet 2 > haiku 1；认不出（gemini、codex 等）返回 None，不做比较。"""
+    m = ((ex or {}).get('model') or '').lower()
+    return next((v for k, v in _TIER_RANK if k in m), None)
+
+
+def deploy_feature(conn, c, f):
+    """#186：部署 / 正式服类功能：工作目录或方案里有 prod / release / 部署 / 正式服，或登记过 --gate prod 的请示。"""
+    data = seq_state(f, c['seq_key']) or {}
+    if _DEPLOY_RX.search(str(data.get('workdir') or '')):
+        return True
+    try:
+        plan = (seq_dir(f, c['seq_key']) / 'docs' / 'plan.md').read_text(errors='replace')
+    except OSError:
+        plan = ''
+    if _DEPLOY_RX.search(plan):
+        return True
+    return bool(one(conn, 'SELECT id FROM reports WHERE film_id=? AND seq_key=? AND gate="prod" LIMIT 1', f['id'], c['seq_key']))
+
+
+def deploy_exec_note(conn, c, ex, src, why):
+    """自迭代 #186：部署 / 正式服类功能的执行者用了低于项目默认档的模型时，功能频道首条说明来源（用户选择 / 降级）。
+    只说明，不改用户选的模型；同一功能只说一次。"""
+    f = film(conn, c['film_id'])
+    if not f or not deploy_feature(conn, c, f):
+        return
+    dflt = role_default_exec('crew')
+    tier, dtier = model_tier(ex), model_tier(dflt)
+    if tier is None or dtier is None or tier >= dtier:
+        return
+    k = f'deploy-src:{c["film_id"]}/{c["seq_key"]}'
+    if meta_get(conn, k):
+        return
+    meta_set(conn, k, int(time.time()))
+    notice(conn, channel_of(c), f'「{c["name"]}」是部署 / 正式服类功能，这次用{exec_brief(ex)}，低于项目默认档{exec_brief(dflt)}。'
+                               f'来源：{src}。原因：{why}。没有改你选的模型；要换档，在功能对话里选或追加开工。')
+
+
 def launch_exec_note(conn, c, prov, launch_ex, fb_info, st):
     """自迭代 #174：新会话启动时记下实际用的平台 / 模型和选择原因；执行者实际配置和开工卡批的不一样时在功能频道说一句。"""
     ex = dict(launch_ex or {}, cli=prov)
@@ -9766,6 +9808,7 @@ def launch_exec_note(conn, c, prov, launch_ex, fb_info, st):
                                    f'原因：{why}（来源：{src}）')
     if c['role'] != 'crew' or not c['film_id'] or not c['seq_key']:
         return
+    deploy_exec_note(conn, c, ex, src, why)
     card = kickoff_card_exec(conn, c['film_id'], c['seq_key'])
     if card and exec_differs(card, ex):
         k = f'model-note:{c["film_id"]}/{c["seq_key"]}:{ex.get("cli")}/{ex.get("preset") or ex.get("model")}'
@@ -14209,6 +14252,16 @@ def release_provenance(repo, old_sha, new_sha):
     return out
 
 
+def restart_context(info):
+    """自迭代 #187：重启审计附上当时的运行快照 sha、工作区 HEAD、待发布提交数、距上次发布分钟数（只进审计，不弹窗）。"""
+    try:
+        mins = int((time.time() - datetime.datetime.fromisoformat(str(info.get('released_at') or '')).timestamp()) // 60)
+    except (ValueError, TypeError, OSError):
+        mins = None
+    return (f'（当时 runtime.sha={(info.get("sha") or "")[:7] or "无"}、HEAD={(info.get("head") or "")[:7] or "无"}、'
+            f'待发布提交 {int(info.get("ahead") or 0)} 个、距上次发布 {"未知" if mins is None else str(mins) + " 分钟"}）')
+
+
 def _release_detail(ident, old_sha, new_sha, gate=None, prov=None, reason=''):
     parts = [f'入口={ident["entry"]}', f'会话={ident["session"]}',
              f'{(old_sha or "")[:7] or "无"} -> {(new_sha or "")[:7]}']
@@ -14429,7 +14482,7 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 )
                 audit(conn, actor, 'restart-server', None, None,
                       _release_detail(ident, info['sha'], info['sha'], dict(ran=[], skipped=['全部（同版本重启）']),
-                                      reason=(reason or '保持当前版本重启服务') + f'；在跑会话 {len(kept)} 个不受影响'))
+                                      reason=(reason or '保持当前版本重启服务') + f'；在跑会话 {len(kept)} 个不受影响') + restart_context(info))
                 if restart:
                     (restart_fn or schedule_server_restart)()
                 return dict(mode='same', dry_run=False, sha=info['sha'], prev_sha=meta.get('prev_sha') or '',
