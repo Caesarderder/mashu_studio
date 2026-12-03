@@ -5416,16 +5416,6 @@ def close_report(conn, rid, answer, by, status='answered'):
 _PUNCT = re.compile(r'[\s，。,.！!？?：:；;、"“”「」『』（）()+＋/／·-]+')
 
 
-def otp_guard(conn, channel, text):
-    """用户在对话里发来的短句带 6 位数字、而这个对话刚提过 2FA / 验证码：拦下不转发，提示去网页输入（主对话、项目、功能频道都过这里）。"""
-    if len((text or '').strip()) <= 40 and re.search(r'(?<!\d)\d{6}(?!\d)', text or ''):
-        recent = rows(conn, "SELECT text FROM messages WHERE channel=? AND sender!='executive' AND kind NOT IN ('brief', 'handover') ORDER BY id DESC LIMIT 3", channel)
-        if any(re.search(r'2FA|验证码|验证器|\bOTP\b|一次性', m['text'] or '') for m in recent):
-            notice(conn, channel, '刚才那条像一次性验证码，已拦下、没有转给会话。请在要验证码的网页 2FA 栏里输入。')
-            fail('otp_rejected', '这像是一次性验证码：请在要验证码的那个网页里输入，聊天里的这条没有转发',
-                 fix='在要验证码的网页 2FA 栏输入', exit_code=EXIT_RULE)
-
-
 def user_chat(conn, channel, text, target):
     """用户在对话里直接发话（网页输入框）。这个对话里如果有等用户回的卡（执行者 / 子脑在这个对话发起、现在在用户手上）：
     - 话正好是卡上某个选项（忽略空格标点）→ 当成点了这个选项，走正常批复（闸门、开工审批也照常生效）；
@@ -5444,8 +5434,7 @@ def user_chat(conn, channel, text, target):
             was_archived = True
             unarchive_feature(conn, f, seq, reason=f'用户发消息：{text.strip()[:80]}', actor='executive', trigger='user_chat')
     role = 'crew' if seq else 'producer'
-    otp_guard(conn, channel, text)
-    opens = [r for r in open_reports(conn, 'executive') if r['film_id'] == film_id and (r['seq_key'] or None) == (seq or None)
+    opens =[r for r in open_reports(conn, 'executive') if r['film_id'] == film_id and (r['seq_key'] or None) == (seq or None)
              and r['source_role'] == role and not json.loads(r['meta'] or '{}').get('external')]
     key = _PUNCT.sub('', text)
     hits = [(r, o) for r in opens for o in json.loads(r['options'] or '[]') if key and _PUNCT.sub('', o) == key]
@@ -5487,9 +5476,6 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, budget_c
             fail('invalid_budget_cfg', '只有开工审批能带 token 预算配置', fix=f'mashu reply {rid} "…"', exit_code=EXIT_USAGE)
         budget_cfg = normalize_budget(budget_cfg)
     check_holder(conn, r, cam)
-    if cam is None and re.fullmatch(r'\s*\d{6}\s*', text or '') and text.strip() not in (json.loads(r.get('options') or '[]') or []):
-        fail('otp_rejected', '这像是一次性验证码：请在要验证码的那个网页里输入，不要发在批复里（这条没有记为批复）',
-             fix='请在目标网页或终端直接输入验证码', exit_code=EXIT_RULE)
     if json.loads(r.get('meta') or '{}').get('external'):
         return answer_external(conn, r, cam, text)
     level = actor_level(cam)

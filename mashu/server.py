@@ -628,7 +628,6 @@ class Handler(BaseHTTPRequestHandler):
                 f = studio.require_film(conn, film_id)
                 target = f'crew:{f["id"]}/{studio.find_seq(conn, f, seq)["key"]}' if seq else f'producer:{f["id"]}'
             if channel == 'assistant':
-                studio.otp_guard(conn, channel, text)
                 return {'id': studio.post(conn, 'executive', channel, 'chat', text, target=target)}
             return {'id': studio.user_chat(conn, channel, text, target)}
         if path == '/api/schedule':          # #23 定时任务：add / rm / enable / disable / run（网页 = 用户本人）
