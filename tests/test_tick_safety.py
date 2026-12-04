@@ -70,8 +70,10 @@ class AliveSeqPaneTests(Base):
         pane = studio.tmux('new-window', '-d', '-t', f'{studio.session_name()}:', '-n', 'film-x',
                            '-P', '-F', '#{pane_id}', '--', 'sleep', '300')
         studio.tmux('set-option', '-p', '-t', pane, '@mashu_seq', '65-xianxia-f5', check=False)
-        self.assertEqual(studio.alive_seq_pane('65-xianxia-f5'), pane)
-        self.assertIsNone(studio.alive_seq_pane('66-other-feature'))
+        studio.tmux('set-option', '-p', '-t', pane, '@mashu_film', 'caesar-games', check=False)
+        self.assertEqual(studio.alive_seq_pane('65-xianxia-f5', 'caesar-games'), pane)
+        self.assertIsNone(studio.alive_seq_pane('65-xianxia-f5', 'mashu'), '同编号不同项目不算同一功能')
+        self.assertIsNone(studio.alive_seq_pane('66-other-feature', 'caesar-games'))
         self.assertIsNone(studio.alive_seq_pane(''))
 
 

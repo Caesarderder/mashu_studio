@@ -573,14 +573,15 @@ def alive_panes():
     return {l.split()[0] for l in out.splitlines() if l and l.split()[-1] == '0'}
 
 
-def alive_seq_pane(seq_key):
-    """找同一功能（@mashu_seq）还活着的窗格，返回窗格号；没有返回 None。"""
+def alive_seq_pane(seq_key, film_id=None):
+    """找同一功能（@mashu_seq + @mashu_film）还活着的窗格，返回窗格号；没有返回 None。
+    seq 编号可能跨项目重复（不同项目都有 #21），所以要同时比对项目。"""
     if not seq_key:
         return None
-    out = tmux('list-panes', '-a', '-F', '#{pane_id}\t#{pane_dead}\t#{@mashu_seq}', check=False)
+    out = tmux('list-panes', '-a', '-F', '#{pane_id}\t#{pane_dead}\t#{@mashu_seq}\t#{@mashu_film}', check=False)
     for line in out.splitlines():
         parts = line.split('\t')
-        if len(parts) == 3 and parts[1] == '0' and parts[2] == seq_key:
+        if len(parts) == 4 and parts[1] == '0' and parts[2] == seq_key and parts[3] == (film_id or ''):
             return parts[0]
     return None
 
@@ -4343,7 +4344,7 @@ def launch(conn, cid, pane=None, no_prompt=False):
     win = find_window(wname)
     if not respawn and c['role'] == 'crew' and c['seq_key']:
         # 同一功能已有活着的执行者窗格（比如旧会话被误判退出后又开了一份）：不再拉第二个，免得两人改同一功能（12-03 事故）
-        dup = alive_seq_pane(c['seq_key'])
+        dup = alive_seq_pane(c['seq_key'], c['film_id'])
         if dup:
             conn.execute('UPDATE cameras SET state="ended", ended_reason=?, updated=? WHERE id=?',
                          ('同一功能已有在跑的会话，未重复开启', time.time(), cid))
@@ -4366,6 +4367,7 @@ def launch(conn, cid, pane=None, no_prompt=False):
         win = find_window(wname)
     tmux('set-option', '-p', '-t', pane, '@mashu_title', title, check=False)
     tmux('set-option', '-p', '-t', pane, '@mashu_seq', c['seq_key'] or '', check=False)
+    tmux('set-option', '-p', '-t', pane, '@mashu_film', c['film_id'] or '', check=False)
     main = c if c['role'] == 'producer' else active_producer(conn, c['film_id']) if c['film_id'] else None
     if win:
         relayout(win, pane if c['role'] in ('producer', 'assistant') else (main or {}).get('pane'))
