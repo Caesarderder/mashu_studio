@@ -6914,25 +6914,97 @@ def _git_disk_load():
                 key = tuple(tuple(x) if isinstance(x, list) else x for x in json.loads(k))
             except (ValueError, TypeError):
                 continue
-            if now - float(ts) < ttl and (key not in cache or cache[key][0] < ts):
+            if now - float(ts) < _SWR_MAX_AGE and (key not in cache or cache[key][0] < ts):
                 cache[key] = (float(ts), [Path(x) for x in val] if name == 'repos' else list(val))
+
+
+_GIT_SAVE_LOCK = threading.Lock()   # 后台刷新线程和请求线程都可能落盘，串行写，临时文件名带线程号
 
 
 def _git_disk_save():
     """写缓存失败只是少了缓存，绝不能让状态接口跟着报错。仓库列表是 Path，存成字符串。"""
+    with _GIT_SAVE_LOCK:
+        _git_disk_save_locked()
+
+
+def _git_disk_save_locked():
     try:
         now = time.time()
         out = {}
         for name, cache, ttl in (('repos', _GIT_REPOS_CACHE, _GIT_REPOS_TTL), ('commits', _FEATURE_COMMITS_CACHE, _FEATURE_COMMITS_TTL)):
             out[name] = {json.dumps(list(k), ensure_ascii=False): [ts, [str(x) for x in v]] for k, (ts, v) in list(cache.items())
-                         if k[-1] is False and now - ts < ttl}
+                         if k[-1] is False and now - ts < _SWR_MAX_AGE}
         f = _git_cache_file()
         f.parent.mkdir(parents=True, exist_ok=True)
-        tmp = f.with_name(f'.feature-git.{os.getpid()}.tmp')
+        tmp = f.with_name(f'.feature-git.{os.getpid()}.{threading.get_ident()}.tmp')
         tmp.write_text(json.dumps(out, ensure_ascii=False))
         os.replace(tmp, f)
     except Exception:
         pass
+
+
+# 12-03 主脑实测：slow-state 每约 6 分钟一次，commits 几乎全 miss（23:40 0 命中 / 92 未命中，5.96 秒），新旧版本一样。
+# 旧做法是过期后在请求线程里整批重算，负载一高就超 5 秒。现在：有旧值就先返回旧值，过期的由后台唯一一个线程慢慢刷新；
+# 只有完全没有旧值（冷启动）才同步算。MASHU_NO_BG_REFRESH（测试、测速）下保持同步。
+_SWR_MAX_AGE = 3600          # 旧值最多保留这么久（超过就当没有，同步算）
+_SWR_LOCK = threading.Lock()
+_SWR_PENDING = set()         # (缓存名, 键) 已排队或正在刷新
+_SWR_QUEUE = []              # 待刷新的任务：(cache, ck, ttl, compute, name, disk)
+_SWR_WAKE = threading.Event()
+_SWR_WORKER = {'thread': None}
+
+
+def _swr_worker():
+    while True:
+        _SWR_WAKE.wait()
+        while True:
+            with _SWR_LOCK:
+                if not _SWR_QUEUE:
+                    _SWR_WAKE.clear()
+                    break
+                cache, ck, ttl, compute, name, disk = _SWR_QUEUE.pop(0)
+            try:
+                val = compute()
+                cache[ck] = (_cache_stamp(ttl), val)
+                if disk:
+                    _git_disk_save()
+            except Exception:
+                pass
+            finally:
+                with _SWR_LOCK:
+                    _SWR_PENDING.discard((name, ck))
+
+
+def _swr_schedule(cache, ck, ttl, compute, name, disk):
+    with _SWR_LOCK:
+        if (name, ck) in _SWR_PENDING:
+            return
+        _SWR_PENDING.add((name, ck))
+        _SWR_QUEUE.append((cache, ck, ttl, compute, name, disk))
+        if _SWR_WORKER['thread'] is None:
+            _SWR_WORKER['thread'] = threading.Thread(target=_swr_worker, name='git-cache-refresh', daemon=True)
+            _SWR_WORKER['thread'].start()
+    _SWR_WAKE.set()
+
+
+def _cached_swr(cache, ck, ttl, compute, name, disk=False):
+    """返回缓存的列表（compute() 产出的列表）。新鲜：直接给；过期但有旧值：先给旧值、后台刷新；没有：同步算。"""
+    hit = cache.get(ck)
+    now = time.time()
+    if hit is not None and now - hit[0] < ttl:
+        _trace_cache(name, True)
+        return list(hit[1])
+    if hit is not None and now - hit[0] < _SWR_MAX_AGE and not os.environ.get('MASHU_NO_BG_REFRESH'):
+        _swr_schedule(cache, ck, ttl, compute, name, disk)
+        _trace_cache(name, True)
+        return list(hit[1])
+    t0 = time.time()
+    val = list(compute())
+    cache[ck] = (_cache_stamp(ttl), val)
+    _trace_cache(name, False, time.time() - t0)
+    if disk:
+        _git_disk_save()
+    return list(val)
 
 
 def feature_git_repos(f, key, deep=True):
@@ -6945,19 +7017,13 @@ def feature_git_repos(f, key, deep=True):
     ck = (str(root), str(work), touches, deep)
     if not deep:
         _git_disk_load()
-    hit = _GIT_REPOS_CACHE.get(ck)
-    if hit and time.time() - hit[0] < _GIT_REPOS_TTL:
-        _trace_cache('repos', True)
-        return list(hit[1])
-    t0 = time.time()
-    found = _feature_git_repos(root, work, touches, deep)
-    if work.is_dir() and work != root and feature_worktree(seq_state(f, key) if key else None):
-        found = [r for r in found if r != root]     # #23：代码在 worktree 里，主检出里别人的未提交改动不算这个功能的
-    _GIT_REPOS_CACHE[ck] = (_cache_stamp(_GIT_REPOS_TTL), list(found))
-    _trace_cache('repos', False, time.time() - t0)
-    if not deep:
-        _git_disk_save()
-    return found
+
+    def compute():
+        found = _feature_git_repos(root, work, touches, deep)
+        if work.is_dir() and work != root and feature_worktree(seq_state(f, key) if key else None):
+            found = [r for r in found if r != root]     # #23：代码在 worktree 里，主检出里别人的未提交改动不算这个功能的
+        return found
+    return _cached_swr(_GIT_REPOS_CACHE, ck, _GIT_REPOS_TTL, compute, 'repos', disk=not deep)
 
 
 def _feature_git_repos(root, work, touches, deep):
@@ -7182,15 +7248,8 @@ def all_feature_commits(f, key, deep=True):
             return [x[0] for x in feature_commits(f, key, deep=True)]
         _git_disk_load()
         ck = (f['id'], key, deep)
-        hit = _FEATURE_COMMITS_CACHE.get(ck)
-        if hit and time.time() - hit[0] < _FEATURE_COMMITS_TTL:
-            _trace_cache('commits', True)
-            return list(hit[1])
-        t0 = time.time()
-        shas = [x[0] for x in feature_commits(f, key, deep=deep)]
-        _FEATURE_COMMITS_CACHE[ck] = (_cache_stamp(_FEATURE_COMMITS_TTL), list(shas))
-        _git_disk_save()
-        _trace_cache('commits', False, time.time() - t0)
+        return _cached_swr(_FEATURE_COMMITS_CACHE, ck, _FEATURE_COMMITS_TTL,
+                           lambda: [x[0] for x in feature_commits(f, key, deep=deep)], 'commits', disk=True)
     return shas
 
 
