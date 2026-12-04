@@ -216,6 +216,18 @@ class GatewayAuthTest(unittest.TestCase):
         x.jar[BASE] = {'mg_s': stolen}
         self.assertEqual(x.req(BASE, 'GET', '/auth/me')[0], 401, '设备 cookie 不能当主站会话')
 
+    def test_same_account_two_browsers(self):
+        a = self.env.login_admin()
+        b = self.env.login_admin()                      # 同一账号第二个浏览器登录，不挤掉第一个
+        for c in (a, b):
+            self.assertEqual(c.req(BASE, 'GET', '/auth/me')[0], 200)
+            self.assertEqual(self.env.open_device(c, 'studio')[0], 302)
+            self.assertEqual(c.req(DEV, 'POST', '/api/send', {})[0], 503)   # 过了登录与授权，设备离线
+        a.req(BASE, 'POST', '/auth/logout', {})         # 一端退出不影响另一端
+        self.assertEqual(a.req(DEV, 'GET', '/api/state')[0], 401)
+        self.assertEqual(b.req(BASE, 'GET', '/auth/me')[0], 200)
+        self.assertEqual(b.req(DEV, 'POST', '/api/send', {})[0], 503)
+
     def test_logout_kills_device_sessions(self):
         c = self.env.login_admin()
         self.env.open_device(c, 'studio')
