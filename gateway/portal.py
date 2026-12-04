@@ -1,0 +1,345 @@
+"""主站页面（单页，内联 CSS/JS，不依赖外部资源）与提示页。手机优先布局。"""
+import html
+
+SECURITY_HEADERS = [
+    ('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                                "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                                "form-action 'self'"),
+    ('X-Frame-Options', 'DENY'),
+    ('X-Content-Type-Options', 'nosniff'),
+    ('Referrer-Policy', 'same-origin'),
+    ('Cache-Control', 'no-store'),
+]
+
+STYLE = """
+:root{--bg:#f6f5f2;--card:#fff;--ink:#1f2328;--mute:#6b7280;--line:#e5e2dc;--acc:#2f6f5e;--bad:#b42318;--ok:#17803d}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;
+background:var(--bg);color:var(--ink)}a{color:var(--acc)}
+header{display:flex;align-items:center;gap:10px;padding:12px 16px;background:var(--card);border-bottom:1px solid var(--line);
+position:sticky;top:0;z-index:2}header b{font-size:16px}header .sp{flex:1}header .who{color:var(--mute);font-size:13px}
+main{max-width:960px;margin:0 auto;padding:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:12px}
+.narrow{max-width:380px;margin:40px auto}
+h2{font-size:17px;margin:0 0 12px}h3{font-size:15px;margin:16px 0 8px}
+label{display:block;font-size:13px;color:var(--mute);margin:10px 0 4px}
+input,select{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;font-size:15px;background:#fff}
+input[type=checkbox]{width:auto}
+button{padding:9px 14px;border-radius:8px;border:1px solid var(--line);background:#fff;font-size:14px;cursor:pointer}
+button.pri{background:var(--acc);color:#fff;border-color:var(--acc)}button.bad{color:var(--bad)}
+button.sm{padding:5px 10px;font-size:13px}button:disabled{opacity:.5}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row>*{flex:0 0 auto}.grow{flex:1 1 160px!important}
+.tabs{display:flex;gap:6px;overflow-x:auto;margin-bottom:12px}.tabs button{white-space:nowrap}
+.tabs button.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+.devs{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+.dev{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:6px}
+.dev .nm{font-weight:600;font-size:16px}.dev .host{color:var(--mute);font-size:12px;word-break:break-all}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:#bbb}.dot.on{background:var(--ok)}
+.tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:10px;background:#eef2f0;color:var(--acc);margin-right:4px}
+.tag.mute{background:#f1f1f1;color:var(--mute)}.tag.bad{background:#fdecea;color:var(--bad)}
+.err{color:var(--bad);font-size:13px;min-height:18px;margin-top:8px}.ok{color:var(--ok)}
+.mute{color:var(--mute);font-size:13px}.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px;word-break:break-all}
+.secret{background:#f4f4f2;border:1px dashed var(--line);border-radius:8px;padding:10px;margin:8px 0}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px 4px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.list .item{border-bottom:1px solid var(--line);padding:10px 0}.list .item:last-child{border-bottom:0}
+@media (max-width:600px){main{padding:10px}.narrow{margin:16px auto}.hide-sm{display:none}}
+"""
+
+SCRIPT = r"""
+const $ = (s, el=document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = t => t ? new Date(t*1000).toLocaleString() : '—';
+const ago = t => { if(!t) return '从未'; const s = Date.now()/1000 - t; if (s < 90) return '刚刚';
+  if (s < 3600) return Math.round(s/60)+' 分钟前'; if (s < 86400) return Math.round(s/3600)+' 小时前'; return Math.round(s/86400)+' 天前'; };
+const PERM = {read:'只读', control:'可控制'}, ROLE = {admin:'管理员', member:'成员', guest:'访客'};
+const ACT = {login:'登录', login_fail:'登录失败', login_totp_fail:'验证码错误', login_locked:'登录被锁定', login_inactive:'停用账号登录',
+  logout:'退出', logout_all:'全部退出', password_change:'改密码', totp_enable:'开启二次验证', totp_disable:'关闭二次验证',
+  guest_redeem:'访客注册', open_denied:'打开设备被拒', user_create:'建账号', user_update:'改账号', user_delete:'删账号', user_kick:'踢下线',
+  device_create:'加设备', device_update:'改设备', device_code:'生成设备码', device_delete:'删设备', device_register:'设备注册',
+  device_register_fail:'设备注册失败', device_connect_fail:'设备密钥无效', device_online:'设备上线', device_offline:'设备离线',
+  device_enter:'进入设备', grant_set:'授权', grant_delete:'收回授权', guest_link_create:'建访客链接', guest_link_revoke:'撤销访客链接',
+  proxy:'远程操作', proxy_denied:'越权访问', proxy_blocked:'拦截危险操作'};
+let ME = null, TAB = 'devices', DEVS = [], timer = null;
+
+async function api(path, body, method) {
+  const opt = {method: method || (body === undefined ? 'GET' : 'POST'), headers: {}, credentials: 'same-origin'};
+  if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
+  const r = await fetch(path, opt);
+  let data = {}; try { data = await r.json(); } catch (e) {}
+  if (!r.ok) { const e = new Error(data.error || ('HTTP ' + r.status)); e.status = r.status; e.data = data; throw e; }
+  return data;
+}
+function view(html) { $('#app').innerHTML = html; }
+function header() {
+  $('#who').textContent = ME ? `${ME.username} · ${ROLE[ME.role]||ME.role}` : '';
+  $('#logout').hidden = !ME;
+}
+function confirmBtn(btn, fn) {           // 两次点击确认，不弹系统对话框
+  if (btn.dataset.armed) { fn(); return; }
+  btn.dataset.armed = 1; const t = btn.textContent; btn.textContent = '再点一次确认';
+  setTimeout(() => { delete btn.dataset.armed; btn.textContent = t; }, 3000);
+}
+
+// ---------- 登录 ----------
+function loginView(msg) {
+  ME = null; header();
+  view(`<div class="card narrow"><h2>登录麻薯远程</h2>
+  <form id="lf"><label>用户名</label><input name="username" autocomplete="username" autocapitalize="off" required>
+  <label>密码</label><input name="password" type="password" autocomplete="current-password" required>
+  <div id="totpBox" hidden><label>二次验证码（验证器 App 里的 6 位数字）</label>
+  <input name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="8"></div>
+  <div class="err" id="lerr">${esc(msg||'')}</div><button class="pri" style="width:100%">登录</button></form></div>`);
+  $('#lf').onsubmit = async ev => {
+    ev.preventDefault(); const f = new FormData(ev.target); const b = Object.fromEntries(f);
+    try { await api('/auth/login', b); await boot(); }
+    catch (e) { if (e.data && e.data.need_totp) { $('#totpBox').hidden = false; $('input[name=totp]').focus(); }
+      $('#lerr').textContent = e.message; }
+  };
+}
+
+// ---------- 访客链接 ----------
+async function guestView(token) {
+  let info; try { info = await api('/auth/guest/' + encodeURIComponent(token)); }
+  catch (e) { view(`<div class="card narrow"><h2>访客链接</h2><p class="err">${esc(e.message)}</p><a href="/">去登录</a></div>`); return; }
+  if (!info.usable) { view(`<div class="card narrow"><h2>访客链接</h2><p class="err">这个链接已过期、已撤销或已用完。</p>
+    <p class="mute">已经用这个链接建过账号的，可以 <a href="/">直接登录</a>。</p></div>`); return; }
+  view(`<div class="card narrow"><h2>访客邀请</h2>
+  <p class="mute">可访问：${info.devices.map(d=>`<span class="tag">${esc(d)}</span>`).join('')}<br>
+  权限：${PERM[info.perm]} · 有效期到 ${fmt(info.expires)}</p>
+  <form id="gf"><label>给自己起个用户名</label><input name="username" autocapitalize="off" required>
+  <label>设置密码（至少 10 位）</label><input name="password" type="password" autocomplete="new-password" minlength="10" required>
+  <div class="err" id="gerr"></div><button class="pri" style="width:100%">创建访客账号并进入</button></form></div>`);
+  $('#gf').onsubmit = async ev => {
+    ev.preventDefault(); const b = Object.fromEntries(new FormData(ev.target)); b.token = token;
+    try { await api('/auth/guest/redeem', b); history.replaceState(null, '', '/'); await boot(); }
+    catch (e) { $('#gerr').textContent = e.message; }
+  };
+}
+
+// ---------- 强制开启 TOTP ----------
+function totpBlock(id) {
+  return `<div id="${id}"><button class="pri" data-act="totp-setup">生成二次验证密钥</button></div>`;
+}
+async function totpSetup(box, done) {
+  const r = await api('/auth/totp/setup', {});
+  const grouped = r.secret.replace(/(.{4})/g, '$1 ').trim();
+  box.innerHTML = `<p class="mute">在验证器 App（Google Authenticator、1Password、微软验证器等）里选「手动输入密钥」，填下面这串：</p>
+  <div class="secret mono">${esc(grouped)}</div><details><summary class="mute">otpauth 链接</summary>
+  <div class="mono">${esc(r.uri)}</div></details><label>输入 App 里显示的 6 位验证码确认</label>
+  <div class="row"><input class="grow" id="tc" inputmode="numeric" maxlength="8"><button class="pri" id="tcb">确认开启</button></div>
+  <div class="err" id="terr"></div>`;
+  $('#tcb').onclick = async () => { try { await api('/auth/totp/confirm', {code: $('#tc').value}); done(); }
+    catch (e) { $('#terr').textContent = e.message; } };
+}
+function mustTotpView() {
+  view(`<div class="card narrow"><h2>先开启二次验证</h2>
+  <p class="mute">管理员账号必须开启二次验证（TOTP）后才能管理设备。</p>${totpBlock('mt')}</div>`);
+  $('#mt button').onclick = () => totpSetup($('#mt'), boot).catch(e => alertBox(e.message));
+}
+function alertBox(msg) { const el = $('#toast'); el.textContent = msg; el.hidden = false; setTimeout(() => el.hidden = true, 4000); }
+
+// ---------- 主界面 ----------
+function shell() {
+  const tabs = [['devices','设备']];
+  if (ME.role === 'admin') tabs.push(['users','账号'], ['adevices','设备管理'], ['links','访客链接'], ['audit','审计']);
+  tabs.push(['me','我的']);
+  view(`<div class="tabs">${tabs.map(([k,n])=>`<button data-tab="${k}" class="${TAB===k?'on':''}">${n}</button>`).join('')}</div>
+  <div id="pane"></div>`);
+  document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { TAB = b.dataset.tab; shell(); });
+  ({devices: devicesPane, users: usersPane, adevices: adminDevicesPane, links: linksPane, audit: auditPane, me: mePane}[TAB] || devicesPane)()
+    .catch(e => { if (e.status === 401) loginView('登录已过期，请重新登录'); else $('#pane').innerHTML = `<p class="err">${esc(e.message)}</p>`; });
+}
+
+async function openDevice(name, sameTab) {
+  const w = sameTab ? null : window.open('', '_blank');
+  try { const r = await api(`/api/devices/${encodeURIComponent(name)}/open`, {});
+    if (w) { w.opener = null; w.location = r.url; } else location.href = r.url; }
+  catch (e) { if (w) w.close(); alertBox(e.message); }
+}
+
+async function devicesPane() {
+  const p = $('#pane');
+  const r = await api('/api/devices'); DEVS = r.devices;
+  if (!p.isConnected) return;
+  if (!DEVS.length) { p.innerHTML = `<div class="card"><p class="mute">还没有可访问的设备。${ME.role==='admin'?'到「设备管理」里添加一台。':'请联系管理员授权。'}</p></div>`; return; }
+  p.innerHTML = `<div class="devs">${DEVS.map(d => `<div class="dev">
+    <div class="nm"><span class="dot ${d.online?'on':''}"></span>${esc(d.label || d.name)}</div>
+    <div class="host">${esc(d.url.replace(/^https?:\/\//,''))}</div>
+    <div><span class="tag ${d.online?'':'mute'}">${d.online?'在线':'离线 · '+ago(d.last_seen)}</span><span class="tag mute">${PERM[d.perm]}</span></div>
+    <div class="row" style="margin-top:6px"><button class="pri sm" data-open="${esc(d.name)}">打开</button></div></div>`).join('')}</div>
+    <p class="mute">每台设备在独立的子域名里打开，可以同时开多台互不干扰。</p>`;
+  p.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openDevice(b.dataset.open));
+  clearTimeout(timer); timer = setTimeout(() => { if (TAB === 'devices' && ME) devicesPane().catch(()=>{}); }, 15000);
+}
+
+async function usersPane() {
+  const p = $('#pane');
+  const [u, d] = await Promise.all([api('/api/admin/users'), api('/api/admin/devices')]);
+  if (!p.isConnected) return;
+  const devOpts = d.devices.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join('');
+  $('#pane').innerHTML = `<div class="card"><h2>新建账号</h2><form id="uf" class="row">
+    <input class="grow" name="username" placeholder="用户名" autocapitalize="off" required>
+    <input class="grow" name="password" type="password" placeholder="初始密码（≥10 位）" autocomplete="new-password" required>
+    <select name="role" style="width:auto"><option value="member">成员</option><option value="admin">管理员</option></select>
+    <button class="pri">创建</button></form><div class="err" id="uerr"></div></div>
+  <div class="card list">${u.users.map(x => `<div class="item" data-uid="${x.id}">
+    <div class="row"><b>${esc(x.username)}</b><span class="tag">${ROLE[x.role]}</span>
+    ${x.totp_enabled?'<span class="tag">TOTP</span>':''}${x.active?'':'<span class="tag bad">'+(x.disabled?'已停用':'已失效')+'</span>'}
+    <span class="mute">${x.sessions} 个登录${x.note?' · '+esc(x.note):''}</span></div>
+    <div class="mute" style="margin:4px 0">${x.role==='admin'?'管理员可访问全部设备':(x.grants.map(g=>`<span class="tag">${esc(g.device)} · ${PERM[g.perm]}
+      ${x.role!=='guest'?`<a href="#" data-ungrant="${g.device_id}">×</a>`:''}</span>`).join('') || '未授权任何设备')}</div>
+    <div class="row">${x.role==='member'?`<select class="sm" data-gdev style="width:auto">${devOpts}</select>
+      <select data-gperm style="width:auto"><option value="read">只读</option><option value="control">可控制</option></select>
+      <button class="sm" data-act="grant">授权</button>`:''}
+      ${x.id!==ME.id?`<button class="sm" data-act="kick">踢下线</button>
+      <button class="sm" data-act="toggle">${x.disabled?'启用':'停用'}</button>
+      <button class="sm" data-act="pw">重置密码</button>${x.totp_enabled?'<button class="sm" data-act="rtotp">重置 TOTP</button>':''}
+      <button class="sm bad" data-act="del">删除</button>`:'<span class="mute">（你自己）</span>'}</div></div>`).join('')}</div>`;
+  $('#uf').onsubmit = async ev => { ev.preventDefault();
+    try { await api('/api/admin/users', Object.fromEntries(new FormData(ev.target))); shell(); } catch (e) { $('#uerr').textContent = e.message; } };
+  document.querySelectorAll('[data-uid]').forEach(item => {
+    const uid = item.dataset.uid;
+    item.querySelectorAll('[data-ungrant]').forEach(a => a.onclick = async ev => { ev.preventDefault();
+      await api('/api/admin/grants/delete', {user_id: +uid, device_id: +a.dataset.ungrant}).catch(e => alertBox(e.message)); shell(); });
+    item.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
+      const act = b.dataset.act, run = async fn => { try { await fn(); shell(); } catch (e) { alertBox(e.message); } };
+      if (act === 'grant') return run(() => api('/api/admin/grants', {user_id: +uid, device_id: +$('[data-gdev]', item).value, perm: $('[data-gperm]', item).value}));
+      if (act === 'kick') return run(() => api(`/api/admin/users/${uid}/kick`, {}));
+      if (act === 'toggle') return run(() => api(`/api/admin/users/${uid}`, {disabled: b.textContent === '停用'}));
+      if (act === 'rtotp') return confirmBtn(b, () => run(() => api(`/api/admin/users/${uid}`, {reset_totp: true})));
+      if (act === 'del') return confirmBtn(b, () => run(() => api(`/api/admin/users/${uid}`, undefined, 'DELETE')));
+      if (act === 'pw') { const row = b.parentElement; if ($('[data-npw]', row)) return;
+        row.insertAdjacentHTML('beforeend', `<input data-npw type="password" placeholder="新密码（≥10 位）" class="grow" autocomplete="new-password"><button class="sm pri" data-pwok>保存</button>`);
+        $('[data-pwok]', row).onclick = () => run(() => api(`/api/admin/users/${uid}`, {password: $('[data-npw]', row).value})); }
+    });
+  });
+}
+
+async function adminDevicesPane() {
+  const p = $('#pane');
+  const d = await api('/api/admin/devices');
+  if (!p.isConnected) return;
+  $('#pane').innerHTML = `<div class="card"><h2>添加设备</h2>
+    <p class="mute">设备名会成为子域名（例如 studio → studio.${esc(location.hostname)}），只能用小写字母、数字和 -。</p>
+    <form id="df" class="row"><input class="grow" name="name" placeholder="设备名，如 studio" autocapitalize="off" required>
+    <input class="grow" name="label" placeholder="显示名（可选），如 工作室 Mac"><button class="pri">添加并生成设备码</button></form>
+    <div class="err" id="derr"></div><div id="dcode"></div></div>
+  <div class="card list">${d.devices.map(x => `<div class="item" data-did="${x.id}">
+    <div class="row"><span class="dot ${x.online?'on':''}"></span><b>${esc(x.name)}</b><span class="mute">${esc(x.label)}</span>
+    ${x.registered?'':'<span class="tag mute">未注册</span>'}${x.disabled?'<span class="tag bad">已停用</span>':''}
+    <span class="mute">${x.online?'在线 '+esc(x.connector):'最后在线 '+ago(x.last_seen)}</span></div>
+    <div class="row" style="margin-top:6px"><button class="sm" data-act="code">新设备码</button>
+    <button class="sm" data-act="toggle">${x.disabled?'启用':'停用'}</button><button class="sm bad" data-act="del">删除</button></div>
+    <div data-code></div></div>`).join('') || '<p class="mute">还没有设备</p>'}</div>`;
+  const showCode = (el, r) => el.innerHTML = `<div class="secret"><div class="mute">设备码 1 小时内有效、只能用一次。在那台 Mac 的麻薯目录里执行：</div>
+    <div class="mono">${esc(r.command)}</div></div>`;
+  $('#df').onsubmit = async ev => { ev.preventDefault();
+    try { const r = await api('/api/admin/devices', Object.fromEntries(new FormData(ev.target))); ev.target.reset(); showCode($('#dcode'), r); }
+    catch (e) { $('#derr').textContent = e.message; } };
+  document.querySelectorAll('[data-did]').forEach(item => {
+    const id = item.dataset.did;
+    item.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
+      try {
+        if (b.dataset.act === 'code') return showCode($('[data-code]', item), await api(`/api/admin/devices/${id}/code`, {}));
+        if (b.dataset.act === 'toggle') { await api(`/api/admin/devices/${id}`, {disabled: b.textContent === '停用'}); return shell(); }
+        if (b.dataset.act === 'del') return confirmBtn(b, async () => { await api(`/api/admin/devices/${id}`, undefined, 'DELETE'); shell(); });
+      } catch (e) { alertBox(e.message); }
+    });
+  });
+}
+
+async function linksPane() {
+  const p = $('#pane');
+  const [l, d] = await Promise.all([api('/api/admin/guest-links'), api('/api/admin/devices')]);
+  if (!p.isConnected) return;
+  const names = Object.fromEntries(d.devices.map(x => [x.id, x.name]));
+  $('#pane').innerHTML = `<div class="card"><h2>生成访客链接</h2><form id="lf2">
+    <label>可访问的设备</label><div class="row">${d.devices.map(x => `<label class="row" style="margin:0;color:inherit">
+      <input type="checkbox" name="dev" value="${x.id}"> ${esc(x.name)}</label>`).join('') || '<span class="mute">先添加设备</span>'}</div>
+    <div class="row"><div class="grow"><label>权限</label><select name="perm"><option value="read">只读</option><option value="control">可控制</option></select></div>
+    <div class="grow"><label>有效期（小时）</label><input name="ttl_hours" type="number" value="24" min="1" max="2160"></div>
+    <div class="grow"><label>可用次数（能建几个访客账号）</label><input name="max_uses" type="number" value="1" min="1" max="100"></div></div>
+    <label>备注</label><input name="label" placeholder="给谁的">
+    <div class="err" id="lerr2"></div><button class="pri">生成</button></form><div id="lurl"></div></div>
+  <div class="card list">${l.links.map(x => `<div class="item"><div class="row"><b>#${x.id}</b><span class="mute">${esc(x.label)}</span>
+    ${x.usable?'<span class="tag">可用</span>':`<span class="tag mute">${x.revoked?'已撤销':(x.expires*1000<Date.now()?'已过期':'已用完')}</span>`}
+    <span class="tag mute">${PERM[x.perm]}</span></div>
+    <div class="mute">设备：${x.devices.map(i => esc(names[i]||('#'+i))).join('、')} · 已用 ${x.uses}/${x.max_uses} · 到期 ${fmt(x.expires)}
+    ${x.guests.length?'<br>访客：'+x.guests.map(esc).join('、'):''}</div>
+    ${x.revoked?'':`<button class="sm bad" data-revoke="${x.id}">撤销（访客立即失效）</button>`}</div>`).join('') || '<p class="mute">还没有访客链接</p>'}</div>`;
+  $('#lf2').onsubmit = async ev => { ev.preventDefault(); const f = new FormData(ev.target);
+    const b = {devices: f.getAll('dev').map(Number), perm: f.get('perm'), ttl_hours: +f.get('ttl_hours'), max_uses: +f.get('max_uses'), label: f.get('label')};
+    try { const r = await api('/api/admin/guest-links', b); await linksPane();
+      $('#lurl').innerHTML = `<div class="secret"><div class="mute">链接只显示这一次，复制发给访客：</div><div class="mono">${esc(r.url)}</div></div>`;
+    } catch (e) { $('#lerr2').textContent = e.message; } };
+  document.querySelectorAll('[data-revoke]').forEach(b => b.onclick = () => confirmBtn(b, async () => {
+    await api(`/api/admin/guest-links/${b.dataset.revoke}/revoke`, {}).catch(e => alertBox(e.message)); shell(); }));
+}
+
+async function auditPane() {
+  const p = $('#pane');
+  const r = await api('/api/admin/audit?limit=200');
+  if (!p.isConnected) return;
+  $('#pane').innerHTML = `<div class="card" style="overflow-x:auto"><table><tr><th>时间</th><th>动作</th><th>用户</th>
+    <th class="hide-sm">IP</th><th>设备</th><th>详情</th></tr>${r.audit.map(a => `<tr><td>${fmt(a.ts)}</td><td>${esc(ACT[a.action]||a.action)}</td>
+    <td>${esc(a.user)}</td><td class="hide-sm">${esc(a.ip)}</td><td>${esc(a.device)}</td><td>${esc([a.detail, a.status && a.status !== 200 ? a.status : ''].filter(Boolean).join(' · '))}</td></tr>`).join('')}</table></div>`;
+}
+
+async function mePane() {
+  $('#pane').innerHTML = `<div class="card"><h2>修改密码</h2><form id="pf">
+    <label>原密码</label><input name="old" type="password" autocomplete="current-password" required>
+    <label>新密码（≥10 位）</label><input name="new" type="password" autocomplete="new-password" required>
+    <div class="err" id="perr"></div><button class="pri">保存</button></form></div>
+  <div class="card"><h2>二次验证</h2>${ME.totp_enabled ? `<p class="ok">已开启</p>${ME.role!=='admin'?`<div class="row">
+    <input class="grow" id="dpw" type="password" placeholder="输入密码关闭"><button class="sm bad" id="tdis">关闭</button></div>`:'<p class="mute">管理员不能关闭。</p>'}`
+    : totpBlock('ts')}</div>
+  <div class="card"><h2>登录设备</h2><p class="mute">退出所有地方的登录（包括已经打开的设备页面）。</p><button class="bad" id="lall">全部退出</button></div>`;
+  $('#pf').onsubmit = async ev => { ev.preventDefault();
+    try { await api('/auth/password', Object.fromEntries(new FormData(ev.target))); ev.target.reset(); alertBox('密码已修改，其他登录已退出'); }
+    catch (e) { $('#perr').textContent = e.message; } };
+  if ($('#ts button')) $('#ts button').onclick = () => totpSetup($('#ts'), boot).catch(e => alertBox(e.message));
+  if ($('#tdis')) $('#tdis').onclick = async () => { try { await api('/auth/totp/disable', {password: $('#dpw').value}); boot(); } catch (e) { alertBox(e.message); } };
+  $('#lall').onclick = b => confirmBtn(b.target, async () => { await api('/auth/logout-all', {}); loginView(); });
+}
+
+async function boot() {
+  const m = location.pathname.match(/^\/guest\/([A-Za-z0-9_-]+)/);
+  try { const r = await api('/auth/me'); ME = r.user; header();
+    if (r.must_totp) return mustTotpView();
+    const open = new URLSearchParams(location.search).get('open');
+    if (open) { history.replaceState(null, '', '/');
+      // 防循环：同一台设备 20 秒内被弹回来第二次，说明设备页的登录 cookie 没生效，停下来提示
+      const k = 'mg_open_' + open, last = +sessionStorage.getItem(k) || 0;
+      if (Date.now() - last > 20000) { sessionStorage.setItem(k, Date.now()); return openDevice(open, true); }
+      sessionStorage.removeItem(k);
+      alertBox('进入设备失败：浏览器没有保存设备页的登录状态（检查是否禁用了 cookie）'); }
+    if (m) history.replaceState(null, '', '/');
+    shell();
+  } catch (e) { if (m) return guestView(m[1]); loginView(); }
+}
+document.addEventListener('DOMContentLoaded', () => {
+  $('#logout').onclick = async () => { await api('/auth/logout', {}).catch(()=>{}); loginView(); };
+  boot();
+});
+"""
+
+PAGE = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="same-origin"><title>麻薯远程</title><style>{STYLE}</style></head>
+<body><header><b>麻薯远程</b><span class="sp"></span><span class="who" id="who"></span>
+<button class="sm" id="logout" hidden>退出</button></header>
+<main id="app"><p class="mute">加载中…</p></main>
+<div id="toast" hidden style="position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1f2328;color:#fff;
+padding:10px 16px;border-radius:8px;font-size:14px;max-width:90vw"></div>
+<script>{SCRIPT}</script></body></html>"""
+
+
+def message_page(title, text, main_origin):
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)} · 麻薯远程</title>
+<style>{STYLE}</style></head><body><header><b>麻薯远程</b></header><main><div class="card narrow">
+<h2>{html.escape(title)}</h2><p>{html.escape(text)}</p><p><a href="{html.escape(main_origin)}/">回到主站</a></p></div></main></body></html>"""
+
+
+ENTER_PAGE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>进入设备…</title></head>
+<body style="font:15px -apple-system,sans-serif;color:#6b7280;padding:40px;text-align:center">正在进入…
+<script>location.replace('/')</script><noscript><a href="/">继续</a></noscript></body></html>"""

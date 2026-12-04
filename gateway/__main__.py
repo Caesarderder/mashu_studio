@@ -1,0 +1,124 @@
+"""网关命令行（服务器上用）。
+
+  python3 -m gateway serve --config /etc/mashu-gateway/gateway.json
+  python3 -m gateway init-admin <用户名> --config …        # 首次部署：建管理员（交互输入密码），打印 TOTP 密钥
+  python3 -m gateway device-add <设备名> [--label …] --config …   # 不开网页也能加设备，打印设备码
+  python3 -m gateway device-code <设备名> --config …        # 重新生成设备码
+  python3 -m gateway users --config …                       # 列账号
+  python3 -m gateway passwd <用户名> --config …             # 重置密码（同时踢下线）
+  python3 -m gateway reset-totp <用户名> --config …         # 重置二次验证（管理员下次登录需重新绑定）
+"""
+import argparse
+import asyncio
+import getpass
+import os
+import signal
+import sys
+
+from . import config as cfgmod, security as sec
+from .app import Gateway
+from .httpd import Server
+from .store import Store, StoreError
+
+
+def _password(args, prompt='密码'):
+    pw = os.environ.get('MASHU_GW_PASSWORD') if getattr(args, 'password_env', False) else None
+    if pw:
+        return pw
+    if not sys.stdin.isatty():
+        return sys.stdin.readline().rstrip('\n')
+    a = getpass.getpass(f'{prompt}（≥{sec.MIN_PASSWORD} 位）：')
+    b = getpass.getpass('再输一次：')
+    if a != b:
+        sys.exit('两次不一致')
+    return a
+
+
+async def serve(cfg):
+    gw = Gateway(cfg)
+    srv = await Server(gw, cfg.listen_host, int(cfg.listen_port)).start()
+    print(f'mashu-gateway 监听 {cfg.listen_host}:{srv.port}，主站 {cfg.main_origin}', flush=True)
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for s in (signal.SIGINT, signal.SIGTERM):
+        try:
+            loop.add_signal_handler(s, stop.set)
+        except NotImplementedError:
+            pass
+    await stop.wait()
+    await srv.close()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog='python3 -m gateway', description='麻薯远程网关')
+    ap.add_argument('--config', default=os.environ.get('MASHU_GW_CONFIG'))
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('serve')
+    p = sub.add_parser('init-admin')
+    p.add_argument('username')
+    p.add_argument('--password-env', action='store_true', help='从环境变量 MASHU_GW_PASSWORD 读密码')
+    p = sub.add_parser('device-add')
+    p.add_argument('name')
+    p.add_argument('--label', default='')
+    p = sub.add_parser('device-code')
+    p.add_argument('name')
+    sub.add_parser('users')
+    p = sub.add_parser('passwd')
+    p.add_argument('username')
+    p.add_argument('--password-env', action='store_true')
+    p = sub.add_parser('reset-totp')
+    p.add_argument('username')
+    args = ap.parse_args(argv)
+    cfg = cfgmod.load(args.config)
+    if args.cmd == 'serve':
+        asyncio.run(serve(cfg))
+        return 0
+    store = Store(cfg.db_path)
+    gw_cmd = f'--gateway {cfg.main_origin}'
+    try:
+        if args.cmd == 'init-admin':
+            if store.admin_count():
+                sys.exit('已经有管理员了；要加账号请登录网页，忘记密码用 passwd')
+            u = store.create_user(args.username, _password(args), 'admin', note='init-admin')
+            secret = sec.new_totp_secret()
+            store.totp_force(u['id'], secret)
+            print(f'已创建管理员 {u["username"]}。')
+            print('二次验证（TOTP）已开启，在验证器 App 里「手动输入密钥」：')
+            print(f'  {" ".join(secret[i:i + 4] for i in range(0, len(secret), 4))}')
+            print(f'  或 otpauth 链接：{sec.totp_uri(secret, u["username"] + "@" + cfg.base_domain)}')
+            print(f'然后打开 {cfg.main_origin} 登录。')
+        elif args.cmd == 'device-add':
+            d = store.create_device(args.name, args.label)
+            code = store.new_device_code(d['id'])
+            print(f'设备 {d["name"]} → {cfg.device_origin(d["name"])}')
+            print(f'在那台 Mac 的麻薯目录执行（1 小时内有效）：\n  bin/mashu-remote register {code} {gw_cmd} && bin/mashu-remote install')
+        elif args.cmd == 'device-code':
+            d = store.device_by_name(args.name)
+            if not d:
+                sys.exit('没有这台设备')
+            code = store.new_device_code(d['id'])
+            print(f'  bin/mashu-remote register {code} {gw_cmd} && bin/mashu-remote install')
+        elif args.cmd == 'users':
+            for u in store.users():
+                print(f'{u["id"]:>4}  {u["username"]:<20} {u["role"]:<7} totp={u["totp_enabled"]} disabled={u["disabled"]}')
+        elif args.cmd == 'passwd':
+            u = store.user_by_name(args.username)
+            if not u:
+                sys.exit('没有这个用户')
+            store.set_password(u['id'], _password(args, '新密码'))
+            store.kill_user_sessions(u['id'])
+            print('已重置，旧登录已全部失效')
+        elif args.cmd == 'reset-totp':
+            u = store.user_by_name(args.username)
+            if not u:
+                sys.exit('没有这个用户')
+            store.totp_disable(u['id'])
+            store.kill_user_sessions(u['id'])
+            print('已重置二次验证；管理员下次登录后需要重新绑定')
+    except StoreError as exc:
+        sys.exit(str(exc))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

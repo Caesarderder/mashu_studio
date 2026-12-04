@@ -1,0 +1,48 @@
+# 麻薯远程网关 · Caddy 配置（方案 A：按需签证书，需要服务器 80/443 对公网开放）
+#
+# 每个域名（主站 + 每台设备的子域名）第一次被访问时自动签 Let's Encrypt 证书。
+# 签之前 Caddy 会问网关 /__gw/tls-ask：只有主站域名和已登记的设备名才签，防止被人刷证书。
+# 新加设备不用改这里，也不用改 DNS（DNS 里有 *.mashu 泛解析即可）。
+#
+# 用法：把本文件放到 /etc/caddy/Caddyfile，按需改下面的邮箱，然后 systemctl reload caddy。
+# 80 端口被挡、或想用别的端口：改用 Caddyfile.alidns（DNS-01 签泛域名证书）。
+
+{
+	# 证书到期提醒邮箱（可选）：取消注释并填上
+	# email you@example.com
+	on_demand_tls {
+		ask http://127.0.0.1:8780/__gw/tls-ask
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+	}
+
+	# ask 接口只给 Caddy 内部用，公网访问一律 404
+	@ask path /__gw/tls-ask
+	respond @ask 404
+
+	encode {
+		# SSE 不压缩，保证事件实时到达
+		match {
+			not header Content-Type text/event-stream*
+		}
+		gzip
+	}
+
+	reverse_proxy 127.0.0.1:8780 {
+		# SSE / 长连接：立即刷出，不缓冲
+		flush_interval -1
+		transport http {
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}

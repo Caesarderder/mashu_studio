@@ -1,0 +1,693 @@
+"""网关应用：按 Host 分流。
+
+- 主站 <base_domain>：登录、设备列表、账号 / 设备 / 授权 / 访客链接 / 审计管理接口，设备注册与隧道接入。
+- 设备子域名 <设备名>.<base_domain>：校验设备会话与授权后，经隧道转发到该设备本机的麻薯网页服务。
+
+浏览器拿不到设备密钥；主站会话 cookie 只在主站域名，设备子域名的 cookie 由一次性跳转票据换取，按子域名隔离。
+"""
+import asyncio
+import json
+import re
+import time
+from urllib.parse import quote, urlsplit
+
+from . import mux, portal, security as sec
+from .httpd import HTTPError, Response, UPGRADED, html_response, json_response, redirect
+from .store import Store, StoreError
+from .tunnel import Hub, Tunnel, TunnelError
+from .wsproto import WSConn, accept_key
+
+SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
+MAIN_BODY_LIMIT = 1024 * 1024
+
+
+def _int(v, what='编号'):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        raise HTTPError(400, f'{what}不对')
+
+
+class Gateway:
+    def __init__(self, cfg, store=None, clock=time.time):
+        self.cfg = cfg
+        self.clock = clock
+        self.store = store or Store(cfg.db_path, clock=clock)
+        self.hub = Hub()
+        self.idle = float(cfg.session_idle_hours) * 3600
+        self.max_age = float(cfg.session_max_days) * 86400
+        self._gc_at = 0
+        self._routes = self._build_routes()
+
+    # ---------- 基础 ----------
+    def cookie_name(self, kind):
+        base = 'mg_s' if kind == 'main' else 'mg_d'
+        return f'__Host-{base}' if self.cfg.cookie_secure else base
+
+    def set_cookie(self, kind, value, max_age):
+        parts = [f'{self.cookie_name(kind)}={value}', 'Path=/', 'HttpOnly', 'SameSite=Strict', f'Max-Age={int(max_age)}']
+        if self.cfg.cookie_secure:
+            parts.append('Secure')
+        return ('Set-Cookie', '; '.join(parts))
+
+    def clear_cookie(self, kind):
+        return self.set_cookie(kind, '', 0)
+
+    def client_ip(self, req):
+        if req.peer in (self.cfg.trusted_proxies or []):
+            fwd = req.h.get('x-forwarded-for')
+            if fwd:
+                return fwd.split(',')[-1].strip()[:64]
+        return req.peer
+
+    def device_name_of(self, req):
+        host = req.hostname
+        base = self.cfg.base_domain
+        if host == base:
+            return ''
+        if host.endswith('.' + base):
+            label = host[:-len(base) - 1]
+            if label and '.' not in label:
+                return label
+        return None
+
+    def body_limit(self, req):
+        name = self.device_name_of(req)
+        if name:
+            mb = self.cfg.max_body_mb if req.path in (self.cfg.upload_paths or []) else self.cfg.max_api_body_mb
+            return int(float(mb) * 1024 * 1024)
+        return MAIN_BODY_LIMIT
+
+    def origin_ok(self, req):
+        origin = req.h.get('origin')
+        if not origin:
+            return False
+        return urlsplit(origin).netloc.lower() == req.host
+
+    def gc(self):
+        now = time.monotonic()
+        if now - self._gc_at > 300:
+            self._gc_at = now
+            self.store.gc()
+
+    async def handle(self, req):
+        self.gc()
+        name = self.device_name_of(req)
+        if name is None:
+            return Response(404, '未知域名', ctype='text/plain; charset=utf-8')
+        if name:
+            return await self.device_request(req, name)
+        return await self.main_request(req)
+
+    # ---------- 会话 ----------
+    def main_session(self, req):
+        tok = req.cookies().get(self.cookie_name('main'))
+        s = self.store.session(tok, self.idle)
+        if not s or s['kind'] != 'main':
+            return None, None
+        u = self.store.user(s['user_id'])
+        if not self.store.user_active(u):
+            self.store.kill_session_hash(s['id_hash'])
+            return None, None
+        return s, u
+
+    def must_totp(self, u):
+        return u['role'] == 'admin' and not u['totp_enabled']
+
+    def require(self, req, admin=False, allow_restricted=False):
+        s, u = self.main_session(req)
+        if not u:
+            raise HTTPError(401, '请先登录')
+        if self.must_totp(u) and not allow_restricted:
+            raise HTTPError(403, '管理员需要先开启二次验证（TOTP）')
+        if admin and u['role'] != 'admin':
+            raise HTTPError(403, '只有管理员可以操作')
+        return s, u
+
+    def user_view(self, u):
+        return {'id': u['id'], 'username': u['username'], 'role': u['role'], 'totp_enabled': bool(u['totp_enabled']),
+                'disabled': bool(u['disabled']), 'note': u['note'] or '', 'created': u['created'],
+                'guest_link_id': u['guest_link_id']}
+
+    def device_view(self, d, perm=None):
+        t = self.hub.get(d['id'])
+        return {'id': d['id'], 'name': d['name'], 'label': d['label'] or '', 'online': t is not None,
+                'last_seen': d['last_seen'], 'disabled': bool(d['disabled']), 'registered': bool(d['key_hash']),
+                'perm': perm, 'url': self.cfg.device_origin(d['name']),
+                'connector': (t.hello.get('connector') if t else '') or ''}
+
+    # ---------- 主站 ----------
+    def _build_routes(self):
+        R = []
+
+        def route(method, pattern, fn, origin=True):
+            R.append((method, re.compile('^' + pattern + '$'), fn, origin))
+
+        route('GET', r'/auth/me', self.api_me)
+        route('POST', r'/auth/login', self.api_login)
+        route('POST', r'/auth/logout', self.api_logout)
+        route('POST', r'/auth/logout-all', self.api_logout_all)
+        route('POST', r'/auth/password', self.api_password)
+        route('POST', r'/auth/totp/setup', self.api_totp_setup)
+        route('POST', r'/auth/totp/confirm', self.api_totp_confirm)
+        route('POST', r'/auth/totp/disable', self.api_totp_disable)
+        route('GET', r'/auth/guest/([A-Za-z0-9_-]+)', self.api_guest_info)
+        route('POST', r'/auth/guest/redeem', self.api_guest_redeem)
+        route('GET', r'/api/devices', self.api_devices)
+        route('POST', r'/api/devices/([a-z0-9-]+)/open', self.api_device_open)
+        route('GET', r'/api/admin/users', self.api_users)
+        route('POST', r'/api/admin/users', self.api_user_create)
+        route('POST', r'/api/admin/users/(\d+)', self.api_user_update)
+        route('DELETE', r'/api/admin/users/(\d+)', self.api_user_delete)
+        route('POST', r'/api/admin/users/(\d+)/kick', self.api_user_kick)
+        route('GET', r'/api/admin/devices', self.api_admin_devices)
+        route('POST', r'/api/admin/devices', self.api_device_create)
+        route('POST', r'/api/admin/devices/(\d+)', self.api_device_update)
+        route('POST', r'/api/admin/devices/(\d+)/code', self.api_device_code)
+        route('DELETE', r'/api/admin/devices/(\d+)', self.api_device_delete)
+        route('POST', r'/api/admin/grants', self.api_grant_set)
+        route('POST', r'/api/admin/grants/delete', self.api_grant_delete)
+        route('GET', r'/api/admin/guest-links', self.api_links)
+        route('POST', r'/api/admin/guest-links', self.api_link_create)
+        route('POST', r'/api/admin/guest-links/(\d+)/revoke', self.api_link_revoke)
+        route('GET', r'/api/admin/audit', self.api_audit)
+        route('POST', r'/device/register', self.api_device_register, origin=False)
+        return R
+
+    async def main_request(self, req):
+        p = req.path
+        if req.method in ('GET', 'HEAD'):
+            if p == '/' or p.startswith('/guest/'):
+                return html_response(portal.PAGE, headers=portal.SECURITY_HEADERS)
+            if p == '/healthz':
+                return Response(200, 'ok', ctype='text/plain')
+            if p == '/favicon.ico':
+                return Response(204)
+            if p == '/__gw/tls-ask':
+                return self.tls_ask(req)
+            if p == '/device/connect':
+                return await self.device_connect(req)
+        for method, rx, fn, origin in self._routes:
+            m = rx.match(p)
+            if not m:
+                continue
+            if method != req.method:
+                continue
+            if origin and req.method not in SAFE_METHODS and not self.origin_ok(req):
+                return json_response({'error': '来源校验失败'}, 403)
+            try:
+                return await fn(req, *m.groups())
+            except StoreError as exc:
+                return json_response({'error': str(exc)}, 400)
+            except HTTPError as exc:
+                return json_response({'error': str(exc), 'must_totp': exc.status == 403 and 'TOTP' in str(exc)},
+                                     exc.status)
+        if any(rx.match(p) for _, rx, _, _ in self._routes):
+            return json_response({'error': 'method not allowed'}, 405)
+        return json_response({'error': 'not found'}, 404)
+
+    def tls_ask(self, req):
+        # 只给本机 Caddy 的 on_demand ask 用；经 Caddy 转进来的公网请求带 X-Forwarded-For，一律拒绝（防枚举设备名）
+        if req.peer not in (self.cfg.trusted_proxies or []) or req.h.get('x-forwarded-for'):
+            return Response(403)
+        domain = (req.query.get('domain') or '').lower().rstrip('.')
+        base = self.cfg.base_domain
+        if domain == base:
+            return Response(200, 'ok')
+        if domain.endswith('.' + base):
+            label = domain[:-len(base) - 1]
+            if '.' not in label and self.store.device_by_name(label):
+                return Response(200, 'ok')
+        return Response(404)
+
+    # --- 登录 ---
+    async def api_login(self, req):
+        data = req.json()
+        username = str(data.get('username') or '').strip()
+        password = str(data.get('password') or '')
+        code = str(data.get('totp') or '').strip()
+        ip = req.client_ip
+        window = float(self.cfg.login_window_minutes) * 60
+        uk, ik = 'u:' + username.lower(), 'ip:' + ip
+        for key, limit in ((uk, self.cfg.login_max_user_failures), (ik, self.cfg.login_max_ip_failures)):
+            f = self.store.failures(key, window)
+            if f['n'] >= int(limit):
+                wait = max(1, int((f['first'] + window - self.clock()) // 60) + 1)
+                self.store.audit('login_locked', user=username, ip=ip, status=429)
+                return json_response({'error': f'失败次数太多，请 {wait} 分钟后再试', 'retry_minutes': wait}, 429,
+                                     headers=[('Retry-After', str(wait * 60))])
+        loop = asyncio.get_running_loop()
+        u = self.store.user_by_name(username) if username else None
+        if not u:
+            await loop.run_in_executor(None, sec.burn_password_check, password)
+            ok = False
+        else:
+            ok = await loop.run_in_executor(None, sec.verify_password, password, u['pw_hash'])
+        if not ok:
+            self.store.record_failure(uk, ik)
+            self.store.audit('login_fail', user=username, ip=ip, status=401)
+            return json_response({'error': '用户名或密码不对'}, 401)
+        if not self.store.user_active(u):
+            self.store.audit('login_inactive', user=username, ip=ip, status=403)
+            return json_response({'error': '账号已停用或访客链接已失效'}, 403)
+        if u['totp_enabled']:
+            if not code:
+                return json_response({'error': '请输入二次验证码', 'need_totp': True}, 401)
+            if not self.store.totp_check(u, code):
+                self.store.record_failure(uk, ik)
+                self.store.audit('login_totp_fail', user=username, ip=ip, status=401)
+                return json_response({'error': '二次验证码不对', 'need_totp': True}, 401)
+        self.store.clear_failures(uk)
+        tok = self.store.create_session(u['id'], self.max_age, ip=ip, ua=req.h.get('user-agent', ''))
+        self.store.audit('login', user=u['username'], ip=ip, status=200)
+        return json_response({'ok': True, 'user': self.user_view(u), 'must_totp': self.must_totp(u)},
+                             headers=[self.set_cookie('main', tok, self.max_age)])
+
+    async def api_me(self, req):
+        s, u = self.main_session(req)
+        if not u:
+            return json_response({'error': '未登录'}, 401)
+        return json_response({'user': self.user_view(u), 'must_totp': self.must_totp(u),
+                              'base_domain': self.cfg.base_domain})
+
+    async def api_logout(self, req):
+        s, u = self.main_session(req)
+        if s:
+            self.store.kill_session_hash(s['id_hash'])
+            self.store.audit('logout', user=u['username'], ip=req.client_ip)
+        return json_response({'ok': True}, headers=[self.clear_cookie('main')])
+
+    async def api_logout_all(self, req):
+        s, u = self.require(req, allow_restricted=True)
+        self.store.kill_user_sessions(u['id'])
+        self.store.audit('logout_all', user=u['username'], ip=req.client_ip)
+        return json_response({'ok': True}, headers=[self.clear_cookie('main')])
+
+    async def api_password(self, req):
+        s, u = self.require(req, allow_restricted=True)
+        data = req.json()
+        loop = asyncio.get_running_loop()
+        if not await loop.run_in_executor(None, sec.verify_password, str(data.get('old') or ''), u['pw_hash']):
+            return json_response({'error': '原密码不对'}, 400)
+        self.store.set_password(u['id'], str(data.get('new') or ''))
+        # 改密码后踢掉其他会话，保留当前这个
+        for other in self.store.sessions_of(u['id']):
+            if other['id_hash'] != s['id_hash'] and other['kind'] == 'main':
+                self.store.kill_session_hash(other['id_hash'])
+        self.store.audit('password_change', user=u['username'], ip=req.client_ip)
+        return json_response({'ok': True})
+
+    async def api_totp_setup(self, req):
+        s, u = self.require(req, allow_restricted=True)
+        if u['totp_enabled']:
+            return json_response({'error': '已经开启了二次验证'}, 400)
+        secret = self.store.totp_begin(u['id'])
+        return json_response({'secret': secret, 'uri': sec.totp_uri(secret, f"{u['username']}@{self.cfg.base_domain}")})
+
+    async def api_totp_confirm(self, req):
+        s, u = self.require(req, allow_restricted=True)
+        self.store.totp_confirm(u['id'], str(req.json().get('code') or ''))
+        self.store.audit('totp_enable', user=u['username'], ip=req.client_ip)
+        return json_response({'ok': True})
+
+    async def api_totp_disable(self, req):
+        s, u = self.require(req)
+        if u['role'] == 'admin':
+            return json_response({'error': '管理员必须开启二次验证'}, 400)
+        loop = asyncio.get_running_loop()
+        if not await loop.run_in_executor(None, sec.verify_password, str(req.json().get('password') or ''), u['pw_hash']):
+            return json_response({'error': '密码不对'}, 400)
+        self.store.totp_disable(u['id'])
+        self.store.audit('totp_disable', user=u['username'], ip=req.client_ip)
+        return json_response({'ok': True})
+
+    # --- 访客链接（访客自己用） ---
+    def _link_public(self, link):
+        names = [d['name'] for d in (self.store.device(i) for i in json.loads(link['devices'])) if d]
+        return {'usable': self.store.guest_link_usable(link), 'perm': link['perm'], 'devices': names,
+                'expires': link['expires'], 'label': link['label'] or ''}
+
+    async def api_guest_info(self, req, token):
+        link = self.store.guest_link_by_token(token)
+        if not link:
+            return json_response({'error': '访客链接无效'}, 404)
+        return json_response(self._link_public(link))
+
+    async def api_guest_redeem(self, req):
+        data = req.json()
+        ip = req.client_ip
+        f = self.store.failures('ip:' + ip, float(self.cfg.login_window_minutes) * 60)
+        if f['n'] >= int(self.cfg.login_max_ip_failures):
+            return json_response({'error': '尝试次数太多，请稍后再试'}, 429)
+        link = self.store.guest_link_by_token(str(data.get('token') or ''))
+        if not self.store.guest_link_usable(link):
+            self.store.record_failure('ip:' + ip)
+            return json_response({'error': '访客链接无效、已过期或已用完'}, 403)
+        u = self.store.redeem_guest_link(str(data.get('token')), str(data.get('username') or ''),
+                                         str(data.get('password') or ''))
+        tok = self.store.create_session(u['id'], min(self.max_age, max(60, link['expires'] - self.clock())), ip=ip,
+                                        ua=req.h.get('user-agent', ''))
+        self.store.audit('guest_redeem', user=u['username'], ip=ip, detail=f'link #{link["id"]}')
+        return json_response({'ok': True, 'user': self.user_view(u)},
+                             headers=[self.set_cookie('main', tok, self.max_age)])
+
+    # --- 设备列表与打开 ---
+    async def api_devices(self, req):
+        s, u = self.require(req)
+        out = []
+        for d in self.store.devices():
+            perm = self.store.device_perm(u, d)
+            if perm:
+                out.append(self.device_view(d, perm))
+        return json_response({'devices': out})
+
+    async def api_device_open(self, req, name):
+        s, u = self.require(req)
+        d = self.store.device_by_name(name)
+        perm = self.store.device_perm(u, d) if d else None
+        if not perm:
+            self.store.audit('open_denied', user=u['username'], ip=req.client_ip, device=name, status=403)
+            return json_response({'error': '没有这台设备的权限'}, 403)
+        t = self.store.new_ticket(s['id_hash'], d['id'])
+        return json_response({'url': f"{self.cfg.device_origin(d['name'])}/__gw/enter?t={quote(t)}", 'perm': perm,
+                              'online': self.hub.online(d['id'])})
+
+    # --- 管理：账号 ---
+    async def api_users(self, req):
+        self.require(req, admin=True)
+        grants = {}
+        for g in self.store.grants():
+            grants.setdefault(g['user_id'], []).append({'device_id': g['device_id'], 'device': g['device'], 'perm': g['perm']})
+        out = []
+        for u in self.store.users():
+            v = self.user_view(u)
+            v['grants'] = grants.get(u['id'], [])
+            v['active'] = self.store.user_active(u)
+            v['sessions'] = len([x for x in self.store.sessions_of(u['id']) if x['kind'] == 'main'])
+            out.append(v)
+        return json_response({'users': out})
+
+    async def api_user_create(self, req):
+        s, me = self.require(req, admin=True)
+        data = req.json()
+        role = str(data.get('role') or 'member')
+        if role == 'guest':
+            return json_response({'error': '访客请用访客链接创建'}, 400)
+        u = self.store.create_user(str(data.get('username') or ''), str(data.get('password') or ''), role,
+                                   note=str(data.get('note') or ''))
+        self.store.audit('user_create', user=me['username'], ip=req.client_ip, detail=f"{u['username']} ({role})")
+        return json_response({'user': self.user_view(u)})
+
+    async def api_user_update(self, req, uid):
+        s, me = self.require(req, admin=True)
+        uid = _int(uid)
+        data = req.json()
+        if uid == me['id'] and (data.get('disabled') or (data.get('role') and data.get('role') != 'admin')):
+            return json_response({'error': '不能停用或降级自己'}, 400)
+        before = self.store.user(uid)
+        u = self.store.update_user(uid, role=data.get('role'), disabled=data.get('disabled'), note=data.get('note'))
+        if data.get('password'):
+            self.store.set_password(uid, str(data['password']))
+            self.store.kill_user_sessions(uid)
+        if data.get('reset_totp'):
+            self.store.totp_disable(uid)
+            self.store.kill_user_sessions(uid)
+        if data.get('role') and before and data.get('role') != before['role']:
+            self.store.kill_user_sessions(uid)      # 角色变了重登，权限按新角色算
+        self.store.audit('user_update', user=me['username'], ip=req.client_ip,
+                         detail=f"{u['username']}: " + ','.join(k for k in data if k != 'password') +
+                                (',password' if data.get('password') else ''))
+        return json_response({'user': self.user_view(self.store.user(uid))})
+
+    async def api_user_delete(self, req, uid):
+        s, me = self.require(req, admin=True)
+        uid = _int(uid)
+        if uid == me['id']:
+            return json_response({'error': '不能删除自己'}, 400)
+        u = self.store.user(uid)
+        self.store.delete_user(uid)
+        self.store.audit('user_delete', user=me['username'], ip=req.client_ip, detail=u['username'] if u else str(uid))
+        return json_response({'ok': True})
+
+    async def api_user_kick(self, req, uid):
+        s, me = self.require(req, admin=True)
+        uid = _int(uid)
+        u = self.store.user(uid)
+        if not u:
+            return json_response({'error': '没有这个用户'}, 404)
+        self.store.kill_user_sessions(uid)
+        self.store.audit('user_kick', user=me['username'], ip=req.client_ip, detail=u['username'])
+        return json_response({'ok': True})
+
+    # --- 管理：设备 ---
+    async def api_admin_devices(self, req):
+        self.require(req, admin=True)
+        return json_response({'devices': [self.device_view(d, 'control') for d in self.store.devices()]})
+
+    async def api_device_create(self, req):
+        s, me = self.require(req, admin=True)
+        data = req.json()
+        d = self.store.create_device(str(data.get('name') or ''), str(data.get('label') or ''))
+        code = self.store.new_device_code(d['id'])
+        self.store.audit('device_create', user=me['username'], ip=req.client_ip, device=d['name'])
+        return json_response({'device': self.device_view(d, 'control'), 'code': code,
+                              'command': self.register_command(code)})
+
+    def register_command(self, code):
+        return f'bin/mashu-remote register {code} --gateway {self.cfg.main_origin} && bin/mashu-remote install'
+
+    async def api_device_update(self, req, did):
+        s, me = self.require(req, admin=True)
+        did = _int(did)
+        data = req.json()
+        if not self.store.device(did):
+            return json_response({'error': '没有这台设备'}, 404)
+        d = self.store.update_device(did, label=data.get('label'), disabled=data.get('disabled'))
+        if data.get('disabled'):
+            await self.hub.drop(did)
+        self.store.audit('device_update', user=me['username'], ip=req.client_ip, device=d['name'],
+                         detail=','.join(data))
+        return json_response({'device': self.device_view(d, 'control')})
+
+    async def api_device_code(self, req, did):
+        s, me = self.require(req, admin=True)
+        d = self.store.device(_int(did))
+        if not d:
+            return json_response({'error': '没有这台设备'}, 404)
+        code = self.store.new_device_code(d['id'])
+        self.store.audit('device_code', user=me['username'], ip=req.client_ip, device=d['name'])
+        return json_response({'code': code, 'command': self.register_command(code)})
+
+    async def api_device_delete(self, req, did):
+        s, me = self.require(req, admin=True)
+        d = self.store.device(_int(did))
+        if not d:
+            return json_response({'error': '没有这台设备'}, 404)
+        await self.hub.drop(d['id'])
+        self.store.delete_device(d['id'])
+        self.store.audit('device_delete', user=me['username'], ip=req.client_ip, device=d['name'])
+        return json_response({'ok': True})
+
+    # --- 管理：授权 ---
+    async def api_grant_set(self, req):
+        s, me = self.require(req, admin=True)
+        data = req.json()
+        uid, did = _int(data.get('user_id')), _int(data.get('device_id'))
+        u = self.store.user(uid)
+        if u and u['role'] == 'guest':
+            return json_response({'error': '访客的设备由访客链接决定'}, 400)
+        self.store.set_grant(uid, did, str(data.get('perm') or 'read'))
+        self.store.audit('grant_set', user=me['username'], ip=req.client_ip,
+                         detail=f"user {uid} device {did} {data.get('perm')}")
+        return json_response({'ok': True})
+
+    async def api_grant_delete(self, req):
+        s, me = self.require(req, admin=True)
+        data = req.json()
+        uid, did = _int(data.get('user_id')), _int(data.get('device_id'))
+        self.store.delete_grant(uid, did)
+        # 收回授权即时生效：删掉该用户在这台设备上的设备会话
+        self.store.x("DELETE FROM sessions WHERE user_id=? AND device_id=? AND kind='device'", (uid, did))
+        self.store.audit('grant_delete', user=me['username'], ip=req.client_ip, detail=f'user {uid} device {did}')
+        return json_response({'ok': True})
+
+    # --- 管理：访客链接 ---
+    def link_view(self, link):
+        v = dict(link)
+        v.pop('token_hash', None)
+        v['devices'] = json.loads(link['devices'])
+        v['usable'] = self.store.guest_link_usable(link)
+        v['guests'] = [x['username'] for x in self.store.q('SELECT username FROM users WHERE guest_link_id=?', (link['id'],))]
+        return v
+
+    async def api_links(self, req):
+        self.require(req, admin=True)
+        return json_response({'links': [self.link_view(x) for x in self.store.guest_links()]})
+
+    async def api_link_create(self, req):
+        s, me = self.require(req, admin=True)
+        data = req.json()
+        link, token = self.store.create_guest_link(me['id'], data.get('devices') or [], str(data.get('perm') or 'read'),
+                                                   data.get('ttl_hours') or 24, data.get('max_uses') or 1,
+                                                   str(data.get('label') or ''))
+        self.store.audit('guest_link_create', user=me['username'], ip=req.client_ip,
+                         detail=f"#{link['id']} {link['perm']} devices={link['devices']}")
+        return json_response({'link': self.link_view(link), 'url': f'{self.cfg.main_origin}/guest/{token}'})
+
+    async def api_link_revoke(self, req, lid):
+        s, me = self.require(req, admin=True)
+        self.store.revoke_guest_link(_int(lid))
+        self.store.audit('guest_link_revoke', user=me['username'], ip=req.client_ip, detail=f'#{lid}')
+        return json_response({'ok': True})
+
+    async def api_audit(self, req):
+        self.require(req, admin=True)
+        return json_response({'audit': self.store.audit_log(min(500, _int(req.query.get('limit') or 200)),
+                                                            req.query.get('before'))})
+
+    # --- 设备注册与接入 ---
+    async def api_device_register(self, req):
+        ip = req.client_ip
+        f = self.store.failures('ip:' + ip, float(self.cfg.login_window_minutes) * 60)
+        if f['n'] >= int(self.cfg.login_max_ip_failures):
+            return json_response({'error': '尝试次数太多，请稍后再试'}, 429)
+        try:
+            dev, key = self.store.redeem_device_code(str(req.json().get('code') or ''))
+        except StoreError as exc:
+            self.store.record_failure('ip:' + ip)
+            self.store.audit('device_register_fail', ip=ip, status=400)
+            return json_response({'error': str(exc)}, 400)
+        await self.hub.drop(dev['id'])       # 旧密钥作废，旧连接一起断
+        self.store.audit('device_register', ip=ip, device=dev['name'])
+        return json_response({'device': dev['name'], 'key': key, 'gateway': self.cfg.main_origin,
+                              'url': self.cfg.device_origin(dev['name'])})
+
+    async def device_connect(self, req):
+        auth = req.h.get('authorization') or ''
+        key = auth[7:].strip() if auth.lower().startswith('bearer ') else ''
+        dev = self.store.device_by_key(key)
+        if not dev:
+            self.store.audit('device_connect_fail', ip=req.client_ip, status=401)
+            return json_response({'error': '设备密钥无效'}, 401)
+        wskey = req.h.get('sec-websocket-key')
+        if (req.h.get('upgrade') or '').lower() != 'websocket' or not wskey:
+            return json_response({'error': '需要 WebSocket'}, 400)
+        req.writer.write(('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                          f'Sec-WebSocket-Accept: {accept_key(wskey)}\r\n\r\n').encode())
+        await req.writer.drain()
+        ws = WSConn(req.reader, req.writer, client=False)
+        tunnel = Tunnel(ws, dev, timeout=float(self.cfg.device_timeout))
+        await self.hub.attach(dev['id'], tunnel)
+        self.store.touch_device(dev['id'])
+        self.store.audit('device_online', ip=req.client_ip, device=dev['name'])
+        try:
+            await tunnel.run()
+        finally:
+            self.hub.detach(dev['id'], tunnel)
+            if self.store.device(dev['id']):
+                self.store.touch_device(dev['id'])
+            self.store.audit('device_offline', ip=req.client_ip, device=dev['name'])
+        return UPGRADED
+
+    # ---------- 设备子域名 ----------
+    def _device_session(self, req, dev):
+        tok = req.cookies().get(self.cookie_name('device'))
+        s = self.store.session(tok, self.idle)
+        if not s or s['kind'] != 'device' or s['device_id'] != dev['id']:
+            return None, None, None
+        u = self.store.user(s['user_id'])
+        perm = self.store.device_perm(u, dev)
+        if not perm:
+            return s, u, None
+        return s, u, perm
+
+    def _unauth(self, req, dev_name, status=401, msg='请先登录'):
+        if req.path.startswith('/api/') or req.method not in ('GET', 'HEAD'):
+            return json_response({'error': msg, 'login': self.cfg.main_origin}, status)
+        if status == 403:
+            return html_response(portal.message_page('没有权限', msg, self.cfg.main_origin), 403,
+                                 headers=portal.SECURITY_HEADERS)
+        return redirect(f'{self.cfg.main_origin}/?open={quote(dev_name)}')
+
+    async def device_request(self, req, name):
+        dev = self.store.device_by_name(name)
+        if not dev:
+            return html_response(portal.message_page('没有这台设备', f'{name} 还没在网关登记。', self.cfg.main_origin), 404)
+        if req.path == '/__gw/enter':
+            return self.device_enter(req, dev)
+        if req.path == '/__gw/logout':
+            tok = req.cookies().get(self.cookie_name('device'))
+            s = self.store.session(tok, self.idle)
+            if s and s['kind'] == 'device':
+                self.store.kill_session_hash(s['id_hash'])
+            return redirect(self.cfg.main_origin + '/', headers=[self.clear_cookie('device')])
+        s, u, perm = self._device_session(req, dev)
+        if not s:
+            return self._unauth(req, dev['name'])
+        if not perm:
+            self.store.audit('proxy_denied', user=u['username'] if u else '', ip=req.client_ip, device=dev['name'],
+                             detail=f'{req.method} {req.path}', status=403)
+            return self._unauth(req, dev['name'], 403, '你没有这台设备的权限')
+        if req.method not in SAFE_METHODS:
+            if not self.origin_ok(req):
+                return json_response({'error': '来源校验失败'}, 403)
+            if perm != 'control':
+                return json_response({'error': '只读权限，不能操作'}, 403)
+        if req.path in (self.cfg.deny_paths or []):
+            self.store.audit('proxy_blocked', user=u['username'], ip=req.client_ip, device=dev['name'],
+                             detail=f'{req.method} {req.path}', status=403)
+            return json_response({'error': '远程访问不允许这个操作'}, 403)
+        if req.path == '/api/config/export':
+            try:
+                with_secrets = bool(json.loads(req.body or b'{}').get('with_secrets'))
+            except (ValueError, AttributeError):
+                with_secrets = True
+            if with_secrets or req.query.get('with_secrets') not in (None, '', '0', 'false'):
+                self.store.audit('proxy_blocked', user=u['username'], ip=req.client_ip, device=dev['name'],
+                                 detail='config export with secrets', status=403)
+                return json_response({'error': '远程访问不允许导出密钥'}, 403)
+        tunnel = self.hub.get(dev['id'])
+        if not tunnel:
+            if req.path.startswith('/api/'):
+                return json_response({'error': '设备离线', 'offline': True}, 503)
+            return html_response(portal.message_page('设备离线', f'{dev["label"] or dev["name"]} 现在没有连上网关，'
+                                                     '设备恢复联网后会自动连上，稍后刷新即可。', self.cfg.main_origin),
+                                 503, headers=portal.SECURITY_HEADERS)
+        headers = self._forward_headers(req)
+        try:
+            status, rh, body = await tunnel.request(req.method, req.target, headers, req.body)
+        except TunnelError as exc:
+            return json_response({'error': f'设备转发失败：{exc}'}, 502)
+        if req.method not in SAFE_METHODS or self.cfg.audit_reads:
+            self.store.audit('proxy', user=u['username'], ip=req.client_ip, device=dev['name'],
+                             detail=f'{req.method} {req.path}', status=status)
+        out = [(k, v) for k, v in rh if k.lower() not in mux.HOP_BY_HOP]
+        return Response(status, body, out)
+
+    def device_enter(self, req, dev):
+        t = self.store.take_ticket(req.query.get('t'))
+        if not t or t['device_id'] != dev['id']:
+            return html_response(portal.message_page('链接已失效', '请回到主站重新打开设备。', self.cfg.main_origin), 403,
+                                 headers=portal.SECURITY_HEADERS)
+        parent = self.store.session_by_hash(t['session_hash'], self.idle)
+        u = self.store.user(parent['user_id']) if parent else None
+        if not parent or not self.store.device_perm(u, dev) or self.must_totp(u):
+            return html_response(portal.message_page('没有权限', '请回到主站重新登录。', self.cfg.main_origin), 403,
+                                 headers=portal.SECURITY_HEADERS)
+        ttl = max(60, parent['expires'] - self.clock())
+        tok = self.store.create_session(u['id'], ttl, kind='device', device_id=dev['id'], parent=parent['id_hash'],
+                                        ip=req.client_ip, ua=req.h.get('user-agent', ''))
+        self.store.audit('device_enter', user=u['username'], ip=req.client_ip, device=dev['name'])
+        # 不用 302：从主站跳过来的重定向链里，浏览器可能不带刚设的 SameSite=Strict cookie（跨站发起）。
+        # 回一个同源小页面，由本页脚本跳到 /，这次导航由设备子域名自己发起，cookie 一定带上。
+        return html_response(portal.ENTER_PAGE, headers=[self.set_cookie('device', tok, ttl), ('Referrer-Policy', 'no-referrer')]
+                             + portal.SECURITY_HEADERS)
+
+    def _forward_headers(self, req):
+        drop = mux.HOP_BY_HOP | {'host', 'cookie', 'content-length', 'authorization'}
+        out = [(k, v) for k, v in req.headers if k.lower() not in drop]
+        mine = {self.cookie_name('main'), self.cookie_name('device')}
+        rest = [f'{k}={v}' for k, v in req.cookies().items() if k not in mine]
+        if rest:
+            out.append(('Cookie', '; '.join(rest)))
+        return out

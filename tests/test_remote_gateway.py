@@ -1,0 +1,415 @@
+"""#39 远程网关：账号、TOTP、会话、限速、授权、访客链接、跳转票据、来源校验、拒绝路径（不起设备 connector）。"""
+import asyncio
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from test_remote_gateway_harness import ADMIN_PW, BASE, GatewayEnv, sec  # noqa: E402,F401
+
+from gateway import mux, wsproto  # noqa: E402
+from gateway.store import Store, StoreError  # noqa: E402
+
+DEV = f'studio.{BASE}'
+
+
+class PrimitiveTest(unittest.TestCase):
+    def test_totp_rfc6238_vectors(self):
+        secret = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'      # '12345678901234567890'
+        self.assertEqual(sec.totp(secret, at=59, digits=8), '94287082')
+        self.assertEqual(sec.totp(secret, at=1111111109, digits=8), '07081804')
+        self.assertEqual(sec.totp(secret, at=2000000000, digits=8), '69279037')
+
+    def test_totp_window_and_replay(self):
+        s = sec.new_totp_secret()
+        code = sec.totp(s, at=1000)
+        c = sec.totp_verify(s, code, at=1000)
+        self.assertIsNotNone(c)
+        self.assertIsNone(sec.totp_verify(s, code, at=1000, last_counter=c))
+        self.assertIsNotNone(sec.totp_verify(s, code, at=1000 + 30))   # 前后各一格
+        self.assertIsNone(sec.totp_verify(s, code, at=1000 + 120))
+        self.assertIsNone(sec.totp_verify(s, 'abc', at=1000))
+
+    def test_password_hash(self):
+        h = sec.hash_password('correct horse battery')
+        self.assertTrue(h.startswith('scrypt$'))
+        self.assertTrue(sec.verify_password('correct horse battery', h))
+        self.assertFalse(sec.verify_password('correct horse batterx', h))
+        self.assertFalse(sec.verify_password('x', 'garbage'))
+        self.assertTrue(sec.password_problem('short'))
+        self.assertEqual(sec.password_problem('long-enough-pw'), '')
+
+    def test_ws_frames_roundtrip(self):
+        async def go():
+            for mask in (False, True):
+                for n in (0, 5, 125, 126, 65535, 70000):
+                    payload = bytes(i % 251 for i in range(n))
+                    r = asyncio.StreamReader()
+                    r.feed_data(wsproto.encode_frame(wsproto.OP_BIN, payload, mask=mask))
+                    fin, op, masked, data = await wsproto.read_frame(r)
+                    self.assertEqual((fin, op, masked, data), (True, wsproto.OP_BIN, mask, payload))
+        asyncio.run(go())
+
+    def test_mux_pack(self):
+        sid, kind, payload = mux.unpack(mux.pack(7, mux.REQ, {'a': 1}))
+        self.assertEqual((sid, kind, payload), (7, mux.REQ, b'{"a": 1}'))
+
+    def test_store_validation(self):
+        st = Store(':memory:')
+        with self.assertRaises(StoreError):
+            st.create_device('Bad_Name')
+        with self.assertRaises(StoreError):
+            st.create_device('www')
+        with self.assertRaises(StoreError):
+            st.create_user('a', 'long-enough-pw')
+        u = st.create_user('boss', 'long-enough-pw', 'admin')
+        with self.assertRaises(StoreError):
+            st.delete_user(u['id'])            # 最后一个管理员
+        with self.assertRaises(StoreError):
+            st.update_user(u['id'], disabled=True)
+
+
+class GatewayAuthTest(unittest.TestCase):
+    def setUp(self):
+        self.env = GatewayEnv()
+        self.dev, self.code = self.env.add_device('studio')
+        self.dev2, _ = self.env.add_device('laptop')
+
+    def tearDown(self):
+        self.env.stop()
+
+    # --- 未登录 ---
+    def test_unauthenticated_is_rejected_everywhere(self):
+        c = self.env.client()
+        self.assertEqual(c.req(BASE, 'GET', '/auth/me')[0], 401)
+        self.assertEqual(c.req(BASE, 'GET', '/api/devices')[0], 401)
+        self.assertEqual(c.req(BASE, 'GET', '/api/admin/users')[0], 401)
+        st, js, _, _ = c.req(DEV, 'GET', '/api/state')
+        self.assertEqual(st, 401)
+        self.assertEqual(c.req(DEV, 'POST', '/api/send', {'x': 1})[0], 401)
+        st, _, _, r = c.req(DEV, 'GET', '/')
+        self.assertEqual(st, 302)
+        self.assertEqual(r.getheader('Location'), f'http://{BASE}/?open=studio')
+        self.assertEqual(c.req(f'nope.{BASE}', 'GET', '/api/state')[0], 404)
+        self.assertEqual(c.req('evil.example', 'GET', '/')[0], 404)
+
+    def test_portal_page_has_security_headers(self):
+        st, _, data, r = self.env.client().req(BASE, 'GET', '/')
+        self.assertEqual(st, 200)
+        self.assertIn('麻薯远程', data.decode())
+        self.assertIn("frame-ancestors 'none'", r.getheader('Content-Security-Policy'))
+        self.assertEqual(r.getheader('X-Frame-Options'), 'DENY')
+
+    # --- 登录 / TOTP / 限速 / 会话 ---
+    def test_login_requires_totp_and_blocks_replay(self):
+        c = self.env.client()
+        st, js, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': ADMIN_PW})
+        self.assertEqual((st, js.get('need_totp')), (401, True))
+        self.assertNotIn(BASE, c.jar)
+        st, js, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': ADMIN_PW, 'totp': '000000'})
+        self.assertEqual(st, 401)
+        code = self.env.totp_now()
+        st, js, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': ADMIN_PW, 'totp': code})
+        self.assertEqual(st, 200, js)
+        self.assertIn('mg_s', c.jar[BASE])
+        self.assertEqual(c.req(BASE, 'GET', '/auth/me')[1]['user']['username'], 'admin')
+        c2 = self.env.client()
+        st, _, _, _ = c2.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': ADMIN_PW, 'totp': code})
+        self.assertEqual(st, 401, '同一个验证码不能用两次')
+
+    def test_cookie_flags(self):
+        env = GatewayEnv(cookie_secure=True)
+        try:
+            c = env.client()
+            _, _, _, r = c.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': ADMIN_PW,
+                                                             'totp': env.totp_now()})
+            sc = r.getheader('Set-Cookie')
+            for flag in ('__Host-mg_s=', 'HttpOnly', 'Secure', 'SameSite=Strict', 'Path=/'):
+                self.assertIn(flag, sc)
+            self.assertNotIn('Domain=', sc)
+        finally:
+            env.stop()
+
+    def test_login_rate_limit_and_unlock(self):
+        c = self.env.client()
+        for _ in range(5):
+            st, _, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': 'wrong-password'})
+            self.assertEqual(st, 401)
+        st, js, _, r = c.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': ADMIN_PW,
+                                                           'totp': self.env.totp_now()})
+        self.assertEqual(st, 429)
+        self.assertTrue(r.getheader('Retry-After'))
+        self.env.clock.advance(16 * 60)
+        st, js, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': ADMIN_PW,
+                                                           'totp': self.env.totp_now()})
+        self.assertEqual(st, 200, js)
+
+    def test_ip_rate_limit_across_usernames(self):
+        c = self.env.client()
+        for i in range(20):
+            c.req(BASE, 'POST', '/auth/login', {'username': f'nobody{i}', 'password': 'wrong-password'})
+        st, _, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': ADMIN_PW,
+                                                          'totp': self.env.totp_now()})
+        self.assertEqual(st, 429)
+
+    def test_session_idle_expiry_and_logout(self):
+        c = self.env.login_admin()
+        self.assertEqual(c.req(BASE, 'GET', '/auth/me')[0], 200)
+        old = dict(c.jar[BASE])
+        self.assertEqual(c.req(BASE, 'POST', '/auth/logout', {})[0], 200)
+        c.jar[BASE] = old                                    # 登出后拿旧 cookie 再来
+        self.assertEqual(c.req(BASE, 'GET', '/auth/me')[0], 401)
+        c = self.env.login_admin()
+        self.env.clock.advance(12 * 3600 + 120)
+        self.assertEqual(c.req(BASE, 'GET', '/auth/me')[0], 401)
+
+    def test_session_absolute_expiry(self):
+        c = self.env.login_admin()
+        for _ in range(8):                                   # 一直有动静也到 7 天上限
+            self.env.clock.advance(86400 - 100)
+            c.req(BASE, 'GET', '/auth/me')
+        self.assertEqual(c.req(BASE, 'GET', '/auth/me')[0], 401)
+
+    def test_csrf_origin_check(self):
+        c = self.env.login_admin()
+        st, _, _, _ = c.req(BASE, 'POST', '/api/admin/devices', {'name': 'x1'}, origin=False)
+        self.assertEqual(st, 403)
+        st, _, _, _ = c.req(BASE, 'POST', '/api/admin/devices', {'name': 'x1'},
+                            origin=False, headers={'Origin': f'http://studio.{BASE}'})
+        self.assertEqual(st, 403)
+        self.assertEqual(c.req(BASE, 'POST', '/api/admin/devices', {'name': 'x1'})[0], 200)
+        st, _, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': ADMIN_PW},
+                            origin=False, headers={'Origin': 'https://evil.example'})
+        self.assertEqual(st, 403)
+
+    # --- 设备子域名：票据与 cookie 隔离 ---
+    def test_ticket_single_use_and_device_bound(self):
+        c = self.env.login_admin()
+        st, js, _, _ = c.req(BASE, 'POST', '/api/devices/studio/open', {})
+        self.assertEqual(st, 200)
+        path = js['url'].split(DEV, 1)[1]
+        self.assertTrue(js['url'].startswith(f'http://{DEV}/__gw/enter?t='))
+        other = self.env.client()
+        self.assertEqual(other.req(f'laptop.{BASE}', 'GET', path)[0], 403, '票据只能用在签发的设备上')
+        st, _, _, r = c.req(DEV, 'GET', path)
+        self.assertEqual(st, 403, '用错设备后票据已作废')
+        st, js, _, _ = c.req(BASE, 'POST', '/api/devices/studio/open', {})
+        path = js['url'].split(DEV, 1)[1]
+        st, _, body, r = c.req(DEV, 'GET', path)
+        self.assertEqual(st, 200)
+        self.assertIn(b"location.replace('/')", body)   # 同源脚本跳转，不用 302（SameSite=Strict 重定向链问题）
+        self.assertIn('mg_d', c.jar[DEV])
+        self.assertEqual(c.req(DEV, 'GET', path)[0], 403, '票据只能用一次')
+        # 设备离线：已登录访问返回 503，不是 401
+        self.assertEqual(c.req(DEV, 'GET', '/api/state')[0], 503)
+
+    def test_cookie_isolation_between_hosts(self):
+        c = self.env.login_admin()
+        self.assertEqual(self.env.open_device(c, 'studio')[0], 302)
+        stolen = c.jar[DEV]['mg_d']
+        x = self.env.client()
+        x.jar[f'laptop.{BASE}'] = {'mg_d': stolen}
+        self.assertEqual(x.req(f'laptop.{BASE}', 'GET', '/api/state')[0], 401, '设备 cookie 不能拿到别的设备用')
+        x.jar[DEV] = {'mg_s': c.jar[BASE]['mg_s']}
+        self.assertEqual(x.req(DEV, 'GET', '/api/state')[0], 401, '主站 cookie 不能直接进设备')
+        x.jar[BASE] = {'mg_s': stolen}
+        self.assertEqual(x.req(BASE, 'GET', '/auth/me')[0], 401, '设备 cookie 不能当主站会话')
+
+    def test_logout_kills_device_sessions(self):
+        c = self.env.login_admin()
+        self.env.open_device(c, 'studio')
+        self.assertEqual(c.req(DEV, 'GET', '/api/state')[0], 503)
+        c.req(BASE, 'POST', '/auth/logout', {})
+        self.assertEqual(c.req(DEV, 'GET', '/api/state')[0], 401)
+
+    def test_device_post_requires_same_origin(self):
+        c = self.env.login_admin()
+        self.env.open_device(c, 'studio')
+        self.assertEqual(c.req(DEV, 'POST', '/api/send', {}, origin=False)[0], 403)
+        self.assertEqual(c.req(DEV, 'POST', '/api/send', {}, origin=False,
+                               headers={'Origin': f'http://laptop.{BASE}'})[0], 403)
+        self.assertEqual(c.req(DEV, 'POST', '/api/send', {})[0], 503)     # 过了校验，设备离线
+
+    def test_denied_paths(self):
+        c = self.env.login_admin()
+        self.env.open_device(c, 'studio')
+        self.assertEqual(c.req(DEV, 'POST', '/api/reveal', {'path': '/'})[0], 403)
+        self.assertEqual(c.req(DEV, 'POST', '/api/config/export', {'with_secrets': True})[0], 403)
+        self.assertEqual(c.req(DEV, 'POST', '/api/config/export', {'with_secrets': 1, 'passphrase': 'x'})[0], 403)
+        self.assertEqual(c.req(DEV, 'POST', '/api/config/export', b'not json',
+                               headers={'Content-Type': 'application/json'})[0], 403)
+        self.assertEqual(c.req(DEV, 'POST', '/api/config/export', {'with_secrets': False})[0], 503)
+
+    def test_body_limit(self):
+        c = self.env.login_admin()
+        self.env.open_device(c, 'studio')
+        big = b'x' * (4 * 1024 * 1024 + 10)
+        self.assertEqual(c.req(DEV, 'POST', '/api/send', big)[0], 413)
+        self.assertEqual(c.req(DEV, 'POST', '/api/upload', big)[0], 503)   # 上传接口上限更大
+
+    # --- 授权 ---
+    def _member(self, name='bob', pw='member-password-1'):
+        admin = self.env.login_admin()
+        st, js, _, _ = admin.req(BASE, 'POST', '/api/admin/users', {'username': name, 'password': pw})
+        self.assertEqual(st, 200, js)
+        m = self.env.client()
+        st, _, _, _ = m.req(BASE, 'POST', '/auth/login', {'username': name, 'password': pw})
+        self.assertEqual(st, 200)
+        return admin, m, js['user']['id']
+
+    def test_member_grants_read_control_and_revoke(self):
+        admin, m, uid = self._member()
+        self.assertEqual(m.req(BASE, 'GET', '/api/devices')[1]['devices'], [])
+        self.assertEqual(m.req(BASE, 'POST', '/api/devices/studio/open', {})[0], 403)
+        self.assertEqual(m.req(BASE, 'GET', '/api/admin/users')[0], 403)
+        admin.req(BASE, 'POST', '/api/admin/grants', {'user_id': uid, 'device_id': self.dev['id'], 'perm': 'read'})
+        devs = m.req(BASE, 'GET', '/api/devices')[1]['devices']
+        self.assertEqual([(d['name'], d['perm'], d['online']) for d in devs], [('studio', 'read', False)])
+        self.assertEqual(self.env.open_device(m, 'studio')[0], 302)
+        self.assertEqual(self.env.open_device(m, 'laptop')[0], 403)
+        self.assertEqual(m.req(DEV, 'GET', '/api/state')[0], 503)
+        self.assertEqual(m.req(DEV, 'POST', '/api/send', {})[0], 403, '只读不能 POST')
+        admin.req(BASE, 'POST', '/api/admin/grants', {'user_id': uid, 'device_id': self.dev['id'], 'perm': 'control'})
+        self.assertEqual(m.req(DEV, 'POST', '/api/send', {})[0], 503)
+        admin.req(BASE, 'POST', '/api/admin/grants/delete', {'user_id': uid, 'device_id': self.dev['id']})
+        self.assertIn(m.req(DEV, 'GET', '/api/state')[0], (401, 403), '收回授权立即生效')
+
+    def test_disable_and_kick(self):
+        admin, m, uid = self._member()
+        self.assertEqual(m.req(BASE, 'GET', '/auth/me')[0], 200)
+        admin.req(BASE, 'POST', f'/api/admin/users/{uid}/kick', {})
+        self.assertEqual(m.req(BASE, 'GET', '/auth/me')[0], 401)
+        admin.req(BASE, 'POST', f'/api/admin/users/{uid}', {'disabled': True})
+        st, _, _, _ = m.req(BASE, 'POST', '/auth/login', {'username': 'bob', 'password': 'member-password-1'})
+        self.assertEqual(st, 403)
+
+    def test_new_admin_must_enable_totp(self):
+        admin = self.env.login_admin()
+        st, js, _, _ = admin.req(BASE, 'POST', '/api/admin/users',
+                                 {'username': 'ops', 'password': 'ops-password-1', 'role': 'admin'})
+        self.assertEqual(st, 200)
+        c = self.env.client()
+        st, js, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'ops', 'password': 'ops-password-1'})
+        self.assertEqual((st, js['must_totp']), (200, True))
+        st, js, _, _ = c.req(BASE, 'GET', '/api/devices')
+        self.assertEqual((st, js['must_totp']), (403, True))
+        self.assertEqual(c.req(BASE, 'POST', '/api/devices/studio/open', {})[0], 403)
+        st, js, _, _ = c.req(BASE, 'POST', '/auth/totp/setup', {})
+        self.assertEqual(st, 200)
+        self.assertTrue(js['uri'].startswith('otpauth://totp/'))
+        self.assertEqual(c.req(BASE, 'POST', '/auth/totp/confirm', {'code': '000000'})[0], 400)
+        st, _, _, _ = c.req(BASE, 'POST', '/auth/totp/confirm', {'code': sec.totp(js['secret'], at=self.env.clock())})
+        self.assertEqual(st, 200)
+        self.assertEqual(c.req(BASE, 'GET', '/api/devices')[0], 200)
+        self.assertEqual(c.req(BASE, 'POST', '/auth/totp/disable', {'password': 'ops-password-1'})[0], 400)
+
+    def test_change_password_kicks_other_sessions(self):
+        admin, m, uid = self._member()
+        m2 = self.env.client()
+        m2.req(BASE, 'POST', '/auth/login', {'username': 'bob', 'password': 'member-password-1'})
+        self.assertEqual(m.req(BASE, 'POST', '/auth/password', {'old': 'bad', 'new': 'member-password-2'})[0], 400)
+        self.assertEqual(m.req(BASE, 'POST', '/auth/password', {'old': 'member-password-1', 'new': 'member-password-2'})[0], 200)
+        self.assertEqual(m.req(BASE, 'GET', '/auth/me')[0], 200)
+        self.assertEqual(m2.req(BASE, 'GET', '/auth/me')[0], 401)
+
+    # --- 访客链接 ---
+    def _link(self, admin, **kw):
+        body = {'devices': [self.dev['id']], 'perm': 'read', 'ttl_hours': 2, 'max_uses': 1}
+        body.update(kw)
+        st, js, _, _ = admin.req(BASE, 'POST', '/api/admin/guest-links', body)
+        self.assertEqual(st, 200, js)
+        return js['link']['id'], js['url'].rsplit('/', 1)[1]
+
+    def test_guest_link_lifecycle(self):
+        admin = self.env.login_admin()
+        lid, token = self._link(admin)
+        g = self.env.client()
+        info = g.req(BASE, 'GET', f'/auth/guest/{token}')[1]
+        self.assertEqual((info['usable'], info['devices'], info['perm']), (True, ['studio'], 'read'))
+        st, js, _, _ = g.req(BASE, 'POST', '/auth/guest/redeem', {'token': token, 'username': 'guest1',
+                                                                   'password': 'guest-password-1'})
+        self.assertEqual(st, 200, js)
+        devs = g.req(BASE, 'GET', '/api/devices')[1]['devices']
+        self.assertEqual([d['name'] for d in devs], ['studio'])
+        self.assertEqual(self.env.open_device(g, 'laptop')[0], 403)
+        self.assertEqual(self.env.open_device(g, 'studio')[0], 302)
+        self.assertEqual(g.req(DEV, 'POST', '/api/send', {})[0], 403)
+        self.assertEqual(g.req(BASE, 'GET', '/api/admin/users')[0], 403)
+        # 用完了
+        g2 = self.env.client()
+        st, _, _, _ = g2.req(BASE, 'POST', '/auth/guest/redeem', {'token': token, 'username': 'guest2',
+                                                                   'password': 'guest-password-1'})
+        self.assertEqual(st, 403)
+        # 撤销：会话立即失效，也不能再登录
+        admin.req(BASE, 'POST', f'/api/admin/guest-links/{lid}/revoke', {})
+        self.assertEqual(g.req(BASE, 'GET', '/auth/me')[0], 401)
+        self.assertEqual(g.req(DEV, 'GET', '/api/state')[0], 401)
+        st, _, _, _ = g.req(BASE, 'POST', '/auth/login', {'username': 'guest1', 'password': 'guest-password-1'})
+        self.assertEqual(st, 403)
+
+    def test_guest_link_expiry_and_control(self):
+        admin = self.env.login_admin()
+        lid, token = self._link(admin, perm='control', ttl_hours=1, max_uses=3)
+        g = self.env.client()
+        g.req(BASE, 'POST', '/auth/guest/redeem', {'token': token, 'username': 'g1', 'password': 'guest-password-1'})
+        self.env.open_device(g, 'studio')
+        self.assertEqual(g.req(DEV, 'POST', '/api/send', {})[0], 503, '可控制访客能 POST（设备离线）')
+        self.env.clock.advance(3601)
+        self.assertEqual(g.req(DEV, 'GET', '/api/state')[0], 401)
+        self.assertEqual(g.req(BASE, 'GET', '/auth/me')[0], 401)
+        st, _, _, _ = self.env.client().req(BASE, 'POST', '/auth/guest/redeem',
+                                            {'token': token, 'username': 'g2', 'password': 'guest-password-1'})
+        self.assertEqual(st, 403)
+        self.assertEqual(self.env.client().req(BASE, 'GET', '/auth/guest/mgl_bogus')[0], 404)
+
+    def test_guest_cannot_get_extra_grants(self):
+        admin = self.env.login_admin()
+        lid, token = self._link(admin)
+        g = self.env.client()
+        js = g.req(BASE, 'POST', '/auth/guest/redeem', {'token': token, 'username': 'g1', 'password': 'guest-password-1'})[1]
+        st, _, _, _ = admin.req(BASE, 'POST', '/api/admin/grants',
+                                {'user_id': js['user']['id'], 'device_id': self.dev2['id'], 'perm': 'control'})
+        self.assertEqual(st, 400)
+
+    # --- 设备注册 / 接入 ---
+    def test_device_register_once(self):
+        c = self.env.client()
+        self.assertEqual(c.req(BASE, 'POST', '/device/register', {'code': 'mdc_wrong'}, origin=False)[0], 400)
+        st, js, _, _ = c.req(BASE, 'POST', '/device/register', {'code': self.code}, origin=False)
+        self.assertEqual(st, 200)
+        self.assertTrue(js['key'].startswith('mdk_'))
+        self.assertEqual(js['url'], f'http://{DEV}')
+        self.assertEqual(c.req(BASE, 'POST', '/device/register', {'code': self.code}, origin=False)[0], 400)
+        stored = self.env.lt.call(self.env.store.device, self.dev['id'])
+        self.assertNotIn(js['key'], str(stored))
+        self.assertEqual(stored['key_hash'], sec.token_hash(js['key']))
+
+    def test_device_code_expires(self):
+        d, code = self.env.add_device('mini')
+        self.env.clock.advance(3601)
+        self.assertEqual(self.env.client().req(BASE, 'POST', '/device/register', {'code': code}, origin=False)[0], 400)
+
+    def test_connect_rejects_bad_key(self):
+        c = self.env.client()
+        st, _, _, _ = c.req(BASE, 'GET', '/device/connect', headers={
+            'Authorization': 'Bearer mdk_bogus', 'Upgrade': 'websocket', 'Connection': 'Upgrade',
+            'Sec-WebSocket-Key': 'dGhlIHNhbXBsZSBub25jZQ==', 'Sec-WebSocket-Version': '13'})
+        self.assertEqual(st, 401)
+
+    def test_admin_device_api_and_tls_ask(self):
+        admin = self.env.login_admin()
+        st, js, _, _ = admin.req(BASE, 'POST', '/api/admin/devices', {'name': 'mini', 'label': '客厅'})
+        self.assertEqual(st, 200)
+        self.assertIn(f'register {js["code"]} --gateway http://{BASE}', js['command'])
+        self.assertEqual(admin.req(BASE, 'POST', '/api/admin/devices', {'name': 'mini'})[0], 400)
+        c = self.env.client()
+        self.assertEqual(c.req(BASE, 'GET', f'/__gw/tls-ask?domain=mini.{BASE}')[0], 200)
+        self.assertEqual(c.req(BASE, 'GET', f'/__gw/tls-ask?domain={BASE}')[0], 200)
+        self.assertEqual(c.req(BASE, 'GET', f'/__gw/tls-ask?domain=ghost.{BASE}')[0], 404)
+        self.assertEqual(c.req(BASE, 'GET', '/__gw/tls-ask?domain=a.b.example')[0], 404)
+        st, js, _, _ = admin.req(BASE, 'GET', '/api/admin/audit')
+        self.assertTrue(any(a['action'] == 'device_create' for a in js['audit']))
+
+
+if __name__ == '__main__':
+    unittest.main()
