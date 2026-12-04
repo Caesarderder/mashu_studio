@@ -172,3 +172,52 @@ class WebDraggableLayoutTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class WebMobileAdaptTests(unittest.TestCase):
+    """#42 手机端适配：抽屉入口、标签滑动、聊天头部精简、输入框安全区、气泡宽度。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.html = INDEX_HTML.read_text(encoding='utf-8')
+        cls.css = STYLE_CSS.read_text(encoding='utf-8')
+        cls.js = APP_JS.read_text(encoding='utf-8')
+        cls.mobile = cls.css[cls.css.index('手机端适配（#42'):]
+
+    def test_viewport_covers_safe_area_and_keyboard(self):
+        self.assertIn('viewport-fit=cover', self.html)
+        self.assertIn('interactive-widget=resizes-content', self.html)
+
+    def test_drawer_entry_and_view_nav_present(self):
+        for must in ('id="mMenu"', 'data-drawer-open', 'id="drawerMask"', 'id="drawerNav"', 'data-drawer-close'):
+            self.assertIn(must, self.html)
+        # 桌面默认隐藏，手机才出现
+        self.assertIn('.m-menu, .drawer-head, .drawer-mask, .head-more { display: none; }', self.css)
+        self.assertIn('body.drawer-open .side', self.mobile)
+        for must in ('function openDrawer', 'function closeDrawer', 'function renderDrawerNav', 'data-drawer-view'):
+            self.assertIn(must, self.js)
+
+    def test_drawer_nav_covers_five_views_and_closes_on_session_pick(self):
+        self.assertIn("const DRAWER_VIEWS = ['chat', 'notes', 'wall', 'accounts', 'selfiter'];", self.js)
+        self.assertIn("ev.target.closest('#side [data-go]')", self.js)
+
+    def test_tabs_swipeable_on_mobile(self):
+        self.assertIn('touch-action: pan-x', self.mobile)
+        self.assertIn('scroll-snap-type: x proximity', self.mobile)
+        self.assertIn('if (isMobile()) return;   // 手机上标签不拖拽', self.js)
+        self.assertIn('bar.scrollTo({ left:', self.js)
+
+    def test_chat_head_collapses_details(self):
+        self.assertIn('data-head-more', self.js)
+        self.assertIn('.chat-head .proj-mode, .chat-head .head-acts { display: none; }', self.mobile)
+        self.assertIn('.chat-head.more-open .head-acts', self.mobile)
+
+    def test_composer_safe_area_and_bubbles(self):
+        self.assertIn('env(safe-area-inset-bottom)', self.mobile)
+        self.assertIn('font-size: 16px', self.mobile)
+        self.assertIn('.bubble pre, .bubble .md-table { max-width: 100%; overflow-x: auto; }', self.mobile)
+
+    def test_mobile_rules_stay_inside_media_query(self):
+        head = self.mobile[:self.mobile.index('@media (max-width: 760px) {')]
+        rules = [ln for ln in head.splitlines() if ln.strip() and not ln.strip().startswith('/*') and not ln.startswith('手机')]
+        self.assertEqual(len(rules), 1, rules)   # 媒体查询之前只有「默认隐藏」一行，桌面样式不受影响

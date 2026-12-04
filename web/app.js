@@ -25,6 +25,13 @@ function load(k, d) { try { return localStorage.getItem(k) ?? d; } catch { retur
 function loadJSON(k, d) { try { return JSON.parse(localStorage.getItem(k)) || d; } catch { return d; } }
 function save(k, v) { try { localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v)); } catch { /* 隐私模式 */ } }
 
+// ---------- 手机端：左侧会话抽屉（≤760px，#42） ----------
+const MOBILE_MQ = window.matchMedia ? window.matchMedia('(max-width: 760px)') : { matches: false };
+const isMobile = () => MOBILE_MQ.matches;
+function openDrawer() { if (isMobile()) document.body.classList.add('drawer-open'); }
+function closeDrawer() { document.body.classList.remove('drawer-open'); }
+function toggleDrawer() { document.body.classList.contains('drawer-open') ? closeDrawer() : openDrawer(); }
+
 // ---------- 术语 ----------
 const GATE = { prod: '生产发布 / 受保护分支', irreversible: '不可逆操作', preview: '测试环境', 'release-plan': '发布计划', budget: '追加用量' };
 function roleName(r) { return r || ''; }
@@ -840,7 +847,7 @@ function go(ch, focus, fromHash) {
   renderAll(!focus);
   if (!fromHash) pushHash();
   if (focus) flashTo(focus);
-  else $('#input').focus();
+  else if (!isMobile()) $('#input').focus();   // 手机上切会话不自动弹键盘
 }
 function flashTo(id, tries = 0) {
   const el = document.getElementById(id);
@@ -948,11 +955,25 @@ function renderTabs() {
       if (b._html !== h) { b.innerHTML = h; b._html = h; }
     }
   }
+  renderDrawerNav();
   renderDockHeader('right');
   renderDockHeader('bottom');
   const lb = $('[data-layout-menu]');
   if (lb) lb.classList.toggle('active', layout.right.length > 0 || layout.bottom.length > 0);
   requestAnimationFrame(moveTabInd);
+}
+// 手机抽屉顶部的页面切换（聊天/笔记/会话监控/模型池/自迭代），跟 #tabsBar 同源，选中态和角标一致
+const DRAWER_VIEWS = ['chat', 'notes', 'wall', 'accounts', 'selfiter'];
+function renderDrawerNav() {
+  const nav = $('#drawerNav');
+  if (!nav) return;
+  const h = DRAWER_VIEWS.map((v) => {
+    const m = VIEW_META[v] || { ic: 'circle', label: v };
+    return `<button class="${layout.mainActive === v ? 'active' : ''}" data-drawer-view="${v}">${icon(m.ic, 18)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}</button>`;
+  }).join('');
+  if (nav._html !== h) { nav.innerHTML = h; nav._html = h; }
+  const dot = $('#mMenuDot');
+  if (dot) dot.hidden = !(state.inbox || []).length;
 }
 function moveTabInd() {
   const bar = $('#tabsBar');
@@ -964,6 +985,11 @@ function moveTabInd() {
   ind.style.opacity = 1;
   ind.style.left = `${b.offsetLeft}px`;
   ind.style.width = `${b.offsetWidth}px`;
+  // 手机：标签栏横向滑动，当前标签自动滚到可见位置
+  if (isMobile() && bar.scrollWidth > bar.clientWidth && b._seenActive !== layout.mainActive + bar.clientWidth) {
+    b._seenActive = layout.mainActive + bar.clientWidth;
+    bar.scrollTo({ left: Math.max(0, b.offsetLeft - (bar.clientWidth - b.offsetWidth) / 2), behavior: 'smooth' });
+  }
 }
 
 // ---------- 左侧：状态 ----------
@@ -2039,7 +2065,7 @@ function renderHead() {
   renderProjectBoard(isFilmCh(current) ? filmOf(current) : null);
   const real = $('#chatHead');
   // 内容没变不重画；正在选模型 / 思考程度时也不重画，免得下拉框被关掉
-  const el = { set innerHTML(h) { if (real._html !== h && !(real.contains(document.activeElement) && document.activeElement.tagName === 'SELECT')) { real.innerHTML = h; real._html = h; } } };
+  const el = { set innerHTML(h) { h += `<button class="head-more" data-head-more title="模型、用量与操作" aria-label="详情">${icon('chev-d', 14)}</button>`; if (real._html !== h && !(real.contains(document.activeElement) && document.activeElement.tagName === 'SELECT')) { real.innerHTML = h; real._html = h; } } };
   const input = $('#input');
   if (current === MAIN) {
     const a = state.assistant;
@@ -6248,6 +6274,7 @@ let suppressTabClick = false;
 
   document.addEventListener('pointerdown', (ev) => {
     if (ev.button !== 0) return;
+    if (isMobile()) return;   // 手机上标签不拖拽，横向滑动
     if (ev.target.closest('.dt-x, .dock-act')) return;
     const mainTab = ev.target.closest('#tabsBar button[data-view]');
     const dockTab = ev.target.closest('.dock-tab[data-dock-tab]');
@@ -6342,6 +6369,17 @@ document.addEventListener('click', (ev) => {
   if (suppressTabClick) return;
   const tabBtn = ev.target.closest('#tabsBar button[data-view]');
   if (tabBtn) return setView(tabBtn.dataset.view);
+  if (ev.target.closest('[data-drawer-open]')) return toggleDrawer();
+  if (ev.target.closest('[data-drawer-close]')) return closeDrawer();
+  const drawerView = ev.target.closest('[data-drawer-view]');
+  if (drawerView) {
+    const v = drawerView.dataset.drawerView;
+    closeDrawer();
+    return slotOfView(v) !== 'main' ? undockView(v, true) : setView(v);
+  }
+  if (ev.target.closest('[data-head-more]')) { $('#chatHead').classList.toggle('more-open'); return; }
+  // 手机抽屉里点了会话 / 项目（跳转）后自动收起
+  if (isMobile() && ev.target.closest('#side [data-go]')) closeDrawer();
   const undockBtn = ev.target.closest('[data-undock]');
   if (undockBtn) { ev.stopPropagation(); return undockView(undockBtn.dataset.undock, false); }
   const undockFocus = ev.target.closest('[data-undock-focus]');
@@ -6491,6 +6529,20 @@ document.addEventListener('click', (ev) => {
 });
 window.addEventListener('resize', () => { clampLayoutForViewport(); moveTabInd(); remeasureNotes(); });
 $('#tabsBar')?.addEventListener('scroll', () => moveTabInd());
+// 手机抽屉：Esc / 变宽 / 向左滑 关闭
+document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeDrawer(); });
+if (MOBILE_MQ.addEventListener) MOBILE_MQ.addEventListener('change', (e) => { if (!e.matches) closeDrawer(); });
+(() => {
+  let x0 = null, y0 = 0;
+  const side = $('#side');
+  side?.addEventListener('touchstart', (ev) => { const t = ev.touches[0]; x0 = t.clientX; y0 = t.clientY; }, { passive: true });
+  side?.addEventListener('touchend', (ev) => {
+    if (x0 === null) return;
+    const t = ev.changedTouches[0];
+    if (t.clientX - x0 < -70 && Math.abs(t.clientY - y0) < 50) closeDrawer();
+    x0 = null;
+  }, { passive: true });
+})();
 applyTheme();
 
 
