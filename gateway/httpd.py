@@ -195,51 +195,71 @@ async def _write_response(writer, reader, req, resp):
     chunked = clen is None and not no_body
     # 流式期间盯着客户端：读到 EOF 说明浏览器（或 Caddy）断开，提前结束让上游取消
     eof = asyncio.ensure_future(reader.read(1)) if reader is not None else None
-    sent = 0
     try:
-        await writer.drain()
-        if head_only or no_body:
-            return keep
-        it = body.__aiter__()
-        while True:
-            nxt = asyncio.ensure_future(it.__anext__())
-            waits = {nxt} | ({eof} if eof else set())
-            done, _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
-            if nxt not in done:
-                nxt.cancel()
-                try:
-                    await nxt
-                except (asyncio.CancelledError, StopAsyncIteration, Exception):
-                    pass
-                return False
-            try:
-                chunk = nxt.result()
-            except StopAsyncIteration:
-                break
-            if not chunk:
-                continue
-            sent += len(chunk)
-            writer.write(f'{len(chunk):X}\r\n'.encode() + chunk + b'\r\n' if chunked else chunk)
-            await writer.drain()
-        if chunked:
-            writer.write(b'0\r\n\r\n')
-            await writer.drain()
-        elif clen is not None and sent != int(clen):
-            return False
-        if eof is not None and eof.done():
-            return False
-        return keep
+        ok = await _send_stream(writer, body, chunked, clen, head_only or no_body, eof)
     except Exception:
-        return False
+        ok = False
     finally:
-        if eof is not None and not eof.done():
-            eof.cancel()
         aclose = getattr(body, 'aclose', None)
         if aclose:
             try:
                 await aclose()
             except Exception:
                 pass
+    # 必须等监视任务真正结束再返回：否则 _conn 马上读下一个请求头，会撞上 reader 上还挂着的等待者
+    # （RuntimeError: readuntil() called while another coroutine is already waiting）
+    watch_ok = await _stop_watch(eof)
+    return keep and ok and watch_ok
+
+
+async def _send_stream(writer, body, chunked, clen, skip_body, eof):
+    """发送流式响应体。返回 True 表示完整发完、客户端仍在。"""
+    sent = 0
+    await writer.drain()
+    if skip_body:
+        return True
+    it = body.__aiter__()
+    while True:
+        nxt = asyncio.ensure_future(it.__anext__())
+        waits = {nxt} | ({eof} if eof else set())
+        done, _ = await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+        if nxt not in done:
+            nxt.cancel()
+            try:
+                await nxt
+            except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                pass
+            return False
+        try:
+            chunk = nxt.result()
+        except StopAsyncIteration:
+            break
+        if not chunk:
+            continue
+        sent += len(chunk)
+        writer.write(f'{len(chunk):X}\r\n'.encode() + chunk + b'\r\n' if chunked else chunk)
+        await writer.drain()
+    if chunked:
+        writer.write(b'0\r\n\r\n')
+        await writer.drain()
+    elif clen is not None and sent != int(clen):
+        return False
+    return eof is None or not eof.done()
+
+
+async def _stop_watch(eof):
+    """停掉客户端断开监视，等它结束。返回连接是否还能复用（没读到字节、也没读到 EOF）。"""
+    if eof is None:
+        return True
+    if not eof.done():
+        eof.cancel()
+    try:
+        await eof
+    except asyncio.CancelledError:
+        return True          # 监视任务被取消，没读走任何数据
+    except Exception:
+        return False         # 读时出错，连接不能再用
+    return False             # 读到了字节或 EOF：不能再复用
 
 
 class Server:
