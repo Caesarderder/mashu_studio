@@ -156,6 +156,15 @@ const IMG_RX = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
 function blobUrl(p) { return `/api/blob?token=${encodeURIComponent(TOKEN)}&path=${encodeURIComponent(p)}`; }
 // 经远程网关（设备子域名）访问时没有「本机访达」：打开文件 = 在浏览器里打开 / 下载，数据经网关传输（#39）
 const REMOTE = typeof location !== 'undefined' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
+let GW_ME;          // 经远程网关访问时的当前网关账号（/__gw/me，由网关回答；本机访问为 undefined）
+function loadGwMe() {
+  if (!REMOTE || GW_ME !== undefined) return;
+  GW_ME = null;
+  fetch('/__gw/me', { credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : null)).then((j) => {
+    if (j && j.username) { GW_ME = j; renderSide(); }
+  }).catch(() => {});
+}
+const GW_ROLE = { admin: '管理员', member: '开发者', guest: '访客' };
 const REVEAL_LABEL = REMOTE ? '下载 / 打开' : '在访达中显示';
 function revealFile(p) {
   if (!REMOTE) return api('/api/reveal', { path: p }).catch((e) => toast(e.message));
@@ -1781,11 +1790,13 @@ function renderSide() {
   const btnTitle = busy
     ? ((inProg && inProg.label) ? `${inProg.label}，请稍候…` : '重启或发布正在进行中，请稍候…')
     : `只重启，不换版本（各会话不受影响）；换版本请等主脑发布${stale ? '；当前进程比线上快照旧，重启后生效' : ''}${unreleased ? `；main 有未上线提交 ${headSha}` : ''}`;
+  loadGwMe();
+  const gwKey = GW_ME ? `${GW_ME.username}|${GW_ME.role}|${GW_ME.perm}` : '';
   const resKey = resView ? `${resView.cls}|${resView.text}|${resView.title}` : '';
-  const trKey = `${tmuxCmd}|${shortSha}|${headSha}|${ahead}|${requested}|${dirty}|${stale}|${busy}|${btnText}|${resKey}|${rb ? rb.at : ''}`;
+  const trKey = `${tmuxCmd}|${shortSha}|${headSha}|${ahead}|${requested}|${dirty}|${stale}|${busy}|${btnText}|${resKey}|${rb ? rb.at : ''}|${gwKey}`;
   if (tr._cmd !== trKey) {
     tr._cmd = trKey;
-    tr.innerHTML = `${verText ? `<span class="runtime-ver${unreleased ? ' ahead' : ''}" title="${esc(verTitle)}">${esc(verText)}</span>` : ''}
+    tr.innerHTML = `${GW_ME ? `<a class="ghost-btn gw-user" href="${esc(GW_ME.main_origin)}/?tab=me" target="_blank" rel="noopener" title="${esc(`当前网关账号：${GW_ME.username}（${GW_ROLE[GW_ME.role] || GW_ME.role}）· 对「${GW_ME.device}」${GW_ME.perm === 'control' ? '可控制' : '只读'}\n点击进入网关账号管理（改密码、设备、分享、账号）`)}"><span class="gw-user-name">${esc(GW_ME.username)}</span><span class="gw-user-role">${esc(GW_ROLE[GW_ME.role] || GW_ME.role)}</span></a>` : ''}${verText ? `<span class="runtime-ver${unreleased ? ' ahead' : ''}" title="${esc(verTitle)}">${esc(verText)}</span>` : ''}
       ${resView ? `<span class="runtime-res ${esc(resView.cls)}" title="${esc(resView.title)}">${esc(resView.text)}</span>` : ''}
       <button class="ghost-btn restart-btn ${stale ? 'stale' : ''}${busy ? ' busy' : ''}" data-restart ${busy ? 'disabled' : ''} title="${esc(btnTitle)}">${icon('restart', 14)}<span>${esc(btnText)}</span></button>
       <span class="tmux" data-copy="${esc(tmuxCmd)}" title="点击复制：${esc(tmuxCmd)}">${icon('terminal', 13)}<span class="tmux-text">${esc(tmuxCmd)}</span></span>

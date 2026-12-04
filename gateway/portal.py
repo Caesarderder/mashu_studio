@@ -358,6 +358,8 @@ async function boot() {
       sessionStorage.removeItem(k);
       alertBox('进入设备失败：浏览器没有保存设备页的登录状态（检查是否禁用了 cookie）'); }
     if (m) history.replaceState(null, '', '/');
+    const tabq = new URLSearchParams(location.search).get('tab');      // 设备页右上角账号入口：/?tab=me
+    if (tabq && ['devices','mydev','links','users','audit','me'].includes(tabq)) { TAB = tabq; history.replaceState(null, '', '/'); }
     shell();
   } catch (e) { if (e.data && e.data.allow_register === false) CAN_REG = false;
     if (m) return guestView(m[1]); loginView(); }

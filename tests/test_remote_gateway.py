@@ -662,6 +662,23 @@ class SelfRegisterTest(unittest.TestCase):
         for needle in ('/auth/register', "member:'开发者'", "guest:'访客'", "admin:'管理员'", '麻薯名字'):
             self.assertIn(needle, text)
 
+    def test_device_page_account_chip_endpoint(self):
+        """设备页右上角的当前网关账号：网关在设备域名下回答 /__gw/me，网页里有入口。"""
+        d = self.db(self.env.store.create_device, 'studio', '工作室', owner_id=self.env.admin_id)
+        g, _ = self._register('newbie')
+        self.assertEqual(g.req(f'studio.{BASE}', 'GET', '/__gw/me')[0], 302, '没进设备前没有身份：跳回主站登录')
+        self.admin.req(BASE, 'POST', f"/api/my/devices/{d['id']}/shares", {'username': 'newbie', 'perm': 'read'})
+        self.assertEqual(self.env.open_device(g, 'studio')[0], 302)
+        st, js, _, _ = g.req(f'studio.{BASE}', 'GET', '/__gw/me')
+        self.assertEqual((st, js['username'], js['role'], js['perm'], js['device']), (200, 'newbie', 'guest', 'read', '工作室'))
+        self.assertEqual(js['main_origin'], f'http://{BASE}')
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        app_js = open(os.path.join(root, 'web', 'app.js'), encoding='utf-8').read()
+        self.assertIn("fetch('/__gw/me'", app_js)
+        self.assertIn('class="ghost-btn gw-user"', app_js)
+        portal_text = self.env.client().req(BASE, 'GET', '/')[2].decode()
+        self.assertIn("get('tab')", portal_text)
+
 
 if __name__ == '__main__':
     unittest.main()

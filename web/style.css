@@ -2652,3 +2652,8 @@ body.is-tab-dragging * {
   .side-grip, .dock-grip-v, .dock-grip-h, .ws-dock { display: none !important; }
 }
 
+
+/* 远程访问时右上角的当前网关账号（#40） */
+.tabs-right .gw-user { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; font-size: 12px; text-decoration: none; color: var(--text); }
+.tabs-right .gw-user-name { font-weight: 600; max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tabs-right .gw-user-role { font-size: 11px; color: var(--accent); background: var(--accent-soft); border-radius: 999px; padding: 1px 7px; }

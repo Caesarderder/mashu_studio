@@ -742,6 +742,9 @@ class Gateway:
                 return json_response({'error': '来源校验失败'}, 403)
             if perm != 'control':
                 return json_response({'error': '只读权限，不能操作'}, 403)
+        if req.path == '/__gw/me':       # 设备页右上角显示「当前网关账号」，点击回主站账号管理
+            return json_response({'username': u['username'], 'role': u['role'], 'perm': perm, 'device': dev['label'] or dev['name'],
+                                  'main_origin': self.cfg.main_origin})
         if req.path in (self.cfg.deny_paths or []):
             self.store.audit('proxy_blocked', user=u['username'], ip=req.client_ip, device=dev['name'],
                              detail=f'{req.method} {req.path}', status=403)
