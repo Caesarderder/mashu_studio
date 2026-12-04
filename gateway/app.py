@@ -10,6 +10,7 @@ import json
 import posixpath
 import re
 import time
+import urllib.parse
 from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 from . import mux, portal, security as sec
@@ -813,7 +814,7 @@ class Gateway:
             return html_response(portal.message_page('设备离线', f'{dev["label"] or dev["name"]} 现在没有连上网关，'
                                                      '设备恢复联网后会自动连上，稍后刷新即可。', self.cfg.main_origin),
                                  503, headers=portal.SECURITY_HEADERS)
-        headers = self._forward_headers(req)
+        headers = self._forward_headers(req, dev)
         try:
             status, rh, body = await tunnel.request(req.method, req.target, headers, req.body)
         except TunnelError as exc:
@@ -855,11 +856,18 @@ class Gateway:
         return html_response(portal.ENTER_PAGE, headers=[self.set_cookie('device', tok, ttl, dev), ('Referrer-Policy', 'no-referrer')]
                              + portal.SECURITY_HEADERS)
 
-    def _forward_headers(self, req):
-        drop = mux.HOP_BY_HOP | {'host', 'cookie', 'content-length', 'authorization'}
+    def _forward_headers(self, req, dev=None):
+        # x-mashu-gateway / x-mashu-device-name 只由网关设置：客户端自带的一律剥掉，防伪造
+        drop = mux.HOP_BY_HOP | {'host', 'cookie', 'content-length', 'authorization',
+                                 'x-mashu-gateway', 'x-mashu-device-name'}
         out = [(k, v) for k, v in req.headers if k.lower() not in drop]
         # 网关自己的 cookie（主站会话、任何设备的会话）一律不转给设备
         rest = [f'{k}={v}' for k, v in req.cookies().items() if not self.is_gateway_cookie(k)]
         if rest:
             out.append(('Cookie', '; '.join(rest)))
+        out.append(('X-Mashu-Gateway', '1'))
+        if dev:
+            name = (dev['label'] or dev['name'] or '').replace('\r', ' ').replace('\n', ' ').strip()
+            if name:
+                out.append(('X-Mashu-Device-Name', urllib.parse.quote(name, safe='')))   # 名字可能是中文，头里只放 ASCII
         return out

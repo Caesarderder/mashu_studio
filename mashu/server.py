@@ -193,7 +193,10 @@ class Handler(BaseHTTPRequestHandler):
         q = parse_qs(url.query)
         if url.path in ('/', '/index.html'):
             v = str(int(max(f.stat().st_mtime for f in WEB.iterdir())))
-            page = (WEB / 'index.html').read_text().replace('__TOKEN__', self.token).replace('__V__', v)
+            remote = self.headers.get('X-Mashu-Gateway') == '1'      # 只有经网关转进来的请求带（网关会剥掉客户端自带的）
+            dev = unquote(self.headers.get('X-Mashu-Device-Name') or '')[:60] if remote else ''
+            page = ((WEB / 'index.html').read_text().replace('__TOKEN__', self.token).replace('__V__', v)
+                    .replace('__REMOTE__', '1' if remote else '').replace('__DEVICE__', html.escape(dev, quote=True)))
             return self.send_body(page.encode(), 'text/html; charset=utf-8')
         if url.path.startswith('/static/'):
             f = (WEB / url.path[len('/static/'):]).resolve()

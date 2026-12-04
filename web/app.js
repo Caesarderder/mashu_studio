@@ -163,6 +163,11 @@ const IMG_RX = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
 function blobUrl(p) { return `/api/blob?token=${encodeURIComponent(TOKEN)}&path=${encodeURIComponent(p)}`; }
 // 经远程网关（设备子域名）访问时没有「本机访达」：打开文件 = 在浏览器里打开 / 下载，数据经网关传输（#39）
 const REMOTE = typeof location !== 'undefined' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
+// 经网关远程访问时（首页由服务端按网关头填 meta）：左上角资料卡和标签页标题显示这台设备的麻薯名字；本机仍是「麻薯」
+const MASHU_NAME = (() => {
+  const m = (n) => (typeof document === 'undefined' ? '' : document.querySelector(`meta[name="${n}"]`)?.content || '');
+  return m('mashu-remote') === '1' && m('mashu-device').trim() ? m('mashu-device').trim() : '';
+})();
 let GW_ME;          // 经远程网关访问时的当前网关账号（/__gw/me，由网关回答；本机访问为 undefined）
 function loadGwMe() {
   if (!REMOTE || GW_ME !== undefined) return;
@@ -1681,7 +1686,7 @@ function renderSide() {
   const boxHtml = `<div class="mashu-box">
     <div class="row main-row ${current === MAIN ? 'active' : ''}" data-go="${MAIN}" title="麻薯主脑：主对话">
       ${mashuAv('av')}
-      <div class="meta"><div class="t">麻薯</div>
+      <div class="meta"><div class="t">${esc(MASHU_NAME || '麻薯')}</div>
         <div class="s st-line ${aTone}" title="${esc(aDet.full)}">${sdot(aLive ? liveKey(MAIN) : aState)}<span class="st-t">${esc(aDet.text || ST[aState] || '')}</span>${aDet.age ? `<span class="st-age">${esc(aDet.age)}</span>` : ''}${ctxChip(a)}</div></div>
       ${unreadBadge([MAIN])}</div>
     <button class="ghost-btn" data-theme-toggle title="切换主题"></button>
@@ -6644,7 +6649,7 @@ function renderAll(stick) {
   markDoneSeen(); markSeen();   // 先记已读再画侧栏，红点立刻消失
   renderSide(); renderHead(); applyProjMode(); renderPendingBar(); renderMessages(stick); renderPanel(); renderTabs();
   const n = state.inbox.length;
-  document.title = n ? `(${n}) 麻薯电脑秘书` : '麻薯电脑秘书';
+  document.title = (n ? `(${n}) ` : '') + (MASHU_NAME || '麻薯电脑秘书');
   setFaviconDot(n > 0);
   const ids = new Set(state.inbox.map((r) => r.id));
   if (renderAll.ids) {
