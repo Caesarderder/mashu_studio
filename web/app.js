@@ -154,6 +154,14 @@ function esc(s) {
 // 聊天里的图片 / 文件：消息里带本机绝对路径（`![说明](/abs/x.png)`、`📎 [名](/abs/x.pdf)`、`[名](file:///abs/x.md#L10-L20)`），经 /api/blob 显示
 const IMG_RX = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
 function blobUrl(p) { return `/api/blob?token=${encodeURIComponent(TOKEN)}&path=${encodeURIComponent(p)}`; }
+// 经远程网关（设备子域名）访问时没有「本机访达」：打开文件 = 在浏览器里打开 / 下载，数据经网关传输（#39）
+const REMOTE = typeof location !== 'undefined' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
+const REVEAL_LABEL = REMOTE ? '下载 / 打开' : '在访达中显示';
+function revealFile(p) {
+  if (!REMOTE) return api('/api/reveal', { path: p }).catch((e) => toast(e.message));
+  if (/\/$/.test(p)) return toast('远程访问不能打开整个文件夹，请点开里面的具体文件');
+  window.open(blobUrl(p), '_blank', 'noopener');
+}
 function unesc(s) { return String(s).replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&'); }
 function baseName(p) { return String(p).replace(/\/+$/, '').split('/').pop(); }
 function fileIcon(name) {
@@ -234,7 +242,7 @@ function fileChip(p, name, opts = {}) {
     return `<span class="md-file" data-reveal="${esc(p)}" title="在访达中打开：${esc(full)}"><span class="md-file-ic">${icon('folder', 13)}</span><span class="md-file-t">${label}</span></span>`;   // 拖进来的文件夹或目录链接
   }
   if (IMG_RX.test(p)) return imgHtml(p, name);
-  const tip = `${/\.(md|markdown)$/i.test(p) ? '点击在网页里查看' : '点击在访达中显示'}，⌘ 点击在浏览器打开：${full}`;
+  const tip = `${/\.(md|markdown)$/i.test(p) ? '点击在网页里查看' : REMOTE ? '点击在浏览器打开 / 下载' : '点击在访达中显示'}${REMOTE ? '' : '，⌘ 点击在浏览器打开'}：${full}`;
   return `<a class="md-file" data-reveal="${esc(p)}" href="${esc(blobUrl(p))}" target="_blank" rel="noopener" title="${esc(opts.title ? `${opts.title} · ${tip}` : tip)}"><span class="md-file-ic">${fileIcon(p)}</span><span class="md-file-t">${label}</span></a>`;
 }
 // 正文里没写成 markdown 的图片路径（“截图在 /tmp/x.png”）也在气泡下面直接显示
@@ -3802,7 +3810,7 @@ function mountNotesView() {
       if (act === 'insert-img') return $('#notesImgInput')?.click();
       if (act === 'reveal') {
         const p = notesState.active && notesState.root ? `${notesState.root}/${notesState.active}` : notesState.root;
-        if (p) api('/api/reveal', { path: p }).catch((e) => toast(e.message));
+        if (p) revealFile(p);
         return;
       }
       if (act === 'conflict-load' && notesState.conflict) {
@@ -5567,7 +5575,7 @@ function lightbox(p) {
   openModal(`<div class="lightbox"><img src="${esc(blobUrl(p))}" alt="${esc(baseName(p))}">
     <div class="lb-bar"><span class="path">${esc(p)}</span>
       <button class="btn" data-copy="${esc(p)}">复制路径</button>
-      <button class="btn" data-reveal="${esc(p)}">在访达中显示</button>
+      <button class="btn" data-reveal="${esc(p)}">${REVEAL_LABEL}</button>
       <a class="btn" href="${esc(blobUrl(p))}" target="_blank" rel="noopener">新标签打开</a>
       <button class="btn" data-close>关闭</button></div></div>`);
   $('#modalBox').classList.add('wide');
@@ -5584,7 +5592,7 @@ async function mdViewer(p) {
   text = text.replace(/!\[([^\]]*)\]\((?!\/|~\/|[a-z]+:)([^)\s]+)\)/gi, (m, alt, rel) => `![${alt}](${resolveRelPath(dir, rel)})`);
   openModal(`<div class="md-viewer"><div class="lb-bar"><span class="path">${esc(p)}</span>
       <button class="btn" data-copy="${esc(p)}">复制路径</button>
-      <button class="btn" data-reveal="${esc(p)}">在访达中显示</button>
+      <button class="btn" data-reveal="${esc(p)}">${REVEAL_LABEL}</button>
       <button class="btn" data-close>关闭</button></div>
     <div class="md-viewer-body" data-md-dir="${esc(dir)}">${md(text)}</div></div>`);
   $('#modalBox').classList.remove('wide');
@@ -5613,7 +5621,7 @@ document.addEventListener('click', async (ev) => {
       ev.preventDefault();
       const target = resolveRelPath(viewer.dataset.mdDir, ml.dataset.mdLink);
       if (/\.(md|markdown)$/i.test(target)) return mdViewer(target);
-      return api('/api/reveal', { path: target }).catch((e) => toast(e.message));
+      return revealFile(target);
     }
     if (view === 'library' && libSel) {
       const dir = libSel.path.includes('/') ? libSel.path.replace(/[^/]+$/, '') : '';
@@ -5625,7 +5633,7 @@ document.addEventListener('click', async (ev) => {
       ev.preventDefault();
       const target = resolveRelPath(`${f.path.replace(/\/+$/, '')}/`, ml.dataset.mdLink);
       if (/\.(md|markdown)$/i.test(target)) return mdViewer(target);
-      return api('/api/reveal', { path: target }).catch((e) => toast(e.message));
+      return revealFile(target);
     }
   }
   const ol = ev.target.closest('[data-open-lib]');
@@ -6460,8 +6468,10 @@ document.addEventListener('click', (ev) => {
     return mdViewer(rv.dataset.reveal);
   }
   if (rv && !(ev.metaKey || ev.ctrlKey)) {     // 本机文件：在访达里打开所在文件夹；⌘ 点击照旧在浏览器打开
+    if (REMOTE && rv.tagName === 'A' && rv.href) return;      // 远程：链接本身就是 /api/blob，交给浏览器打开 / 下载
     ev.preventDefault(); ev.stopPropagation();
-    return api('/api/reveal', { path: rv.dataset.reveal }).catch((e) => toast(e.message));
+    if (REMOTE && rv.classList.contains('md-file')) return toast('远程访问不能打开整个文件夹，请点开里面的具体文件');
+    return revealFile(rv.dataset.reveal);
   }
   const im = ev.target.closest('[data-img]');
   if (im && !im.classList.contains('broken')) return lightbox(im.dataset.img);
