@@ -2,6 +2,7 @@
 # 麻薯电脑秘书开发入口：固定运行当前工作区代码（跳过 state/runtime/ 快照），供开发手测使用。
 # 手测请配合隔离的临时 MASHU_HOME（例如 MASHU_HOME=/tmp/mashu-dev bin/mashu-dev status），不要碰正式 state/。
 set -euo pipefail
+[ -x /opt/homebrew/bin/python3 ] && export PATH="/opt/homebrew/bin:$PATH"  # 需要 hashlib.scrypt（远程网关）
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$DIR/.." && pwd)"
 if [[ "$(basename "$ROOT")" == "runtime" ]] && [[ "$(basename "$(dirname "$ROOT")")" == "state" ]] && [[ -e "$(dirname "$(dirname "$ROOT")")/.git" ]]; then
