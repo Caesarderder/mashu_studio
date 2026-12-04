@@ -26,6 +26,16 @@ while IFS= read -r line; do printf 'IN[%s]:%s\\n' "$MASHU_NAME" "$line" >> "$log
 """
 
 
+def _drop_test_socket(name):
+    """测试结束后删掉 tmux socket 文件（/tmp/tmux-UID/<name>）。否则每跑一次就多一个，12-03 堆了两万多个。"""
+    for base in ('/tmp', '/private/tmp', os.environ.get('TMPDIR', '')):
+        if base:
+            try:
+                os.unlink(os.path.join(base, f'tmux-{os.getuid()}', name))
+            except OSError:
+                pass
+
+
 def wait_for(fn, timeout=10.0):
     end = time.time() + timeout
     while time.time() < end:
@@ -76,6 +86,7 @@ class Base(unittest.TestCase):
         studio.CONFIG_OVERRIDES.update(tmux_socket=self.socket, tmux_session='t', claude=str(fake), notify=False, stages=2,
                                        producer_desks=2)
         self.addCleanup(studio.CONFIG_OVERRIDES.clear)
+        self.addCleanup(_drop_test_socket, self.socket)
         self.addCleanup(lambda: subprocess.run(['tmux', '-L', self.socket, 'kill-server'], capture_output=True))
         os.environ['MASHU_TEST_LOG'] = str(self.log)
         prev_no_bg = os.environ.get('MASHU_NO_BG_REFRESH')

@@ -573,6 +573,18 @@ def alive_panes():
     return {l.split()[0] for l in out.splitlines() if l and l.split()[-1] == '0'}
 
 
+def alive_seq_pane(seq_key):
+    """找同一功能（@mashu_seq）还活着的窗格，返回窗格号；没有返回 None。"""
+    if not seq_key:
+        return None
+    out = tmux('list-panes', '-a', '-F', '#{pane_id}\t#{pane_dead}\t#{@mashu_seq}', check=False)
+    for line in out.splitlines():
+        parts = line.split('\t')
+        if len(parts) == 3 and parts[1] == '0' and parts[2] == seq_key:
+            return parts[0]
+    return None
+
+
 def find_window(name):
     out = tmux('list-windows', '-t', session_name(), '-F', '#{window_id} #{window_name}', check=False)
     for line in out.splitlines():
@@ -4329,14 +4341,31 @@ def launch(conn, cid, pane=None, no_prompt=False):
         args += ['-e', f'{k}={v}']
     wname = window_name(c)
     win = find_window(wname)
+    if not respawn and c['role'] == 'crew' and c['seq_key']:
+        # 同一功能已有活着的执行者窗格（比如旧会话被误判退出后又开了一份）：不再拉第二个，免得两人改同一功能（12-03 事故）
+        dup = alive_seq_pane(c['seq_key'])
+        if dup:
+            conn.execute('UPDATE cameras SET state="ended", ended_reason=?, updated=? WHERE id=?',
+                         ('同一功能已有在跑的会话，未重复开启', time.time(), cid))
+            conn.commit()
+            log_event(conn, 'launch-dup-pane', c, level='warn', pane=dup)
+            notice(conn, channel_of(c), f'「{c["name"]}」：同一功能已有在跑的会话（{dup}），没有重复开启')
+            return None
     if pane:
         tmux('respawn-pane', '-k', '-t', pane, *args, '--', *cmd)
     elif win:
-        pane = tmux('split-window', '-d', '-t', win, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
+        try:
+            pane = tmux('split-window', '-d', '-t', win, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
+        except RuntimeError as exc:
+            # 窗格放不下（no space for new pane）时另开一个同名窗口，不让会话起不来、整拍失败
+            log_event(conn, 'launch-split-fallback', c, level='warn', err=str(exc))
+            pane = tmux('new-window', '-d', '-t', f'{session_name()}:', '-n', wname, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
+            win = find_window(wname)
     else:
         pane = tmux('new-window', '-d', '-t', f'{session_name()}:', '-n', wname, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
         win = find_window(wname)
     tmux('set-option', '-p', '-t', pane, '@mashu_title', title, check=False)
+    tmux('set-option', '-p', '-t', pane, '@mashu_seq', c['seq_key'] or '', check=False)
     main = c if c['role'] == 'producer' else active_producer(conn, c['film_id']) if c['film_id'] else None
     if win:
         relayout(win, pane if c['role'] in ('producer', 'assistant') else (main or {}).get('pane'))
@@ -8316,10 +8345,21 @@ def _check_lock_busy(lock_path='/tmp/mashu-check.lock'):
     return False
 
 
+def _refuse_test_socket_on_real_state():
+    """测试用的 tmux socket（mashu-test-*）只能配测试数据目录。真实 state 配测试 socket 时 alive_panes
+    全部查不到，会把在跑会话误判退出（12-03 22:35 事故）。这里直接拒跑，不写库。"""
+    if (cfg('tmux_socket') or '').startswith('mashu-test-') and HOME.resolve() == (CONTENT / 'state').resolve():
+        raise RuntimeError('拒绝调度：测试 tmux socket 配了真实 state（测试漏了隔离 MASHU_HOME / studio.HOME）')
+
+
+_MASS_GONE_SKIPS = [0]   # 连续跳过的拍数（一拍里多数在跑会话同时「消失」时跳过，见 _tick）
+
+
 def tick(conn):
     """调度器一拍：出错和慢拍（> tick_slow_seconds）记进运行日志（#101 附分步耗时与检查锁状态），异常照常抛给调度线程。"""
     t0 = time.time()
     steps = {}
+    _refuse_test_socket_on_real_state()
     try:
         _tick(conn, steps=steps)
     except Exception as exc:
@@ -8352,6 +8392,21 @@ def _tick(conn, steps=None):
     _run('sync_feature_dirs', sync_all_feature_dirs, conn)   # 另一台机器开的功能随 git 拉过来：登记进本机，免得重号（features 目录没变就不扫）
     alive = _run('alive_panes', alive_panes)
     s_cam = time.time()
+    # 安全阀：一拍里多数在跑会话的窗格同时查不到，多半是 tmux 查询失败或接错了服务器，不是真的全退出。
+    # 连续 3 拍都这样才认账（tmux 真死了，会话也确实没了），之前一律跳过这一拍，不标退出。
+    live_now = rows(conn, 'SELECT * FROM cameras WHERE state IN ("running","idle")')
+    gone_now = [c for c in live_now if c['pane'] not in alive]
+    if len(live_now) >= 2 and len(gone_now) * 2 > len(live_now):
+        _MASS_GONE_SKIPS[0] += 1
+        if _MASS_GONE_SKIPS[0] <= 3:
+            log_event(conn, 'tick-skip-mass-exit', level='warn', value=len(gone_now), total=len(live_now),
+                      names=[c['name'] for c in gone_now][:8], skips=_MASS_GONE_SKIPS[0])
+        if _MASS_GONE_SKIPS[0] < 3:
+            if steps is not None:
+                steps['skipped'] = 1
+            return
+        log_event(conn, 'tick-accept-mass-exit', level='warn', value=len(gone_now), total=len(live_now))
+    _MASS_GONE_SKIPS[0] = 0
     lost_busy = []
     for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("running","idle")'):
         if c['pane'] in alive:

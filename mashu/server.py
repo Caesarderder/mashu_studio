@@ -1270,14 +1270,15 @@ def add_behaviors(d, conn):
         traceback.print_exc()
 
 
-def scheduler(interval, boot_wait=None, after_state_wait=None):
+def scheduler(interval, boot_wait=None, after_state_wait=None, stop=None):
     # #648：先等冷启动首条 /api/state 暖好 LAST_STATE（或超时）再跑首拍，避免重启刚起来时首拍占 Handler.lock 与冷启动撞锁
+    # stop：测试用的停止信号。测试里起的调度线程必须能停，否则会在测试结束后拿真实 state 跑 tick（12-03 22:35 事故）。
     bw = SCHEDULER_BOOT_WAIT if boot_wait is None else float(boot_wait)
     aw = SCHEDULER_AFTER_STATE_WAIT if after_state_wait is None else float(after_state_wait)
     if bw > 0:
         if FIRST_STATE_READY.wait(timeout=bw) and aw > 0:
             time.sleep(aw)
-    while True:
+    while not (stop and stop.is_set()):
         is_first = FIRST_TICK['start'] is None
         t_first = time.monotonic() if is_first else 0.0
         if is_first:
@@ -1291,7 +1292,11 @@ def scheduler(interval, boot_wait=None, after_state_wait=None):
             if is_first and FIRST_TICK['end'] is None:
                 FIRST_TICK['end'] = round(time.time(), 3)
                 FIRST_TICK['secs'] = round(time.monotonic() - t_first, 3)
-        time.sleep(interval)
+        if stop is not None:
+            if stop.wait(interval):
+                break
+        else:
+            time.sleep(interval)
 
 
 def main():

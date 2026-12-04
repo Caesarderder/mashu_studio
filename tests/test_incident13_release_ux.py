@@ -28,6 +28,12 @@ ROOT = Path(__file__).resolve().parent.parent
 class TestIncident13ReleaseUX(StableRuntimeBase):
     SW = 1_000_000.0
 
+    def _sched(self, kw):
+        """起一个调度线程，测试结束必须停掉：否则它会在之后拿真实 state 跑 tick（12-03 22:35 事故）。"""
+        stop = threading.Event()
+        self.addCleanup(stop.set)
+        return threading.Thread(target=server.scheduler, args=(60.0,), kwargs=dict(kw, stop=stop), daemon=True)
+
     def _serve(self, sha, script):
         _Handler.state = dict(sha=sha, script=list(script))
         srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
@@ -61,7 +67,7 @@ class TestIncident13ReleaseUX(StableRuntimeBase):
 
         with mock.patch.object(studio, 'tick', side_effect=fake_tick), \
                 mock.patch.object(studio, 'db', return_value=self.conn):
-            th = threading.Thread(target=server.scheduler, args=(60.0,), kwargs=dict(boot_wait=5.0, after_state_wait=0.05), daemon=True)
+            th = self._sched(dict(boot_wait=5.0, after_state_wait=0.05))
             th.start()
             # 首条 /api/state 尚未完成时，scheduler 不该提前抢锁跑首拍
             self.assertFalse(ticked.wait(0.25))
@@ -77,7 +83,7 @@ class TestIncident13ReleaseUX(StableRuntimeBase):
         ticked = threading.Event()
         with mock.patch.object(studio, 'tick', side_effect=lambda _c: ticked.set()), \
                 mock.patch.object(studio, 'db', return_value=self.conn):
-            th = threading.Thread(target=server.scheduler, args=(60.0,), kwargs=dict(boot_wait=0.15, after_state_wait=0.0), daemon=True)
+            th = self._sched(dict(boot_wait=0.15, after_state_wait=0.0))
             th.start()
             self.assertTrue(ticked.wait(1.0))
 
@@ -350,7 +356,7 @@ class TestIncident13ReleaseUX(StableRuntimeBase):
         ticked = threading.Event()
         with mock.patch.object(studio, 'tick', side_effect=lambda _c: (time.sleep(0.05), ticked.set())), \
                 mock.patch.object(studio, 'db', return_value=self.conn):
-            th = threading.Thread(target=server.scheduler, args=(60.0,), kwargs=dict(boot_wait=0.5, after_state_wait=0.0), daemon=True)
+            th = self._sched(dict(boot_wait=0.5, after_state_wait=0.0))
             th.start()
             self.assertTrue(ticked.wait(2.0))
             time.sleep(0.1)
