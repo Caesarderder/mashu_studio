@@ -7,9 +7,10 @@
 """
 import asyncio
 import json
+import posixpath
 import re
 import time
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 from . import mux, portal, security as sec
 from .httpd import HTTPError, Response, UPGRADED, html_response, json_response, redirect
@@ -19,6 +20,41 @@ from .wsproto import WSConn, accept_key
 
 SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
 MAIN_BODY_LIMIT = 1024 * 1024
+
+
+def policy_paths(target):
+    """一个请求目标在下游可能被解析成的所有路径（小写），供拒绝规则比对。
+
+    设备上的麻薯（server.py）用 urllib.parse.urlparse 取路径：它会去掉最后一段的「;参数」，
+    所以 /api/reveal;x 在麻薯那边就是 /api/reveal。这里把 ;参数、百分号编码、重复斜杠、./.. 都折算掉，
+    任何一种形态命中就算命中（宁可多拦，不能漏拦）。"""
+    raw = (target or '/').split('?', 1)[0].split('#', 1)[0]
+    cands = {raw, urlsplit(target or '/').path, urlparse(target or '/').path}
+    out = set()
+    for c in cands:
+        for v in (c, unquote(c), unquote(unquote(c))):
+            v = '/'.join(seg.split(';', 1)[0] for seg in v.replace('\\', '/').split('/'))
+            v = re.sub(r'/{2,}', '/', '/' + v.lstrip('/'))
+            out.add(v.lower())
+            out.add(posixpath.normpath(v).lower())
+    return out
+
+
+# 设备上麻薯的运行状态目录（state/）里有主配置 studio.json（网页令牌、各平台账号令牌）、数据库等；
+# 远程经 /api/blob 一律不给读，只放行上传目录和功能工作区。
+STATE_OPEN_DIRS = ('uploads', 'worktrees')
+SECRET_FILE_NAMES = ('studio.json', 'studio.db', 'studio.db-wal', 'studio.db-shm', 'gateway.db')
+
+
+def sensitive_device_file(raw):
+    """/api/blob 的 path 参数是不是指向设备上麻薯的状态目录 / 密钥文件（远程拒绝）。"""
+    p = (raw or '').replace('\\', '/')
+    parts = [x for x in posixpath.normpath('/' + p.lstrip('/')).lower().split('/') if x and x != '.']
+    for i, x in enumerate(parts):
+        if x == 'state' and (i + 1 >= len(parts) or parts[i + 1] not in STATE_OPEN_DIRS or i + 2 >= len(parts)):
+            return True
+    name = parts[-1] if parts else ''
+    return name in SECRET_FILE_NAMES or name.endswith(('.db', '.sqlite', '.sqlite3'))
 
 
 def _int(v, what='编号'):
@@ -265,6 +301,9 @@ class Gateway:
                 self.store.audit('login_locked', user=username, ip=ip, status=429)
                 return json_response({'error': f'失败次数太多，请 {wait} 分钟后再试', 'retry_minutes': wait}, 429,
                                      headers=[('Retry-After', str(wait * 60))])
+        # 先按失败占位再去算哈希：算哈希要让出事件循环，并发打进来的请求如果等算完才记失败，
+        # 会在记上之前全部通过上面的次数检查（一次并发几百个就绕过了锁定）。密码对了再撤掉占位。
+        pending = self.store.record_failure(uk, ik)
         loop = asyncio.get_running_loop()
         u = self.store.user_by_name(username) if username else None
         if not u:
@@ -273,19 +312,21 @@ class Gateway:
         else:
             ok = await loop.run_in_executor(None, sec.verify_password, password, u['pw_hash'])
         if not ok:
-            self.store.record_failure(uk, ik)
             self.store.audit('login_fail', user=username, ip=ip, status=401)
             return json_response({'error': '用户名或密码不对'}, 401)
+        u = self.store.user(u['id'])        # 算哈希期间账号可能被停用 / 改了二次验证，按最新的判断
         if not self.store.user_active(u):
+            self.store.forget_failures(pending)
             self.store.audit('login_inactive', user=username, ip=ip, status=403)
             return json_response({'error': '账号已停用或访客链接已失效'}, 403)
         if u['totp_enabled']:
             if not code:
+                self.store.forget_failures(pending)
                 return json_response({'error': '请输入二次验证码', 'need_totp': True}, 401)
             if not self.store.totp_check(u, code):
-                self.store.record_failure(uk, ik)
                 self.store.audit('login_totp_fail', user=username, ip=ip, status=401)
                 return json_response({'error': '二次验证码不对', 'need_totp': True}, 401)
+        self.store.forget_failures(pending)
         self.store.clear_failures(uk)
         tok = self.store.create_session(u['id'], self.max_age, ip=ip, ua=req.h.get('user-agent', ''))
         self.store.audit('login', user=u['username'], ip=ip, status=200)
@@ -745,11 +786,18 @@ class Gateway:
         if req.path == '/__gw/me':       # 设备页右上角显示「当前网关账号」，点击回主站账号管理
             return json_response({'username': u['username'], 'role': u['role'], 'perm': perm, 'device': dev['label'] or dev['name'],
                                   'main_origin': self.cfg.main_origin})
-        if req.path in (self.cfg.deny_paths or []):
+        paths = policy_paths(req.target)
+        if paths & {x.lower() for x in (self.cfg.deny_paths or [])}:
             self.store.audit('proxy_blocked', user=u['username'], ip=req.client_ip, device=dev['name'],
                              detail=f'{req.method} {req.path}', status=403)
             return json_response({'error': '远程访问不允许这个操作'}, 403)
-        if req.path == '/api/config/export':
+        if '/api/blob' in paths:
+            wanted = [v for k, vs in parse_qs(urlsplit(req.target).query).items() if k == 'path' for v in vs]
+            if any(sensitive_device_file(v) for v in wanted):
+                self.store.audit('proxy_blocked', user=u['username'], ip=req.client_ip, device=dev['name'],
+                                 detail='blob of mashu state', status=403)
+                return json_response({'error': '远程访问不允许读取麻薯的运行状态和密钥文件'}, 403)
+        if '/api/config/export' in paths:
             try:
                 with_secrets = bool(json.loads(req.body or b'{}').get('with_secrets'))
             except (ValueError, AttributeError):
@@ -773,8 +821,20 @@ class Gateway:
         if req.method not in SAFE_METHODS or self.cfg.audit_reads:
             self.store.audit('proxy', user=u['username'], ip=req.client_ip, device=dev['name'],
                              detail=f'{req.method} {req.path}', status=status)
-        out = [(k, v) for k, v in rh if k.lower() not in mux.HOP_BY_HOP]
-        return Response(status, body, out)
+        return Response(status, body, self._response_headers(rh))
+
+    def _response_headers(self, rh):
+        """设备回来的响应头：去掉逐跳头、带换行的头；设备不能设置网关自己的 cookie
+        （端口模式下所有端口共用一个主机名的 cookie，否则设备能顶掉主站会话、塞入别人的会话）。"""
+        out = []
+        for k, v in rh:
+            k, v = str(k), str(v)
+            if k.lower() in mux.HOP_BY_HOP or any(c in k + v for c in '\r\n\0'):
+                continue
+            if k.lower() == 'set-cookie' and self.is_gateway_cookie(v.split('=', 1)[0].strip()):
+                continue
+            out.append((k, v))
+        return out
 
     def device_enter(self, req, dev):
         t = self.store.take_ticket(req.query.get('t'))

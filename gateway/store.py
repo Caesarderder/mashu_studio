@@ -181,18 +181,26 @@ class Store:
         self.x('UPDATE users SET totp_secret=NULL, totp_pending=NULL, totp_enabled=0, totp_last=NULL WHERE id=?', (uid,))
 
     def totp_check(self, u, code):
-        """校验并记下计数器（同一个码不能用两次）。"""
-        c = sec.totp_verify(u['totp_secret'], code, at=self.clock(), last_counter=u['totp_last'])
+        """校验并记下计数器（同一个码不能用两次）。
+        按库里最新的 totp_last 判断，并用条件更新占位：并发的两次登录拿着同一个码，只有一次能成功。"""
+        cur = self.user(u['id'])
+        if not cur or not cur['totp_enabled']:
+            return False
+        c = sec.totp_verify(cur['totp_secret'], code, at=self.clock(), last_counter=cur['totp_last'])
         if c is None:
             return False
-        self.x('UPDATE users SET totp_last=? WHERE id=?', (c, u['id']))
-        return True
+        n = self.x('UPDATE users SET totp_last=? WHERE id=? AND (totp_last IS NULL OR totp_last<?)', (c, u['id'], c)).rowcount
+        return n == 1
 
     # ---- 登录限速 ----
     def record_failure(self, *keys):
+        """记一次失败；返回这几行的 rowid（先占位后核对时，成功了再用 forget_failures 撤掉）。"""
         now = self.clock()
-        for k in keys:
-            self.x('INSERT INTO login_failures(key, ts) VALUES(?,?)', (k, now))
+        return [self.x('INSERT INTO login_failures(key, ts) VALUES(?,?)', (k, now)).lastrowid for k in keys]
+
+    def forget_failures(self, rowids):
+        for rid in rowids or []:
+            self.x('DELETE FROM login_failures WHERE rowid=?', (rid,))
 
     def failures(self, key, window):
         return self.one('SELECT COUNT(*) n, MIN(ts) first FROM login_failures WHERE key=? AND ts>?',

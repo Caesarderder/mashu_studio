@@ -297,8 +297,10 @@ class Server:
                 if hasattr(self.app, 'client_ip'):
                     req.client_ip = self.app.client_ip(req)
                 try:
-                    if (req.h.get('upgrade') or '').lower() != 'websocket':
-                        req.body = await asyncio.wait_for(_read_body(reader, req, self.app.body_limit(req)), 300)
+                    # 请求体一律按 Content-Length / chunked 读完（WebSocket 握手本来就没有请求体）。
+                    # 以前带 Upgrade: websocket 的请求不读请求体，剩下的字节会被当成下一个请求解析：
+                    # 那个「请求」来自反代（受信来源），X-Forwarded-For 任意填，能绕过按 IP 的限速。
+                    req.body = await asyncio.wait_for(_read_body(reader, req, self.app.body_limit(req)), 300)
                     resp = await self.app.handle(req)
                 except HTTPError as exc:
                     resp = json_response({'error': str(exc)}, exc.status)
