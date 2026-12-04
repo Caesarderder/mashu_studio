@@ -148,7 +148,7 @@ class E2ETest(unittest.TestCase):
         self.assertTrue(self.env.wait(lambda: self.env.online(self.d1['id']), 10))
 
     def test_read_only_guest_through_tunnel(self):
-        st, js, _, _ = self.admin.req(BASE, 'POST', '/api/admin/guest-links',
+        st, js, _, _ = self.admin.req(BASE, 'POST', '/api/my/guest-links',
                                       {'devices': [self.d2['id']], 'perm': 'read', 'ttl_hours': 1, 'max_uses': 1})
         token = js['url'].rsplit('/', 1)[1]
         g = self.env.client()

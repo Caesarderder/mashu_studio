@@ -2,7 +2,7 @@
 
   python3 -m gateway serve --config /etc/mashu-gateway/gateway.json
   python3 -m gateway init-admin <用户名> --config …        # 首次部署：建管理员（交互输入密码），打印 TOTP 密钥
-  python3 -m gateway device-add <设备名> [--label …] --config …   # 不开网页也能加设备，打印设备码
+  python3 -m gateway device-add <设备名> [--label …] [--owner 用户名] --config …   # 不开网页也能加设备，打印设备码
   python3 -m gateway device-code <设备名> --config …        # 重新生成设备码
   python3 -m gateway users --config …                       # 列账号
   python3 -m gateway passwd <用户名> --config …             # 重置密码（同时踢下线）
@@ -60,6 +60,7 @@ def main(argv=None):
     p = sub.add_parser('device-add')
     p.add_argument('name')
     p.add_argument('--label', default='')
+    p.add_argument('--owner', default=None, help='设备主人的用户名（默认第一个管理员）')
     p = sub.add_parser('device-code')
     p.add_argument('name')
     sub.add_parser('users')
@@ -88,7 +89,11 @@ def main(argv=None):
             print(f'  或 otpauth 链接：{sec.totp_uri(secret, u["username"] + "@" + cfg.base_domain)}')
             print(f'然后打开 {cfg.main_origin} 登录。')
         elif args.cmd == 'device-add':
-            d = store.create_device(args.name, args.label)
+            owner = store.user_by_name(args.owner) if args.owner else store.one(
+                "SELECT * FROM users WHERE role='admin' ORDER BY id LIMIT 1")
+            if not owner:
+                sys.exit('没有这个主人账号（先 init-admin）')
+            d = store.create_device(args.name, args.label, owner_id=owner['id'])
             code = store.new_device_code(d['id'])
             print(f'设备 {d["name"]} → {cfg.device_origin(d["name"])}')
             print(f'在那台 Mac 的麻薯目录执行（1 小时内有效）：\n  bin/mashu-remote register {code} {gw_cmd} && bin/mashu-remote install')

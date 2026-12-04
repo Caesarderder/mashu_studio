@@ -172,12 +172,12 @@ class GatewayAuthTest(unittest.TestCase):
 
     def test_csrf_origin_check(self):
         c = self.env.login_admin()
-        st, _, _, _ = c.req(BASE, 'POST', '/api/admin/devices', {'name': 'x1'}, origin=False)
+        st, _, _, _ = c.req(BASE, 'POST', '/api/my/devices', {'name': 'x1'}, origin=False)
         self.assertEqual(st, 403)
-        st, _, _, _ = c.req(BASE, 'POST', '/api/admin/devices', {'name': 'x1'},
+        st, _, _, _ = c.req(BASE, 'POST', '/api/my/devices', {'name': 'x1'},
                             origin=False, headers={'Origin': f'http://studio.{BASE}'})
         self.assertEqual(st, 403)
-        self.assertEqual(c.req(BASE, 'POST', '/api/admin/devices', {'name': 'x1'})[0], 200)
+        self.assertEqual(c.req(BASE, 'POST', '/api/my/devices', {'name': 'x1'})[0], 200)
         st, _, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': ADMIN_PW},
                             origin=False, headers={'Origin': 'https://evil.example'})
         self.assertEqual(st, 403)
@@ -259,20 +259,73 @@ class GatewayAuthTest(unittest.TestCase):
 
     def test_member_grants_read_control_and_revoke(self):
         admin, m, uid = self._member()
+        did = self.dev['id']
         self.assertEqual(m.req(BASE, 'GET', '/api/devices')[1]['devices'], [])
         self.assertEqual(m.req(BASE, 'POST', '/api/devices/studio/open', {})[0], 403)
         self.assertEqual(m.req(BASE, 'GET', '/api/admin/users')[0], 403)
-        admin.req(BASE, 'POST', '/api/admin/grants', {'user_id': uid, 'device_id': self.dev['id'], 'perm': 'read'})
+        st, js, _, _ = admin.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'bob', 'perm': 'read'})
+        self.assertEqual(st, 200, js)
+        self.assertEqual([(x['username'], x['perm']) for x in js['shares']], [('bob', 'read')])
         devs = m.req(BASE, 'GET', '/api/devices')[1]['devices']
-        self.assertEqual([(d['name'], d['perm'], d['online']) for d in devs], [('studio', 'read', False)])
+        self.assertEqual([(d['name'], d['perm'], d['online'], d['mine'], d['owner']) for d in devs],
+                         [('studio', 'read', False, False, 'admin')])
         self.assertEqual(self.env.open_device(m, 'studio')[0], 302)
         self.assertEqual(self.env.open_device(m, 'laptop')[0], 403)
         self.assertEqual(m.req(DEV, 'GET', '/api/state')[0], 503)
         self.assertEqual(m.req(DEV, 'POST', '/api/send', {})[0], 403, '只读不能 POST')
-        admin.req(BASE, 'POST', '/api/admin/grants', {'user_id': uid, 'device_id': self.dev['id'], 'perm': 'control'})
+        admin.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'bob', 'perm': 'control'})
         self.assertEqual(m.req(DEV, 'POST', '/api/send', {})[0], 503)
-        admin.req(BASE, 'POST', '/api/admin/grants/delete', {'user_id': uid, 'device_id': self.dev['id']})
-        self.assertIn(m.req(DEV, 'GET', '/api/state')[0], (401, 403), '收回授权立即生效')
+        admin.req(BASE, 'POST', f'/api/my/devices/{did}/shares/delete', {'user_id': uid})
+        self.assertIn(m.req(DEV, 'GET', '/api/state')[0], (401, 403), '取消分享立即生效')
+        self.assertEqual(admin.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'nobody', 'perm': 'read'})[0], 404)
+        self.assertEqual(admin.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'admin', 'perm': 'read'})[0], 400)
+
+    def test_owner_binds_and_shares_own_device(self):
+        """每个账号绑定自己的设备，再分享给别的账号；管理员不能直接访问别人的设备。"""
+        admin, bob, bob_id = self._member('bob', 'bob-password-1')
+        admin.req(BASE, 'POST', '/api/admin/users', {'username': 'carol', 'password': 'carol-password'})
+        carol = self.env.client()
+        carol.req(BASE, 'POST', '/auth/login', {'username': 'carol', 'password': 'carol-password'})
+        st, js, _, _ = bob.req(BASE, 'POST', '/api/my/devices', {'name': 'bobmac', 'label': 'Bob 的 Mac'})
+        self.assertEqual(st, 200, js)
+        did = js['device']['id']
+        self.assertTrue(js['code'].startswith('mdc_'))
+        mine = bob.req(BASE, 'GET', '/api/my/devices')[1]
+        self.assertEqual([d['name'] for d in mine['devices']], ['bobmac'])
+        self.assertEqual(mine['others'], [])
+        devs = bob.req(BASE, 'GET', '/api/devices')[1]['devices']
+        self.assertEqual([(d['name'], d['mine'], d['perm']) for d in devs], [('bobmac', True, 'control')])
+        # 管理员看得到（可停用 / 删除），但没有访问权，也不能替主人分享
+        self.assertNotIn('bobmac', [d['name'] for d in admin.req(BASE, 'GET', '/api/devices')[1]['devices']])
+        self.assertIn('bobmac', [d['name'] for d in admin.req(BASE, 'GET', '/api/my/devices')[1]['others']])
+        self.assertEqual(self.env.open_device(admin, 'bobmac')[0], 403)
+        self.assertEqual(admin.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'carol'})[0], 403)
+        self.assertEqual(admin.req(BASE, 'POST', f'/api/my/devices/{did}/code', {})[0], 403)
+        # 别人的设备：普通成员连看都看不到操作入口
+        self.assertEqual(carol.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'carol'})[0], 403)
+        self.assertEqual(carol.req(BASE, 'DELETE', f'/api/my/devices/{did}')[0], 403)
+        # bob 分享给 carol
+        st, _, _, _ = bob.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'carol', 'perm': 'control'})
+        self.assertEqual(st, 200)
+        devs = carol.req(BASE, 'GET', '/api/devices')[1]['devices']
+        self.assertEqual([(d['name'], d['mine'], d['owner'], d['perm']) for d in devs], [('bobmac', False, 'bob', 'control')])
+        self.assertEqual(self.env.open_device(carol, 'bobmac')[0], 302)
+        self.assertEqual(carol.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'admin'})[0], 403,
+                         '被分享的人不能再转分享')
+        # 访客链接只能选自己的设备
+        self.assertEqual(carol.req(BASE, 'POST', '/api/my/guest-links', {'devices': [did]})[0], 403)
+        st, js, _, _ = bob.req(BASE, 'POST', '/api/my/guest-links', {'devices': [did], 'ttl_hours': 1})
+        self.assertEqual(st, 200)
+        self.assertEqual(carol.req(BASE, 'POST', f"/api/my/guest-links/{js['link']['id']}/revoke", {})[0], 403)
+        self.assertEqual(len(carol.req(BASE, 'GET', '/api/my/guest-links')[1]['links']), 0)
+        self.assertEqual(len(admin.req(BASE, 'GET', '/api/my/guest-links')[1]['links']), 1, '管理员能看到全部链接')
+        # 管理员可以停用别人的设备（共享的人立刻进不去）
+        self.assertEqual(admin.req(BASE, 'POST', f'/api/my/devices/{did}', {'disabled': True})[0], 200)
+        self.assertEqual(carol.req(f'bobmac.{BASE}', 'GET', '/api/state')[0], 403)
+        self.assertEqual(admin.req(BASE, 'POST', f'/api/my/devices/{did}', {'label': 'x'})[0], 403, '改名只归主人')
+        # 删掉主人账号：名下设备一起删
+        admin.req(BASE, 'DELETE', f'/api/admin/users/{bob_id}')
+        self.assertIsNone(self.env.lt.call(self.env.store.device, did))
 
     def test_disable_and_kick(self):
         admin, m, uid = self._member()
@@ -316,7 +369,7 @@ class GatewayAuthTest(unittest.TestCase):
     def _link(self, admin, **kw):
         body = {'devices': [self.dev['id']], 'perm': 'read', 'ttl_hours': 2, 'max_uses': 1}
         body.update(kw)
-        st, js, _, _ = admin.req(BASE, 'POST', '/api/admin/guest-links', body)
+        st, js, _, _ = admin.req(BASE, 'POST', '/api/my/guest-links', body)
         self.assertEqual(st, 200, js)
         return js['link']['id'], js['url'].rsplit('/', 1)[1]
 
@@ -341,7 +394,7 @@ class GatewayAuthTest(unittest.TestCase):
                                                                    'password': 'guest-password-1'})
         self.assertEqual(st, 403)
         # 撤销：会话立即失效，也不能再登录
-        admin.req(BASE, 'POST', f'/api/admin/guest-links/{lid}/revoke', {})
+        admin.req(BASE, 'POST', f'/api/my/guest-links/{lid}/revoke', {})
         self.assertEqual(g.req(BASE, 'GET', '/auth/me')[0], 401)
         self.assertEqual(g.req(DEV, 'GET', '/api/state')[0], 401)
         st, _, _, _ = g.req(BASE, 'POST', '/auth/login', {'username': 'guest1', 'password': 'guest-password-1'})
@@ -366,10 +419,10 @@ class GatewayAuthTest(unittest.TestCase):
         admin = self.env.login_admin()
         lid, token = self._link(admin)
         g = self.env.client()
-        js = g.req(BASE, 'POST', '/auth/guest/redeem', {'token': token, 'username': 'g1', 'password': 'guest-password-1'})[1]
-        st, _, _, _ = admin.req(BASE, 'POST', '/api/admin/grants',
-                                {'user_id': js['user']['id'], 'device_id': self.dev2['id'], 'perm': 'control'})
+        g.req(BASE, 'POST', '/auth/guest/redeem', {'token': token, 'username': 'g1', 'password': 'guest-password-1'})
+        st, _, _, _ = admin.req(BASE, 'POST', f"/api/my/devices/{self.dev2['id']}/shares", {'username': 'g1', 'perm': 'control'})
         self.assertEqual(st, 400)
+        self.assertEqual(g.req(BASE, 'POST', '/api/my/devices', {'name': 'guestmac'})[0], 403, '访客不能绑定设备')
 
     # --- 设备注册 / 接入 ---
     def test_device_register_once(self):
@@ -398,10 +451,10 @@ class GatewayAuthTest(unittest.TestCase):
 
     def test_admin_device_api_and_tls_ask(self):
         admin = self.env.login_admin()
-        st, js, _, _ = admin.req(BASE, 'POST', '/api/admin/devices', {'name': 'mini', 'label': '客厅'})
+        st, js, _, _ = admin.req(BASE, 'POST', '/api/my/devices', {'name': 'mini', 'label': '客厅'})
         self.assertEqual(st, 200)
         self.assertIn(f'register {js["code"]} --gateway http://{BASE}', js['command'])
-        self.assertEqual(admin.req(BASE, 'POST', '/api/admin/devices', {'name': 'mini'})[0], 400)
+        self.assertEqual(admin.req(BASE, 'POST', '/api/my/devices', {'name': 'mini'})[0], 400)
         c = self.env.client()
         self.assertEqual(c.req(BASE, 'GET', f'/__gw/tls-ask?domain=mini.{BASE}')[0], 200)
         self.assertEqual(c.req(BASE, 'GET', f'/__gw/tls-ask?domain={BASE}')[0], 200)

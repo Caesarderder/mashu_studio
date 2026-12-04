@@ -133,7 +133,8 @@ class Gateway:
         t = self.hub.get(d['id'])
         return {'id': d['id'], 'name': d['name'], 'label': d['label'] or '', 'online': t is not None,
                 'last_seen': d['last_seen'], 'disabled': bool(d['disabled']), 'registered': bool(d['key_hash']),
-                'perm': perm, 'url': self.cfg.device_origin(d['name']),
+                'perm': perm, 'url': self.cfg.device_origin(d['name']), 'owner': d.get('owner') or '',
+                'owner_id': d['owner_id'],
                 'connector': (t.hello.get('connector') if t else '') or ''}
 
     # ---------- 主站 ----------
@@ -160,16 +161,16 @@ class Gateway:
         route('POST', r'/api/admin/users/(\d+)', self.api_user_update)
         route('DELETE', r'/api/admin/users/(\d+)', self.api_user_delete)
         route('POST', r'/api/admin/users/(\d+)/kick', self.api_user_kick)
-        route('GET', r'/api/admin/devices', self.api_admin_devices)
-        route('POST', r'/api/admin/devices', self.api_device_create)
-        route('POST', r'/api/admin/devices/(\d+)', self.api_device_update)
-        route('POST', r'/api/admin/devices/(\d+)/code', self.api_device_code)
-        route('DELETE', r'/api/admin/devices/(\d+)', self.api_device_delete)
-        route('POST', r'/api/admin/grants', self.api_grant_set)
-        route('POST', r'/api/admin/grants/delete', self.api_grant_delete)
-        route('GET', r'/api/admin/guest-links', self.api_links)
-        route('POST', r'/api/admin/guest-links', self.api_link_create)
-        route('POST', r'/api/admin/guest-links/(\d+)/revoke', self.api_link_revoke)
+        route('GET', r'/api/my/devices', self.api_my_devices)
+        route('POST', r'/api/my/devices', self.api_device_create)
+        route('POST', r'/api/my/devices/(\d+)', self.api_device_update)
+        route('POST', r'/api/my/devices/(\d+)/code', self.api_device_code)
+        route('DELETE', r'/api/my/devices/(\d+)', self.api_device_delete)
+        route('POST', r'/api/my/devices/(\d+)/shares', self.api_share_set)
+        route('POST', r'/api/my/devices/(\d+)/shares/delete', self.api_share_delete)
+        route('GET', r'/api/my/guest-links', self.api_links)
+        route('POST', r'/api/my/guest-links', self.api_link_create)
+        route('POST', r'/api/my/guest-links/(\d+)/revoke', self.api_link_revoke)
         route('GET', r'/api/admin/audit', self.api_audit)
         route('POST', r'/device/register', self.api_device_register, origin=False)
         return R
@@ -358,7 +359,10 @@ class Gateway:
         for d in self.store.devices():
             perm = self.store.device_perm(u, d)
             if perm:
-                out.append(self.device_view(d, perm))
+                v = self.device_view(d, perm)
+                v['mine'] = d['owner_id'] == u['id']
+                out.append(v)
+        out.sort(key=lambda v: (not v['mine'], v['owner'], v['name']))
         return json_response({'devices': out})
 
     async def api_device_open(self, req, name):
@@ -375,13 +379,16 @@ class Gateway:
     # --- 管理：账号 ---
     async def api_users(self, req):
         self.require(req, admin=True)
-        grants = {}
+        grants, owned = {}, {}
         for g in self.store.grants():
             grants.setdefault(g['user_id'], []).append({'device_id': g['device_id'], 'device': g['device'], 'perm': g['perm']})
+        for d in self.store.devices():
+            owned.setdefault(d['owner_id'], []).append(d['name'])
         out = []
         for u in self.store.users():
             v = self.user_view(u)
             v['grants'] = grants.get(u['id'], [])
+            v['owned'] = owned.get(u['id'], [])
             v['active'] = self.store.user_active(u)
             v['sessions'] = len([x for x in self.store.sessions_of(u['id']) if x['kind'] == 'main'])
             out.append(v)
@@ -425,6 +432,8 @@ class Gateway:
         if uid == me['id']:
             return json_response({'error': '不能删除自己'}, 400)
         u = self.store.user(uid)
+        for d in self.store.devices_owned(uid):
+            await self.hub.drop(d['id'])
         self.store.delete_user(uid)
         self.store.audit('user_delete', user=me['username'], ip=req.client_ip, detail=u['username'] if u else str(uid))
         return json_response({'ok': True})
@@ -439,95 +448,132 @@ class Gateway:
         self.store.audit('user_kick', user=me['username'], ip=req.client_ip, detail=u['username'])
         return json_response({'ok': True})
 
-    # --- 管理：设备 ---
-    async def api_admin_devices(self, req):
-        self.require(req, admin=True)
-        return json_response({'devices': [self.device_view(d, 'control') for d in self.store.devices()]})
+    # --- 我的设备（主人管理；管理员可看全部、可停用 / 删除任何设备，但不能替别人分享） ---
+    def _owned_device(self, me, did, admin_ok=False):
+        d = self.store.device(_int(did))
+        if not d:
+            raise HTTPError(404, '没有这台设备')
+        if d['owner_id'] != me['id'] and not (admin_ok and me['role'] == 'admin'):
+            raise HTTPError(403, '只有设备主人可以操作')
+        return d
+
+    def _member(self, req):
+        s, me = self.require(req)
+        if me['role'] == 'guest':
+            raise HTTPError(403, '访客不能绑定或分享设备')
+        return s, me
+
+    def owned_view(self, d):
+        v = self.device_view(d, 'control')
+        v['shares'] = self.store.shares(d['id'])
+        return v
+
+    async def api_my_devices(self, req):
+        s, me = self._member(req)
+        mine = [self.owned_view(d) for d in self.store.devices_owned(me['id'])]
+        others = []
+        if me['role'] == 'admin':
+            others = [self.device_view(d, None) for d in self.store.devices() if d['owner_id'] != me['id']]
+        return json_response({'devices': mine, 'others': others})
 
     async def api_device_create(self, req):
-        s, me = self.require(req, admin=True)
+        s, me = self._member(req)
         data = req.json()
-        d = self.store.create_device(str(data.get('name') or ''), str(data.get('label') or ''))
+        d = self.store.create_device(str(data.get('name') or ''), str(data.get('label') or ''), owner_id=me['id'])
         code = self.store.new_device_code(d['id'])
         self.store.audit('device_create', user=me['username'], ip=req.client_ip, device=d['name'])
-        return json_response({'device': self.device_view(d, 'control'), 'code': code,
+        return json_response({'device': self.owned_view(self.store.device_by_name(d['name'])), 'code': code,
                               'command': self.register_command(code)})
 
     def register_command(self, code):
         return f'bin/mashu-remote register {code} --gateway {self.cfg.main_origin} && bin/mashu-remote install'
 
     async def api_device_update(self, req, did):
-        s, me = self.require(req, admin=True)
-        did = _int(did)
+        s, me = self._member(req)
         data = req.json()
-        if not self.store.device(did):
-            return json_response({'error': '没有这台设备'}, 404)
-        d = self.store.update_device(did, label=data.get('label'), disabled=data.get('disabled'))
+        d = self._owned_device(me, did, admin_ok=set(data) <= {'disabled'})
+        d = self.store.update_device(d['id'], label=data.get('label'), disabled=data.get('disabled'))
         if data.get('disabled'):
-            await self.hub.drop(did)
+            await self.hub.drop(d['id'])
         self.store.audit('device_update', user=me['username'], ip=req.client_ip, device=d['name'],
                          detail=','.join(data))
-        return json_response({'device': self.device_view(d, 'control')})
+        return json_response({'ok': True})
 
     async def api_device_code(self, req, did):
-        s, me = self.require(req, admin=True)
-        d = self.store.device(_int(did))
-        if not d:
-            return json_response({'error': '没有这台设备'}, 404)
+        s, me = self._member(req)
+        d = self._owned_device(me, did)
         code = self.store.new_device_code(d['id'])
         self.store.audit('device_code', user=me['username'], ip=req.client_ip, device=d['name'])
         return json_response({'code': code, 'command': self.register_command(code)})
 
     async def api_device_delete(self, req, did):
-        s, me = self.require(req, admin=True)
-        d = self.store.device(_int(did))
-        if not d:
-            return json_response({'error': '没有这台设备'}, 404)
+        s, me = self._member(req)
+        d = self._owned_device(me, did, admin_ok=True)
         await self.hub.drop(d['id'])
         self.store.delete_device(d['id'])
         self.store.audit('device_delete', user=me['username'], ip=req.client_ip, device=d['name'])
         return json_response({'ok': True})
 
-    # --- 管理：授权 ---
-    async def api_grant_set(self, req):
-        s, me = self.require(req, admin=True)
+    # --- 分享：主人把自己的设备分享给其他账号 ---
+    async def api_share_set(self, req, did):
+        s, me = self._member(req)
+        d = self._owned_device(me, did)
         data = req.json()
-        uid, did = _int(data.get('user_id')), _int(data.get('device_id'))
-        u = self.store.user(uid)
-        if u and u['role'] == 'guest':
-            return json_response({'error': '访客的设备由访客链接决定'}, 400)
-        self.store.set_grant(uid, did, str(data.get('perm') or 'read'))
-        self.store.audit('grant_set', user=me['username'], ip=req.client_ip,
-                         detail=f"user {uid} device {did} {data.get('perm')}")
-        return json_response({'ok': True})
+        target = self.store.user_by_name(str(data.get('username') or ''))
+        if not target or not self.store.user_active(target):
+            return json_response({'error': '没有这个账号'}, 404)
+        if target['id'] == me['id']:
+            return json_response({'error': '不用分享给自己'}, 400)
+        if target['role'] == 'guest':
+            return json_response({'error': '访客不能直接分享，请用访客链接'}, 400)
+        perm = str(data.get('perm') or 'read')
+        self.store.set_grant(target['id'], d['id'], perm)
+        if perm == 'read':     # 降成只读即时生效：重新进设备
+            self._kill_device_sessions(target['id'], d['id'])
+        self.store.audit('share_set', user=me['username'], ip=req.client_ip, device=d['name'],
+                         detail=f"{target['username']} {perm}")
+        return json_response({'ok': True, 'shares': self.store.shares(d['id'])})
 
-    async def api_grant_delete(self, req):
-        s, me = self.require(req, admin=True)
-        data = req.json()
-        uid, did = _int(data.get('user_id')), _int(data.get('device_id'))
-        self.store.delete_grant(uid, did)
-        # 收回授权即时生效：删掉该用户在这台设备上的设备会话
+    async def api_share_delete(self, req, did):
+        s, me = self._member(req)
+        d = self._owned_device(me, did)
+        uid = _int(req.json().get('user_id'))
+        self.store.delete_grant(uid, d['id'])
+        self._kill_device_sessions(uid, d['id'])
+        target = self.store.user(uid)
+        self.store.audit('share_delete', user=me['username'], ip=req.client_ip, device=d['name'],
+                         detail=target['username'] if target else str(uid))
+        return json_response({'ok': True, 'shares': self.store.shares(d['id'])})
+
+    def _kill_device_sessions(self, uid, did):
         self.store.x("DELETE FROM sessions WHERE user_id=? AND device_id=? AND kind='device'", (uid, did))
-        self.store.audit('grant_delete', user=me['username'], ip=req.client_ip, detail=f'user {uid} device {did}')
-        return json_response({'ok': True})
 
-    # --- 管理：访客链接 ---
+    # --- 访客链接：主人给自己的设备发；管理员能看到并撤销全部 ---
     def link_view(self, link):
         v = dict(link)
         v.pop('token_hash', None)
         v['devices'] = json.loads(link['devices'])
+        v['device_names'] = [d['name'] for d in (self.store.device(i) for i in v['devices']) if d]
         v['usable'] = self.store.guest_link_usable(link)
+        creator = self.store.user(link['created_by']) if link['created_by'] else None
+        v['creator'] = creator['username'] if creator else ''
         v['guests'] = [x['username'] for x in self.store.q('SELECT username FROM users WHERE guest_link_id=?', (link['id'],))]
         return v
 
     async def api_links(self, req):
-        self.require(req, admin=True)
-        return json_response({'links': [self.link_view(x) for x in self.store.guest_links()]})
+        s, me = self._member(req)
+        links = self.store.guest_links()
+        if me['role'] != 'admin':
+            links = [x for x in links if x['created_by'] == me['id']]
+        return json_response({'links': [self.link_view(x) for x in links]})
 
     async def api_link_create(self, req):
-        s, me = self.require(req, admin=True)
+        s, me = self._member(req)
         data = req.json()
-        link, token = self.store.create_guest_link(me['id'], data.get('devices') or [], str(data.get('perm') or 'read'),
+        ids = data.get('devices') or []
+        for did in ids:
+            self._owned_device(me, did)
+        link, token = self.store.create_guest_link(me['id'], ids, str(data.get('perm') or 'read'),
                                                    data.get('ttl_hours') or 24, data.get('max_uses') or 1,
                                                    str(data.get('label') or ''))
         self.store.audit('guest_link_create', user=me['username'], ip=req.client_ip,
@@ -535,8 +581,13 @@ class Gateway:
         return json_response({'link': self.link_view(link), 'url': f'{self.cfg.main_origin}/guest/{token}'})
 
     async def api_link_revoke(self, req, lid):
-        s, me = self.require(req, admin=True)
-        self.store.revoke_guest_link(_int(lid))
+        s, me = self._member(req)
+        link = self.store.guest_link(_int(lid))
+        if not link:
+            return json_response({'error': '没有这个链接'}, 404)
+        if link['created_by'] != me['id'] and me['role'] != 'admin':
+            return json_response({'error': '只能撤销自己发的链接'}, 403)
+        self.store.revoke_guest_link(link['id'])
         self.store.audit('guest_link_revoke', user=me['username'], ip=req.client_ip, detail=f'#{lid}')
         return json_response({'ok': True})
 

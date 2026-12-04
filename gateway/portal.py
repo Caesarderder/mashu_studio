@@ -140,12 +140,13 @@ function alertBox(msg) { const el = $('#toast'); el.textContent = msg; el.hidden
 // ---------- 主界面 ----------
 function shell() {
   const tabs = [['devices','设备']];
-  if (ME.role === 'admin') tabs.push(['users','账号'], ['adevices','设备管理'], ['links','访客链接'], ['audit','审计']);
-  tabs.push(['me','我的']);
+  if (ME.role !== 'guest') tabs.push(['mydev','我的设备'], ['links','访客链接']);
+  if (ME.role === 'admin') tabs.push(['users','账号'], ['audit','审计']);
+  tabs.push(['me','个人设置']);
   view(`<div class="tabs">${tabs.map(([k,n])=>`<button data-tab="${k}" class="${TAB===k?'on':''}">${n}</button>`).join('')}</div>
   <div id="pane"></div>`);
   document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { TAB = b.dataset.tab; shell(); });
-  ({devices: devicesPane, users: usersPane, adevices: adminDevicesPane, links: linksPane, audit: auditPane, me: mePane}[TAB] || devicesPane)()
+  ({devices: devicesPane, mydev: myDevicesPane, users: usersPane, links: linksPane, audit: auditPane, me: mePane}[TAB] || devicesPane)()
     .catch(e => { if (e.status === 401) loginView('登录已过期，请重新登录'); else $('#pane').innerHTML = `<p class="err">${esc(e.message)}</p>`; });
 }
 
@@ -156,53 +157,102 @@ async function openDevice(name, sameTab) {
   catch (e) { if (w) w.close(); alertBox(e.message); }
 }
 
+function devCard(d) {
+  return `<div class="dev">
+    <div class="nm"><span class="dot ${d.online?'on':''}"></span>${esc(d.label || d.name)}</div>
+    <div class="host">${esc(d.url.replace(/^https?:\/\//,''))}</div>
+    <div><span class="tag ${d.online?'':'mute'}">${d.online?'在线':'离线 · '+ago(d.last_seen)}</span><span class="tag mute">${d.mine?'我的':PERM[d.perm]}</span>
+    ${d.mine?'':`<span class="mute">来自 ${esc(d.owner)}</span>`}</div>
+    <div class="row" style="margin-top:6px"><button class="pri sm" data-open="${esc(d.name)}">打开</button></div></div>`;
+}
+
 async function devicesPane() {
   const p = $('#pane');
   const r = await api('/api/devices'); DEVS = r.devices;
   if (!p.isConnected) return;
-  if (!DEVS.length) { p.innerHTML = `<div class="card"><p class="mute">还没有可访问的设备。${ME.role==='admin'?'到「设备管理」里添加一台。':'请联系管理员授权。'}</p></div>`; return; }
-  p.innerHTML = `<div class="devs">${DEVS.map(d => `<div class="dev">
-    <div class="nm"><span class="dot ${d.online?'on':''}"></span>${esc(d.label || d.name)}</div>
-    <div class="host">${esc(d.url.replace(/^https?:\/\//,''))}</div>
-    <div><span class="tag ${d.online?'':'mute'}">${d.online?'在线':'离线 · '+ago(d.last_seen)}</span><span class="tag mute">${PERM[d.perm]}</span></div>
-    <div class="row" style="margin-top:6px"><button class="pri sm" data-open="${esc(d.name)}">打开</button></div></div>`).join('')}</div>
-    <p class="mute">每台设备在独立的子域名里打开，可以同时开多台互不干扰。</p>`;
+  const mine = DEVS.filter(d => d.mine), shared = DEVS.filter(d => !d.mine);
+  if (!DEVS.length) { p.innerHTML = `<div class="card"><p class="mute">还没有可访问的设备。${ME.role!=='guest'?'到「我的设备」里绑定一台开着麻薯的电脑，或者请别人把设备分享给你。':'请联系分享链接的人。'}</p></div>`; return; }
+  p.innerHTML = (mine.length ? `<h3>我的设备</h3><div class="devs">${mine.map(devCard).join('')}</div>` : '') +
+    (shared.length ? `<h3>分享给我的</h3><div class="devs">${shared.map(devCard).join('')}</div>` : '') +
+    `<p class="mute">每台设备在独立的子域名里打开，可以同时开多台互不干扰。</p>`;
   p.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openDevice(b.dataset.open));
   clearTimeout(timer); timer = setTimeout(() => { if (TAB === 'devices' && ME) devicesPane().catch(()=>{}); }, 15000);
 }
 
+async function myDevicesPane() {
+  const p = $('#pane');
+  const d = await api('/api/my/devices');
+  if (!p.isConnected) return;
+  const status = x => `<span class="dot ${x.online?'on':''}"></span><b>${esc(x.name)}</b><span class="mute">${esc(x.label)}</span>
+    ${x.registered?'':'<span class="tag mute">未注册</span>'}${x.disabled?'<span class="tag bad">已停用</span>':''}
+    <span class="mute">${x.online?'在线':'最后在线 '+ago(x.last_seen)}</span>`;
+  p.innerHTML = `<div class="card"><h2>绑定一台设备</h2>
+    <p class="mute">在要接入的电脑（开着麻薯）上执行生成的命令即可绑定到你的账号。设备名会成为子域名（例如 studio → studio.${esc(location.hostname)}），只能用小写字母、数字和 -。</p>
+    <form id="df" class="row"><input class="grow" name="name" placeholder="设备名，如 studio" autocapitalize="off" required>
+    <input class="grow" name="label" placeholder="显示名（可选），如 工作室 Mac"><button class="pri">生成绑定命令</button></form>
+    <div class="err" id="derr"></div><div id="dcode"></div></div>
+  <div class="card list"><h2>我的设备</h2>${d.devices.map(x => `<div class="item" data-did="${x.id}">
+    <div class="row">${status(x)}</div>
+    <div class="mute" style="margin:6px 0">分享给：${x.shares.map(s => `<span class="tag">${esc(s.username)} · ${PERM[s.perm]}
+      <a href="#" data-unshare="${s.user_id}" title="取消分享">×</a></span>`).join('') || '还没分享给任何人'}</div>
+    <div class="row"><input class="grow" data-suser placeholder="对方用户名" autocapitalize="off">
+      <select data-sperm style="width:auto"><option value="read">只读</option><option value="control">可控制</option></select>
+      <button class="sm pri" data-act="share">分享</button></div>
+    <div class="row" style="margin-top:6px"><button class="sm" data-act="code">重新绑定（新命令）</button>
+    <button class="sm" data-act="toggle">${x.disabled?'启用':'停用'}</button><button class="sm bad" data-act="del">删除</button></div>
+    <div data-code></div></div>`).join('') || '<p class="mute">还没有绑定设备</p>'}</div>
+  ${ME.role==='admin' && d.others.length ? `<div class="card list"><h2>其他人的设备（管理员）</h2>
+    <p class="mute">管理员只能停用或删除，不能访问或替主人分享。</p>${d.others.map(x => `<div class="item" data-did="${x.id}" data-other>
+    <div class="row">${status(x)}<span class="tag mute">主人 ${esc(x.owner)}</span></div>
+    <div class="row" style="margin-top:6px"><button class="sm" data-act="toggle">${x.disabled?'启用':'停用'}</button>
+    <button class="sm bad" data-act="del">删除</button></div></div>`).join('')}</div>` : ''}`;
+  const showCode = (el, r) => el.innerHTML = `<div class="secret"><div class="mute">1 小时内有效、只能用一次。在那台电脑的麻薯目录里执行：</div>
+    <div class="mono">${esc(r.command)}</div></div>`;
+  $('#df').onsubmit = async ev => { ev.preventDefault();
+    try { const r = await api('/api/my/devices', Object.fromEntries(new FormData(ev.target))); await myDevicesPane(); showCode($('#dcode'), r); }
+    catch (e) { $('#derr').textContent = e.message; } };
+  p.querySelectorAll('[data-did]').forEach(item => {
+    const id = item.dataset.did;
+    item.querySelectorAll('[data-unshare]').forEach(a => a.onclick = async ev => { ev.preventDefault();
+      await api(`/api/my/devices/${id}/shares/delete`, {user_id: +a.dataset.unshare}).catch(e => alertBox(e.message)); myDevicesPane(); });
+    item.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
+      try {
+        if (b.dataset.act === 'share') { await api(`/api/my/devices/${id}/shares`, {username: $('[data-suser]', item).value.trim(), perm: $('[data-sperm]', item).value}); return myDevicesPane(); }
+        if (b.dataset.act === 'code') return showCode($('[data-code]', item), await api(`/api/my/devices/${id}/code`, {}));
+        if (b.dataset.act === 'toggle') { await api(`/api/my/devices/${id}`, {disabled: b.textContent === '停用'}); return myDevicesPane(); }
+        if (b.dataset.act === 'del') return confirmBtn(b, async () => { await api(`/api/my/devices/${id}`, undefined, 'DELETE').catch(e => alertBox(e.message)); myDevicesPane(); });
+      } catch (e) { alertBox(e.message); }
+    });
+  });
+}
+
 async function usersPane() {
   const p = $('#pane');
-  const [u, d] = await Promise.all([api('/api/admin/users'), api('/api/admin/devices')]);
+  const u = await api('/api/admin/users');
   if (!p.isConnected) return;
-  const devOpts = d.devices.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join('');
   $('#pane').innerHTML = `<div class="card"><h2>新建账号</h2><form id="uf" class="row">
     <input class="grow" name="username" placeholder="用户名" autocapitalize="off" required>
     <input class="grow" name="password" type="password" placeholder="初始密码（≥10 位）" autocomplete="new-password" required>
     <select name="role" style="width:auto"><option value="member">成员</option><option value="admin">管理员</option></select>
-    <button class="pri">创建</button></form><div class="err" id="uerr"></div></div>
+    <button class="pri">创建</button></form><div class="err" id="uerr"></div>
+    <p class="mute">每个账号都可以绑定自己的设备，再把设备分享给别的账号。</p></div>
   <div class="card list">${u.users.map(x => `<div class="item" data-uid="${x.id}">
     <div class="row"><b>${esc(x.username)}</b><span class="tag">${ROLE[x.role]}</span>
     ${x.totp_enabled?'<span class="tag">TOTP</span>':''}${x.active?'':'<span class="tag bad">'+(x.disabled?'已停用':'已失效')+'</span>'}
     <span class="mute">${x.sessions} 个登录${x.note?' · '+esc(x.note):''}</span></div>
-    <div class="mute" style="margin:4px 0">${x.role==='admin'?'管理员可访问全部设备':(x.grants.map(g=>`<span class="tag">${esc(g.device)} · ${PERM[g.perm]}
-      ${x.role!=='guest'?`<a href="#" data-ungrant="${g.device_id}">×</a>`:''}</span>`).join('') || '未授权任何设备')}</div>
-    <div class="row">${x.role==='member'?`<select class="sm" data-gdev style="width:auto">${devOpts}</select>
-      <select data-gperm style="width:auto"><option value="read">只读</option><option value="control">可控制</option></select>
-      <button class="sm" data-act="grant">授权</button>`:''}
-      ${x.id!==ME.id?`<button class="sm" data-act="kick">踢下线</button>
+    <div class="mute" style="margin:4px 0">${x.owned.length?'拥有：'+x.owned.map(n=>`<span class="tag">${esc(n)}</span>`).join(''):''}
+      ${x.grants.length?' 可访问：'+x.grants.map(g=>`<span class="tag mute">${esc(g.device)} · ${PERM[g.perm]}</span>`).join(''):''}
+      ${!x.owned.length && !x.grants.length ? '没有设备' : ''}</div>
+    <div class="row">${x.id!==ME.id?`<button class="sm" data-act="kick">踢下线</button>
       <button class="sm" data-act="toggle">${x.disabled?'启用':'停用'}</button>
       <button class="sm" data-act="pw">重置密码</button>${x.totp_enabled?'<button class="sm" data-act="rtotp">重置 TOTP</button>':''}
-      <button class="sm bad" data-act="del">删除</button>`:'<span class="mute">（你自己）</span>'}</div></div>`).join('')}</div>`;
+      <button class="sm bad" data-act="del" title="名下设备会一起删除">删除</button>`:'<span class="mute">（你自己）</span>'}</div></div>`).join('')}</div>`;
   $('#uf').onsubmit = async ev => { ev.preventDefault();
     try { await api('/api/admin/users', Object.fromEntries(new FormData(ev.target))); shell(); } catch (e) { $('#uerr').textContent = e.message; } };
   document.querySelectorAll('[data-uid]').forEach(item => {
     const uid = item.dataset.uid;
-    item.querySelectorAll('[data-ungrant]').forEach(a => a.onclick = async ev => { ev.preventDefault();
-      await api('/api/admin/grants/delete', {user_id: +uid, device_id: +a.dataset.ungrant}).catch(e => alertBox(e.message)); shell(); });
     item.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
       const act = b.dataset.act, run = async fn => { try { await fn(); shell(); } catch (e) { alertBox(e.message); } };
-      if (act === 'grant') return run(() => api('/api/admin/grants', {user_id: +uid, device_id: +$('[data-gdev]', item).value, perm: $('[data-gperm]', item).value}));
       if (act === 'kick') return run(() => api(`/api/admin/users/${uid}/kick`, {}));
       if (act === 'toggle') return run(() => api(`/api/admin/users/${uid}`, {disabled: b.textContent === '停用'}));
       if (act === 'rtotp') return confirmBtn(b, () => run(() => api(`/api/admin/users/${uid}`, {reset_totp: true})));
@@ -214,47 +264,14 @@ async function usersPane() {
   });
 }
 
-async function adminDevicesPane() {
-  const p = $('#pane');
-  const d = await api('/api/admin/devices');
-  if (!p.isConnected) return;
-  $('#pane').innerHTML = `<div class="card"><h2>添加设备</h2>
-    <p class="mute">设备名会成为子域名（例如 studio → studio.${esc(location.hostname)}），只能用小写字母、数字和 -。</p>
-    <form id="df" class="row"><input class="grow" name="name" placeholder="设备名，如 studio" autocapitalize="off" required>
-    <input class="grow" name="label" placeholder="显示名（可选），如 工作室 Mac"><button class="pri">添加并生成设备码</button></form>
-    <div class="err" id="derr"></div><div id="dcode"></div></div>
-  <div class="card list">${d.devices.map(x => `<div class="item" data-did="${x.id}">
-    <div class="row"><span class="dot ${x.online?'on':''}"></span><b>${esc(x.name)}</b><span class="mute">${esc(x.label)}</span>
-    ${x.registered?'':'<span class="tag mute">未注册</span>'}${x.disabled?'<span class="tag bad">已停用</span>':''}
-    <span class="mute">${x.online?'在线 '+esc(x.connector):'最后在线 '+ago(x.last_seen)}</span></div>
-    <div class="row" style="margin-top:6px"><button class="sm" data-act="code">新设备码</button>
-    <button class="sm" data-act="toggle">${x.disabled?'启用':'停用'}</button><button class="sm bad" data-act="del">删除</button></div>
-    <div data-code></div></div>`).join('') || '<p class="mute">还没有设备</p>'}</div>`;
-  const showCode = (el, r) => el.innerHTML = `<div class="secret"><div class="mute">设备码 1 小时内有效、只能用一次。在那台 Mac 的麻薯目录里执行：</div>
-    <div class="mono">${esc(r.command)}</div></div>`;
-  $('#df').onsubmit = async ev => { ev.preventDefault();
-    try { const r = await api('/api/admin/devices', Object.fromEntries(new FormData(ev.target))); ev.target.reset(); showCode($('#dcode'), r); }
-    catch (e) { $('#derr').textContent = e.message; } };
-  document.querySelectorAll('[data-did]').forEach(item => {
-    const id = item.dataset.did;
-    item.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
-      try {
-        if (b.dataset.act === 'code') return showCode($('[data-code]', item), await api(`/api/admin/devices/${id}/code`, {}));
-        if (b.dataset.act === 'toggle') { await api(`/api/admin/devices/${id}`, {disabled: b.textContent === '停用'}); return shell(); }
-        if (b.dataset.act === 'del') return confirmBtn(b, async () => { await api(`/api/admin/devices/${id}`, undefined, 'DELETE'); shell(); });
-      } catch (e) { alertBox(e.message); }
-    });
-  });
-}
-
 async function linksPane() {
   const p = $('#pane');
-  const [l, d] = await Promise.all([api('/api/admin/guest-links'), api('/api/admin/devices')]);
+  const [l, d] = await Promise.all([api('/api/my/guest-links'), api('/api/my/devices')]);
   if (!p.isConnected) return;
-  const names = Object.fromEntries(d.devices.map(x => [x.id, x.name]));
-  $('#pane').innerHTML = `<div class="card"><h2>生成访客链接</h2><form id="lf2">
-    <label>可访问的设备</label><div class="row">${d.devices.map(x => `<label class="row" style="margin:0;color:inherit">
-      <input type="checkbox" name="dev" value="${x.id}"> ${esc(x.name)}</label>`).join('') || '<span class="mute">先添加设备</span>'}</div>
+  $('#pane').innerHTML = `<div class="card"><h2>生成访客链接</h2>
+    <p class="mute">给没有账号的人临时访问你的设备：对方打开链接自己设个密码就能用，到期或撤销后立即失效。</p><form id="lf2">
+    <label>可访问的设备（只能选你自己的）</label><div class="row">${d.devices.map(x => `<label class="row" style="margin:0;color:inherit">
+      <input type="checkbox" name="dev" value="${x.id}"> ${esc(x.name)}</label>`).join('') || '<span class="mute">先在「我的设备」里绑定设备</span>'}</div>
     <div class="row"><div class="grow"><label>权限</label><select name="perm"><option value="read">只读</option><option value="control">可控制</option></select></div>
     <div class="grow"><label>有效期（小时）</label><input name="ttl_hours" type="number" value="24" min="1" max="2160"></div>
     <div class="grow"><label>可用次数（能建几个访客账号）</label><input name="max_uses" type="number" value="1" min="1" max="100"></div></div>
@@ -262,17 +279,17 @@ async function linksPane() {
     <div class="err" id="lerr2"></div><button class="pri">生成</button></form><div id="lurl"></div></div>
   <div class="card list">${l.links.map(x => `<div class="item"><div class="row"><b>#${x.id}</b><span class="mute">${esc(x.label)}</span>
     ${x.usable?'<span class="tag">可用</span>':`<span class="tag mute">${x.revoked?'已撤销':(x.expires*1000<Date.now()?'已过期':'已用完')}</span>`}
-    <span class="tag mute">${PERM[x.perm]}</span></div>
-    <div class="mute">设备：${x.devices.map(i => esc(names[i]||('#'+i))).join('、')} · 已用 ${x.uses}/${x.max_uses} · 到期 ${fmt(x.expires)}
+    <span class="tag mute">${PERM[x.perm]}</span>${x.creator!==ME.username?`<span class="mute">由 ${esc(x.creator)} 发出</span>`:''}</div>
+    <div class="mute">设备：${x.device_names.map(esc).join('、')} · 已用 ${x.uses}/${x.max_uses} · 到期 ${fmt(x.expires)}
     ${x.guests.length?'<br>访客：'+x.guests.map(esc).join('、'):''}</div>
     ${x.revoked?'':`<button class="sm bad" data-revoke="${x.id}">撤销（访客立即失效）</button>`}</div>`).join('') || '<p class="mute">还没有访客链接</p>'}</div>`;
   $('#lf2').onsubmit = async ev => { ev.preventDefault(); const f = new FormData(ev.target);
     const b = {devices: f.getAll('dev').map(Number), perm: f.get('perm'), ttl_hours: +f.get('ttl_hours'), max_uses: +f.get('max_uses'), label: f.get('label')};
-    try { const r = await api('/api/admin/guest-links', b); await linksPane();
+    try { const r = await api('/api/my/guest-links', b); await linksPane();
       $('#lurl').innerHTML = `<div class="secret"><div class="mute">链接只显示这一次，复制发给访客：</div><div class="mono">${esc(r.url)}</div></div>`;
     } catch (e) { $('#lerr2').textContent = e.message; } };
   document.querySelectorAll('[data-revoke]').forEach(b => b.onclick = () => confirmBtn(b, async () => {
-    await api(`/api/admin/guest-links/${b.dataset.revoke}/revoke`, {}).catch(e => alertBox(e.message)); shell(); }));
+    await api(`/api/my/guest-links/${b.dataset.revoke}/revoke`, {}).catch(e => alertBox(e.message)); shell(); }));
 }
 
 async function auditPane() {

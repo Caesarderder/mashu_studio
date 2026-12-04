@@ -215,8 +215,8 @@ class GatewayEnv:
         self.clock.advance(31)
         return c
 
-    def add_device(self, name):
-        d = self.lt.call(self.store.create_device, name)
+    def add_device(self, name, owner=None):
+        d = self.lt.call(self.store.create_device, name, '', owner_id=owner or self.admin_id)
         code = self.lt.call(self.store.new_device_code, d['id'])
         return d, code
 

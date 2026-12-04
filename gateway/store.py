@@ -22,7 +22,7 @@ CREATE TABLE IF NOT EXISTS users(
   totp_last INTEGER, disabled INTEGER NOT NULL DEFAULT 0, guest_link_id INTEGER, created REAL NOT NULL, note TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS devices(
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, label TEXT DEFAULT '', key_hash TEXT,
-  created REAL NOT NULL, last_seen REAL, disabled INTEGER NOT NULL DEFAULT 0);
+  created REAL NOT NULL, last_seen REAL, disabled INTEGER NOT NULL DEFAULT 0, owner_id INTEGER);
 CREATE TABLE IF NOT EXISTS device_codes(
   code_hash TEXT PRIMARY KEY, device_id INTEGER NOT NULL, expires REAL NOT NULL, used INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS grants(
@@ -65,6 +65,17 @@ class Store:
             self.conn.execute('PRAGMA journal_mode=WAL')
         self.conn.execute('PRAGMA foreign_keys=ON')
         self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self):
+        cols = {r['name'] for r in self.q('PRAGMA table_info(devices)')}
+        if 'owner_id' not in cols:
+            self.x('ALTER TABLE devices ADD COLUMN owner_id INTEGER')
+        # 旧数据没有主人：归第一个管理员
+        if self.one('SELECT 1 FROM devices WHERE owner_id IS NULL LIMIT 1'):
+            admin = self.one("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1")
+            if admin:
+                self.x('UPDATE devices SET owner_id=? WHERE owner_id IS NULL', (admin['id'],))
 
     def q(self, sql, args=()):
         return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
@@ -133,7 +144,10 @@ class Store:
         if u['role'] == 'admin' and self.admin_count() <= 1:
             raise StoreError('不能删除最后一个管理员')
         self.kill_user_sessions(uid)
+        for d in self.devices_owned(uid):         # 账号删了，它名下的设备一起删（设备密钥随之失效）
+            self.delete_device(d['id'])
         self.x('DELETE FROM grants WHERE user_id=?', (uid,))
+        self.x('UPDATE guest_links SET revoked=1 WHERE created_by=?', (uid,))
         self.x('DELETE FROM users WHERE id=?', (uid,))
 
     def admin_count(self):
@@ -183,7 +197,7 @@ class Store:
         self.x('DELETE FROM login_failures WHERE key=?', (key,))
 
     # ---- 设备 ----
-    def create_device(self, name, label=''):
+    def create_device(self, name, label='', owner_id=None):
         name = (name or '').strip().lower()
         if not DEVICE_NAME_RE.match(name):
             raise StoreError('设备名只能用小写字母、数字和 -（1–32 位，不以 - 开头结尾），会作为子域名')
@@ -191,7 +205,11 @@ class Store:
             raise StoreError('这个设备名保留不用')
         if self.device_by_name(name):
             raise StoreError('设备名已存在')
-        cur = self.x('INSERT INTO devices(name, label, created) VALUES(?,?,?)', (name, (label or '')[:60], self.clock()))
+        owner = self.user(owner_id) if owner_id is not None else None
+        if not owner or owner['role'] == 'guest':
+            raise StoreError('设备必须属于一个正式账号')
+        cur = self.x('INSERT INTO devices(name, label, created, owner_id) VALUES(?,?,?,?)',
+                     (name, (label or '')[:60], self.clock(), owner['id']))
         return self.device(cur.lastrowid)
 
     def device(self, did):
@@ -201,7 +219,15 @@ class Store:
         return self.one('SELECT * FROM devices WHERE name=?', ((name or '').lower(),))
 
     def devices(self):
-        return self.q('SELECT * FROM devices ORDER BY name')
+        return self.q('SELECT d.*, u.username owner FROM devices d LEFT JOIN users u ON u.id=d.owner_id ORDER BY d.name')
+
+    def devices_owned(self, uid):
+        return self.q('SELECT d.*, u.username owner FROM devices d LEFT JOIN users u ON u.id=d.owner_id '
+                      'WHERE d.owner_id=? ORDER BY d.name', (uid,))
+
+    def shares(self, did):
+        return self.q('SELECT g.user_id, g.perm, u.username, u.role FROM grants g JOIN users u ON u.id=g.user_id '
+                      "WHERE g.device_id=? AND u.role!='guest' ORDER BY u.username", (did,))
 
     def update_device(self, did, label=None, disabled=None):
         if label is not None:
@@ -276,10 +302,11 @@ class Store:
         return True
 
     def device_perm(self, u, dev):
-        """账号对设备的权限：'control' / 'read' / None。"""
+        """账号对设备的权限：'control' / 'read' / None。
+        设备主人是 control；其他人（包括管理员）只有被主人分享（或经主人的访客链接）才有权限。"""
         if not dev or dev['disabled'] or not self.user_active(u):
             return None
-        if u['role'] == 'admin':
+        if dev['owner_id'] == u['id']:
             return 'control'
         g = self.one('SELECT perm FROM grants WHERE user_id=? AND device_id=?', (u['id'], dev['id']))
         if not g:
@@ -287,7 +314,7 @@ class Store:
         perm = g['perm']
         if u['role'] == 'guest':
             link = self.guest_link(u['guest_link_id'])
-            if dev['id'] not in json.loads(link['devices'] or '[]'):
+            if dev['id'] not in json.loads(link['devices'] or '[]') or dev['owner_id'] != link['created_by']:
                 return None
             if link['perm'] == 'read':
                 perm = 'read'
