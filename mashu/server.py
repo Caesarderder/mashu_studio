@@ -1112,6 +1112,11 @@ def viewable(conn, p):
             return False      # 点开头目录只给图片 / 视频（项目的 .cache、.local 截图），.ssh / .git 之类一律不给
     if p.name.startswith('.env') or p.suffix in ('.pem', '.key'):
         return False
+    # 麻薯自己的运行状态目录（studio.json 里有网页令牌和各平台账号令牌、studio.db 等）不给看，
+    # 只放行上传目录和功能工作区；否则远程只读用户经 /api/blob 就能拿走密钥（#41）
+    state = studio.HOME.resolve()
+    if (p == state or state in p.parents) and not any((state / d) in p.parents for d in ('uploads', 'worktrees')):
+        return False
     return any(r.resolve() in p.parents for r in roots if r.exists())
 
 
