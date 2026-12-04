@@ -13681,6 +13681,12 @@ def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None
         for d in ('films', 'statusline', 'live'):
             if (home / d).is_dir():
                 shutil.copytree(home / d, ph / d, symlinks=True)
+        # git 缓存（state/cache/feature-git.json）也要带上：线上服务一直是热缓存，不带的话第一次测速永远是冷缓存，
+        # 负载 20 时 all_feature_commits 要 4.6 秒，而线上只要 0.001 秒（12-03 23:29 发布门禁误拦）。
+        cache_src = home / 'cache' / 'feature-git.json'
+        if cache_src.is_file():
+            (ph / 'cache').mkdir(exist_ok=True)
+            shutil.copy2(cache_src, ph / 'cache' / 'feature-git.json')
         copy_s = round(time.time() - t_copy, 3)
 
         r1 = _run_probe_once(code_dir, ph, limit)
