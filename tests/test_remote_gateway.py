@@ -621,7 +621,7 @@ class SelfRegisterTest(unittest.TestCase):
         self.assertFalse(js['must_totp'])
         self.assertEqual(g.req(BASE, 'POST', '/auth/totp/setup', {})[0], 400, '访客不需要也不能开二次验证')
         bob, _ = self._member()
-        self.assertEqual(bob.req(BASE, 'GET', '/api/my/devices')[0], 200, '开发者默认可选，不强制')
+        self.assertEqual(bob.req(BASE, 'GET', '/api/my/devices')[0], 200, '本环境配置只要求管理员时，开发者不强制')
         self.assertTrue(self.env.gw.must_totp({'role': 'admin', 'totp_enabled': 0}))
         self.assertFalse(self.env.gw.must_totp({'role': 'guest', 'totp_enabled': 0}))
         env = GatewayEnv(totp_required_roles=['admin', 'member'])      # 配置里加上 member，开发者也必须开
@@ -682,3 +682,59 @@ class SelfRegisterTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TotpRequiredRolesTest(unittest.TestCase):
+    """用户 #1662：开发者和管理员必须开二次验证，访客不用（默认配置）。"""
+
+    def setUp(self):
+        self.env = GatewayEnv(totp_required_roles=['admin', 'member'])   # 与 gateway/config.py 默认一致
+        self.admin = self.env.login_admin()
+
+    def tearDown(self):
+        self.env.stop()
+
+    def test_default_config_requires_admin_and_member(self):
+        from gateway import config as gwconfig
+        self.assertEqual(gwconfig.DEFAULTS['totp_required_roles'], ['admin', 'member'])
+
+    def _mk(self, name, role):
+        pw = f'{name}-password-1'
+        st, js, _, _ = self.admin.req(BASE, 'POST', '/api/admin/users', {'username': name, 'password': pw, 'role': role})
+        self.assertEqual(st, 200, js)
+        c = self.env.client()
+        st, js, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': name, 'password': pw})
+        self.assertEqual(st, 200, js)
+        return c, js
+
+    def test_member_and_admin_must_bind_totp_after_login(self):
+        for role in ('member', 'admin'):
+            c, js = self._mk(f'u{role}', role)
+            self.assertTrue(js['must_totp'], role)
+            self.assertEqual(c.req(BASE, 'GET', '/api/my/devices')[0], 403, role)
+            st, js, _, _ = c.req(BASE, 'POST', '/auth/totp/setup', {})
+            self.assertEqual(st, 200, js)
+            st, _, _, _ = c.req(BASE, 'POST', '/auth/totp/confirm', {'code': sec.totp(js['secret'], at=self.env.clock())})
+            self.assertEqual(st, 200)
+            self.assertEqual(c.req(BASE, 'GET', '/api/my/devices')[0], 200, f'{role} 绑定后可用')
+            self.assertEqual(c.req(BASE, 'POST', '/auth/totp/disable', {'password': f'u{role}-password-1'})[0], 400,
+                             f'{role} 不能再关闭')
+            self.assertTrue(c.req(BASE, 'GET', '/auth/me')[1]['user']['totp_required'])
+
+    def test_guest_not_required(self):
+        c = self.env.client()
+        st, js, _, _ = c.req(BASE, 'POST', '/auth/register', {'username': 'newbie', 'password': 'guest-password-1'})
+        self.assertEqual(st, 200, js)
+        self.assertFalse(js['must_totp'])
+        self.assertEqual(c.req(BASE, 'GET', '/api/devices')[0], 200)
+        self.assertFalse(c.req(BASE, 'GET', '/auth/me')[1]['user']['totp_required'])
+        self.assertEqual(c.req(BASE, 'POST', '/auth/totp/setup', {})[0], 400)
+
+    def test_upgrade_guest_to_member_requires_totp_on_next_login(self):
+        c = self.env.client()
+        c.req(BASE, 'POST', '/auth/register', {'username': 'newbie', 'password': 'guest-password-1'})
+        uid = self.env.lt.call(self.env.store.user_by_name, 'newbie')['id']
+        self.assertEqual(self.admin.req(BASE, 'POST', f'/api/admin/users/{uid}', {'role': 'member'})[0], 200)
+        st, js, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'newbie', 'password': 'guest-password-1'})
+        self.assertEqual((st, js['must_totp']), (200, True))
+        self.assertEqual(c.req(BASE, 'POST', '/api/my/devices', {'name': 'newmac'})[0], 403)

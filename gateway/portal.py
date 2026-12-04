@@ -152,7 +152,7 @@ async function totpSetup(box, done) {
 }
 function mustTotpView() {
   view(`<div class="card narrow"><h2>先开启二次验证</h2>
-  <p class="mute">管理员账号必须开启二次验证（TOTP）后才能管理设备。</p>${totpBlock('mt')}</div>`);
+  <p class="mute">管理员和开发者账号必须开启二次验证（TOTP）后才能使用设备。</p>${totpBlock('mt')}</div>`);
   $('#mt button').onclick = () => totpSetup($('#mt'), boot).catch(e => alertBox(e.message));
 }
 function alertBox(msg) { const el = $('#toast'); el.textContent = msg; el.hidden = false; setTimeout(() => el.hidden = true, 4000); }
@@ -334,9 +334,9 @@ async function mePane() {
     <label>原密码</label><input name="old" type="password" autocomplete="current-password" required>
     <label>新密码</label><input name="new" type="password" autocomplete="new-password" required>
     <div class="err" id="perr"></div><button class="pri">保存</button></form></div>
-  ${ME.role === 'guest' ? '' : `<div class="card"><h2>二次验证</h2>${ME.totp_enabled ? `<p class="ok">已开启</p>${ME.role!=='admin'?`<div class="row">
-    <input class="grow" id="dpw" type="password" placeholder="输入密码关闭"><button class="sm bad" id="tdis">关闭</button></div>`:'<p class="mute">管理员不能关闭。</p>'}`
-    : `<p class="mute">可选。开启后登录要多输一次验证器 App 里的 6 位数字。</p>${totpBlock('ts')}`}</div>`}
+  ${ME.role === 'guest' ? '' : `<div class="card"><h2>二次验证</h2>${ME.totp_enabled ? `<p class="ok">已开启</p>${!ME.totp_required?`<div class="row">
+    <input class="grow" id="dpw" type="password" placeholder="输入密码关闭"><button class="sm bad" id="tdis">关闭</button></div>`:'<p class="mute">你的身份必须开启二次验证，不能关闭。</p>'}`
+    : `<p class="mute">${ME.totp_required?'你的身份必须开启二次验证。':'可选。'}开启后登录要多输一次验证器 App 里的 6 位数字。</p>${totpBlock('ts')}`}</div>`}
   <div class="card"><h2>登录设备</h2><p class="mute">退出所有地方的登录（包括已经打开的设备页面）。</p><button class="bad" id="lall">全部退出</button></div>`;
   $('#pf').onsubmit = async ev => { ev.preventDefault();
     try { await api('/auth/password', Object.fromEntries(new FormData(ev.target))); ev.target.reset(); alertBox('密码已修改，其他登录已退出'); }

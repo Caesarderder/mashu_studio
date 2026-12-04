@@ -185,7 +185,7 @@ class GatewayEnv:
         self.clock = Clock()
         self.lt = LoopThread()
         opts = dict(base_domain=BASE, public_scheme='http', cookie_secure=False, db_path=':memory:', listen_port=0,
-                    device_timeout=6)
+                    device_timeout=6, totp_required_roles=['admin'])   # 既有用例按旧默认；新默认（含开发者）见 TotpRequiredRolesTest
         opts.update(cfg)
         self.cfg = gwconfig.load(None, **opts)
 

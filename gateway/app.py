@@ -135,8 +135,8 @@ class Gateway:
         return s, u
 
     def totp_needed(self, u):
-        """这个身份是否必须二次验证：默认只有管理员；访客永远不用（也不能开）。"""
-        return u['role'] != 'guest' and u['role'] in (self.cfg.totp_required_roles or ['admin'])
+        """这个身份是否必须二次验证：默认管理员和开发者；访客永远不用（也不能开）。"""
+        return u['role'] != 'guest' and u['role'] in (self.cfg.totp_required_roles or ['admin', 'member'])
 
     def must_totp(self, u):
         return self.totp_needed(u) and not u['totp_enabled']
@@ -146,7 +146,7 @@ class Gateway:
         if not u:
             raise HTTPError(401, '请先登录')
         if self.must_totp(u) and not allow_restricted:
-            raise HTTPError(403, '管理员需要先开启二次验证（TOTP）')
+            raise HTTPError(403, '需要先开启二次验证（TOTP）')
         if admin and u['role'] != 'admin':
             raise HTTPError(403, '只有管理员可以操作')
         return s, u
@@ -154,7 +154,7 @@ class Gateway:
     def user_view(self, u):
         return {'id': u['id'], 'username': u['username'], 'role': u['role'], 'totp_enabled': bool(u['totp_enabled']),
                 'disabled': bool(u['disabled']), 'note': u['note'] or '', 'created': u['created'],
-                'guest_link_id': u['guest_link_id']}
+                'guest_link_id': u['guest_link_id'], 'totp_required': self.totp_needed(u)}
 
     def device_view(self, d, perm=None):
         t = self.hub.get(d['id'])
