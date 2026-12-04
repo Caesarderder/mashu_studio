@@ -66,11 +66,12 @@ remote "test -f /etc/caddy/Caddyfile && cp /etc/caddy/Caddyfile /etc/caddy/Caddy
 remote "install -m 644 /opt/mashu-gateway/$CADDYFILE /etc/caddy/Caddyfile && caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy"
 
 # 7. 防火墙：只开 SSH、80、443（方案 B 改了 HTTPS 端口时自己补开那个端口、可不开 80）
+#    注意：服务器上还跑着别的服务时不要用本步（会挡掉它们的端口），改用 README「IP 模式」的手动步骤。
 remote "command -v ufw >/dev/null || apt-get install -y ufw"
 remote "ufw default deny incoming && ufw default allow outgoing && ufw allow OpenSSH && ufw allow 80/tcp && ufw allow 443/tcp && ufw --force enable"
 
 # 8. 自检
-remote "systemctl is-active mashu-gateway && curl -fsS http://127.0.0.1:8780/healthz"
+remote "systemctl is-active mashu-gateway && curl -fsS -H 'Host: mashu.geekcaesar.com' http://127.0.0.1:8780/healthz"
 
 cat <<'EOF'
 

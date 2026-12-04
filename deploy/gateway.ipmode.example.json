@@ -1,0 +1,14 @@
+{
+  "base_domain": "47.93.141.241",
+  "route_by": "port",
+  "public_scheme": "https",
+  "public_port": 9443,
+  "device_port_base": 9444,
+  "device_port_max": 16,
+  "listen_host": "127.0.0.1",
+  "listen_port": 8780,
+  "db_path": "/var/lib/mashu-gateway/gateway.db",
+  "cookie_secure": true,
+  "trusted_proxies": ["127.0.0.1", "::1"],
+  "deny_paths": ["/api/reveal"]
+}

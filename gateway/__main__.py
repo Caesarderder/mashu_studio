@@ -27,7 +27,7 @@ def _password(args, prompt='密码'):
         return pw
     if not sys.stdin.isatty():
         return sys.stdin.readline().rstrip('\n')
-    a = getpass.getpass(f'{prompt}（≥{sec.MIN_PASSWORD} 位）：')
+    a = getpass.getpass(f'{prompt}：')
     b = getpass.getpass('再输一次：')
     if a != b:
         sys.exit('两次不一致')
@@ -57,6 +57,7 @@ def main(argv=None):
     p = sub.add_parser('init-admin')
     p.add_argument('username')
     p.add_argument('--password-env', action='store_true', help='从环境变量 MASHU_GW_PASSWORD 读密码')
+    p.add_argument('--no-totp', action='store_true', help='不在这里发 TOTP 密钥，首次网页登录时自己扫码开启')
     p = sub.add_parser('device-add')
     p.add_argument('name')
     p.add_argument('--label', default='')
@@ -81,6 +82,9 @@ def main(argv=None):
             if store.admin_count():
                 sys.exit('已经有管理员了；要加账号请登录网页，忘记密码用 passwd')
             u = store.create_user(args.username, _password(args), 'admin', note='init-admin')
+            if args.no_totp:
+                print(f'已创建管理员 {u["username"]}。第一次登录 {cfg.main_origin} 时会要求在网页上扫码开启二次验证。')
+                return 0
             secret = sec.new_totp_secret()
             store.totp_force(u['id'], secret)
             print(f'已创建管理员 {u["username"]}。')
@@ -93,9 +97,10 @@ def main(argv=None):
                 "SELECT * FROM users WHERE role='admin' ORDER BY id LIMIT 1")
             if not owner:
                 sys.exit('没有这个主人账号（先 init-admin）')
-            d = store.create_device(args.name, args.label, owner_id=owner['id'])
+            d = store.create_device(args.name, args.label, owner_id=owner['id'],
+                                    max_slots=cfg.device_port_max if cfg.port_mode else None)
             code = store.new_device_code(d['id'])
-            print(f'设备 {d["name"]} → {cfg.device_origin(d["name"])}')
+            print(f'设备 {d["name"]} → {cfg.device_origin(d)}')
             print(f'在那台 Mac 的麻薯目录执行（1 小时内有效）：\n  bin/mashu-remote register {code} {gw_cmd} && bin/mashu-remote install')
         elif args.cmd == 'device-code':
             d = store.device_by_name(args.name)

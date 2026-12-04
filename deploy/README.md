@@ -41,6 +41,21 @@
 
 用方案 B：`MASHU_GW_CADDYFILE=deploy/Caddyfile.alidns deploy/deploy.sh --apply`。
 
+### 没有域名：IP 模式（当前线上用的方式）
+
+服务器已有别的站点占着 80/443 时，网关用独立端口段、按端口区分设备：主站 `https://<IP>:9443`，设备依次分到 9444–9459（最多 16 台，删设备后端口复用）。
+证书直接用服务器上的 Let's Encrypt IP 证书；不装 Caddy、不开 ufw，只新增 nginx 配置。
+
+1. 传代码：`rsync -az --delete --exclude __pycache__ gateway/ root@<IP>:/opt/mashu-gateway/gateway/`，`deploy/` 同理。
+2. 配置：`deploy/gateway.ipmode.example.json` → `/etc/mashu-gateway/gateway.json`（`route_by: "port"`、`public_port`、`device_port_base`）。
+3. 服务：同上装 `mashu-gateway.service`。
+4. nginx：`deploy/nginx-ipmode.conf` → `/etc/nginx/conf.d/mashu-gateway-ip.conf`，`nginx -t && systemctl reload nginx`。
+5. 阿里云安全组入方向放行 TCP `9443/9459`。
+6. 管理员：`… init-admin <用户名> --password-env --no-totp`（`MASHU_GW_PASSWORD` 传密码；不打印 TOTP 密钥，首次网页登录时自己扫码开启）。
+7. 设备：`… device-add <设备名> --owner <用户名>`，在 Mac 上 `bin/mashu-remote register <码> --gateway https://<IP>:9443 && bin/mashu-remote install`。
+
+回滚：`rm /etc/nginx/conf.d/mashu-gateway-ip.conf && systemctl reload nginx && systemctl disable --now mashu-gateway`，安全组删掉 9443/9459 那条。
+
 ## 二、每台 Mac
 
 1. 用设备主人的账号登录主站 →「我的设备」→ 绑定一台设备（设备名就是子域名，如 `studio`）→ 页面给出一行命令。

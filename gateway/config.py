@@ -22,6 +22,11 @@ DEFAULTS = {
     'trusted_proxies': ['127.0.0.1', '::1'],  # 只有这些来源的 X-Forwarded-For 才认
     'audit_reads': False,                     # 是否审计设备的 GET 请求（默认只记写操作）
     'deny_paths': ['/api/reveal'],            # 远程一律拒绝（在本机打开访达）
+    # 分流方式：host = 每台设备一个子域名（默认）；port = 没有域名时用公网 IP，
+    # 主站在 public_port，设备依次占 device_port_base 起的端口（最多 device_port_max 台）
+    'route_by': 'host',
+    'device_port_base': None,
+    'device_port_max': 16,
 }
 
 
@@ -38,7 +43,25 @@ class Config(dict):
     def main_origin(self):
         return f"{self['public_scheme']}://{self['base_domain']}{self.public_suffix}"
 
-    def device_origin(self, name):
+    @property
+    def port_mode(self):
+        return self.get('route_by') == 'port'
+
+    def device_port(self, slot):
+        return int(self['device_port_base']) + int(slot)
+
+    def slot_of_port(self, port):
+        try:
+            slot = int(port) - int(self['device_port_base'])
+        except (TypeError, ValueError):
+            return None
+        return slot if 0 <= slot < int(self['device_port_max']) else None
+
+    def device_origin(self, dev):
+        """dev：设备记录（dict）或设备名；端口模式必须传记录（要用它的 slot）。"""
+        if self.port_mode:
+            return f"{self['public_scheme']}://{self['base_domain']}:{self.device_port(dev['slot'])}"
+        name = dev if isinstance(dev, str) else dev['name']
         return f"{self['public_scheme']}://{name}.{self['base_domain']}{self.public_suffix}"
 
 
@@ -48,4 +71,6 @@ def load(path=None, **overrides):
         cfg.update(json.loads(Path(path).read_text()))
     cfg.update({k: v for k, v in overrides.items() if v is not None})
     cfg['base_domain'] = cfg['base_domain'].strip().lower().rstrip('.')
+    if cfg.get('route_by') == 'port' and not (cfg.get('public_port') and cfg.get('device_port_base')):
+        raise ValueError('route_by=port 需要同时设 public_port 和 device_port_base')
     return Config(cfg)

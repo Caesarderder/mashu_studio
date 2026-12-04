@@ -36,7 +36,8 @@ class PrimitiveTest(unittest.TestCase):
         self.assertTrue(sec.verify_password('correct horse battery', h))
         self.assertFalse(sec.verify_password('correct horse batterx', h))
         self.assertFalse(sec.verify_password('x', 'garbage'))
-        self.assertTrue(sec.password_problem('short'))
+        self.assertTrue(sec.password_problem(''))
+        self.assertFalse(sec.password_problem('1234'))
         self.assertEqual(sec.password_problem('long-enough-pw'), '')
 
     def test_ws_frames_roundtrip(self):

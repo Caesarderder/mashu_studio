@@ -71,6 +71,11 @@ class Store:
         cols = {r['name'] for r in self.q('PRAGMA table_info(devices)')}
         if 'owner_id' not in cols:
             self.x('ALTER TABLE devices ADD COLUMN owner_id INTEGER')
+        if 'slot' not in cols:
+            # 端口模式下设备占的端口序号（主站端口之外，从 device_port_base 起）；旧设备按 id 依次编号
+            self.x('ALTER TABLE devices ADD COLUMN slot INTEGER')
+            for i, r in enumerate(self.q('SELECT id FROM devices ORDER BY id')):
+                self.x('UPDATE devices SET slot=? WHERE id=?', (i, r['id']))
         # 旧数据没有主人：归第一个管理员
         if self.one('SELECT 1 FROM devices WHERE owner_id IS NULL LIMIT 1'):
             admin = self.one("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1")
@@ -197,7 +202,7 @@ class Store:
         self.x('DELETE FROM login_failures WHERE key=?', (key,))
 
     # ---- 设备 ----
-    def create_device(self, name, label='', owner_id=None):
+    def create_device(self, name, label='', owner_id=None, max_slots=None):
         name = (name or '').strip().lower()
         if not DEVICE_NAME_RE.match(name):
             raise StoreError('设备名只能用小写字母、数字和 -（1–32 位，不以 - 开头结尾），会作为子域名')
@@ -208,12 +213,19 @@ class Store:
         owner = self.user(owner_id) if owner_id is not None else None
         if not owner or owner['role'] == 'guest':
             raise StoreError('设备必须属于一个正式账号')
-        cur = self.x('INSERT INTO devices(name, label, created, owner_id) VALUES(?,?,?,?)',
-                     (name, (label or '')[:60], self.clock(), owner['id']))
+        used = {r['slot'] for r in self.q('SELECT slot FROM devices WHERE slot IS NOT NULL')}
+        slot = next(i for i in range(len(used) + 1) if i not in used)
+        if max_slots is not None and slot >= int(max_slots):
+            raise StoreError(f'设备数已满（最多 {int(max_slots)} 台，可以先删掉不用的设备）')
+        cur = self.x('INSERT INTO devices(name, label, created, owner_id, slot) VALUES(?,?,?,?,?)',
+                     (name, (label or '')[:60], self.clock(), owner['id'], slot))
         return self.device(cur.lastrowid)
 
     def device(self, did):
         return self.one('SELECT * FROM devices WHERE id=?', (did,))
+
+    def device_by_slot(self, slot):
+        return self.one('SELECT * FROM devices WHERE slot=?', (slot,))
 
     def device_by_name(self, name):
         return self.one('SELECT * FROM devices WHERE name=?', ((name or '').lower(),))

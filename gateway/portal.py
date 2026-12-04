@@ -58,7 +58,7 @@ const ACT = {login:'登录', login_fail:'登录失败', login_totp_fail:'验证�
   device_register_fail:'设备注册失败', device_connect_fail:'设备密钥无效', device_online:'设备上线', device_offline:'设备离线',
   device_enter:'进入设备', grant_set:'授权', grant_delete:'收回授权', guest_link_create:'建访客链接', guest_link_revoke:'撤销访客链接',
   proxy:'远程操作', proxy_denied:'越权访问', proxy_blocked:'拦截危险操作'};
-let ME = null, TAB = 'devices', DEVS = [], timer = null;
+let ME = null, TAB = 'devices', DEVS = [], timer = null, PORTS = false;
 
 async function api(path, body, method) {
   const opt = {method: method || (body === undefined ? 'GET' : 'POST'), headers: {}, credentials: 'same-origin'};
@@ -106,7 +106,7 @@ async function guestView(token) {
   <p class="mute">可访问：${info.devices.map(d=>`<span class="tag">${esc(d)}</span>`).join('')}<br>
   权限：${PERM[info.perm]} · 有效期到 ${fmt(info.expires)}</p>
   <form id="gf"><label>给自己起个用户名</label><input name="username" autocapitalize="off" required>
-  <label>设置密码（至少 10 位）</label><input name="password" type="password" autocomplete="new-password" minlength="10" required>
+  <label>设置密码</label><input name="password" type="password" autocomplete="new-password" required>
   <div class="err" id="gerr"></div><button class="pri" style="width:100%">创建访客账号并进入</button></form></div>`);
   $('#gf').onsubmit = async ev => {
     ev.preventDefault(); const b = Object.fromEntries(new FormData(ev.target)); b.token = token;
@@ -174,7 +174,7 @@ async function devicesPane() {
   if (!DEVS.length) { p.innerHTML = `<div class="card"><p class="mute">还没有可访问的设备。${ME.role!=='guest'?'到「我的设备」里绑定一台开着麻薯的电脑，或者请别人把设备分享给你。':'请联系分享链接的人。'}</p></div>`; return; }
   p.innerHTML = (mine.length ? `<h3>我的设备</h3><div class="devs">${mine.map(devCard).join('')}</div>` : '') +
     (shared.length ? `<h3>分享给我的</h3><div class="devs">${shared.map(devCard).join('')}</div>` : '') +
-    `<p class="mute">每台设备在独立的子域名里打开，可以同时开多台互不干扰。</p>`;
+    `<p class="mute">每台设备在独立的${PORTS?'端口':'子域名'}里打开，可以同时开多台互不干扰。</p>`;
   p.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openDevice(b.dataset.open));
   clearTimeout(timer); timer = setTimeout(() => { if (TAB === 'devices' && ME) devicesPane().catch(()=>{}); }, 15000);
 }
@@ -187,7 +187,7 @@ async function myDevicesPane() {
     ${x.registered?'':'<span class="tag mute">未注册</span>'}${x.disabled?'<span class="tag bad">已停用</span>':''}
     <span class="mute">${x.online?'在线':'最后在线 '+ago(x.last_seen)}</span>`;
   p.innerHTML = `<div class="card"><h2>绑定一台设备</h2>
-    <p class="mute">在要接入的电脑（开着麻薯）上执行生成的命令即可绑定到你的账号。设备名会成为子域名（例如 studio → studio.${esc(location.hostname)}），只能用小写字母、数字和 -。</p>
+    <p class="mute">在要接入的电脑（开着麻薯）上执行生成的命令即可绑定到你的账号。${PORTS?'每台设备分到一个独立端口（地址在设备列表里），':`设备名会成为子域名（例如 studio → studio.${esc(location.hostname)}），`}设备名只能用小写字母、数字和 -。</p>
     <form id="df" class="row"><input class="grow" name="name" placeholder="设备名，如 studio" autocapitalize="off" required>
     <input class="grow" name="label" placeholder="显示名（可选），如 工作室 Mac"><button class="pri">生成绑定命令</button></form>
     <div class="err" id="derr"></div><div id="dcode"></div></div>
@@ -232,7 +232,7 @@ async function usersPane() {
   if (!p.isConnected) return;
   $('#pane').innerHTML = `<div class="card"><h2>新建账号</h2><form id="uf" class="row">
     <input class="grow" name="username" placeholder="用户名" autocapitalize="off" required>
-    <input class="grow" name="password" type="password" placeholder="初始密码（≥10 位）" autocomplete="new-password" required>
+    <input class="grow" name="password" type="password" placeholder="初始密码" autocomplete="new-password" required>
     <select name="role" style="width:auto"><option value="member">成员</option><option value="admin">管理员</option></select>
     <button class="pri">创建</button></form><div class="err" id="uerr"></div>
     <p class="mute">每个账号都可以绑定自己的设备，再把设备分享给别的账号。</p></div>
@@ -258,7 +258,7 @@ async function usersPane() {
       if (act === 'rtotp') return confirmBtn(b, () => run(() => api(`/api/admin/users/${uid}`, {reset_totp: true})));
       if (act === 'del') return confirmBtn(b, () => run(() => api(`/api/admin/users/${uid}`, undefined, 'DELETE')));
       if (act === 'pw') { const row = b.parentElement; if ($('[data-npw]', row)) return;
-        row.insertAdjacentHTML('beforeend', `<input data-npw type="password" placeholder="新密码（≥10 位）" class="grow" autocomplete="new-password"><button class="sm pri" data-pwok>保存</button>`);
+        row.insertAdjacentHTML('beforeend', `<input data-npw type="password" placeholder="新密码" class="grow" autocomplete="new-password"><button class="sm pri" data-pwok>保存</button>`);
         $('[data-pwok]', row).onclick = () => run(() => api(`/api/admin/users/${uid}`, {password: $('[data-npw]', row).value})); }
     });
   });
@@ -304,7 +304,7 @@ async function auditPane() {
 async function mePane() {
   $('#pane').innerHTML = `<div class="card"><h2>修改密码</h2><form id="pf">
     <label>原密码</label><input name="old" type="password" autocomplete="current-password" required>
-    <label>新密码（≥10 位）</label><input name="new" type="password" autocomplete="new-password" required>
+    <label>新密码</label><input name="new" type="password" autocomplete="new-password" required>
     <div class="err" id="perr"></div><button class="pri">保存</button></form></div>
   <div class="card"><h2>二次验证</h2>${ME.totp_enabled ? `<p class="ok">已开启</p>${ME.role!=='admin'?`<div class="row">
     <input class="grow" id="dpw" type="password" placeholder="输入密码关闭"><button class="sm bad" id="tdis">关闭</button></div>`:'<p class="mute">管理员不能关闭。</p>'}`
@@ -320,7 +320,7 @@ async function mePane() {
 
 async function boot() {
   const m = location.pathname.match(/^\/guest\/([A-Za-z0-9_-]+)/);
-  try { const r = await api('/auth/me'); ME = r.user; header();
+  try { const r = await api('/auth/me'); ME = r.user; PORTS = r.route_by === 'port'; header();
     if (r.must_totp) return mustTotpView();
     const open = new URLSearchParams(location.search).get('open');
     if (open) { history.replaceState(null, '', '/');

@@ -11,7 +11,7 @@ import time
 from urllib.parse import quote
 
 SCRYPT_N, SCRYPT_R, SCRYPT_P = 2 ** 14, 8, 1
-MIN_PASSWORD = 10
+MIN_PASSWORD = 1      # 用户 12-04 要求不设位数下限，只要求非空
 
 
 def hash_password(password):
@@ -44,7 +44,7 @@ def burn_password_check(password):
 
 def password_problem(password):
     if not isinstance(password, str) or len(password) < MIN_PASSWORD:
-        return f'密码至少 {MIN_PASSWORD} 位'
+        return '密码不能为空'
     if len(password) > 256:
         return '密码太长'
     return ''

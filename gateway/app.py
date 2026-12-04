@@ -40,18 +40,24 @@ class Gateway:
         self._routes = self._build_routes()
 
     # ---------- 基础 ----------
-    def cookie_name(self, kind):
+    def cookie_name(self, kind, dev=None):
         base = 'mg_s' if kind == 'main' else 'mg_d'
+        if kind != 'main' and self.cfg.port_mode and dev is not None:
+            # 端口模式下所有设备共用一个主机名，cookie 不按端口隔离：每台设备用自己的 cookie 名，可以同时开多台
+            base = f"mg_d{int(dev['id'])}"
         return f'__Host-{base}' if self.cfg.cookie_secure else base
 
-    def set_cookie(self, kind, value, max_age):
-        parts = [f'{self.cookie_name(kind)}={value}', 'Path=/', 'HttpOnly', 'SameSite=Strict', f'Max-Age={int(max_age)}']
+    def is_gateway_cookie(self, name):
+        return name.removeprefix('__Host-').startswith(('mg_s', 'mg_d'))
+
+    def set_cookie(self, kind, value, max_age, dev=None):
+        parts = [f'{self.cookie_name(kind, dev)}={value}', 'Path=/', 'HttpOnly', 'SameSite=Strict', f'Max-Age={int(max_age)}']
         if self.cfg.cookie_secure:
             parts.append('Secure')
         return ('Set-Cookie', '; '.join(parts))
 
-    def clear_cookie(self, kind):
-        return self.set_cookie(kind, '', 0)
+    def clear_cookie(self, kind, dev=None):
+        return self.set_cookie(kind, '', 0, dev)
 
     def client_ip(self, req):
         if req.peer in (self.cfg.trusted_proxies or []):
@@ -60,9 +66,26 @@ class Gateway:
                 return fwd.split(',')[-1].strip()[:64]
         return req.peer
 
+    def request_port(self, req):
+        if req.peer in (self.cfg.trusted_proxies or []) and req.h.get('x-forwarded-port'):
+            return req.h.get('x-forwarded-port').strip()
+        h = req.host
+        return h.rsplit(':', 1)[1] if ':' in h and not h.endswith(']') else ''
+
     def device_name_of(self, req):
         host = req.hostname
         base = self.cfg.base_domain
+        if self.cfg.port_mode:
+            if host != base:
+                return None
+            port = self.request_port(req)
+            if str(port) == str(self.cfg.public_port):
+                return ''
+            slot = self.cfg.slot_of_port(port)
+            if slot is None:
+                return None
+            d = self.store.device_by_slot(slot)
+            return d['name'] if d else f'#{slot}'
         if host == base:
             return ''
         if host.endswith('.' + base):
@@ -133,7 +156,7 @@ class Gateway:
         t = self.hub.get(d['id'])
         return {'id': d['id'], 'name': d['name'], 'label': d['label'] or '', 'online': t is not None,
                 'last_seen': d['last_seen'], 'disabled': bool(d['disabled']), 'registered': bool(d['key_hash']),
-                'perm': perm, 'url': self.cfg.device_origin(d['name']), 'owner': d.get('owner') or '',
+                'perm': perm, 'url': self.cfg.device_origin(d), 'owner': d.get('owner') or '',
                 'owner_id': d['owner_id'],
                 'connector': (t.hello.get('connector') if t else '') or ''}
 
@@ -269,7 +292,7 @@ class Gateway:
         if not u:
             return json_response({'error': '未登录'}, 401)
         return json_response({'user': self.user_view(u), 'must_totp': self.must_totp(u),
-                              'base_domain': self.cfg.base_domain})
+                              'base_domain': self.cfg.base_domain, 'route_by': self.cfg.route_by or 'host'})
 
     async def api_logout(self, req):
         s, u = self.main_session(req)
@@ -373,7 +396,7 @@ class Gateway:
             self.store.audit('open_denied', user=u['username'], ip=req.client_ip, device=name, status=403)
             return json_response({'error': '没有这台设备的权限'}, 403)
         t = self.store.new_ticket(s['id_hash'], d['id'])
-        return json_response({'url': f"{self.cfg.device_origin(d['name'])}/__gw/enter?t={quote(t)}", 'perm': perm,
+        return json_response({'url': f"{self.cfg.device_origin(d)}/__gw/enter?t={quote(t)}", 'perm': perm,
                               'online': self.hub.online(d['id'])})
 
     # --- 管理：账号 ---
@@ -479,7 +502,8 @@ class Gateway:
     async def api_device_create(self, req):
         s, me = self._member(req)
         data = req.json()
-        d = self.store.create_device(str(data.get('name') or ''), str(data.get('label') or ''), owner_id=me['id'])
+        d = self.store.create_device(str(data.get('name') or ''), str(data.get('label') or ''), owner_id=me['id'],
+                                         max_slots=self.cfg.device_port_max if self.cfg.port_mode else None)
         code = self.store.new_device_code(d['id'])
         self.store.audit('device_create', user=me['username'], ip=req.client_ip, device=d['name'])
         return json_response({'device': self.owned_view(self.store.device_by_name(d['name'])), 'code': code,
@@ -611,7 +635,7 @@ class Gateway:
         await self.hub.drop(dev['id'])       # 旧密钥作废，旧连接一起断
         self.store.audit('device_register', ip=ip, device=dev['name'])
         return json_response({'device': dev['name'], 'key': key, 'gateway': self.cfg.main_origin,
-                              'url': self.cfg.device_origin(dev['name'])})
+                              'url': self.cfg.device_origin(dev)})
 
     async def device_connect(self, req):
         auth = req.h.get('authorization') or ''
@@ -642,7 +666,7 @@ class Gateway:
 
     # ---------- 设备子域名 ----------
     def _device_session(self, req, dev):
-        tok = req.cookies().get(self.cookie_name('device'))
+        tok = req.cookies().get(self.cookie_name('device', dev))
         s = self.store.session(tok, self.idle)
         if not s or s['kind'] != 'device' or s['device_id'] != dev['id']:
             return None, None, None
@@ -667,11 +691,11 @@ class Gateway:
         if req.path == '/__gw/enter':
             return self.device_enter(req, dev)
         if req.path == '/__gw/logout':
-            tok = req.cookies().get(self.cookie_name('device'))
+            tok = req.cookies().get(self.cookie_name('device', dev))
             s = self.store.session(tok, self.idle)
-            if s and s['kind'] == 'device':
+            if s and s['kind'] == 'device' and s['device_id'] == dev['id']:
                 self.store.kill_session_hash(s['id_hash'])
-            return redirect(self.cfg.main_origin + '/', headers=[self.clear_cookie('device')])
+            return redirect(self.cfg.main_origin + '/', headers=[self.clear_cookie('device', dev)])
         s, u, perm = self._device_session(req, dev)
         if not s:
             return self._unauth(req, dev['name'])
@@ -731,14 +755,14 @@ class Gateway:
         self.store.audit('device_enter', user=u['username'], ip=req.client_ip, device=dev['name'])
         # 不用 302：从主站跳过来的重定向链里，浏览器可能不带刚设的 SameSite=Strict cookie（跨站发起）。
         # 回一个同源小页面，由本页脚本跳到 /，这次导航由设备子域名自己发起，cookie 一定带上。
-        return html_response(portal.ENTER_PAGE, headers=[self.set_cookie('device', tok, ttl), ('Referrer-Policy', 'no-referrer')]
+        return html_response(portal.ENTER_PAGE, headers=[self.set_cookie('device', tok, ttl, dev), ('Referrer-Policy', 'no-referrer')]
                              + portal.SECURITY_HEADERS)
 
     def _forward_headers(self, req):
         drop = mux.HOP_BY_HOP | {'host', 'cookie', 'content-length', 'authorization'}
         out = [(k, v) for k, v in req.headers if k.lower() not in drop]
-        mine = {self.cookie_name('main'), self.cookie_name('device')}
-        rest = [f'{k}={v}' for k, v in req.cookies().items() if k not in mine]
+        # 网关自己的 cookie（主站会话、任何设备的会话）一律不转给设备
+        rest = [f'{k}={v}' for k, v in req.cookies().items() if not self.is_gateway_cookie(k)]
         if rest:
             out.append(('Cookie', '; '.join(rest)))
         return out
