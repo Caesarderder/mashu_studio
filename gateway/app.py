@@ -134,8 +134,12 @@ class Gateway:
             return None, None
         return s, u
 
+    def totp_needed(self, u):
+        """这个身份是否必须二次验证：默认只有管理员；访客永远不用（也不能开）。"""
+        return u['role'] != 'guest' and u['role'] in (self.cfg.totp_required_roles or ['admin'])
+
     def must_totp(self, u):
-        return u['role'] == 'admin' and not u['totp_enabled']
+        return self.totp_needed(u) and not u['totp_enabled']
 
     def require(self, req, admin=False, allow_restricted=False):
         s, u = self.main_session(req)
@@ -169,6 +173,7 @@ class Gateway:
 
         route('GET', r'/auth/me', self.api_me)
         route('POST', r'/auth/login', self.api_login)
+        route('POST', r'/auth/register', self.api_register)
         route('POST', r'/auth/logout', self.api_logout)
         route('POST', r'/auth/logout-all', self.api_logout_all)
         route('POST', r'/auth/password', self.api_password)
@@ -287,10 +292,37 @@ class Gateway:
         return json_response({'ok': True, 'user': self.user_view(u), 'must_totp': self.must_totp(u)},
                              headers=[self.set_cookie('main', tok, self.max_age)])
 
+    async def api_register(self, req):
+        """自助注册：只要用户名和密码，身份固定是访客（看不到任何设备，等设备主人分配权限）。"""
+        if not self.cfg.allow_register:
+            return json_response({'error': '暂未开放注册'}, 403)
+        data = req.json()
+        ip = req.client_ip
+        window = float(self.cfg.register_window_minutes) * 60
+        for key, limit in (('reg:' + ip, self.cfg.register_max_per_ip), ('regfail:' + ip, self.cfg.register_max_fail_per_ip)):
+            f = self.store.failures(key, window)
+            if f['n'] >= int(limit):
+                wait = max(1, int((f['first'] + window - self.clock()) // 60) + 1)
+                self.store.audit('register_locked', ip=ip, status=429)
+                return json_response({'error': f'注册太频繁，请 {wait} 分钟后再试', 'retry_minutes': wait}, 429,
+                                     headers=[('Retry-After', str(wait * 60))])
+        username = str(data.get('username') or '').strip()
+        try:
+            u = self.store.create_user(username, str(data.get('password') or ''), role='guest', note='自助注册')
+        except StoreError as exc:
+            self.store.record_failure('regfail:' + ip)
+            self.store.audit('register_fail', user=username, ip=ip, detail=str(exc), status=400)
+            return json_response({'error': str(exc)}, 400)
+        self.store.record_failure('reg:' + ip)
+        tok = self.store.create_session(u['id'], self.max_age, ip=ip, ua=req.h.get('user-agent', ''))
+        self.store.audit('register', user=u['username'], ip=ip, status=200)
+        return json_response({'ok': True, 'user': self.user_view(u), 'must_totp': False},
+                             headers=[self.set_cookie('main', tok, self.max_age)])
+
     async def api_me(self, req):
         s, u = self.main_session(req)
         if not u:
-            return json_response({'error': '未登录'}, 401)
+            return json_response({'error': '未登录', 'allow_register': bool(self.cfg.allow_register)}, 401)
         return json_response({'user': self.user_view(u), 'must_totp': self.must_totp(u),
                               'base_domain': self.cfg.base_domain, 'route_by': self.cfg.route_by or 'host'})
 
@@ -323,6 +355,8 @@ class Gateway:
 
     async def api_totp_setup(self, req):
         s, u = self.require(req, allow_restricted=True)
+        if u['role'] == 'guest':
+            return json_response({'error': '访客不需要二次验证'}, 400)
         if u['totp_enabled']:
             return json_response({'error': '已经开启了二次验证'}, 400)
         secret = self.store.totp_begin(u['id'])
@@ -336,8 +370,8 @@ class Gateway:
 
     async def api_totp_disable(self, req):
         s, u = self.require(req)
-        if u['role'] == 'admin':
-            return json_response({'error': '管理员必须开启二次验证'}, 400)
+        if self.totp_needed(u):
+            return json_response({'error': '你的身份必须开启二次验证'}, 400)
         loop = asyncio.get_running_loop()
         if not await loop.run_in_executor(None, sec.verify_password, str(req.json().get('password') or ''), u['pw_hash']):
             return json_response({'error': '密码不对'}, 400)
@@ -347,7 +381,7 @@ class Gateway:
 
     # --- 访客链接（访客自己用） ---
     def _link_public(self, link):
-        names = [d['name'] for d in (self.store.device(i) for i in json.loads(link['devices'])) if d]
+        names = [d['label'] or d['name'] for d in (self.store.device(i) for i in json.loads(link['devices'])) if d]
         return {'usable': self.store.guest_link_usable(link), 'perm': link['perm'], 'devices': names,
                 'expires': link['expires'], 'label': link['label'] or ''}
 
@@ -404,9 +438,11 @@ class Gateway:
         self.require(req, admin=True)
         grants, owned = {}, {}
         for g in self.store.grants():
-            grants.setdefault(g['user_id'], []).append({'device_id': g['device_id'], 'device': g['device'], 'perm': g['perm']})
+            dv = self.store.device(g['device_id'])
+            grants.setdefault(g['user_id'], []).append({'device_id': g['device_id'], 'device': (dv and dv['label']) or g['device'],
+                                                        'perm': g['perm']})
         for d in self.store.devices():
-            owned.setdefault(d['owner_id'], []).append(d['name'])
+            owned.setdefault(d['owner_id'], []).append(d['label'] or d['name'])
         out = []
         for u in self.store.users():
             v = self.user_view(u)
@@ -421,8 +457,6 @@ class Gateway:
         s, me = self.require(req, admin=True)
         data = req.json()
         role = str(data.get('role') or 'member')
-        if role == 'guest':
-            return json_response({'error': '访客请用访客链接创建'}, 400)
         u = self.store.create_user(str(data.get('username') or ''), str(data.get('password') or ''), role,
                                    note=str(data.get('note') or ''))
         self.store.audit('user_create', user=me['username'], ip=req.client_ip, detail=f"{u['username']} ({role})")
@@ -548,8 +582,8 @@ class Gateway:
             return json_response({'error': '没有这个账号'}, 404)
         if target['id'] == me['id']:
             return json_response({'error': '不用分享给自己'}, 400)
-        if target['role'] == 'guest':
-            return json_response({'error': '访客不能直接分享，请用访客链接'}, 400)
+        if target['role'] == 'guest' and target['guest_link_id']:
+            return json_response({'error': '访客链接来的访客不能直接分享，请用访客链接'}, 400)
         perm = str(data.get('perm') or 'read')
         self.store.set_grant(target['id'], d['id'], perm)
         if perm == 'read':     # 降成只读即时生效：重新进设备
@@ -577,7 +611,7 @@ class Gateway:
         v = dict(link)
         v.pop('token_hash', None)
         v['devices'] = json.loads(link['devices'])
-        v['device_names'] = [d['name'] for d in (self.store.device(i) for i in v['devices']) if d]
+        v['device_names'] = [d['label'] or d['name'] for d in (self.store.device(i) for i in v['devices']) if d]
         v['usable'] = self.store.guest_link_usable(link)
         creator = self.store.user(link['created_by']) if link['created_by'] else None
         v['creator'] = creator['username'] if creator else ''

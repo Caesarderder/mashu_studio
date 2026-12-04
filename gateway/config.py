@@ -15,6 +15,11 @@ DEFAULTS = {
     'login_window_minutes': 15,
     'login_max_user_failures': 5,             # 同一用户名窗口内失败次数上限 → 临时锁定
     'login_max_ip_failures': 20,              # 同一 IP 窗口内失败次数上限
+    'allow_register': True,                   # 主站是否开放自助注册（注册的账号只是访客）
+    'register_window_minutes': 60,
+    'register_max_per_ip': 5,                 # 同一 IP 窗口内最多成功注册几个账号
+    'register_max_fail_per_ip': 30,           # 同一 IP 窗口内注册失败（重名、弱密码）次数上限
+    'totp_required_roles': ['admin'],         # 哪些身份必须开二次验证；访客永远不用。要求开发者也开时加上 'member'
     'device_timeout': 60,                     # 设备这么多秒没任何帧就判离线
     'max_body_mb': 50,                        # 上传类接口的请求体上限
     'max_api_body_mb': 4,                     # 其他接口的请求体上限

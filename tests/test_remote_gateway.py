@@ -477,5 +477,191 @@ class GatewayAuthTest(unittest.TestCase):
         self.assertTrue(any(a['action'] == 'device_create' for a in js['audit']))
 
 
+class SelfRegisterTest(unittest.TestCase):
+    """#40 自助注册、访客分配权限、麻薯命名。"""
+
+    def setUp(self):
+        self.env = GatewayEnv(register_max_per_ip=4)
+        self.admin = self.env.login_admin()
+        self.db = lambda fn, *a, **kw: self.env.lt.call(fn, *a, **kw)
+
+    def tearDown(self):
+        self.env.stop()
+
+    def _register(self, name, pw='guest-password-1', c=None):
+        c = c or self.env.client()
+        return c, c.req(BASE, 'POST', '/auth/register', {'username': name, 'password': pw})
+
+    def _member(self, name='bob', pw='member-password-1'):
+        st, js, _, _ = self.admin.req(BASE, 'POST', '/api/admin/users', {'username': name, 'password': pw})
+        self.assertEqual(st, 200, js)
+        m = self.env.client()
+        self.assertEqual(m.req(BASE, 'POST', '/auth/login', {'username': name, 'password': pw})[0], 200)
+        return m, js['user']['id']
+
+    def test_register_creates_guest_and_validates(self):  # AC1
+        c, (st, js, _, _) = self._register('newbie')
+        self.assertEqual(st, 200, js)
+        self.assertEqual(js['user']['role'], 'guest')
+        row = self.db(self.env.store.user_by_name, 'newbie')
+        self.assertEqual((row['role'], row['guest_link_id']), ('guest', None))
+        self.assertEqual(c.req(BASE, 'GET', '/auth/me')[1]['user']['username'], 'newbie', '注册后直接登录')
+        for name, pw in (('NewBie', 'guest-password-1'), ('x', 'guest-password-1'), ('bad name!', 'guest-password-1'),
+                         ('other', '')):
+            st, js, _, _ = self._register(name, pw)[1]
+            self.assertEqual(st, 400, (name, js))
+            self.assertTrue(js['error'])
+        self.assertEqual(self.env.client().req(BASE, 'POST', '/auth/register', {'username': 'o1', 'password': 'x-password-1'},
+                                               origin=False)[0], 403, '必须同源')
+
+    def test_guest_sees_nothing_and_cannot_manage(self):  # AC2 + AC4
+        g, _ = self._register('newbie')
+        self.assertEqual(g.req(BASE, 'GET', '/api/devices')[1]['devices'], [])
+        d = self.db(self.env.store.create_device, 'studio', '工作室', owner_id=self.env.admin_id)
+        self.assertEqual(self.env.open_device(g, 'studio')[0], 403)
+        self.assertEqual(g.req(BASE, 'POST', '/api/my/devices', {'name': 'gmac'})[0], 403)
+        self.assertEqual(g.req(BASE, 'POST', f"/api/my/devices/{d['id']}/shares", {'username': 'newbie'})[0], 403)
+        self.assertEqual(g.req(BASE, 'POST', '/api/my/guest-links', {'devices': [d['id']]})[0], 403)
+        self.assertEqual(g.req(BASE, 'GET', '/api/admin/users')[0], 403)
+        self.assertEqual(g.req(BASE, 'POST', '/api/admin/users/1', {'role': 'admin'})[0], 403, '访客不能改身份')
+
+    def test_owner_assigns_guest_permission(self):  # AC3 + AC6
+        g, _ = self._register('newbie')
+        bob, _ = self._member()
+        st, js, _, _ = bob.req(BASE, 'POST', '/api/my/devices', {'name': 'bobmac', 'label': 'Bob 的 Mac'})
+        did = js['device']['id']
+        st, js, _, _ = bob.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'newbie', 'perm': 'read'})
+        self.assertEqual(st, 200, js)
+        self.assertEqual([(x['username'], x['perm']) for x in js['shares']], [('newbie', 'read')])
+        devs = g.req(BASE, 'GET', '/api/devices')[1]['devices']
+        self.assertEqual([(d['name'], d['label'], d['perm'], d['mine']) for d in devs],
+                         [('bobmac', 'Bob 的 Mac', 'read', False)])
+        self.assertEqual(self.env.open_device(g, 'bobmac')[0], 302)
+        self.assertEqual(g.req(f'bobmac.{BASE}', 'POST', '/api/send', {})[0], 403, '只读不能控制')
+        bob.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'newbie', 'perm': 'control'})
+        self.assertEqual(self.env.open_device(g, 'bobmac')[0], 302)
+        self.assertEqual(g.req(f'bobmac.{BASE}', 'POST', '/api/send', {})[0], 503, '可控制能 POST（设备离线）')
+        bob.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'newbie', 'perm': 'read'})
+        self.assertIn(g.req(f'bobmac.{BASE}', 'POST', '/api/send', {})[0], (401, 403), '改成只读即时生效')
+        self.assertEqual(self.env.open_device(g, 'bobmac')[0], 302)
+        self.assertEqual(g.req(f'bobmac.{BASE}', 'POST', '/api/send', {})[0], 403)
+        # 管理员不能替别人分配；自己的设备可以
+        self.assertEqual(self.admin.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'newbie'})[0], 403)
+        own = self.db(self.env.store.create_device, 'adminmac', '', owner_id=self.env.admin_id)
+        st, js, _, _ = self.admin.req(BASE, 'POST', f"/api/my/devices/{own['id']}/shares",
+                                      {'username': 'newbie', 'perm': 'read'})
+        self.assertEqual(st, 200, js)
+        self.assertEqual(sorted(d['name'] for d in g.req(BASE, 'GET', '/api/devices')[1]['devices']),
+                         ['adminmac', 'bobmac'])
+        nid = self.db(self.env.store.user_by_name, 'newbie')['id']
+        bob.req(BASE, 'POST', f'/api/my/devices/{did}/shares/delete', {'user_id': nid})
+        self.assertEqual(self.env.open_device(g, 'bobmac')[0], 403, '收回后立即失效')
+        self.assertEqual(bob.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'ghost'})[0], 404)
+
+    def test_link_guest_still_not_directly_shareable(self):  # AC4
+        d = self.db(self.env.store.create_device, 'studio', '', owner_id=self.env.admin_id)
+        st, js, _, _ = self.admin.req(BASE, 'POST', '/api/my/guest-links', {'devices': [d['id']], 'ttl_hours': 1})
+        token = js['url'].rsplit('/', 1)[1]
+        g = self.env.client()
+        self.assertEqual(g.req(BASE, 'POST', '/auth/guest/redeem',
+                               {'token': token, 'username': 'lg', 'password': 'guest-password-1'})[0], 200)
+        own = self.db(self.env.store.create_device, 'second', '', owner_id=self.env.admin_id)
+        self.assertEqual(self.admin.req(BASE, 'POST', f"/api/my/devices/{own['id']}/shares", {'username': 'lg'})[0], 400)
+
+    def test_register_rate_limit_does_not_block_login(self):  # AC5
+        for i in range(4):
+            self.assertEqual(self._register(f'user{i}')[1][0], 200)
+        st, js, _, r = self._register('user4')[1]
+        self.assertEqual(st, 429, js)
+        self.assertIn('retry-after', {k.lower() for k, _ in r.getheaders()})
+        self.assertIsNone(self.db(self.env.store.user_by_name, 'user4'))
+        c = self.env.client()
+        self.assertEqual(c.req(BASE, 'POST', '/auth/login', {'username': 'user0', 'password': 'guest-password-1'})[0], 200)
+        self.assertIsNotNone(self.env.login_admin())
+        self.env.clock.advance(3601)
+        self.assertEqual(self._register('user4')[1][0], 200, '窗口过后恢复')
+
+    def test_register_failures_are_limited_too(self):
+        env = GatewayEnv(register_max_fail_per_ip=3)
+        try:
+            c = env.client()
+            for _ in range(3):
+                self.assertEqual(c.req(BASE, 'POST', '/auth/register', {'username': 'a', 'password': 'x-password-1'})[0], 400)
+            self.assertEqual(c.req(BASE, 'POST', '/auth/register', {'username': 'fine', 'password': 'x-password-1'})[0], 429)
+        finally:
+            env.stop()
+
+    def test_register_can_be_switched_off(self):
+        env = GatewayEnv(allow_register=False)
+        try:
+            c = env.client()
+            self.assertEqual(c.req(BASE, 'POST', '/auth/register', {'username': 'abc', 'password': 'x-password-1'})[0], 403)
+            self.assertFalse(c.req(BASE, 'GET', '/auth/me')[1]['allow_register'])
+        finally:
+            env.stop()
+        self.assertTrue(self.env.client().req(BASE, 'GET', '/auth/me')[1]['allow_register'])
+
+    def test_only_admin_changes_roles(self):
+        g, _ = self._register('newbie')
+        bob, _ = self._member()
+        uid = self.db(self.env.store.user_by_name, 'newbie')['id']
+        self.assertEqual(bob.req(BASE, 'POST', f'/api/admin/users/{uid}', {'role': 'member'})[0], 403, '开发者不能改身份')
+        self.assertEqual(g.req(BASE, 'POST', f'/api/admin/users/{uid}', {'role': 'admin'})[0], 403)
+        st, js, _, _ = self.admin.req(BASE, 'POST', f'/api/admin/users/{uid}', {'role': 'member'})
+        self.assertEqual(st, 200, js)
+        self.assertEqual(g.req(BASE, 'GET', '/auth/me')[0], 401, '改身份后需要重新登录')
+        g.req(BASE, 'POST', '/auth/login', {'username': 'newbie', 'password': 'guest-password-1'})
+        self.assertEqual(g.req(BASE, 'POST', '/api/my/devices', {'name': 'newmac'})[0], 200, '升成开发者后能绑定设备')
+        self.admin.req(BASE, 'POST', f'/api/admin/users/{uid}', {'role': 'guest'})
+        g.req(BASE, 'POST', '/auth/login', {'username': 'newbie', 'password': 'guest-password-1'})
+        self.assertEqual(g.req(BASE, 'GET', '/api/devices')[1]['devices'], [], '降成访客后名下设备不再自动可访问')
+
+    def test_two_factor_not_required_for_guest(self):
+        g, (st, js, _, _) = self._register('newbie')
+        self.assertFalse(js['must_totp'])
+        self.assertEqual(g.req(BASE, 'POST', '/auth/totp/setup', {})[0], 400, '访客不需要也不能开二次验证')
+        bob, _ = self._member()
+        self.assertEqual(bob.req(BASE, 'GET', '/api/my/devices')[0], 200, '开发者默认可选，不强制')
+        self.assertTrue(self.env.gw.must_totp({'role': 'admin', 'totp_enabled': 0}))
+        self.assertFalse(self.env.gw.must_totp({'role': 'guest', 'totp_enabled': 0}))
+        env = GatewayEnv(totp_required_roles=['admin', 'member'])      # 配置里加上 member，开发者也必须开
+        try:
+            self.assertTrue(env.gw.must_totp({'role': 'member', 'totp_enabled': 0}))
+            self.assertFalse(env.gw.must_totp({'role': 'guest', 'totp_enabled': 0}))
+        finally:
+            env.stop()
+
+    def test_one_device_one_mashu_with_name(self):  # AC9
+        bob, _ = self._member()
+        st, js, _, _ = bob.req(BASE, 'POST', '/api/my/devices', {'name': 'bobmac', 'label': '工作室 Mac'})
+        self.assertEqual((st, js['device']['label']), (200, '工作室 Mac'))
+        did = js['device']['id']
+        key1 = self.env.register(js['code'])
+        code2 = bob.req(BASE, 'POST', f'/api/my/devices/{did}/code', {})[1]['code']
+        key2 = self.env.register(code2)
+        self.assertNotEqual(key1, key2)
+        self.assertIsNone(self.db(self.env.store.device_by_key, key1), '重新绑定后旧密钥失效：一台设备只连一个麻薯')
+        self.assertEqual(self.db(self.env.store.device_by_key, key2)['id'], did)
+        self.assertEqual(bob.req(BASE, 'POST', f'/api/my/devices/{did}', {'label': '客厅麻薯'})[0], 200)
+        self.assertEqual(bob.req(BASE, 'GET', '/api/devices')[1]['devices'][0]['label'], '客厅麻薯')
+        g, _ = self._register('newbie')
+        bob.req(BASE, 'POST', f'/api/my/devices/{did}/shares', {'username': 'newbie', 'perm': 'read'})
+        self.assertEqual(g.req(BASE, 'GET', '/api/devices')[1]['devices'][0]['label'], '客厅麻薯')
+        st, js, _, _ = bob.req(BASE, 'POST', '/api/my/guest-links', {'devices': [did], 'ttl_hours': 1})
+        self.assertEqual(js['link']['device_names'], ['客厅麻薯'])
+        token = js['url'].rsplit('/', 1)[1]
+        self.assertEqual(self.env.client().req(BASE, 'GET', f'/auth/guest/{token}')[1]['devices'], ['客厅麻薯'])
+        users = {u['username']: u for u in self.admin.req(BASE, 'GET', '/api/admin/users')[1]['users']}
+        self.assertEqual(users['bob']['owned'], ['客厅麻薯'])
+        self.assertEqual(users['newbie']['grants'][0]['device'], '客厅麻薯')
+        d2 = bob.req(BASE, 'POST', '/api/my/devices', {'name': 'bare'})[1]['device']
+        self.assertEqual(d2['label'], '', '没填名字：页面显示设备名')
+
+    def test_portal_has_register_and_role_names(self):
+        text = self.env.client().req(BASE, 'GET', '/')[2].decode()
+        for needle in ('/auth/register', "member:'开发者'", "guest:'访客'", "admin:'管理员'", '麻薯名字'):
+            self.assertIn(needle, text)
+
+
 if __name__ == '__main__':
     unittest.main()

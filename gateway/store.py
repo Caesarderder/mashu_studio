@@ -239,7 +239,7 @@ class Store:
 
     def shares(self, did):
         return self.q('SELECT g.user_id, g.perm, u.username, u.role FROM grants g JOIN users u ON u.id=g.user_id '
-                      "WHERE g.device_id=? AND u.role!='guest' ORDER BY u.username", (did,))
+                      "WHERE g.device_id=? AND (u.role!='guest' OR u.guest_link_id IS NULL) ORDER BY u.username", (did,))
 
     def update_device(self, did, label=None, disabled=None):
         if label is not None:
@@ -307,24 +307,25 @@ class Store:
         """账号此刻能不能用：未停用；访客还要求链接未撤销、未过期。"""
         if not u or u['disabled']:
             return False
-        if u['role'] == 'guest':
-            link = self.guest_link(u['guest_link_id']) if u['guest_link_id'] else None
+        if u['role'] == 'guest' and u['guest_link_id']:       # 自助注册的访客（没有链接）只看是否停用
+            link = self.guest_link(u['guest_link_id'])
             if not link or link['revoked'] or link['expires'] < self.clock():
                 return False
         return True
 
     def device_perm(self, u, dev):
         """账号对设备的权限：'control' / 'read' / None。
-        设备主人是 control；其他人（包括管理员）只有被主人分享（或经主人的访客链接）才有权限。"""
+        设备主人是 control；其他人（包括管理员）只有被主人分享（或经主人的访客链接）才有权限。
+        自助注册的访客（没有访客链接）只看主人分配的授权；降级成访客的人不再因主人身份拥有设备。"""
         if not dev or dev['disabled'] or not self.user_active(u):
             return None
-        if dev['owner_id'] == u['id']:
+        if dev['owner_id'] == u['id'] and u['role'] != 'guest':
             return 'control'
         g = self.one('SELECT perm FROM grants WHERE user_id=? AND device_id=?', (u['id'], dev['id']))
         if not g:
             return None
         perm = g['perm']
-        if u['role'] == 'guest':
+        if u['role'] == 'guest' and u['guest_link_id']:
             link = self.guest_link(u['guest_link_id'])
             if dev['id'] not in json.loads(link['devices'] or '[]') or dev['owner_id'] != link['created_by']:
                 return None
