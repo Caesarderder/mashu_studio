@@ -740,6 +740,8 @@ class Handler(BaseHTTPRequestHandler):
                                 kw[mk] = ex.get('model') or ''
                         if 'effort' in ex:
                             kw['effort'] = ex.get('effort') or ''
+                        if 'speed' in ex:
+                            kw['speed'] = ex.get('speed') or ''
                         if cli in studio.ACCT_KEY and 'account' in ex:
                             kw[studio.ACCT_KEY[cli]] = ex.get('account') or ''
                         if cli == 'claude' and 'code_mode' in ex:
@@ -762,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
             return studio.refresh_opencode_models()
         if action == 'pref':
             return studio.set_pref(conn, data.get('channel') or 'assistant', preset=data.get('preset'),
-                                   model=data.get('model'), effort=data.get('effort'),
+                                   model=data.get('model'), effort=data.get('effort'), speed=data.get('speed'),
                                    code=data.get('code'), provider=data.get('provider'), gmodel=data.get('gmodel'),
                                    xmodel=data.get('xmodel'), omodel=data.get('omodel'), xacct=data.get('xacct'), gacct=data.get('gacct'))
         if action == 'interrupt-all':

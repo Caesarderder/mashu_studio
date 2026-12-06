@@ -2854,6 +2854,9 @@ def check_exec(v):
         raise ValueError(f'{PROV_LABEL[cli]} 现在不能用：{st["reason"]}')
     model = (v.get('model') if 'model' in v and v.get('model') is not None else (pr['model'] if pr else '')).strip()
     effort = (v.get('effort') if 'effort' in v and v.get('effort') is not None else (pr['effort'] if pr else '')).strip()
+    speed = (v.get('speed') if v.get('speed') is not None else (pr.get('speed', '') if pr else '')).strip()
+    if speed not in ('', 'standard', 'fast') or (speed and cli not in ('codex', 'claude')):
+        raise ValueError('响应速度只支持 Codex / Claude 的 standard 或 fast')
     aid = (v.get('account') if 'account' in v and v.get('account') is not None else (pr['account'] if pr else '')).strip()
     code_mode = bool(v.get('code_mode')) if 'code_mode' in v else (bool(pr['code_mode']) if pr else False)
     if cli != 'claude':
@@ -2864,6 +2867,8 @@ def check_exec(v):
     if effort and effort not in EFFORTS:
         raise ValueError(f'思考程度只能是 {" / ".join(EFFORTS)}：{effort}')
     out = dict(cli=cli, model=model, effort=effort)
+    if speed:
+        out['speed'] = speed
     if aid and cli in ACCT_KEY:          # 模型池里指定的号（空 = 自动）；换了平台就作废
         a = pool().get(aid)
         if not a or a.get('platform') != cli:
@@ -2876,6 +2881,7 @@ def check_exec(v):
             cli == pr['cli']
             and model == pr['model']
             and effort == pr['effort']
+            and speed == pr.get('speed', '')
             and (aid if cli in ACCT_KEY else '') == pr['account']
             and code_mode == bool(pr['code_mode'])
         )
@@ -4125,7 +4131,7 @@ def codex_cmd(conn, c, cwd, sid, as_file, no_prompt, exec_override=None):
     if home_dir == codex_home() and auth.exists() and not auth.is_symlink():
         notice(conn, channel_of(c), f'{auth} 变成了普通文件（Codex 刷新登录时换掉了软链接）：麻薯的 Codex 会话和你自己的登录可能不同步，'
                                     f'确认能用后可以删掉它，麻薯下次启动会重新链接到 {CODEX_USER_HOME / "auth.json"}')
-    pref = (dict(provider='codex', model=exec_override.get('model') or '', effort=exec_override.get('effort') or '')
+    pref = (dict(provider='codex', model=exec_override.get('model') or '', effort=exec_override.get('effort') or '', speed=exec_override.get('speed', ''))
             if exec_override else session_pref(conn, c, 'codex'))
     cmd = [cfg('codex')] + (['resume', sid] if sid else [])
     cmd += ['--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-C', str(cwd)]
@@ -4136,6 +4142,10 @@ def codex_cmd(conn, c, cwd, sid, as_file, no_prompt, exec_override=None):
     eff = platform_effort('codex', pref['model'], pref['effort'])
     if eff:
         cmd += ['-c', f'model_reasoning_effort={plat.toml_str(eff)}']
+    if pref.get('speed') == 'fast':
+        cmd += ['-c', 'features.fast_mode=true', '-c', 'service_tier="fast"']
+    elif pref.get('speed') == 'standard':
+        cmd += ['-c', 'service_tier="default"']
     plat.codex_trust(home, [cwd, os.path.realpath(cwd)])     # 先记成信任（写在麻薯的副本里），免得弹「Trust this folder?」
     cmd += ['-c', as_file('devinst', 'developer_instructions=' + plat.toml_str(system_prompt(conn, c)))]
     if sid:
@@ -4296,8 +4306,12 @@ def launch(conn, cid, pane=None, no_prompt=False):
         host = skill_host()
         if host:
             cmd += ['--plugin-dir', str(host)]
-        pref_cl = (dict(model=launch_ex.get('model') or '', effort=launch_ex.get('effort') or '')
+        pref_cl = (dict(model=launch_ex.get('model') or '', effort=launch_ex.get('effort') or '', speed=launch_ex.get('speed', ''))
                    if launch_ex else session_pref(conn, c, 'claude'))
+        if pref_cl.get('speed'):
+            settings = json.loads(hooks_settings().read_text())
+            settings['fastMode'] = pref_cl['speed'] == 'fast'
+            cmd[cmd.index('--settings') + 1] = json.dumps(settings, ensure_ascii=False)
         if pref_cl['model']:
             cmd += ['--model', pref_cl['model']]
         if pref_cl['effort']:
@@ -9659,7 +9673,7 @@ def role_default_exec(role):
     pid = rp.get(role) or ''
     pr = next((p for p in presets if p['id'] == pid), None) if pid else None
     if pr:
-        return dict(cli=pr['cli'], model=pr['model'], effort=pr['effort'],
+        return dict(cli=pr['cli'], model=pr['model'], effort=pr['effort'], speed=pr.get('speed', ''),
                     account=pr['account'] if pr['cli'] in ACCT_KEY else '',
                     code=bool(pr['code_mode']) if pr['cli'] == 'claude' else False,
                     preset=pr['id'], preset_name=pr['name'])
@@ -9670,7 +9684,7 @@ def role_default_exec(role):
     model = (cfg(DEFAULT_MODELS[cli]) or {}).get(role) or ''
     effort = (cfg('efforts') or {}).get(role) or ''
     code = (cli == 'claude' and (cfg('code_modes') or {}).get(role) == 'on')
-    return dict(cli=cli, model=model, effort=effort, account='', code=code, preset='', preset_name='')
+    return dict(cli=cli, model=model, effort=effort, speed='', account='', code=code, preset='', preset_name='')
 
 
 def _base_exec_without_chat_fields(conn, c):
@@ -9681,13 +9695,13 @@ def _base_exec_without_chat_fields(conn, c):
     if ex:
         ex_pr = preset_by_id(ex.get('preset')) if ex.get('preset') else None
         if ex_pr:
-            cur = dict(cli=ex_pr['cli'], model=ex_pr['model'], effort=ex_pr['effort'],
+            cur = dict(cli=ex_pr['cli'], model=ex_pr['model'], effort=ex_pr['effort'], speed=ex_pr.get('speed', ''),
                        account=ex_pr['account'] if ex_pr['cli'] in ACCT_KEY else '',
                        code=bool(ex_pr['code_mode']) if ex_pr['cli'] == 'claude' else False,
                        preset=ex_pr['id'], preset_name=ex_pr['name'])
         ex_cli = (ex.get('cli') or '').strip()
         if ex_cli in PROVIDERS and ex_cli != cur['cli']:
-            cur = dict(cli=ex_cli, model='', effort=cur['effort'], account='', code=False, preset='', preset_name='')
+            cur = dict(cli=ex_cli, model='', effort=cur['effort'], speed='', account='', code=False, preset='', preset_name='')
         if 'model' in ex and (ex.get('model') or ''):
             cur['model'] = ex['model']
             if not ex_pr or cur['model'] != ex_pr['model']:
@@ -9696,6 +9710,8 @@ def _base_exec_without_chat_fields(conn, c):
             cur['effort'] = ex['effort']
             if not ex_pr or cur['effort'] != ex_pr['effort']:
                 cur['preset'] = cur['preset_name'] = ''
+        if ex.get('speed') in ('standard', 'fast'):
+            cur['speed'] = ex['speed']
         if cur['cli'] in ACCT_KEY and (ex.get('account') or ''):
             cur['account'] = ex['account']
             if not ex_pr or cur['account'] != ex_pr['account']:
@@ -9707,7 +9723,7 @@ def _base_exec_without_chat_fields(conn, c):
     p = get_pref(conn, channel_of(c))
     chat_pr = preset_by_id(p.get('preset')) if p.get('preset') else None
     if chat_pr:
-        cur = dict(cli=chat_pr['cli'], model=chat_pr['model'], effort=chat_pr['effort'],
+        cur = dict(cli=chat_pr['cli'], model=chat_pr['model'], effort=chat_pr['effort'], speed=chat_pr.get('speed', ''),
                    account=chat_pr['account'] if chat_pr['cli'] in ACCT_KEY else '',
                    code=bool(chat_pr['code_mode']) if chat_pr['cli'] == 'claude' else False,
                    preset=chat_pr['id'], preset_name=chat_pr['name'])
@@ -9722,6 +9738,7 @@ def resolve_exec(conn, c, provider=None):
     cli = base['cli']
     model = base['model']
     effort = base['effort']
+    speed = base['speed']
     account = base['account']
     code = base['code']
     preset_id = base['preset']
@@ -9733,10 +9750,12 @@ def resolve_exec(conn, c, provider=None):
         if pv in PROVIDERS and pv != cli:
             cli = pv
             model = ''
+            speed = ''
             account = ''
             code = False
             preset_id = ''
             preset_name = ''
+    speed = p.get('speed', speed)
     mk = MODEL_KEY[cli]
     if mk in p:
         model = p[mk] or ''
@@ -9750,6 +9769,7 @@ def resolve_exec(conn, c, provider=None):
     if provider and provider in PROVIDERS and provider != cli:
         # 锁定原 CLI（例如恢复会话）：取该 CLI 对应的模型 / 账号 / Code Mode
         cli = provider
+        speed = base['speed'] if base['cli'] == cli else ''
         ex = feature_exec(conn, c)
         ex_same = ex if (ex.get('cli') or 'claude') == cli else {}
         mk2 = MODEL_KEY[cli]
@@ -9781,11 +9801,11 @@ def resolve_exec(conn, c, provider=None):
                 preset_id = ''
                 preset_name = ''
 
-    customized = (cli, model, effort, account if cli in ACCT_KEY else '', code if cli == 'claude' else False) != (
-        base['cli'], base['model'], base['effort'], base['account'] if base['cli'] in ACCT_KEY else '',
+    customized = (cli, model, effort, speed, account if cli in ACCT_KEY else '', code if cli == 'claude' else False) != (
+        base['cli'], base['model'], base['effort'], base['speed'], base['account'] if base['cli'] in ACCT_KEY else '',
         base['code'] if base['cli'] == 'claude' else False
     )
-    return dict(cli=cli, model=model, effort=effort, account=account if cli in ACCT_KEY else '',
+    return dict(cli=cli, model=model, effort=effort, speed=speed, account=account if cli in ACCT_KEY else '',
                 code=bool(code) if cli == 'claude' else False,
                 preset=preset_id, preset_name=preset_name, customized=customized)
 
@@ -9961,7 +9981,7 @@ def resolve_launch_exec(conn, c):
         if not nxt:
             break
         hops += 1
-        cand = dict(cli=nxt['cli'], model=nxt['model'], effort=nxt['effort'],
+        cand = dict(cli=nxt['cli'], model=nxt['model'], effort=nxt['effort'], speed=nxt.get('speed', ''),
                     account=nxt['account'] if nxt['cli'] in ACCT_KEY else '',
                     code=bool(nxt['code_mode']) if nxt['cli'] == 'claude' else False,
                     preset=nxt['id'], preset_name=nxt['name'], customized=False)
@@ -9993,9 +10013,12 @@ def session_pref(conn, c, provider=None):
     """这个对话用的模型 / 思考程度：统一走 resolve_exec。"""
     prov = provider or cam_provider(conn, c)
     res = resolve_exec(conn, c, provider=prov)
-    if prov == 'claude':
-        return dict(model=res['model'], effort=res['effort'])
-    return dict(provider=prov, model=res['model'], effort=res['effort'])
+    pref = dict(model=res['model'], effort=res['effort'])
+    if prov != 'claude':
+        pref['provider'] = prov
+    if prov in ('codex', 'claude') and res['speed']:
+        pref['speed'] = res['speed']
+    return pref
 
 
 CODE_ENV = 'CLAUDE_CODE_EXPERIMENTAL_CODE_MODE'
@@ -10023,7 +10046,7 @@ def set_pref(conn, channel, defer=False, **kw):
     base_before = _base_exec_without_chat_fields(conn, _channel_dummy_cam(channel))
     if 'preset' in kw and kw['preset'] is not None:
         v = (kw.pop('preset') or '').strip()
-        for k in ('provider', 'effort', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values()):
+        for k in ('provider', 'effort', 'speed', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values()):
             p.pop(k, None)
         if v:
             pr = find_preset(v)
@@ -10033,7 +10056,7 @@ def set_pref(conn, channel, defer=False, **kw):
         else:
             p.pop('preset', None)
         meta_set(conn, f'pref:{channel}', json.dumps(p, ensure_ascii=False))
-        only_preset = all(kw.get(x) is None for x in ('model', 'effort', 'provider', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values()))
+        only_preset = all(kw.get(x) is None for x in ('model', 'effort', 'speed', 'provider', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values()))
         if only_preset:
             if defer:
                 return '已记下，下次启动生效'
@@ -10068,7 +10091,7 @@ def set_pref(conn, channel, defer=False, **kw):
         else:
             p.pop(k, None)
         meta_set(conn, f'pref:{channel}', json.dumps(p, ensure_ascii=False))
-        if all(kw.get(x) is None for x in ('model', 'effort', 'provider', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values())):
+        if all(kw.get(x) is None for x in ('model', 'effort', 'speed', 'provider', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values())):
             return f'已记下：{PROV_LABEL[prov]} 用{account_label(a) if a else "自动选的号"}，下次新会话（新会话 / 交接）生效；会话中途不换号'
     if kw.get('code') is not None:      # Code Mode 只对新会话生效（恢复会话必须沿用原模式），不触发重开
         v = (kw.pop('code') or '').strip()
@@ -10079,7 +10102,7 @@ def set_pref(conn, channel, defer=False, **kw):
         else:
             p.pop('code', None)
         meta_set(conn, f'pref:{channel}', json.dumps(p, ensure_ascii=False))
-        if all(kw.get(k) is None for k in ('model', 'effort', 'provider') + tuple(MODEL_KEY.values())):
+        if all(kw.get(k) is None for k in ('model', 'effort', 'speed', 'provider') + tuple(MODEL_KEY.values())):
             return f'已记下：Code Mode {"开" if v == "on" else "关" if v == "off" else "跟随默认"}，下次新会话（新会话 / 交接）生效'
     if kw.get('provider') is not None:  # Claude / Gemini 也只对新会话生效（恢复会话必须沿用原来那家），不触发重开
         v = (kw.pop('provider') or '').strip()
@@ -10091,13 +10114,24 @@ def set_pref(conn, channel, defer=False, **kw):
             p['provider'] = v
         else:
             p.pop('provider', None)
+        p.pop('speed', None)
         meta_set(conn, f'pref:{channel}', json.dumps(p, ensure_ascii=False))
-        if all(kw.get(k) is None for k in ('model', 'effort') + tuple(MODEL_KEY.values())):
+        if all(kw.get(k) is None for k in ('model', 'effort', 'speed') + tuple(MODEL_KEY.values())):
             role = 'assistant' if channel == 'assistant' else 'crew' if '/' in channel else 'producer'
             name = PROV_LABEL.get(v) or ('默认（' + PROV_LABEL.get(role_default_exec(role)['cli'], 'Claude') + '）')
             return f'已记下：改用 {name}，下次新会话（新会话 / 交接）生效；要马上换就点「新会话」'
 
     key_prov = {v: k for k, v in MODEL_KEY.items()}
+    if kw.get('speed') is not None:
+        speed = kw['speed']
+        if speed not in ('', 'standard', 'fast'):
+            raise ValueError(f'响应速度只能是 standard / fast：{speed}')
+        if speed and (p.get('provider') or base_before['cli']) not in ('codex', 'claude'):
+            raise ValueError('只有 Codex 和 Claude 支持设置响应速度')
+        if speed:
+            p['speed'] = speed
+        else:
+            p.pop('speed', None)
     for k in tuple(MODEL_KEY.values()) + ('effort',):
         if k not in kw or kw[k] is None:
             continue
@@ -10167,6 +10201,11 @@ def preset_action(conn, action, data=None):
             raise ValueError(f'不认识的 CLI：{cli}')
         model = (data.get('model') or '').strip()
         effort = (data.get('effort') or '').strip()
+        speed = data.get('speed') or ''
+        if speed not in ('', 'standard', 'fast'):
+            raise ValueError(f'响应速度只能是 standard / fast：{speed}')
+        if speed and cli not in ('codex', 'claude'):
+            raise ValueError('只有 Codex 和 Claude 支持设置响应速度')
         account = (data.get('account') or '').strip() if cli in ACCT_KEY else ''
         code_mode = bool(data.get('code_mode')) if cli == 'claude' else False
         fallback = (data.get('fallback') or '').strip()
@@ -10205,7 +10244,7 @@ def preset_action(conn, action, data=None):
                     raise ValueError(f'找不到备选预设：{fallback}')
                 if _check_fallback_cycle(ps, pid, fallback):
                     raise ValueError('备选预设不能形成循环引用')
-            item = dict(id=pid, name=name, cli=cli, model=model, effort=effort,
+            item = dict(id=pid, name=name, cli=cli, model=model, effort=effort, speed=speed,
                         account=account, code_mode=code_mode, fallback=fallback)
             if cur_idx is None:
                 ps.append(item)

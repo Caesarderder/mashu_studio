@@ -1908,7 +1908,7 @@ function rolePreset(role) { return presetById(rolePresetId(role)); }
 function roleDefaultExec(role) {
   const pr = rolePreset(role);
   if (pr) {
-    return { cli: pr.cli || 'claude', model: pr.model || '', effort: pr.effort || '',
+    return { cli: pr.cli || 'claude', model: pr.model || '', effort: pr.effort || '', speed: pr.speed || '',
       account: pr.cli === 'codex' ? (pr.account || '') : '', code: pr.cli === 'claude' ? !!pr.code_mode : false,
       preset: pr.id, preset_name: pr.name };
   }
@@ -1921,6 +1921,7 @@ function roleDefaultExec(role) {
 function execSame(a, b) {
   const ac = a.cli || 'claude', bc = b.cli || 'claude';
   return ac === bc && (a.model || '') === (b.model || '') && (a.effort || '') === (b.effort || '')
+    && (a.speed || '') === (b.speed || '')
     && (ac === 'codex' ? (a.account || '') : '') === (bc === 'codex' ? (b.account || '') : '')
     && (ac === 'claude' ? !!a.code : false) === (bc === 'claude' ? !!b.code : false);
 }
@@ -1930,7 +1931,7 @@ function baseExecOf(ch, role) {
   if (ex) {
     const epr = presetById(ex.preset);
     if (epr) {
-      cur = { cli: epr.cli || 'claude', model: epr.model || '', effort: epr.effort || '',
+      cur = { cli: epr.cli || 'claude', model: epr.model || '', effort: epr.effort || '', speed: epr.speed || '',
         account: epr.cli === 'codex' ? (epr.account || '') : '', code: epr.cli === 'claude' ? !!epr.code_mode : false,
         preset: epr.id, preset_name: epr.name };
     }
@@ -1939,13 +1940,14 @@ function baseExecOf(ch, role) {
     }
     if (ex.model) { cur.model = ex.model; if (!epr || cur.model !== (epr.model || '')) { cur.preset = ''; cur.preset_name = ''; } }
     if (ex.effort) { cur.effort = ex.effort; if (!epr || cur.effort !== (epr.effort || '')) { cur.preset = ''; cur.preset_name = ''; } }
+    if (ex.speed) cur.speed = ex.speed;
     if (cur.cli === 'codex' && ex.account) { cur.account = ex.account; if (!epr || cur.account !== (epr.account || '')) { cur.preset = ''; cur.preset_name = ''; } }
     if (cur.cli === 'claude' && 'code_mode' in ex) { cur.code = !!ex.code_mode; if (!epr || cur.code !== !!epr.code_mode) { cur.preset = ''; cur.preset_name = ''; } }
   }
   const p = (state.prefs || {})[ch] || {};
   const cpr = presetById(p.preset);
   if (cpr) {
-    cur = { cli: cpr.cli || 'claude', model: cpr.model || '', effort: cpr.effort || '',
+    cur = { cli: cpr.cli || 'claude', model: cpr.model || '', effort: cpr.effort || '', speed: cpr.speed || '',
       account: cpr.cli === 'codex' ? (cpr.account || '') : '', code: cpr.cli === 'claude' ? !!cpr.code_mode : false,
       preset: cpr.id, preset_name: cpr.name };
   }
@@ -1964,7 +1966,7 @@ function effectiveExec(ch, role) {
   if ('effort' in p) effort = p.effort || '';
   if (cli === 'codex' && 'xacct' in p) account = p.xacct || '';
   if (cli === 'claude' && (p.code === 'on' || p.code === 'off')) code = p.code === 'on';
-  const cur = { cli, model, effort, account: cli === 'codex' ? account : '', code: cli === 'claude' ? code : false };
+  const cur = { cli, model, effort, speed: p.speed || (cli === base.cli ? base.speed : '') || '', account: cli === 'codex' ? account : '', code: cli === 'claude' ? code : false };
   const customized = !execSame(cur, base);
   return { ...cur, preset, preset_name, base, customized };
 }
@@ -1976,6 +1978,7 @@ function presetSelectOpts(selectedId, defaultPreset, isCustom) {
 }
 function presetSummary(pr) {
   const parts = [PROV_CN[pr.cli] || pr.cli, pr.model || 'CLI 默认', `思考 ${pr.effort || '默认'}`];
+  if (['codex', 'claude'].includes(pr.cli)) parts.push(`速度 ${{fast: '快速', standard: '标准'}[pr.speed] || 'CLI 默认'}`);
   if (pr.cli === 'codex') {
     const a = pr.account ? cliAccts('codex').find((x) => x.id === pr.account) : null;
     parts.push(`账号 ${pr.account ? (acctName(a) || pr.account) : '自动'}`);
@@ -2015,7 +2018,7 @@ function sessCtl(ch, role, cam, buttons) {
   const ex = featExec(ch);
   const defPr = (ex && presetById(ex.preset)) || rolePreset(role);
   const showCustom = eff.customized || (!p.preset && ex && !ex.preset && !execSame(eff, roleDefaultExec(role)));
-  const full = `${eff.preset_name && !showCustom ? `预设：${eff.preset_name} · ` : ''}${PROV_CN[prov] || prov} · ${eff.model || nowModel || '默认模型'} · 思考 ${eff.effort || (cam && cam.effort) || '默认'}`;
+  const full = `${eff.preset_name && !showCustom ? `预设：${eff.preset_name} · ` : ''}${PROV_CN[prov] || prov} · ${eff.model || nowModel || '默认模型'} · 思考 ${eff.effort || (cam && cam.effort) || '默认'}${['codex', 'claude'].includes(prov) ? ` · 速度 ${{fast: '快速', standard: '标准'}[eff.speed] || 'CLI 默认'}` : ''}`;
   return `<div class="sess-ctl">
     <div class="sess-pill" title="${esc(full)}">
       <label class="sel preset" title="模型池预设：选了自动填好其余几格；单独改任意一格后显示「自定义」">
@@ -2031,6 +2034,7 @@ ${esc(pl.label)} 模型${nowModel ? `（现在：${esc(nowModel)}）` : ''}。�
       <span class="sp-sep">·</span>
       <label class="sel eff" title="思考程度${cam && cam.effort ? `（现在：${esc(cam.effort)}）` : ''}。Codex / OpenCode 会换成这个模型支持的最接近一档。切换时会话在原窗格重开，对话不丢">
         <select data-pref="effort" data-ch="${esc(ch)}">${opts(state.effort_choices || [], eff.effort, cam && cam.effort, '默认思考')}</select></label>
+      ${['codex', 'claude'].includes(prov) ? `<span class="sp-sep">·</span><label class="sel" title="响应速度由 CLI 和账号决定，切换后恢复会话"><select data-pref="speed" data-ch="${esc(ch)}"><option value="" ${!p.speed ? 'selected' : ''}>速度：跟随预设（${{fast: '快速', standard: '标准'}[prov === eff.base.cli ? eff.base.speed : ''] || 'CLI 默认'}）</option><option value="standard" ${p.speed === 'standard' ? 'selected' : ''}>速度：标准</option><option value="fast" ${p.speed === 'fast' ? 'selected' : ''}>速度：快速</option></select></label>` : ''}
       ${ACCT_PREF[prov] && cliAccts(prov).length ? `<span class="sp-sep">·</span>
       <label class="sel acct" title="用模型池里哪个号：第一项 = 自动（状态正常、额度剩得最多的）。只对新会话（新会话 / 交接）生效，会话中途不换号${cam && cam.alive && cam.account ? `；现在的会话用的是 ${esc(acctName(cliAccts().find((a) => a.id === cam.account)) || cam.account)}` : ''}">
         <select data-pref="${ACCT_PREF[prov]}" data-ch="${esc(ch)}">${acctOpts(prov, eff.account || '')}</select></label>` : ''}
@@ -2218,16 +2222,16 @@ function kickBudgetOf(rid, el) {
 function execMatchesPreset(ex, pr) {
   if (!pr) return false;
   return execSame({ cli: ex.cli || 'claude', model: ex.model || '', effort: ex.effort || '',
-    account: ex.account || '', code: !!ex.code_mode }, { cli: pr.cli || 'claude', model: pr.model || '',
-    effort: pr.effort || '', account: pr.account || '', code: !!pr.code_mode });
+    speed: ex.speed || '', account: ex.account || '', code: !!ex.code_mode }, { cli: pr.cli || 'claude', model: pr.model || '',
+    effort: pr.effort || '', speed: pr.speed || '', account: pr.account || '', code: !!pr.code_mode });
 }
 function kickExecHtml(r) {
   const full = reports[r.id] || r;
   const defPr = rolePreset('crew');
   const defEx = roleDefaultExec('crew');
-  const raw = kickSel[r.id] || (full.meta || {}).exec || (r.meta || {}).exec || { preset: defPr ? defPr.id : '', cli: defEx.cli, model: defEx.model, effort: defEx.effort, account: defEx.account, code_mode: defEx.code };
+  const raw = kickSel[r.id] || (full.meta || {}).exec || (r.meta || {}).exec || { preset: defPr ? defPr.id : '', cli: defEx.cli, model: defEx.model, effort: defEx.effort, speed: defEx.speed, account: defEx.account, code_mode: defEx.code };
   const ex = { preset: raw.preset || '', cli: raw.cli || 'claude', model: raw.model || '', effort: raw.effort || '',
-    account: raw.account || '', code_mode: !!raw.code_mode };
+    speed: raw.speed || '', account: raw.account || '', code_mode: !!raw.code_mode };
   const matchedPr = ex.preset ? presetById(ex.preset) : null;
   const isDefault = !ex.preset && execSame({ ...ex, code: ex.code_mode }, defEx);
   const isCustom = !isDefault && !(matchedPr && execMatchesPreset(ex, matchedPr));
@@ -2238,6 +2242,7 @@ function kickExecHtml(r) {
     <select data-kick-cli="${r.id}">${provOpts(ex.cli)}</select>
     <select data-kick-model="${r.id}">${kickModelOpts(ex.cli, ex.model, ex.account)}</select>
     <select data-kick-effort="${r.id}"><option value="">默认思考</option>${(state.effort_choices || []).map((x) => `<option value="${esc(x)}" ${x === ex.effort ? 'selected' : ''}>思考 ${esc(x)}</option>`).join('')}</select>
+    <select data-kick-speed="${r.id}" ${['codex', 'claude'].includes(ex.cli) ? '' : 'hidden'}><option value="" ${!ex.speed ? 'selected' : ''}>速度默认</option><option value="standard" ${ex.speed === 'standard' ? 'selected' : ''}>速度标准</option><option value="fast" ${ex.speed === 'fast' ? 'selected' : ''}>速度快速</option></select>
     <select data-kick-acct="${r.id}" title="模型池里的号（自动 = 开工时挑额度剩得最多的）" ${ACCT_PREF[ex.cli] && cliAccts(ex.cli).length ? '' : 'hidden'}>${acctOpts(ex.cli, ex.account)}</select>
     <select data-kick-code="${r.id}" title="Claude Code 实验性 Code Mode" ${ex.cli === 'claude' ? '' : 'hidden'}><option value="off" ${!ex.code_mode ? 'selected' : ''}>Code 关</option><option value="on" ${ex.code_mode ? 'selected' : ''}>Code 开</option></select>
   </div>`;
@@ -2252,6 +2257,7 @@ function kickExecOf(rid, el) {
   const pval = prEl ? prEl.value : '';
   const defPr = rolePreset('crew');
   const out = { cli, model: box.querySelector('[data-kick-model]').value, effort: box.querySelector('[data-kick-effort]').value,
+    speed: box.querySelector('[data-kick-speed]').hidden ? '' : box.querySelector('[data-kick-speed]').value,
     account: ac && !ac.hidden ? ac.value : '' };
   if (cli === 'claude' && cd && !cd.hidden && cd.value === 'on') out.code_mode = true;
   if (pval && pval !== '__custom__') out.preset = pval;
@@ -2259,27 +2265,30 @@ function kickExecOf(rid, el) {
   return out;
 }
 document.addEventListener('change', (ev) => {
-  const s = ev.target.closest('select[data-kick-preset],select[data-kick-cli],select[data-kick-model],select[data-kick-effort],select[data-kick-acct],select[data-kick-code]');
+  const s = ev.target.closest('select[data-kick-preset],select[data-kick-cli],select[data-kick-model],select[data-kick-effort],select[data-kick-speed],select[data-kick-acct],select[data-kick-code]');
   if (!s) return;
   const box = s.closest('[data-kick]');
   const prEl = box.querySelector('[data-kick-preset]');
   const cliEl = box.querySelector('[data-kick-cli]');
   const mEl = box.querySelector('[data-kick-model]');
   const eEl = box.querySelector('[data-kick-effort]');
+  const sEl = box.querySelector('[data-kick-speed]');
   const aEl = box.querySelector('[data-kick-acct]');
   const cEl = box.querySelector('[data-kick-code]');
   if (s.dataset.kickPreset !== undefined) {
     const pr = s.value ? presetById(s.value) : null;
-    const target = pr ? { cli: pr.cli || 'claude', model: pr.model || '', effort: pr.effort || '', account: pr.account || '', code: !!pr.code_mode } : roleDefaultExec('crew');
+    const target = pr ? { cli: pr.cli || 'claude', model: pr.model || '', effort: pr.effort || '', speed: pr.speed || '', account: pr.account || '', code: !!pr.code_mode } : roleDefaultExec('crew');
     if (cliEl) cliEl.value = target.cli;
     if (aEl) { aEl.innerHTML = acctOpts(target.cli, target.account); aEl.hidden = !(ACCT_PREF[target.cli] && cliAccts(target.cli).length); }
     if (mEl) mEl.innerHTML = kickModelOpts(target.cli, target.model, target.account);
     if (eEl) eEl.value = target.effort;
+    if (sEl) { sEl.value = target.speed || ''; sEl.hidden = !['codex', 'claude'].includes(target.cli); }
     if (cEl) { cEl.value = target.code ? 'on' : 'off'; cEl.hidden = target.cli !== 'claude'; }
     // 移除临时「自定义」项
     prEl?.querySelector('option[value="__custom__"]')?.remove();
   } else {
     if (s.dataset.kickCli) {
+      if (sEl) { sEl.value = ''; sEl.hidden = !['codex', 'claude'].includes(s.value); }
       if (mEl) mEl.innerHTML = kickModelOpts(s.value, '');
       if (aEl) { aEl.innerHTML = acctOpts(s.value, ''); aEl.hidden = !(ACCT_PREF[s.value] && cliAccts(s.value).length); }
       if (cEl) { cEl.value = 'off'; cEl.hidden = s.value !== 'claude'; }
@@ -4544,6 +4553,7 @@ function openPresetModal(editId = null) {
     <label>CLI<select id="prCli">${provOpts(pr.cli)}</select></label>
     <label>模型<select id="prModel">${kickModelOpts(pr.cli, pr.model, pr.account)}</select></label>
     <label>思考程度<select id="prEffort"><option value="">默认</option>${(state.effort_choices || []).map((x) => `<option value="${esc(x)}" ${x === pr.effort ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></label>
+    <label id="prSpeedWrap" ${['codex', 'claude'].includes(pr.cli) ? '' : 'hidden'}>响应速度<select id="prSpeed"><option value="" ${!pr.speed ? 'selected' : ''}>CLI 默认</option><option value="standard" ${pr.speed === 'standard' ? 'selected' : ''}>标准</option><option value="fast" ${pr.speed === 'fast' ? 'selected' : ''}>快速</option></select><span class="hint">实际可用性由 CLI、模型和账号决定。</span></label>
     <label id="prAcctWrap" ${ACCT_PREF[pr.cli] && cliAccts(pr.cli).length ? '' : 'hidden'}>账号<select id="prAcct">${acctOpts(pr.cli, pr.account)}</select></label>
     <label id="prCodeWrap" ${pr.cli === 'claude' ? '' : 'hidden'}>Code Mode<select id="prCode"><option value="off" ${!pr.code_mode ? 'selected' : ''}>关闭</option><option value="on" ${pr.code_mode ? 'selected' : ''}>开启（开了用不了 Chrome 浏览器）</option></select></label>
     <label>备选预设<select id="prFallback">${fbOpts}</select></label>
@@ -4558,6 +4568,7 @@ function openPresetModal(editId = null) {
     if (hasAcct) $('#prAcct').innerHTML = acctOpts(cli, '');
     $('#prModel').innerHTML = kickModelOpts(cli, '', hasAcct ? $('#prAcct').value : '');
     $('#prCodeWrap').hidden = cli !== 'claude';
+    $('#prSpeedWrap').hidden = !['codex', 'claude'].includes(cli);
     if (cli !== 'claude') $('#prCode').value = 'off';
   };
   $('#prCli').onchange = syncCli;
@@ -4576,6 +4587,7 @@ function openPresetModal(editId = null) {
         cli,
         model: $('#prModel').value,
         effort: $('#prEffort').value,
+        speed: $('#prSpeedWrap').hidden ? '' : $('#prSpeed').value,
         account: !$('#prAcctWrap').hidden ? $('#prAcct').value : '',
         code_mode: cli === 'claude' && $('#prCode').value === 'on',
         fallback: $('#prFallback').value,
@@ -5149,9 +5161,9 @@ function greenlightModal() {
 // 通用预设+执行配置选择器（用于新功能弹窗、新会话弹框）：第一格选预设，选了自动填好其余几格，改一格变「自定义」
 function execPickerHtml(prefix, initEx, defPr) {
   const ex = { preset: initEx.preset || '', cli: initEx.cli || 'claude', model: initEx.model || '',
-    effort: initEx.effort || '', account: initEx.account || '', code_mode: !!initEx.code_mode };
+    effort: initEx.effort || '', speed: initEx.speed || '', account: initEx.account || '', code_mode: !!initEx.code_mode };
   const defEx = defPr ? { cli: defPr.cli || 'claude', model: defPr.model || '', effort: defPr.effort || '',
-    account: defPr.account || '', code: !!defPr.code_mode } : { cli: 'claude', model: '', effort: '', account: '', code: false };
+    speed: defPr.speed || '', account: defPr.account || '', code: !!defPr.code_mode } : { cli: 'claude', model: '', effort: '', account: '', code: false };
   const matchedPr = ex.preset ? presetById(ex.preset) : null;
   const isDefault = !ex.preset && execSame({ ...ex, code: ex.code_mode }, defEx);
   const isCustom = !isDefault && !(matchedPr && execMatchesPreset(ex, matchedPr));
@@ -5163,6 +5175,7 @@ function execPickerHtml(prefix, initEx, defPr) {
       <label>CLI<select id="${prefix}Cli">${provOpts(ex.cli)}</select></label>
       <label>模型<select id="${prefix}Model">${kickModelOpts(ex.cli, ex.model, ex.account)}</select></label>
       <label>思考<select id="${prefix}Effort"><option value="">默认思考</option>${(state.effort_choices || []).map((x) => `<option value="${esc(x)}" ${x === ex.effort ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></label>
+      <label id="${prefix}SpeedWrap" ${['codex', 'claude'].includes(ex.cli) ? '' : 'hidden'}>响应速度<select id="${prefix}Speed"><option value="" ${!ex.speed ? 'selected' : ''}>CLI 默认</option><option value="standard" ${ex.speed === 'standard' ? 'selected' : ''}>标准</option><option value="fast" ${ex.speed === 'fast' ? 'selected' : ''}>快速</option></select></label>
       <label id="${prefix}AcctWrap" ${hasAcct ? '' : 'hidden'}>账号<select id="${prefix}Acct">${acctOpts(ex.cli, ex.account)}</select></label>
       <label id="${prefix}CodeWrap" ${ex.cli === 'claude' ? '' : 'hidden'}>Code Mode<select id="${prefix}Code"><option value="off" ${!ex.code_mode ? 'selected' : ''}>关</option><option value="on" ${ex.code_mode ? 'selected' : ''}>开</option></select></label>
     </div>
@@ -5172,6 +5185,7 @@ function wireExecPicker(prefix, defPr) {
   const prEl = $(`#${prefix}Preset`), cliEl = $(`#${prefix}Cli`), mEl = $(`#${prefix}Model`);
   const eEl = $(`#${prefix}Effort`), aEl = $(`#${prefix}Acct`), aWrap = $(`#${prefix}AcctWrap`);
   const cEl = $(`#${prefix}Code`), cWrap = $(`#${prefix}CodeWrap`);
+  const sEl = $(`#${prefix}Speed`), sWrap = $(`#${prefix}SpeedWrap`);
   const markCustom = () => {
     let opt = prEl.querySelector('option[value="__custom__"]');
     if (!opt) {
@@ -5183,7 +5197,7 @@ function wireExecPicker(prefix, defPr) {
   };
   prEl.onchange = () => {
     const pr = prEl.value ? presetById(prEl.value) : defPr;
-    const t = pr ? { cli: pr.cli || 'claude', model: pr.model || '', effort: pr.effort || '', account: pr.account || '', code: !!pr.code_mode }
+    const t = pr ? { cli: pr.cli || 'claude', model: pr.model || '', effort: pr.effort || '', speed: pr.speed || '', account: pr.account || '', code: !!pr.code_mode }
       : { cli: 'claude', model: '', effort: '', account: '', code: false };
     cliEl.value = t.cli;
     const hasAcct = !!(ACCT_PREF[t.cli] && cliAccts(t.cli).length);
@@ -5192,6 +5206,8 @@ function wireExecPicker(prefix, defPr) {
     else { aEl.innerHTML = '<option value="">自动选号</option>'; aEl.value = ''; }
     mEl.innerHTML = kickModelOpts(t.cli, t.model, hasAcct ? t.account : '');
     eEl.value = t.effort;
+    sWrap.hidden = !['codex', 'claude'].includes(t.cli);
+    sEl.value = t.speed || '';
     cWrap.hidden = t.cli !== 'claude';
     cEl.value = t.code ? 'on' : 'off';
     prEl.querySelector('option[value="__custom__"]')?.remove();
@@ -5205,6 +5221,8 @@ function wireExecPicker(prefix, defPr) {
     mEl.innerHTML = kickModelOpts(cli, '', '');
     cWrap.hidden = cli !== 'claude';
     cEl.value = 'off';
+    sWrap.hidden = !['codex', 'claude'].includes(cli);
+    sEl.value = '';
     markCustom();
   };
   aEl.onchange = () => {
@@ -5214,6 +5232,7 @@ function wireExecPicker(prefix, defPr) {
   };
   mEl.onchange = markCustom;
   eEl.onchange = markCustom;
+  sEl.onchange = markCustom;
   cEl.onchange = markCustom;
 }
 function readExecPicker(prefix, defPr) {
@@ -5224,6 +5243,7 @@ function readExecPicker(prefix, defPr) {
     cli,
     model: $(`#${prefix}Model`).value,
     effort: $(`#${prefix}Effort`).value,
+    speed: !$(`#${prefix}SpeedWrap`).hidden ? $(`#${prefix}Speed`).value : '',
     account: !aWrap.hidden ? $(`#${prefix}Acct`).value : '',
   };
   if (cli === 'claude' && !cWrap.hidden && $(`#${prefix}Code`).value === 'on') out.code_mode = true;
@@ -5559,7 +5579,7 @@ async function sessAction(btn) {
     const ch = current, role = chRole(ch);
     const eff = effectiveExec(ch, role), defPr = rolePreset(role);
     const p = (state.prefs || {})[ch] || {};
-    const initEx = { preset: eff.customized ? '' : (p.preset || ''), cli: eff.cli, model: eff.model, effort: eff.effort, account: eff.account, code_mode: eff.code };
+    const initEx = { preset: eff.customized ? '' : (p.preset || ''), cli: eff.cli, model: eff.model, effort: eff.effort, speed: eff.speed, account: eff.account, code_mode: eff.code };
     openModal(`<h2>新会话</h2><div class="form api-form"><p>新会话不会带上当前对话上下文。</p>${execPickerHtml('ns', initEx, defPr)}<div class="api-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="newSessionGo">开始新会话</button></div></div>`);
     $('#modalBox').classList.add('api-dialog');
     wireExecPicker('ns', defPr);
