@@ -7403,10 +7403,6 @@ function poll() {
     reconnectEvents();
   }, 5000);
 }
-// 聊天推送正常时也补取后台额度和磁盘上的项目状态，避免只等下一条聊天事件。
-setInterval(() => {
-  if (pollTimer === null && !document.hidden && navigator.onLine) refreshState(false);
-}, 15000);
 function reconnectEvents() {
   if (eventStream && eventStream.readyState === EventSource.CLOSED) startEvents();
 }
