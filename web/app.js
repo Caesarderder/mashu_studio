@@ -7528,7 +7528,10 @@ function poll() {
 function reconnectEvents() {
   if (eventStream && eventStream.readyState === EventSource.CLOSED) startEvents();
 }
-setInterval(() => refresh(false), 15000);   // SSE 未推送的状态变化
+// 断线期间由五秒轮询负责，连通后补取 SSE 未推送的状态变化。
+setInterval(() => {
+  if (pollTimer === null) refresh(false);
+}, 15000);
 window.addEventListener('online', () => {
   reconnectEvents();
   refresh();
