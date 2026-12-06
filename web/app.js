@@ -2542,7 +2542,7 @@ document.addEventListener('toggle', (ev) => {
   if (ev.target.open && ev.target.isConnected && ev.target.dataset?.processRef) loadChatProcess(ev.target);
 }, true);
 document.addEventListener('click', (ev) => {
-  const fold = ev.target.closest('.chat-fold > summary')?.parentElement;
+  const fold = ev.target.closest('.chat-fold > summary, .sess-prefs > summary')?.parentElement;
   if (!fold) return;
   // 原生 toggle 事件可能晚于下一次刷新，先记住这次点击的展开状态。
   if (fold.open) openDetails.delete(fold.dataset.dkey);

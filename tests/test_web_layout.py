@@ -219,6 +219,30 @@ class WebMobileAdaptTests(unittest.TestCase):
         self.assertIn('.chat-head .head-acts { display: none; }', self.css)
         self.assertIn('.chat-head.more-open .head-acts', self.mobile)
 
+    @unittest.skipUnless(shutil.which('node'), '需要 Node.js 验证页头折叠')
+    def test_model_settings_remember_click_before_native_toggle(self):
+        start = self.js.index('const openDetails = new Set();')
+        end = self.js.index('function goLink(', start)
+        script = '''
+const assert = require('node:assert/strict');
+const events = {};
+const document = { addEventListener: (name, fn) => { events[name] = fn; } };
+''' + self.js[start:end] + '''
+const key = 'sess-prefs:assistant';
+const fold = { open: false, dataset: { dkey: key }, matches: () => false };
+const target = { closest: (selector) => selector.includes('.sess-prefs > summary')
+    ? { parentElement: fold } : null };
+
+// 下一次重画可能发生在浏览器通知 toggle 之前，必须已经记住这次点击。
+events.click({ target });
+assert.equal(detailsOpen(key), 'open');
+fold.open = true;
+events.click({ target });
+assert.equal(detailsOpen(key), '');
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_composer_safe_area_and_bubbles(self):
         self.assertIn('env(safe-area-inset-bottom)', self.mobile)
         self.assertIn('font-size: 16px', self.mobile)
