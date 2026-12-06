@@ -4766,7 +4766,7 @@ function openPresetModal(editId = null) {
   const cur = editId ? presetById(editId) : null;
   const pr = cur || { id: '', name: '', cli: 'claude', model: '', effort: '', account: '', code_mode: false, fallback: '' };
   const fbOpts = `<option value="">无备选</option>` + ps.filter((x) => x.id !== pr.id).map((x) => `<option value="${esc(x.id)}" ${x.id === pr.fallback ? 'selected' : ''}>${esc(x.name)}（${esc(PROV_CN[x.cli] || x.cli)}${x.model ? ` · ${esc(x.model)}` : ''}）</option>`).join('');
-  openModal(`<h2>${cur ? '编辑预设' : '新建预设'}</h2><div class="form api-form">
+  openModal(`<h2>${cur ? '编辑预设' : '新建预设'}</h2><div class="form api-form acct-dialog">
     <label>预设名称<input id="prName" value="${esc(pr.name)}" placeholder="例如 Claude Opus · high 或 Codex 主力" autocomplete="off">${cur ? `<span class="hint">编号 <code>${esc(cur.id)}</code></span>` : ''}</label>
     <label>CLI<select id="prCli">${provOpts(pr.cli)}</select></label>
     <label>模型<select id="prModel">${kickModelOpts(pr.cli, pr.model, pr.account)}</select></label>
@@ -4994,7 +4994,7 @@ document.addEventListener('click', async (ev) => {
     if (add) {
       const k = add.dataset.acctAdd;
       if (k === 'codex-api') {
-        openModal(`<h2>加 Codex API 号</h2><div class="form api-form"><label>名称<input id="apiName" autocomplete="off"></label><label>请求地址<input id="apiBase" placeholder="https://example.com/v1" autocomplete="off"></label><label>API key<input id="apiKey" type="password" autocomplete="off"></label><p class="hint">保存前会检查模型列表；使用此号按量计费。</p><div class="api-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="apiSave">测试并保存</button></div></div>`);
+        openModal(`<h2>加 Codex API 号</h2><div class="form api-form acct-dialog"><label>名称<input id="apiName" autocomplete="off"></label><label>请求地址<input id="apiBase" placeholder="https://example.com/v1" autocomplete="off"></label><label>API key<input id="apiKey" type="password" autocomplete="off"></label><p class="hint">保存前会检查模型列表；使用此号按量计费。</p><div class="api-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="apiSave">测试并保存</button></div></div>`);
         $('#modalBox').classList.add('api-dialog');
         $('#apiSave').onclick = async () => {
           const button = $('#apiSave'); button.disabled = true;

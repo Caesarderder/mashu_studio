@@ -1636,8 +1636,28 @@ details.sd-sec summary { cursor: pointer; }
 .pr-controls { gap: 10px; }
 .pr-controls .btn { min-height: 34px; box-shadow: none; }
 .pr-ord .btn { min-width: 34px; }
-.pr-controls .btn.danger { border-color: transparent; background: transparent; }
-.pr-controls .btn.danger:hover { background: var(--hover); }
+
+/* 触屏按压用轻微缩放反馈，避免浏览器高亮和驻留的悬停底色。 */
+:is(#acctPage, .acct-dialog) :is(button, summary) { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+:is(#acctPage, .acct-dialog) button { transition: transform .08s var(--ease); }
+:is(#acctPage, .acct-dialog) .btn { background: var(--card); color: var(--text); border-color: var(--line); box-shadow: none; }
+:is(#acctPage, .acct-dialog) .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+:is(#acctPage, .acct-dialog) .btn.danger { color: var(--red); border-color: var(--line); }
+#acctPage .pr-controls .btn.danger { border-color: transparent; background: transparent; }
+#acctPage .chat-fold > summary { color: var(--muted); }
+#acctPage .chat-fold.page-fold > summary { color: var(--text-2); }
+#acctPage .ac-row { background: transparent; }
+@media (hover: hover) and (pointer: fine) {
+  :is(#acctPage, .acct-dialog) button:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
+}
+@media (pointer: coarse) {
+  :is(#acctPage, .acct-dialog) .btn, #acctPage .acct-sections button, #acctPage .chat-fold > summary { min-height: 44px; }
+  #acctPage .pr-ord .btn { min-width: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(#acctPage, .acct-dialog) button { transition: none; }
+  :is(#acctPage, .acct-dialog) button:active:not(:disabled) { transform: none; }
+}
 .ac-tag.bad { color: var(--red); border-color: var(--red); }
 .rp-grid { display: grid; grid-template-columns: repeat(3, minmax(180px, 1fr)); gap: 10px; }
 .rp-item { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
@@ -2715,8 +2735,13 @@ body.is-tab-dragging * {
 }
 @container pane (max-width: 440px) {
   .vd-card { padding: 10px 11px; }
-  .vd-qr { grid-template-columns: 1fr auto; row-gap: 3px; }
-  .vd-qr .vd-bar { grid-column: 1 / -1; }
+  .vd-card .ac-row, .vd-card .ac-row.one { grid-template-columns: max-content minmax(0, 1fr) auto; padding-inline: 0; border-radius: 0; }
+  .vd-card .ac-row + .ac-row { border-top: 1px solid var(--line); padding-top: 8px; }
+  .vd-card .ac-name { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+  .vd-qr { grid-template-columns: minmax(0, 1fr) auto; row-gap: 4px; }
+  .vd-qr .vd-bar { grid-column: 1 / -1; grid-row: 2; }
+  .vd-qr b:not(.vd-unk) { grid-column: 2; grid-row: 1; }
+  .vd-qr .vd-bar + b + .q-dim { grid-column: 1 / -1; }
   .pr-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .pr-model { grid-column: 1 / -1; }
 }
