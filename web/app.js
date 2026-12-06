@@ -2075,16 +2075,6 @@ function presetSelectOpts(selectedId, defaultPreset, isCustom) {
     + (isCustom ? '<option value="__custom__" selected disabled>自定义</option>' : '')
     + presetsList().map((x) => `<option value="${esc(x.id)}" ${!isCustom && selectedId === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
 }
-function presetSummary(pr) {
-  const parts = [PROV_CN[pr.cli] || pr.cli, pr.model || 'CLI 默认', `思考 ${pr.effort || '默认'}`];
-  if (['codex', 'claude'].includes(pr.cli)) parts.push(`速度 ${{fast: '快速', standard: '标准'}[pr.speed] || 'CLI 默认'}`);
-  if (pr.cli === 'codex') {
-    const a = pr.account ? cliAccts('codex').find((x) => x.id === pr.account) : null;
-    parts.push(`账号 ${pr.account ? (acctName(a) || pr.account) : '自动'}`);
-  }
-  if (pr.cli === 'claude' && pr.code_mode) parts.push('Code 开');
-  return parts.join(' · ');
-}
 const PROV_CN = { claude: 'Claude', gemini: 'Gemini', codex: 'Codex', opencode: 'OpenCode' };
 const ACCT_PREF = { codex: 'xacct' };      // 对话偏好里指定模型池号的键（Gemini 只留单号，不能指定：#157）
 // 平台表（后端 platforms_view）：能不能选、不能选的原因、模型列表、对话偏好里的模型键
@@ -4724,26 +4714,38 @@ function presetsSectionHtml() {
     const rs = rolesOf(pr.id);
     const fb = pr.fallback ? byId[pr.fallback] : null;
     const pl = platOf(pr.cli);
+    const account = pr.cli === 'codex' && pr.account ? cliAccts('codex').find((x) => x.id === pr.account) : null;
+    const speed = { fast: '快速', standard: '标准' }[pr.speed] || 'CLI 默认';
+    // 名称、配置和账号靠左对齐，手机上把操作放在独立的一行。
     return `<div class="pr-row">
-      <div class="pr-ord">
-        <button class="btn small ghost" data-preset-move="up" data-preset-id="${esc(pr.id)}" ${idx === 0 ? 'disabled' : ''} title="上移">↑</button>
-        <button class="btn small ghost" data-preset-move="down" data-preset-id="${esc(pr.id)}" ${idx === ps.length - 1 ? 'disabled' : ''} title="下移">↓</button>
-      </div>
       <div class="pr-main">
-        <div class="pr-name"><b>${esc(pr.name)}</b><span class="ac-id">${esc(pr.id)}</span>${!pl.ok ? `<span class="ac-tag bad" title="${esc(pl.reason || '')}">CLI 不可用</span>` : ''}${rs.map((r) => `<span class="ac-tag def">${esc(r)}默认</span>`).join('')}</div>
-        <div class="pr-meta"><span>${esc(presetSummary(pr))}</span>${fb ? `<span class="pr-fb">备选 → <b>${esc(fb.name)}</b></span>` : ''}</div>
+        <div class="pr-name">
+          <b>${esc(pr.name)}</b>
+          ${rs.length ? `<span class="pr-roles">默认 · ${esc(rs.join('、'))}</span>` : ''}
+          ${!pl.ok ? `<span class="ac-tag bad" title="${esc(pl.reason || '')}">CLI 不可用</span>` : ''}
+        </div>
+        <dl class="pr-meta">
+          <div class="pr-model"><dt>模型</dt><dd>${esc(PROV_CN[pr.cli] || pr.cli)} · ${esc(pr.model || 'CLI 默认')}</dd></div>
+          <div><dt>思考</dt><dd>${esc(pr.effort || '默认')}</dd></div>
+          ${['codex', 'claude'].includes(pr.cli) ? `<div><dt>速度</dt><dd>${esc(speed)}</dd></div>` : ''}
+          ${pr.cli === 'claude' && pr.code_mode ? '<div><dt>Code</dt><dd>开启</dd></div>' : ''}
+          ${pr.cli === 'codex' ? `<div class="pr-account"><dt>账号</dt><dd>${esc(acctName(account) || pr.account || '自动')}</dd></div>` : ''}
+          ${fb ? `<div class="pr-account"><dt>备选</dt><dd>${esc(fb.name)}</dd></div>` : ''}
+        </dl>
       </div>
-      <div class="pr-acts">
-        <button class="btn small" data-preset-edit="${esc(pr.id)}">编辑</button>
-        <button class="btn small danger" data-preset-del="${esc(pr.id)}">删除</button>
+      <div class="pr-controls">
+        <div class="pr-ord">
+          <button class="btn small ghost" data-preset-move="up" data-preset-id="${esc(pr.id)}" ${idx === 0 ? 'disabled' : ''} aria-label="上移${esc(pr.name)}" title="上移">↑</button>
+          <button class="btn small ghost" data-preset-move="down" data-preset-id="${esc(pr.id)}" ${idx === ps.length - 1 ? 'disabled' : ''} aria-label="下移${esc(pr.name)}" title="下移">↓</button>
+        </div>
+        <div class="pr-acts">
+          <button class="btn small" data-preset-edit="${esc(pr.id)}">编辑</button>
+          <button class="btn small danger" data-preset-del="${esc(pr.id)}">删除</button>
+        </div>
       </div>
     </div>`;
   }).join('');
-  return `<section class="vd-card pr-card" id="vd-presets">
-    <div class="vd-h pr-head">
-      <b>模型预设</b>
-      <button class="btn small primary" data-preset-new>${icon('plus', 13)}新建预设</button>
-    </div>
+  return `<section class="vd-card pr-card" id="vd-presets" aria-label="模型预设">
     <div class="pr-list">${rows || '<div class="hint">还没有预设：点右上角「新建预设」创建一个</div>'}</div>
   </section>`;
 }
@@ -4775,7 +4777,7 @@ function openPresetModal(editId = null) {
   const pr = cur || { id: '', name: '', cli: 'claude', model: '', effort: '', account: '', code_mode: false, fallback: '' };
   const fbOpts = `<option value="">无备选</option>` + ps.filter((x) => x.id !== pr.id).map((x) => `<option value="${esc(x.id)}" ${x.id === pr.fallback ? 'selected' : ''}>${esc(x.name)}（${esc(PROV_CN[x.cli] || x.cli)}${x.model ? ` · ${esc(x.model)}` : ''}）</option>`).join('');
   openModal(`<h2>${cur ? '编辑预设' : '新建预设'}</h2><div class="form api-form">
-    <label>预设名称<input id="prName" value="${esc(pr.name)}" placeholder="例如 Claude Opus · high 或 Codex 主力" autocomplete="off"></label>
+    <label>预设名称<input id="prName" value="${esc(pr.name)}" placeholder="例如 Claude Opus · high 或 Codex 主力" autocomplete="off">${cur ? `<span class="hint">编号 <code>${esc(cur.id)}</code></span>` : ''}</label>
     <label>CLI<select id="prCli">${provOpts(pr.cli)}</select></label>
     <label>模型<select id="prModel">${kickModelOpts(pr.cli, pr.model, pr.account)}</select></label>
     <label>思考程度<select id="prEffort"><option value="">默认</option>${(state.effort_choices || []).map((x) => `<option value="${esc(x)}" ${x === pr.effort ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></label>
@@ -4833,7 +4835,8 @@ function acctPageHtml() {
         <button data-acct-section="presets" class="${showingProviders ? '' : 'active'}" aria-pressed="${!showingProviders}">预设</button>
         <button data-acct-section="providers" class="${showingProviders ? 'active' : ''}" aria-pressed="${showingProviders}">平台与账号</button>
       </div>
-      ${showingProviders ? `<button class="btn small" data-acct-checkall title="马上给所有号体检一次（续期 + 查额度）">${icon('refresh', 13)}全部体检</button>` : ''}
+      ${showingProviders ? `<button class="btn small" data-acct-checkall title="马上给所有号体检一次（续期 + 查额度）">${icon('refresh', 13)}全部体检</button>`
+        : `<button class="btn small primary" data-preset-new>${icon('plus', 13)}新建预设</button>`}
     </div><div id="acctJob">${acctJobHtml()}</div>`;
   if (!showingProviders) return `<div id="acctPage">${header}${presetsSectionHtml()}${roleDefaultsSectionHtml()}
     <details class="chat-fold page-fold" data-dkey="acct-preset-help" ${detailsOpen('acct-preset-help')}>

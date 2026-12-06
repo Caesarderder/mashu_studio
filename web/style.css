@@ -1613,21 +1613,32 @@ details.sd-sec summary { cursor: pointer; }
 .df-acts { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 13px; }
 
 /* 模型池（#4 + #14）：预设管理、角色默认与各家账号 */
-.pr-card { margin: 2px 0 14px; }
-.acct-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
+.vd-card.pr-card { margin: 0 0 14px; padding: 0; }
+#acctPage .page-title { margin-bottom: 8px; }
+.acct-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px 10px; flex-wrap: wrap; margin-bottom: 10px; }
 .acct-sections { margin: 0; }
+.acct-sections button, .acct-bar > .btn { min-height: 34px; white-space: nowrap; }
+.acct-sections button { font-size: var(--text-ui); }
 .rp-refresh > span { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-.vd-h.pr-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: nowrap; gap: 12px; }
-.vd-h.pr-head > button { flex: none; }
-.pr-list { display: flex; flex-direction: column; gap: 6px; }
-.pr-row { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card-2, transparent); }
-.pr-ord { display: flex; gap: 2px; }
-.pr-ord .btn { padding: 2px 6px; min-width: 24px; }
-.pr-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.pr-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13.5px; }
-.pr-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
-.pr-fb { color: var(--accent); }
-.pr-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+.pr-list > .hint { margin: 0; padding: 12px; }
+.pr-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px 14px; align-items: center; padding: 12px 14px; }
+.pr-row + .pr-row { border-top: 1px solid var(--line); }
+.pr-main { display: grid; gap: 4px; min-width: 0; }
+.pr-name { display: flex; align-items: baseline; gap: 4px 8px; flex-wrap: wrap; font-size: var(--text-body); overflow-wrap: anywhere; }
+.pr-name .ac-tag { margin-left: 0; }
+.pr-roles { border-radius: 5px; padding: 1px 6px; background: var(--accent-soft); color: var(--accent); font-size: var(--text-meta); }
+.pr-meta { display: grid; grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)); align-items: baseline;
+  gap: 2px 10px; margin: 0; font-size: var(--text-ui); line-height: 1.45; }
+.pr-meta > div { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px; }
+.pr-meta dt { color: var(--muted); }
+.pr-meta dd { margin: 0; overflow-wrap: anywhere; }
+.pr-account { grid-column: 1 / -1; }
+.pr-controls, .pr-ord, .pr-acts { display: flex; align-items: center; gap: 4px; }
+.pr-controls { gap: 10px; }
+.pr-controls .btn { min-height: 34px; box-shadow: none; }
+.pr-ord .btn { min-width: 34px; }
+.pr-controls .btn.danger { border-color: transparent; background: transparent; }
+.pr-controls .btn.danger:hover { background: var(--hover); }
 .ac-tag.bad { color: var(--red); border-color: var(--red); }
 .rp-grid { display: grid; grid-template-columns: repeat(3, minmax(180px, 1fr)); gap: 10px; }
 .rp-item { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
@@ -1639,7 +1650,7 @@ details.sd-sec summary { cursor: pointer; }
 .ep-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 .ep-grid label[hidden], .api-form label[hidden], .kick-exec select[hidden] { display: none !important; }
 .exec-picker select { height: 30px; padding: 0 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--text); font-size: 12.5px; }
-@media (max-width: 720px) { .rp-grid { grid-template-columns: 1fr; } .pr-row { grid-template-columns: 1fr; } }
+@media (max-width: 720px) { .rp-grid { grid-template-columns: 1fr; } }
 
 #acctPage { max-width: 1180px; }
 .vd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(520px, 1fr)); gap: 14px; margin: 10px 0 14px; }
@@ -2691,12 +2702,9 @@ body.is-tab-dragging * {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr));
 }
 @container pane (max-width: 720px) {
-  .vd-h.pr-head { align-items: flex-start; }
   .rp-grid { grid-template-columns: 1fr; }
-  .pr-row { grid-template-columns: auto 1fr; gap: 6px; }
-  .pr-main { grid-column: 1 / -1; grid-row: 1; }
-  .pr-acts { justify-content: flex-end; }
-  .pr-name, .pr-meta { overflow-wrap: anywhere; }
+  .pr-row { grid-template-columns: minmax(0, 1fr); padding: 10px 12px; }
+  .pr-controls { justify-content: space-between; }
   .vd-card .ac-row,
   .ac-row {
     grid-template-columns: 38px 1fr auto;
@@ -2710,7 +2718,8 @@ body.is-tab-dragging * {
   .vd-card { padding: 10px 11px; }
   .vd-qr { grid-template-columns: 1fr auto; row-gap: 3px; }
   .vd-qr .vd-bar { grid-column: 1 / -1; }
-  .vd-h.pr-head { flex-wrap: wrap; }
+  .pr-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .pr-model { grid-column: 1 / -1; }
 }
 
 /* 5) 自迭代（#view-selfiter）：日期支持横向滚动，详细数据按需查看 */
