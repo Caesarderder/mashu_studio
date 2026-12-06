@@ -2942,13 +2942,13 @@ function liveHtml(l) {
       ${livePendingHtml(l)}
       ${!l.waiting || got || camOfChannel(current) ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${l.camera_id ? `data-process-ref="camera=${l.camera_id}"` : ''} ${detailsOpen(key)}>
         <summary>${icon('chev-r', 14)}思考过程${totalTools ? `<span class="fold-count">${totalTools} 次工具调用</span>` : ''}</summary>
-        <dl class="lv-metrics" hidden></dl>
         ${got || !l.waiting ? `<div class="lv-process-head">${got ? `<span class="lv-got" title="${esc(got)}">收到：${esc(got)}</span>` : ''}${l.waiting ? '' : '<button class="term-link" type="button" data-screen>看终端</button>'}</div>` : ''}
+        ${imgStripHtml(l.images, 'lv-imgs')}
         ${l.camera_id ? '<div class="process-content"></div>' : `${liveThinkingHtml(l)}
         ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
         ${shown.length ? `<div class="lv-tools">${totalTools > shown.length ? `<div class="lv-more">前面还用过 ${totalTools - shown.length} 次工具</div>` : ''}${shown.map((t) =>
           `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}`}
-        ${imgStripHtml(l.images, 'lv-imgs')}
+        <dl class="lv-metrics" hidden></dl>
       </details>` : ''}
     </div></div></div>`;
 }
@@ -3038,10 +3038,11 @@ async function loadChatProcess(fold, offset) {
       return `<li class="process-text">${e.continued ? '' : `<b>${label}</b>`}<div>${esc(e.text)}</div></li>`;
     }).join('');
     const hasPages = offset > 0 || data.next != null;
-    html = `${metrics ? `<dl class="lv-metrics">${metrics}</dl>` : ''}${hint ? `<p class="process-hint">${hint}</p>` : ''}
+    html = `${hint ? `<p class="process-hint">${hint}</p>` : ''}
       ${events ? `<ol class="process-events">${events}</ol>` : ''}${hasPages ? `<nav class="process-pages" aria-label="过程分页">
         <button class="btn small" data-process-page="prev" ${offset ? '' : 'disabled'}>上一页</button>
-        <button class="btn small" data-process-page="next" ${data.next == null ? 'disabled' : ''}>下一页</button></nav>` : ''}`;
+        <button class="btn small" data-process-page="next" ${data.next == null ? 'disabled' : ''}>下一页</button></nav>` : ''}
+      ${metrics ? `<dl class="lv-metrics">${metrics}</dl>` : ''}`;
     if (data.next != null) page.size = data.next - offset;
     else page.size = currentPage?.size;
   } catch {
