@@ -369,6 +369,8 @@ const avOf = () => '';
 const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 const md = (s) => '<p>' + esc(s) + '</p>';
 const icon = (n) => '<i class="ic-' + n + '"></i>';
+const opened = new Set();
+const detailsOpen = (k) => opened.has(k) ? 'open' : '';
 const liveText = () => '正在用 Bash · Run tests';
 const toolName = (s) => s;
 const healthBanner = () => '';
@@ -388,12 +390,16 @@ if (h1.includes('继续啊')) throw new Error('stale 17h message leaked into liv
 if (h1.includes('lv-got')) throw new Error('unexpected lv-got rendered: ' + h1);
 if (!h1.includes('当前思路') || !h1.includes('正在核对 PreInvocation 注入逻辑')) throw new Error('missing thinking_preview');
 if (!h1.includes('待下步读入') || !h1.includes('先停一下看日志') || !h1.includes('已等 25s')) throw new Error('missing pending_inputs');
+if (!/<details class="chat-fold live-process"[^>]+>/.test(h1) || /<details[^>]+ open>/.test(h1)) throw new Error('work process must be closed by default');
+if (h1.indexOf('先停一下看日志') > h1.indexOf('<details') || h1.indexOf('当前思路') < h1.indexOf('<details')) throw new Error('pending input stays visible and process belongs in the disclosure');
 
 // 2. 有后端 turn_trigger -> 准确展示本轮触发，且有 l.text 时思考降为次级行
+opened.add('live:builda/f1');
 const h2 = liveHtml({{ role: 'crew', name: '橄榄树', film_id: 'builda', text: '收到插话，已改读 b.txt。', tool: '',
   thinking_preview: '已读完 a.txt 准备切换', turn_trigger: '[请示 #633 已答复] 改用方案 A', turn_start: {now_sec - 10} }});
 if (!h2.includes('收到：[请示 #633 已答复] 改用方案 A')) throw new Error('missing turn_trigger in h2');
 if (!h2.includes('lv-think sub') || !h2.includes('lv-text')) throw new Error('missing sub thinking or text in h2');
+if (!/<details[^>]+ open>/.test(h2) || h2.indexOf('lv-text') > h2.indexOf('<details')) throw new Error('reply stays visible and next update preserves the open disclosure');
 
 // 3. 本地本轮新发的用户消息（>= turn_start - 15）在无 turn_trigger 时允许兜底展示
 mockMsgs.push({{ sender: 'executive', kind: 'chat', ts: {json.dumps(cur_iso)}, text: '本轮刚发的最新消息' }});
