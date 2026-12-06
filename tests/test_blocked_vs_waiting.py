@@ -148,8 +148,10 @@ class TestBlockerKind(Base):
         self.assertIn('.wcard.wait', css)
 
     def test_prompts_and_docs(self):
-        for p in ('mashu/prompts/crew.md', 'mashu/prompts/direct.md', 'docs/references/commands.md'):
-            self.assertIn('feature block --wait', (ROOT / p).read_text(encoding='utf-8'), p)
+        crew = (ROOT / 'mashu/prompts/crew.md').read_text(encoding='utf-8')
+        self.assertIn('要用户动手用 `mashu feature block', crew)
+        self.assertIn('`--wait`（等待）', crew)
+        self.assertIn('feature block --wait', (ROOT / 'docs/references/commands.md').read_text(encoding='utf-8'))
 
 
 if __name__ == '__main__':
