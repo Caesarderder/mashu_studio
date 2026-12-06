@@ -7,6 +7,7 @@
 """
 import argparse
 import contextlib
+import gzip
 import html
 import json
 import mimetypes
@@ -50,6 +51,10 @@ SCHEDULER_AFTER_STATE_WAIT = 1.0       # 首条 /api/state 完成后留短暂窗
 LOCK_STATE = {'holder': None, 'acquired_at': None}     # #97：当前持有 Handler.lock 的入口与时间戳
 FIRST_TICK = {'start': None, 'end': None, 'secs': None}  # #97：进程启动后首拍 studio.tick() 起止时间
 MSG_COLS = 'id, ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id, images'
+
+
+def web_version():
+    return str(max(p.stat().st_mtime_ns for p in WEB.rglob('*') if p.is_file()))
 
 
 @contextlib.contextmanager
@@ -150,16 +155,41 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def send_body(self, body, ctype, code=200, cache='no-store'):
+    def send_body(self, body, ctype, code=200, cache='no-store', *, compress=False, etag=None):
+        # 资源未变时复用浏览器缓存，304 无需压缩和传输正文。
+        if etag and etag in [tag.strip() for tag in self.headers.get('If-None-Match', '').split(',')]:
+            self.send_response(304)
+            self.send_header('Cache-Control', cache)
+            self.send_header('ETag', etag)
+            if compress:
+                self.send_header('Vary', 'Accept-Encoding')
+            self.end_headers()
+            return
+        encoding = ''
+        if compress and len(body) >= 1024:
+            weights = {}
+            for item in self.headers.get('Accept-Encoding', '').lower().split(','):
+                name, _, param = item.partition(';')
+                weights[name.strip()] = param.partition('=')[2].strip() or '1'
+            with contextlib.suppress(ValueError):
+                if float(weights.get('gzip', weights.get('*', '0'))) > 0:
+                    body = gzip.compress(body, compresslevel=3, mtime=0)
+                    encoding = 'gzip'
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Cache-Control', cache)
+        if etag:
+            self.send_header('ETag', etag)
+        if compress:
+            self.send_header('Vary', 'Accept-Encoding')
+        if encoding:
+            self.send_header('Content-Encoding', encoding)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def send_json(self, data, code=200):
-        self.send_body(json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8', code)
+    def send_json(self, data, code=200, *, compress=False):
+        self.send_body(json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8', code, compress=compress)
 
     def host_ok(self):
         host = (self.headers.get('Host') or '').lower()
@@ -192,7 +222,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         q = parse_qs(url.query)
         if url.path in ('/', '/index.html'):
-            v = str(int(max(f.stat().st_mtime for f in WEB.iterdir())))
+            v = web_version()
             remote = self.headers.get('X-Mashu-Gateway') == '1'      # 只有经网关转进来的请求带（网关会剥掉客户端自带的）
             dev = unquote(self.headers.get('X-Mashu-Device-Name') or '')[:60] if remote else ''
             page = ((WEB / 'index.html').read_text().replace('__TOKEN__', self.token).replace('__V__', v)
@@ -202,8 +232,12 @@ class Handler(BaseHTTPRequestHandler):
             f = (WEB / url.path[len('/static/'):]).resolve()
             if WEB.resolve() not in f.parents or not f.is_file():
                 return self.send_error(404)
+            stat = f.stat()
+            etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+            version = q.get('v', [''])[0]
+            cache = 'private, max-age=86400, immutable' if version and version == web_version() else 'private, no-cache'
             return self.send_body(f.read_bytes(), mimetypes.guess_type(f.name)[0] or 'application/octet-stream',
-                                  cache='no-cache')
+                                  cache=cache, compress=f.suffix in ('.js', '.css'), etag=etag)
         if not self.api_ok(q):
             return self.send_json({'error': 'forbidden'}, 403)
         if url.path == '/api/events':
@@ -234,7 +268,7 @@ class Handler(BaseHTTPRequestHandler):
                                    snapshot_age=round(time.time() - LAST_STATE['at'], 1),
                                    lock_wait=lock_wait, lock_holder=holder_now,
                                    first_tick=dict(FIRST_TICK))
-                return self.send_json(d)
+                return self.send_json(d, compress=True)
             LOCK_STATE['holder'] = 'GET /api/state'
             LOCK_STATE['acquired_at'] = time.time()
             try:
@@ -255,7 +289,7 @@ class Handler(BaseHTTPRequestHandler):
             add_behaviors(d, conn)
             LAST_STATE.update(data=d, at=time.time())
             FIRST_STATE_READY.set()
-            return self.send_json(d)
+            return self.send_json(d, compress=True)
         if url.path == '/api/messages':
             if 'tail' in q:
                 data = studio.rows(conn, f'SELECT * FROM (SELECT {MSG_COLS} FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id',
@@ -263,11 +297,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 data = studio.rows(conn, f'SELECT {MSG_COLS} FROM messages WHERE id>? ORDER BY id LIMIT 1000',
                                    int(q.get('after', ['0'])[0]))
-            return self.send_json({'messages': data})
+            return self.send_json({'messages': data}, compress=True)
         if url.path == '/api/reports':
             ids = [int(x) for x in q.get('ids', [''])[0].split(',') if x.isdigit()]
             sql = 'SELECT * FROM reports' + (f' WHERE id IN ({",".join("?" * len(ids))})' if ids else ' WHERE status="open"')
-            return self.send_json({'reports': [report_view(conn, r) for r in studio.rows(conn, sql, *ids)]})
+            return self.send_json({'reports': [report_view(conn, r) for r in studio.rows(conn, sql, *ids)]}, compress=True)
         if url.path == '/api/mail':
             if 'box' not in q:
                 return self.send_json({'boxes': mail.boxes(conn)})

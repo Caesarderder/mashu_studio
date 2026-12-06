@@ -3,9 +3,11 @@ const TOKEN = window.MASHU_TOKEN;
 const AVATAR = '/static/mashu.jpg';
 const MAIN = 'assistant';
 const $ = (s) => document.querySelector(s);
+const NOTES_EDITOR_SRC = document.currentScript?.dataset.notesEditor;
 
 let messages = [];
 let lastId = 0;
+let messagesSynced = false;
 let state = { films: [], cameras: [], inbox: [], stages: { used: 0, max: 0 }, desks: { used: 0, max: 0 }, stage_names: [] };
 const reports = {};
 let live = {};   // 频道 → 正在进行的回复（SSE live 推送）
@@ -42,21 +44,21 @@ async function api(path, body, timeoutMs = 0) {
   // timeoutMs：GET 轮询用，服务卡住时按时放弃，下一轮再取；不让一个挂住的请求堵死后面所有刷新
   const ctl = timeoutMs ? new AbortController() : null;
   const timer = ctl ? setTimeout(() => ctl.abort(), timeoutMs) : null;
-  let res;
   try {
-    res = await fetch(path, {
+    const res = await fetch(path, {
       method: body ? 'POST' : 'GET',
+      cache: 'no-store',
       headers: { 'X-Mashu-Token': TOKEN, 'Content-Type': 'application/json' },
       body: body ? JSON.stringify(body) : undefined,
       signal: ctl ? ctl.signal : undefined,
     });
+    if (res.ok) return await res.json();
+    const data = await res.json().catch(() => ({}));
+    throw Object.assign(new Error(data.error || res.statusText), { status: res.status });
   } catch (e) {
     if (e.name === 'AbortError') throw new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒）`);
     throw e;
   } finally { clearTimeout(timer); }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || res.statusText);
-  return data;
 }
 function toast(text, action = null, label = '去处理') {
   let el = $('.toast');
@@ -169,12 +171,14 @@ const MASHU_NAME = (() => {
   return m('mashu-remote') === '1' && m('mashu-device').trim() ? m('mashu-device').trim() : '';
 })();
 let GW_ME;          // 经远程网关访问时的当前网关账号（/__gw/me，由网关回答；本机访问为 undefined）
+let gwMeRequest;
 function loadGwMe() {
-  if (!REMOTE || GW_ME !== undefined) return;
+  if (!REMOTE || GW_ME !== undefined) return gwMeRequest;
   GW_ME = null;
-  fetch('/__gw/me', { credentials: 'same-origin' }).then((r) => (r.ok ? r.json() : null)).then((j) => {
+  gwMeRequest = api('/__gw/me', undefined, 4000).then((j) => {
     if (j && j.username) { GW_ME = j; renderSide(); }
   }).catch(() => {});
+  return gwMeRequest;
 }
 const GW_ROLE = { admin: '管理员', member: '开发者', guest: '访客' };
 const REVEAL_LABEL = REMOTE ? '下载 / 打开' : '在访达中显示';
@@ -850,6 +854,7 @@ function go(ch, focus, fromHash) {
   delete docsCache[current];
   ensureViewVisible('chat', true);
   renderAll(!focus);
+  refreshReports();
   if (!fromHash) pushHash();
   if (focus) flashTo(focus);
   else if (!isMobile()) $('#input').focus();   // 手机上切会话不自动弹键盘
@@ -2492,7 +2497,7 @@ function renderMsg(m) {
     ? [...text.matchAll(/^[ \t]*(?:选项|快捷回复)[:：][ \t]*(.*\S.*)$/gm)].pop() : null;
   if (qm) {
     text = (text.slice(0, qm.index).replace(/\s+$/, '') + '\n\n' + text.slice(qm.index + qm[0].length).replace(/^\s+/, '')).trim();
-    const live = !messages.some((x) => x.id > m.id && x.channel === m.channel && x.sender === 'executive');
+    const live = messagesSynced && !messages.some((x) => x.id > m.id && x.channel === m.channel && x.sender === 'executive');
     const opts = qm[1].split(/\s*[|｜]\s*/).filter(Boolean).slice(0, 6);
     quick = `<div class="quick">${opts.map((o) => `<button class="btn opt" ${live ? '' : 'disabled'} data-quick="${esc(o)}">${esc(o)}</button>`).join('')}</div>`;
   }
@@ -4399,7 +4404,20 @@ function leaveNotesView() {
   if (notesState.dirty) saveNoteNow();
 }
 
+let notesEditorLoad;
 async function renderNotes() {
+  // 笔记第一次可见时才下载编辑器，弱网超时就用已有的纯文本编辑框。
+  if (!notesState.mounted && NOTES_EDITOR_SRC && !window.MashuCM6) {
+    notesEditorLoad ||= new Promise((resolve) => {
+      const script = document.createElement('script');
+      script.src = NOTES_EDITOR_SRC;
+      const timer = setTimeout(resolve, 2500);
+      script.onload = script.onerror = () => { clearTimeout(timer); resolve(); };
+      document.head.appendChild(script);
+    });
+    await notesEditorLoad;
+    if (!isViewVisible('notes')) return;
+  }
   mountNotesView();
   applyNotesModeUi();
   const d = await loadNotesTree({ query: notesState.query });
@@ -6709,11 +6727,13 @@ function setFaviconDot(on) {
   st.img.addEventListener('load', draw, { once: true });
 }
 function renderAll(stick) {
-  markDoneSeen(); markSeen();   // 先记已读再画侧栏，红点立刻消失
+  if (stateLoaded) markDoneSeen();
+  if (messagesSynced) markSeen();   // 缓存仅供先浏览，等消息同步后再记已读
   renderSide(); renderHead(); applyProjMode(); renderPendingBar(); renderMessages(stick); renderPanel(); renderTabs();
   const n = state.inbox.length;
   document.title = (n ? `(${n}) ` : '') + (MASHU_NAME || '麻薯电脑秘书');
   setFaviconDot(n > 0);
+  if (!stateLoaded) return;
   const ids = new Set(state.inbox.map((r) => r.id));
   if (renderAll.ids) {
     const fresh = state.inbox.filter((r) => !renderAll.ids.has(r.id));
@@ -6728,79 +6748,168 @@ function renderAll(stick) {
   }
   renderAll.ids = ids;
 }
-// 状态接口没到 / 卡住时的顶部提示：数据都在服务端，页面只是还没拿到，别让人以为数据丢了
+// ---------- 弱网缓存与同步 ----------
+const CHAT_CACHE_KEY = 'mashu.chat-snapshot.v1';
+const CHAT_CACHE_MAX = 900000;
 let stateLoaded = false;
+let cacheOwner = '';
+let cacheTimer;
+let stateRequest, messagesRequest, reportsRequest;
+let lastStateStart = 0;
+const syncNotice = { state: '', messages: '' };
 function loadBanner(text) {
   let el = $('#loadBanner');
   if (!text) { if (el) el.remove(); return; }
-  if (!el) { el = document.createElement('div'); el.id = 'loadBanner'; el.className = 'load-banner'; document.body.appendChild(el); }
-  el.textContent = text;
+  if (!el) { el = document.createElement('div'); el.id = 'loadBanner'; el.className = 'load-banner'; el.setAttribute('role', 'status'); document.body.appendChild(el); }
+  if (el.textContent !== text) el.textContent = text;
 }
-let refreshing = null;
-async function refresh() {
-  if (refreshing) { refresh.again = true; return refreshing; }
-  refreshing = (async () => {
+function syncStatus(part, notice) {
+  syncNotice[part] = notice;
+  loadBanner(syncNotice.messages || syncNotice.state);
+}
+function restoreChatCache(owner, cache) {
+  cacheOwner = owner;
+  if (!cache || cache.owner !== owner || Date.now() - cache.savedAt > 12 * 3600 * 1000) return;
+  if (!stateLoaded && cache.state) state = { ...state, ...cache.state };
+  if (!messagesSynced && !messagesRequest && cache.messages?.length) {
+    messages = cache.messages;
+    lastId = cache.complete ? messages[messages.length - 1].id : 0;
+  }
+  if (!stateLoaded) syncStatus('state', '正在更新，先显示上次内容…');
+  if (!messagesSynced) syncStatus('messages', '正在更新，先显示上次内容…');
+  renderAll(true);
+}
+function saveChatCache() {
+  if (!cacheOwner || cacheTimer) return;
+  cacheTimer = setTimeout(() => {
+    cacheTimer = null;
+    const { films, cameras, assistant, stages, desks, reads, stage_names } = state;
+    const snapshot = { owner: cacheOwner, savedAt: Date.now(), state: { films, cameras, assistant, stages, desks, reads, stage_names },
+      messages, complete: messagesSynced || !!lastId };
     try {
-      // 消息和状态分开取：状态慢或失败时，对话照样显示
-      const slow = setTimeout(() => loadBanner(stateLoaded ? '服务响应慢，正在重试（数据都在，没有丢）…' : '正在从服务加载项目和配置（数据都在，没有丢）…'), 2500);
-      const [mr, sr] = await Promise.allSettled([
-        api(lastId ? `/api/messages?after=${lastId}` : '/api/messages?tail=3000', undefined, 30000),
-        api('/api/state', undefined, 60000),
-      ]);
-      clearTimeout(slow);
-      if (sr.status === 'fulfilled') {
-        const s = sr.value;
-        stateLoaded = true;
-        loadBanner('');
-        state = s;
-        live = s.live || {};
-        trackLive();
-        if (isViewVisible('wall') && !renderWall.ready && state.platforms) renderWall();   // 第一次画时状态还没到（平台表、账号池是空的）：到了重画一次
-        if (isViewVisible('accounts')) {     // 账号池页跟着状态更新（额度、体检结果）；正在点按钮 / 展开时不重画
-          const ap = $('#view-accounts'), h = acctPageHtml();
-          if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('details[open]')) { ap.innerHTML = h; acctPageLast = h; }
-        }
-      } else {
-        console.error(sr.reason);
-        loadBanner(`${stateLoaded ? '服务暂时没响应' : '项目和配置还没加载出来'}（${sr.reason?.message || '连接失败'}），数据都在，正在自动重试…`);
-      }
-      if (mr.status === 'rejected') throw mr.reason;
-      const m = mr.value;
-      if (m.messages.length) { messages = messages.concat(m.messages); lastId = messages[messages.length - 1].id; }
-      const newMsgs = m.messages;
-      const need = new Set();
-      for (const x of messages) if (x.report_id && ['card', 'raised', 'report'].includes(x.kind) && (!reports[x.report_id] || reports[x.report_id].status === 'open')) need.add(x.report_id);
-      if (need.size) {
-        const ids = [...need];
-        for (let i = 0; i < ids.length; i += 200) {
-          const r = await api(`/api/reports?ids=${ids.slice(i, i + 200).join(',')}`);
-          for (const x of r.reports) reports[x.id] = x;
-        }
-      }
-      renderAll(false);
-      feedOnNew(newMsgs);
-      if (isViewVisible('board')) renderBoard();
-    } catch (e) { console.error(e); }
-  })();
-  await refreshing;
-  refreshing = null;
-  if (refresh.again) { refresh.again = false; return refresh(); }
+      let data = JSON.stringify(snapshot);
+      if (data.length > CHAT_CACHE_MAX) data = JSON.stringify({ ...snapshot, messages: messages.slice(-120), complete: false });
+      if (data.length <= CHAT_CACHE_MAX) sessionStorage.setItem(CHAT_CACHE_KEY, data);
+    } catch { /* 浏览器限制存储时仍照常联网 */ }
+  }, 200);
 }
+function syncFailed(part, error) {
+  if (error.status === 401 || error.status === 403) {
+    cacheOwner = '';
+    try { sessionStorage.removeItem(CHAT_CACHE_KEY); } catch { /* 隐私模式 */ }
+    syncStatus(part, '登录已失效，请重新打开麻薯。');
+  } else {
+    syncStatus(part, messages.length || stateLoaded ? '连接不稳定，正在更新…' : '正在重连麻薯…');
+  }
+}
+function refreshState(force) {
+  if (stateRequest) return force ? stateRequest.then(() => refreshState(true)) : stateRequest;
+  if (!force && Date.now() - lastStateStart < 5000) return;
+  lastStateStart = Date.now();
+  const slow = setTimeout(() => syncStatus('state', '项目状态更新较慢…'), 2500);
+  stateRequest = api('/api/state', undefined, 25000).then((s) => {
+    stateLoaded = true;
+    state = s;
+    live = s.live || {};
+    trackLive();
+    syncStatus('state', '');
+    if (isViewVisible('wall') && !renderWall.ready && state.platforms) renderWall();
+    if (isViewVisible('accounts')) {
+      const ap = $('#view-accounts'), h = acctPageHtml();
+      if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('details[open]')) { ap.innerHTML = h; acctPageLast = h; }
+    }
+    renderAll(false);
+    if (isViewVisible('board')) renderBoard();
+    saveChatCache();
+  }).catch((error) => syncFailed('state', error)).finally(() => {
+    clearTimeout(slow);
+    stateRequest = null;
+  });
+  return stateRequest;
+}
+function refreshMessages(force) {
+  if (messagesRequest) return force ? messagesRequest.then(() => refreshMessages(true)) : messagesRequest;
+  const slow = setTimeout(() => syncStatus('messages', '对话更新较慢…'), 2500);
+  messagesRequest = (async () => {
+    try {
+      // 先画消息，再补卡片详情。已加载的对话只按编号追加新消息。
+      let count, after;
+      do {
+        after = lastId;
+        const data = await api(after ? `/api/messages?after=${after}` : '/api/messages?tail=3000', undefined, 25000);
+        count = data.messages.length;
+        const first = !messagesSynced;
+        messagesSynced = true;
+        syncStatus('messages', '');
+        if (!after || count) {
+          const stick = first && !messages.length;
+          messages = after ? messages.concat(data.messages) : data.messages;
+          lastId = messages[messages.length - 1]?.id || 0;
+          renderAll(stick);
+          feedOnNew(data.messages);
+          saveChatCache();
+          if (first && focusEl) flashTo(focusEl);
+        } else if (first) {
+          renderAll(false);
+          feedOnNew([]);
+        }
+        refreshReports();
+      } while (after && count === 1000);
+    } catch (error) { syncFailed('messages', error); }
+    finally {
+      clearTimeout(slow);
+      messagesRequest = null;
+    }
+  })();
+  return messagesRequest;
+}
+async function refreshReports() {
+  if (reportsRequest || !messagesSynced) return;
+  const ch = current;
+  const ids = [...new Set(channelMessages(ch).filter((m) => m.report_id && ['card', 'raised', 'report'].includes(m.kind)
+    && (!reports[m.report_id] || reports[m.report_id].status === 'open')).map((m) => m.report_id))];
+  if (!ids.length) return;
+  reportsRequest = true;
+  try {
+    for (let i = 0; i < ids.length && current === ch; i += 80) {
+      const result = await api(`/api/reports?ids=${ids.slice(i, i + 80).join(',')}`, undefined, 15000);
+      for (const r of result.reports) reports[r.id] = r;
+      if (current === ch) renderMessages();
+    }
+  } catch (error) { console.error(error); }
+  finally {
+    reportsRequest = false;
+    if (current !== ch) refreshReports();
+  }
+}
+function refresh(force = true) { return Promise.all([refreshState(force), refreshMessages(force)]); }
 let pollTimer = null;
 function startEvents() {
   if (!window.EventSource) return poll();
   const es = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
   let t = null;
-  es.onmessage = () => { clearTimeout(t); t = setTimeout(refresh, 120); };
+  es.onmessage = () => { clearTimeout(t); t = setTimeout(() => refresh(false), 160); };
   es.addEventListener('live', (ev) => { try { live = JSON.parse(ev.data); } catch { return; } trackLive(); renderLive(); renderSide(); renderHead(); });
   es.onerror = () => { if (es.readyState === EventSource.CLOSED) { poll(); } };
 }
-function poll() { clearInterval(pollTimer); pollTimer = setInterval(refresh, 1500); }
-setInterval(refresh, 10000);   // 兜底：tmux 层面的变化
+function poll() { clearInterval(pollTimer); pollTimer = setInterval(() => refresh(false), 5000); }
+setInterval(() => refresh(false), 15000);   // SSE 未推送的状态变化
+window.addEventListener('online', () => refresh());
 const initial = readHash();
 if (initial) { current = initial.channel; focusEl = initial.focus; layout = layoutActivate(layout, initial.view); }
+let chatCache;
+try { chatCache = JSON.parse(sessionStorage.getItem(CHAT_CACHE_KEY)); } catch { /* 隐私模式或缓存损坏 */ }
 applyLayout({ noHash: true });
 history.replaceState(null, '', hashOf());
 $('#input').value = drafts[current] || ''; autosize();
-refresh().then(() => { renderMessages(true); if (focusEl) flashTo(focusEl); pollDetail(); });
-startEvents();
+if (!REMOTE) restoreChatCache('local', chatCache);
+const gatewayIdentity = REMOTE ? loadGwMe().then(() => {
+  if (!GW_ME) return;
+  restoreChatCache(JSON.stringify([GW_ME.username, GW_ME.device, GW_ME.role, GW_ME.perm]), chatCache);
+  if (messagesSynced || stateLoaded) saveChatCache();
+}) : null;
+refreshState(false).then(pollDetail);
+(chatCache && gatewayIdentity ? gatewayIdentity : Promise.resolve()).then(() => {
+  refreshMessages(false);
+  startEvents();
+});
