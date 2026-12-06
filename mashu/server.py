@@ -379,11 +379,7 @@ class Handler(BaseHTTPRequestHandler):
         beat = time.time()
         try:
             while True:
-                live = json.dumps(studio.live_replies(conn), ensure_ascii=False)
-                if live != live_last:      # 正在写的回复：分段推给页面
-                    live_last = live
-                    self.wfile.write(f'event: live\ndata: {live}\n\n'.encode())
-                    self.wfile.flush()
+                # 先通知网页读取已入库的消息，再解析正在进行的回复。
                 mid = studio.one(conn, 'SELECT MAX(id) m FROM messages')['m'] or 0
                 sig = studio.one(conn, 'SELECT (SELECT IFNULL(MAX(updated),0)+IFNULL(MAX(last_active),0)+IFNULL(MAX(last_stop),0) FROM cameras) a, '
                                        '(SELECT COUNT(*) FROM reports WHERE status="open") b, '
@@ -397,6 +393,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b': ping\n\n')
                     self.wfile.flush()
                     beat = time.time()
+                live = json.dumps(studio.live_replies(conn), ensure_ascii=False)
+                if live != live_last:
+                    live_last = live
+                    self.wfile.write(f'event: live\ndata: {live}\n\n'.encode())
+                    self.wfile.flush()
                 time.sleep(0.8)
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
