@@ -306,6 +306,18 @@ class Handler(BaseHTTPRequestHandler):
                 data = studio.rows(conn, f'SELECT {MSG_COLS} FROM messages WHERE id>? ORDER BY id LIMIT 1000',
                                    int(q.get('after', ['0'])[0]))
             return self.send_json({'messages': data}, compress=True)
+        if url.path == '/api/chat-process':
+            offset = int(q.get('offset', ['0'])[0])
+            keys = [key for key in ('reply', 'camera') if key in q]
+            if len(keys) != 1 or not 0 <= offset <= 2**31 - studio.PROCESS_PAGE_SIZE - 1:
+                raise ValueError('请指定一条回复或当前会话，以及有效的过程位置')
+            key = keys[0]
+            ref = int(q[key][0])
+            if not 0 < ref <= 2**63 - 1:
+                raise ValueError('回复或会话编号无效')
+            data = (studio.chat_process_page(conn, reply_id=ref, offset=offset) if key == 'reply'
+                    else studio.chat_process_page(conn, cam=studio.camera(conn, ref), offset=offset))
+            return self.send_json(data, compress=True) if data is not None else self.send_json({'error': '没有这条回复'}, 404)
         if url.path == '/api/reports':
             ids = [int(x) for x in q.get('ids', [''])[0].split(',') if x.isdigit()]
             sql = 'SELECT * FROM reports' + (f' WHERE id IN ({",".join("?" * len(ids))})' if ids else ' WHERE status="open"')

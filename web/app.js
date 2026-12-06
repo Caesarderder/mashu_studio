@@ -306,7 +306,7 @@ function galleryHtml(text) {
   const list = bareImages(text);
   return list.length ? `<div class="att-gallery">${list.map((p) => imgHtml(p)).join('')}</div>` : '';
 }
-function mdLines(p) {
+function mdLines(p, headingOffset = 0) {
   let h = esc(String(p ?? '').replace(/\x00/g, ''));
   const stash = [];
   const codeRaw = {};
@@ -368,7 +368,10 @@ function mdLines(p) {
 
   // 5. 其余行内与行级格式（受 stash 保护，不会误伤代码与链接属性）
   h = h.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
-  h = h.replace(/^#{1,6}\s+(.+)$/gm, '<b>$1</b>');
+  h = h.replace(/^(#{1,6})[ \t]+(.+)$/gm, (_, marks, title) => {
+    const tag = headingOffset ? `h${Math.min(6, marks.length + headingOffset)}` : 'b';
+    return `<${tag}>${title}</${tag}>`;
+  });
   h = h.replace(/^([ \t]*)[-*]\s+/gm, (m, sp) => `${'&nbsp;'.repeat(sp.length * 2)}• `);
   h = h.replace(/^&gt;\s?(.*)$/gm, '<span class="quote">$1</span>');
   h = h.replace(/\n/g, '<br>');
@@ -387,7 +390,7 @@ function mdTable(lines) {
   return `<div class="md-table"><table><thead><tr>${mdCells(head).map((c) => `<th>${c}</th>`).join('')}</tr></thead>
     <tbody>${body.map((r) => `<tr>${mdCells(r).map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
-function md(text) {
+function md(text, headingOffset = 0) {
   const parts = String(text ?? '').split(/```[\w-]*\n?/);
   return parts.map((p, i) => {
     if (i % 2) return `<div class="code-wrap"><button class="code-copy" data-copycode title="复制代码">${icon('copy', 12)}复制</button><pre><code>${esc(p.replace(/\n$/, ''))}</code></pre></div>`;
@@ -399,14 +402,14 @@ function md(text) {
       if (MD_ROW.test(lines[j]) && MD_SEP.test(lines[j + 1] || '')) {
         let k = j + 2;
         while (k < lines.length && MD_ROW.test(lines[k])) k++;
-        if (buf.length) out.push(mdLines(buf.join('\n').replace(/\n+$/, '')));
+        if (buf.length) out.push(mdLines(buf.join('\n').replace(/\n+$/, ''), headingOffset));
         out.push(mdTable(lines.slice(j, k)));
         buf = [];
         j = k - 1;
         if (lines[k] === '') j = k;      // 表格后的空行不再多出一个换行
       } else buf.push(lines[j]);
     }
-    if (buf.length) out.push(mdLines(buf.join('\n')));
+    if (buf.length) out.push(mdLines(buf.join('\n'), headingOffset));
     return out.join('');
   }).join('');
 }
@@ -2513,7 +2516,9 @@ function cardActions(r) {
         <div class="acts reject" id="rej-${r.id}" hidden><input data-reject-input="${r.id}" placeholder="理由（可选，会转给提出的人）">
         <button class="btn danger" data-reject-go="${r.id}" data-label="${esc(opts[1])}">确认${esc(opts[1])}</button></div>`;
     }
-    return `${r.gate === 'kickoff' ? kickExecHtml(r) + kickBudgetHtml(r) : ''}<div class="acts">
+    const config = `kick-config:${r.id}`;
+    return `${r.gate === 'kickoff' ? `<details class="chat-fold kick-config" data-dkey="${config}" ${detailsOpen(config)}>
+      <summary>${icon('chev-r', 14)}执行配置</summary>${kickExecHtml(r)}${kickBudgetHtml(r)}</details>` : ''}<div class="acts">
       <button class="btn primary" data-answer="${r.id}" data-text="${esc(opts[0])}">${yes}</button>
       <button class="btn danger" data-reject="${r.id}" data-label="${esc(opts[1])}">${esc(opts[1])}…</button>
       ${muteBtn(r)}<span class="hint-inline">${r.gate ? `审批后 ${esc(String(state.approval_ttl_hours || 2))} 小时内有效` : ''}</span></div>
@@ -2530,6 +2535,7 @@ const openDetails = new Set();
 document.addEventListener('toggle', (ev) => {
   const k = ev.target.dataset?.dkey;
   if (k && ev.target.isConnected) { if (ev.target.open) openDetails.add(k); else openDetails.delete(k); }
+  if (ev.target.open && ev.target.isConnected && ev.target.dataset?.processRef) loadChatProcess(ev.target);
 }, true);
 document.addEventListener('click', (ev) => {
   const fold = ev.target.closest('.chat-fold > summary')?.parentElement;
@@ -2566,7 +2572,7 @@ function renderCard(m) {
     : (r.stale_reason && open ? `<span class="tag k-stale">已过时</span>` : (notify ? '<span class="tag k-note">通知</span>' : (open ? '' : '<span class="tag k-done">已回复</span>')));
   const typeTag = `<span class="tag mt-${esc(mtType)}">${esc(mtLabel)}</span>`;
   const kindText = KIND[r.kind] || r.kind;
-  const kindTag = kindText !== mtLabel ? `<span class="tag k-${kindCls}">${esc(kindText)}</span>` : '';
+  const kindTag = kindText !== mtLabel && r.gate !== 'kickoff' ? `<span class="tag k-${kindCls}">${esc(kindText)}</span>` : '';
   const head = `<div class="ch">${stTag}${typeTag}${kindTag}
       <span class="origin">${esc(r.origin)}</span><span class="rid">#${r.id}</span><span class="time">${timeText(m.ts)}</span></div>`;
   // 通知类（阶段完成、通报……）：一行标题，正文折叠
@@ -2578,7 +2584,7 @@ function renderCard(m) {
         ${more ? `<details class="ct-more" data-dkey="c${r.id}" ${detailsOpen(`c${r.id}`)}><summary>展开全文</summary><div class="ct">${md(r.text)}</div></details>` : ''}</div>${link}</div>`;
   }
   const chips = [];
-  if (r.gate) chips.push(`<span class="chip warn">${icon('pen', 12)}${esc(GATE[r.gate] || r.gate_label || r.gate)}</span>`);
+  if (r.gate && r.gate !== 'kickoff') chips.push(`<span class="chip warn">${icon('pen', 12)}${esc(GATE[r.gate] || r.gate_label || r.gate)}</span>`);
   if (r.kind === 'confirm' && r.stage_label) chips.push(`<span class="chip">${icon('arrow-r', 12)}申请进入 ${esc(r.stage_label)}</span>`);
   if (r.seq_key && primary) chips.push(`<button class="chip link" data-go="${esc(seqCh)}">${icon('clipboard', 12)}功能状态</button>`);
   for (const d of r.docs || []) chips.push(`<button class="chip link" data-doc="${esc(seqCh)}" data-path="${esc(d.path)}">${icon('doc', 12)}${esc(d.label)}</button>`);
@@ -2600,6 +2606,37 @@ function renderCard(m) {
   else if (open && !notify) foot = `<div class="done-line wait">${icon('clock', 13)}在${esc(holderName(r))}手上 · ${waited(r)}
       <button class="btn small" data-expand="${r.id}">直接批复</button></div>`;
   else if (!open) foot = closedLine(r);
+  if (r.gate === 'kickoff' && !isStale) {
+    // 1. 读已有结构，兼容旧卡把标题、配置、需求和方案拼在一起的格式。
+    const raw = String(r.text || '').trim();
+    const marker = /\n[ \t]*方案[（(]docs\/plan\.md[）)][：:][ \t]*\r?\n/.exec(raw);
+    const preface = marker ? raw.slice(0, marker.index).trim() : raw;
+    const plan = marker ? raw.slice(marker.index + marker[0].length).trim() : '';
+    const title = mt.kickoff_title || r.summary || firstLine(preface, 100);
+    const description = preface.match(/(?:^|\n)需求[：:]\s*([\s\S]*)/)?.[1]?.trim() || '';
+    const planSummary = plan.match(/^#{1,6}[ \t]+摘要[ \t]*\r?\n+([\s\S]*?)(?=\n[ \t]*\n|\n#{1,6}[ \t]|$)/m)?.[1]?.trim();
+    const prefaceText = preface.split(/\r?\n/).filter((line) => line.trim() && !/^(?:申请开工|执行者[：:]|工作区[：:]|token 预算[：:])/.test(line)).join('\n');
+    const summary = (planSummary || mt.kickoff_brief || description || prefaceText || mt.why || mt.impact || '')
+      .replace(/\s+/g, ' ').trim();
+    const preview = summary.length > 160 ? `${summary.slice(0, 160)}…` : summary;
+    const planKey = `kick-plan:${r.id}`;
+    const rawKey = `kick-original:${r.id}`;
+
+    // 2. 把摘要和批准操作留在正面，方案按原 Markdown 层次呈现。
+    const hasRequirement = /^#{1,6}[ \t]+需求[ \t]*$/m.test(plan);
+    return `<div class="card kickoff-card ${kindCls} ${mine ? 'need' : ''} ${open ? '' : 'closed'}" id="${domId}">${cardAv(r)}
+      <div class="card-main">${head}<div class="ct-title">${esc(title)}</div>
+      ${preview && preview !== title ? `<div class="kick-summary">${md(preview)}</div>` : ''}
+      <details class="chat-fold kick-plan" data-dkey="${planKey}" ${detailsOpen(planKey)}>
+        <summary>${icon('chev-r', 14)}查看方案</summary>
+        <div class="ct kick-plan-body">${!hasRequirement && description ? md(`## 需求\n\n${description}`, 1) : ''}${plan ? md(plan, 1) : (!description ? md(preface, 1) : '')}</div>
+        ${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}${acBox}
+        <details class="chat-fold" data-dkey="${rawKey}" ${detailsOpen(rawKey)}>
+          <summary>${icon('chev-r', 14)}申请原文</summary><div class="ct kick-plan-body">${md(raw)}</div></details>
+      </details>
+      ${recLine}${route ? `<div class="route"><div class="route-h">各级意见</div>${route}</div>` : ''}${foot}
+      ${open && canAct && mt.if_no_reply ? `<div class="hint-inline">不回复：${esc(mt.if_no_reply)}</div>` : ''}${link}</div></div>`;
+  }
   if (isStale) {
     const sumTitle = r.summary || firstLine(r.text, 70);
     const metaHead = `<div class="ch"><span class="origin">${esc(r.origin)}</span><span class="time">${timeText(m.ts)}</span></div>`;
@@ -2675,9 +2712,12 @@ function renderMsg(m) {
       <summary>${icon('chev-r', 14)}<span class="fold-closed">查看详情</span><span class="fold-open">收起详情</span></summary>
       <div class="reply-detail">${mdCardRefs(rest, m.sender)}</div></details>`;
   } else body = mdCardRefs(text, m.sender);
+  const process = m.kind === 'reply' && m.camera_id ? `<details class="chat-fold reply-process" data-dkey="process:${m.id}"
+      data-process-ref="reply=${m.id}" ${detailsOpen(`process:${m.id}`)}>
+      <summary>${icon('chev-r', 14)}思考过程</summary><div class="process-content" aria-live="polite"></div></details>` : '';
   return `<div class="msg ${m.kind === 'forward' ? 'small' : ''} ${m.sender}">${avOf(m)}<div class="body">
     ${whoLine(name, role, m.ts, `${tag ? `<span class="tag gold">${tag}</span>` : ''}${copyBtn(m)}`)}
-    <div class="bubble">${body}</div>${galleryHtml(text)}${imgStripHtml(imagesOf(m).filter((p) => !text.includes(p)), 'msg-imgs')}${quick}</div></div>`;
+    <div class="bubble">${body}${process}</div>${galleryHtml(text)}${imgStripHtml(imagesOf(m).filter((p) => !text.includes(p)), 'msg-imgs')}${quick}</div></div>`;
 }
 function copyBtn(m) { return `<button class="msg-copy" data-copymsg="${m.id}" title="复制这条">${icon('copy', 12)}复制</button>`; }
 function renderEvent(m) {
@@ -2972,14 +3012,14 @@ function liveHtml(l) {
       ${healthBanner(l)}
       <div class="lv-title"><span>${esc(progress)}</span><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
       ${livePendingHtml(l)}
-      ${!l.waiting || got || camOfChannel(current) ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${detailsOpen(key)}>
+      ${!l.waiting || got || camOfChannel(current) ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${l.camera_id ? `data-process-ref="camera=${l.camera_id}"` : ''} ${detailsOpen(key)}>
         <summary>${icon('chev-r', 14)}思考过程${totalTools ? `<span class="fold-count">${totalTools} 次工具调用</span>` : ''}</summary>
         ${got || !l.waiting ? `<div class="lv-process-head">${got ? `<span class="lv-got" title="${esc(got)}">收到：${esc(got)}</span>` : ''}${l.waiting ? '' : '<button class="term-link" type="button" data-screen>看终端</button>'}</div>` : ''}
-        ${liveThinkingHtml(l)}
+        ${imgStripHtml(l.images, 'lv-imgs')}
+        ${l.camera_id ? '<div class="process-content"></div>' : `${liveThinkingHtml(l)}
         ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
         ${shown.length ? `<div class="lv-tools">${totalTools > shown.length ? `<div class="lv-more">前面还用过 ${totalTools - shown.length} 次工具</div>` : ''}${shown.map((t) =>
-          `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}
-        ${imgStripHtml(l.images, 'lv-imgs')}
+          `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}`}
         <dl class="lv-metrics" hidden></dl>
       </details>` : ''}
     </div></div></div>`;
@@ -3004,7 +3044,7 @@ function renderLive() {
   // 空闲时折叠留在消息末尾，接续这一会话的统计。
   const html = progress ? liveHtml(progress) : cam ?
     `<details class="chat-fold live-process idle-process" id="liveMsg" data-dkey="${esc(key)}" ${detailsOpen(key)}>
-      <summary>${icon('chev-r', 14)}思考过程</summary><dl class="lv-metrics" hidden></dl>
+      <summary>${icon('chev-r', 14)}会话统计</summary><dl class="lv-metrics" hidden></dl>
     </details>` : '';
   const el = box.querySelector('#liveMsg');
   const changed = (el ? el._html : '') !== html;
@@ -3026,10 +3066,92 @@ function renderLive() {
   if (nearBottom) box.scrollTop = box.scrollHeight;
 }
 
+// ---------- 展开时按页读取本轮公开过程 ----------
+const processPages = new Map();
+let processTimer = null;
+async function loadChatProcess(fold, offset) {
+  const ref = fold.dataset.processRef;
+  const content = fold.querySelector('.process-content');
+  const currentPage = processPages.get(ref);
+  const liveTurn = ref.startsWith('camera=');
+  const turnStart = liveTurn ? live[current]?.turn_start : null;
+  if (offset == null) offset = currentPage && currentPage.turnStart === turnStart ? currentPage.offset : 0;
+
+  // 1. 消息区重画时立即恢复这一页，随后按需刷新进行中或晚到的记录。
+  if (currentPage?.turnStart === turnStart && currentPage.html && !content.innerHTML) content.innerHTML = currentPage.html;
+  if (currentPage?.request && currentPage.offset === offset && currentPage.turnStart === turnStart) return;
+  if (!liveTurn && currentPage?.offset === offset && currentPage.html && currentPage.done) return;
+  const page = { offset, turnStart, request: true };
+  processPages.set(ref, page);
+  if (!content.innerHTML) content.textContent = '正在读取过程…';
+  let html;
+  try {
+    const data = await api(`/api/chat-process?${ref}&offset=${offset}`, undefined, 10000);
+    const stats = data.stats;
+    page.status = data.status;
+    page.done = !data.retrying;
+    page.next = data.next;
+    const metrics = stats && !liveTurn ? [
+      ['本轮耗时', fmtDur(stats.duration)], ['本轮输出', stats.turn_out > 0 ? `${fmtTok(stats.turn_out)} tokens` : ''],
+      ['工具调用', String(stats.tools)],
+    ].filter(([, value]) => value).map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join('') : '';
+    const hint = {
+      pending: '正在等平台写完本轮记录。', waiting: '正在等平台写入本轮记录。',
+      missing: '这条回复的过程记录不可用。', partial: '这里只显示平台目前可提供的记录。',
+    }[data.status] || (stats && !stats.has_summary ? '本轮没有可展示的思考摘要。' : '');
+
+    // 2. 渲染同一套事件与分页。保留文字换行，工具摘要由服务端过滤。
+    const events = data.events.map((e) => {
+      if (e.kind === 'tool') {
+        const status = { doing: '进行中', done: '已完成', error: '出错', interrupted: '已中断' }[e.state];
+        return `<li class="lv-tool ${esc(e.state)}">${icon(e.state === 'doing' ? 'loader' : e.state === 'done' ? 'check' : 'x', 14, e.state === 'doing' ? 'spin' : '')}<b>${esc(toolName(e.name))}</b>${e.detail ? `<code>${esc(e.detail)}</code>` : ''}<span>${esc(status || '')}${e.duration == null ? '' : ` · ${fmtDur(e.duration)}`}</span></li>`;
+      }
+      const label = e.kind === 'summary' ? '思考摘要' : '公开进展';
+      return `<li class="process-text">${e.continued ? '' : `<b>${label}</b>`}<div>${esc(e.text)}</div></li>`;
+    }).join('');
+    const hasPages = offset > 0 || data.next != null;
+    html = `${hint ? `<p class="process-hint">${hint}</p>` : ''}
+      ${events ? `<ol class="process-events">${events}</ol>` : ''}${hasPages ? `<nav class="process-pages" aria-label="过程分页">
+        <button class="btn small" data-process-page="prev" ${offset ? '' : 'disabled'}>上一页</button>
+        <button class="btn small" data-process-page="next" ${data.next == null ? 'disabled' : ''}>下一页</button></nav>` : ''}
+      ${metrics ? `<dl class="lv-metrics">${metrics}</dl>` : ''}`;
+    if (data.next != null) page.size = data.next - offset;
+    else page.size = currentPage?.size;
+  } catch {
+    html = '<p class="process-hint">读取过程失败。<button class="btn small" data-process-page="retry">重试</button></p>';
+  }
+  if (processPages.get(ref) !== page) return;
+  page.html = html;
+  page.request = false;
+  const visible = $('#messages').querySelector(`[data-process-ref="${ref}"] .process-content`);
+  if (visible && visible.innerHTML !== html) visible.innerHTML = html;
+  if (liveTurn || !page.done && page.status) {
+    if (processTimer == null) processTimer = setTimeout(() => {
+      processTimer = null;
+      if (document.hidden) return;
+      $('#messages').querySelectorAll('details[data-process-ref][open]').forEach((item) => loadChatProcess(item));
+    }, 2500);
+  }
+}
+document.addEventListener('click', (ev) => {
+  const button = ev.target.closest('[data-process-page]');
+  if (!button) return;
+  const fold = button.closest('[data-process-ref]');
+  const page = processPages.get(fold.dataset.processRef);
+  if (!page) return;
+  const action = button.dataset.processPage;
+  const offset = action === 'prev' ? Math.max(0, page.offset - page.size) : action === 'next' ? page.next : page.offset;
+  loadChatProcess(fold, offset);
+});
+
 // ---------- 思考过程与会话诊断共用会话详情，展开后才取 ----------
 let detailOn = load('mashu.detail', '0') === '1';
 let detailData = null, detailFor = null, detailTimer = null, detailRequest = null;
-document.addEventListener('visibilitychange', () => { if (!document.hidden) pollDetail(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  pollDetail();
+  $('#messages')?.querySelectorAll('details[data-process-ref][open]').forEach((fold) => loadChatProcess(fold));
+});
 async function pollDetail() {
   clearTimeout(detailTimer);
   const cam = camOfChannel(current);
