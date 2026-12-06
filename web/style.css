@@ -930,6 +930,11 @@ body.panel-off .pg-btn::before { content: "‹"; }
 .chat-head.more-open .head-more { color: var(--accent); }
 .chat-head.more-open .head-more .ic { transform: rotate(180deg); }
 .chat-head.more-open .sess-ctl { margin-left: 0; min-width: 0; max-width: 100%; flex-wrap: wrap; }
+.sess-prefs { min-width: 0; max-width: 100%; }
+.sess-prefs[open] { flex: 1 1 100%; }
+.sess-prefs > summary { width: fit-content; list-style: none; }
+.sess-prefs > summary::-webkit-details-marker { display: none; }
+.sess-prefs > .sess-pill { margin-top: 6px; }
 .chat-head.more-open .sess-pill { height: auto; min-height: 30px; min-width: 0; max-width: 100%; flex-wrap: wrap; gap: 4px; padding: 3px 6px; }
 .chat-head.more-open .sess-pill .sp-sep { display: none; }
 .chat-head.more-open .sess-pill .sel { border: 1px solid var(--line); border-radius: 5px; background: var(--card); }

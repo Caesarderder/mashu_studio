@@ -211,6 +211,10 @@ class WebMobileAdaptTests(unittest.TestCase):
 
     def test_chat_head_collapses_details(self):
         self.assertIn('data-head-more', self.js)
+        session_controls = self.js.split('function sessCtl(', 1)[1].split('function headStatus(', 1)[0]
+        model_settings = session_controls.split('<details class="sess-prefs"', 1)[1].split('</details>', 1)[0]
+        self.assertIn('模型设置</summary>', model_settings)
+        self.assertIn('data-pref="provider"', model_settings)
         self.assertIn('.chat-head .proj-mode { display: none; }', self.mobile)
         self.assertIn('.chat-head .head-acts { display: none; }', self.css)
         self.assertIn('.chat-head.more-open .head-acts', self.mobile)
