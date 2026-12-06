@@ -9194,7 +9194,7 @@ def _preview_msg_text(text, limit=80):
         s = re.sub(r'^[#>*\-\s]+', '', line).strip()
         if s:
             s = re.sub(r'\s+', ' ', s)
-            return (s[:limit - 1].rstrip() + '…') if len(s) > limit else s
+            return (s[:limit - 1].rstrip() + '…') if limit is not None and len(s) > limit else s
     return ''
 
 
@@ -9285,9 +9285,12 @@ def live_replies(conn):
                 wait_sec=max(0, int(now - pts)) if pts else 0,
             ))
         seen = _health_seen.get(c['id'])      # health_guard 记的「最近一次屏幕或记录有变化」的时间
+        # 实时气泡展示最近一条进度的首句。没有句号时保留整句，交给页面自然换行。
+        progress = _preview_msg_text(latest_text, limit=None)
+        progress = re.split(r'(?<=[。！？])|(?<=[.!?])(?=\s)', progress, maxsplit=1)[0]
         entry = dict(role=c['role'], name=c['name'], crew_role=c['crew_role'], film_id=c['film_id'],
                      provider=prov, text=text, tool=tool, waiting=False,
-                     progress_text=_preview_msg_text(latest_text, 64),
+                     progress_text=progress,
                      thinking_preview=thinking_preview,
                      turn_trigger=turn_trigger,
                      turn_start=turn_start,

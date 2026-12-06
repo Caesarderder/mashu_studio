@@ -658,12 +658,13 @@ class TestStudio(Base):
         self.conn.commit()
         live = studio.live_replies(self.conn)['assistant']
         self.assertEqual((live['waiting'], live['text']), (False, ''))
+        progress = '正在逐项核对界面上的预设名称、角色、模型、思考程度、操作位置和账号，' * 2 + '并检查窄屏下的换行。'
         with tp.open('a') as fh:
             fh.write(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '在的'}]}}) + '\n')
-            fh.write(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '正在查状态\n这行在详情里'}]}}) + '\n')
+            fh.write(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': progress + '这句话留在详情里。'}]}}) + '\n')
         live = studio.live_replies(self.conn)['assistant']
-        self.assertEqual(live['text'], '在的\n\n正在查状态\n这行在详情里')
-        self.assertEqual(live['progress_text'], '正在查状态')
+        self.assertEqual(live['text'], '在的\n\n' + progress + '这句话留在详情里。')
+        self.assertEqual(live['progress_text'], progress)
         self.conn.execute('UPDATE cameras SET last_stop=? WHERE id=?', (time.time() + 1, a['id']))
         self.conn.commit()
         self.assertNotIn('assistant', studio.live_replies(self.conn))

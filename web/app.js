@@ -2589,28 +2589,18 @@ function renderMsg(m) {
     const opts = qm[1].split(/\s*[|｜]\s*/).filter(Boolean).slice(0, 6);
     quick = `<div class="quick">${opts.map((o) => `<button class="btn opt" ${live ? '' : 'disabled'} data-quick="${esc(o)}">${esc(o)}</button>`).join('')}</div>`;
   }
-  // 长回复优先保留开头的结论。遇到代码、表格等结构时，正文整体保留在折叠区。
+  // 回复用「详情」标题标出可折叠的部分，普通正文和代码块按原样显示。
   const reply = text.trim();
+  const split = m.kind === 'reply' && ['assistant', 'producer', 'crew'].includes(m.sender)
+    ? [...reply.matchAll(/\x60{3}[\s\S]*?(?:\x60{3}|$)|(?:^|\n)#{2,6}[ \t]+(详情|详细说明)[ \t]*(?=\r?\n|$)/g)].find((match) => match[1]) : null;
+  const lead = split ? reply.slice(0, split.index).trim() : '';
+  const rest = split ? reply.slice(split.index + split[0].length).trim() : '';
   let body;
-  if (m.kind === 'reply' && ['assistant', 'producer', 'crew'].includes(m.sender)
-      && (reply.length > 200 || reply.split(/\r?\n/).filter((line) => line.trim()).length > 6)
-      && !/^!?\[[^\n]*\]\([^\n]*\)$/.test(reply)) {
-    const opening = reply.match(/^([^\r\n]{12,112})\r?\n(?:[ \t]*\r?\n|(?=[ \t]*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\x60{3}|\|)))/);
-    const lead = opening && !/^(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|[>|]|!\[)|\x60{3}/.test(opening[1]) ? opening[1] : '';
+  if (lead && rest) {
     const key = `reply:${m.id}`;
-    let preview = lead ? `<div class="reply-lead">${mdCardRefs(lead, m.sender)}</div>` : '';
-    if (!lead) {
-      const line = reply.split(/\r?\n/, 1)[0];
-      if (!/^(?:[|]|!\[|\x60{3})/.test(line)) {
-        const template = document.createElement('template');
-        template.innerHTML = md(line);
-        const excerpt = template.content.textContent.trim();
-        if (excerpt) preview = `<div class="reply-preview">${esc(excerpt)}</div>`;
-      }
-    }
-    const rest = lead ? reply.slice(opening[0].length).trimStart() : reply;
-    body = `${preview}<details class="chat-fold reply-fold${lead ? '' : ' reply-full'}" data-dkey="${key}" ${detailsOpen(key)}>
-      <summary>${icon('chev-r', 14)}<span class="fold-closed">${lead ? '查看详情' : '查看完整回复'}</span><span class="fold-open">收起详情</span></summary>
+    body = `<div class="reply-lead">${mdCardRefs(lead, m.sender)}</div>
+      <details class="chat-fold reply-fold" data-dkey="${key}" ${detailsOpen(key)}>
+      <summary>${icon('chev-r', 14)}<span class="fold-closed">查看详情</span><span class="fold-open">收起详情</span></summary>
       <div class="reply-detail">${mdCardRefs(rest, m.sender)}</div></details>`;
   } else body = mdCardRefs(text, m.sender);
   return `<div class="msg ${m.kind === 'forward' ? 'small' : ''} ${m.sender}">${avOf(m)}<div class="body">
