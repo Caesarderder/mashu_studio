@@ -1168,6 +1168,23 @@ body.panel-off .pg-btn::before { content: "‹"; }
 .item-fold { margin-top: 5px; }
 .chat-fold.item-fold > summary { font-size: 12px; }
 .reply-fold, .live-process { margin-top: 6px; border-top: 1px solid var(--line); }
+.reply-process, .kick-plan, .kick-config { margin-top: 8px; border-top: 1px solid var(--line); }
+.kick-summary { margin-top: 5px; line-height: 1.55; overflow-wrap: anywhere; }
+.kick-summary p { margin: 0; }
+.kick-plan-body { padding: 4px 0 10px; overflow-wrap: anywhere; }
+.kick-plan-body :is(h2, h3, h4, h5, h6) { margin: 10px 0 4px; font-size: 1em; }
+.kick-plan-body h2 { font-size: 1.1em; }
+.kick-plan-body :is(h2, h3, h4, h5, h6) + br { display: none; }
+.kickoff-card .card-go { margin-top: 4px; padding-left: 0; }
+.process-content { font-size: var(--text-body); }
+.process-events { list-style: none; margin: 4px 0; padding: 0; }
+.process-events li { padding: 6px 0; border-top: 1px solid var(--line); }
+.process-events .lv-tool code { white-space: normal; overflow-wrap: anywhere; }
+.process-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.process-text > b { color: var(--muted); font-size: .85em; }
+.process-hint { color: var(--muted); font-size: .88em; }
+.process-pages { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px 0; }
+.process-pages button { min-height: 36px; }
 .live-process > summary, .live-process > summary:hover { color: var(--text-2); }
 .live-process .fold-count { color: var(--muted); }
 .reply-detail { padding-top: 6px; }

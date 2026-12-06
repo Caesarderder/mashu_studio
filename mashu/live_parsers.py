@@ -174,6 +174,30 @@ def tool_label_str(name, detail=''):
     return f'{name} · {d}' if d else name
 
 
+# 只保留已知命令或子命令。原始参数、命令正文和输出不进入聊天记录。
+_PUBLIC_SHELL_OPS = {
+    'git': ('status', 'diff', 'log', 'show', 'rev-parse', 'add', 'commit', 'fetch', 'ls-files'),
+    'rg': ('--files',), 'python3': ('-m unittest', '-m py_compile'), 'python': ('-m unittest', '-m py_compile'),
+    'node': ('--check',), 'npm': ('test', 'run', 'install'), 'mashu': ('me', 'inbox', 'status', 'feature', 'send'),
+    'cat': (), 'sed': (), 'ls': (), 'find': (), 'curl': (), 'cp': (), 'mkdir': (), 'tmux': (), 'wc': (), 'jq': (),
+}
+
+
+def public_tool_detail(name, detail):
+    """从既有工具摘要取可持久化的操作名称或短文件名。"""
+    if name == 'Bash':
+        parts = _strip_leading_cd(detail).split(None, 1)
+        command = Path(parts[0]).name if parts else ''
+        if command in _PUBLIC_SHELL_OPS:
+            args = parts[1].split() if len(parts) == 2 else []
+            op = next((op for op in _PUBLIC_SHELL_OPS[command] if args[:len(op.split())] == op.split()), '')
+            return f'{command} {op}'.rstrip()
+    if name in ('Read', 'Edit', 'Write') and re.fullmatch(
+            r'[\w.-]{1,64}\.(?:py|js|jsx|ts|tsx|go|rs|md|txt|json|ya?ml|toml|css|html|sh)', detail or ''):
+        return detail
+    return ''
+
+
 def _normalize_todo_state(s):
     s = str(s or '').strip().lower()
     if s in ('completed', 'done', 'finished', 'x'):
@@ -402,7 +426,7 @@ def _clean_agy_turn_input(raw, limit=100):
     return chosen
 
 
-def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime=None):
+def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime=None, *, history=False):
     """解析 agy transcript.jsonl 条目列表 → 统一结构。"""
     now = time.time() if now is None else float(now)
     full_by_step = full_by_step or {}
@@ -420,6 +444,9 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
     last_reply_turn = ''
     last_reply_since_user = ''
     last_planner_had_tools = False
+    process = []
+    incomplete = False
+    seen_steps = set()
 
     launched = {}           # task_id / agent_id → dict
     finished = {}           # task_id / agent_id → (state, ts)
@@ -428,6 +455,10 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
         if not isinstance(raw_e, dict):
             continue
         si = raw_e.get('step_index')
+        if history and si is not None:
+            if si in seen_steps:
+                continue
+            seen_steps.add(si)
         e = full_by_step.get(si, raw_e) if (si is not None and si in full_by_step) else raw_e
         etype = e.get('type') or ''
         source = e.get('source') or ''
@@ -435,6 +466,7 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
 
         if etype == 'USER_INPUT':
             texts, tools, pending_tcs = [], [], []
+            process, incomplete = [], False
             thinking, turn_start, turn_out = '', ts, 0
             turn_input = _clean_agy_turn_input(e.get('content') or '')
             last_reply_turn = ''
@@ -455,6 +487,7 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
                     # 重置当前轮进度，免得把上一轮已发出去的文字和工具重复算进这一轮
                     if not last_planner_had_tools and not pending_tcs:
                         texts, tools, thinking, turn_start, turn_out = [], [], '', ts, 0
+                        process, incomplete = [], False
                         turn_input = ''
                         last_reply_turn = ''
             continue
@@ -481,6 +514,13 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
                 last_reply_since_user = txt
 
             tcs = e.get('tool_calls') or []
+            if history:
+                incomplete |= bool(raw_e.get('truncated_fields') and e is raw_e)
+                summary = e.get('thinking_summary')
+                if isinstance(summary, str) and summary.strip():
+                    process.append(dict(kind='summary', text=summary))
+                if txt:
+                    process.append(dict(kind='progress', text=txt))
             last_planner_had_tools = bool(tcs)
             for idx, tc in enumerate(tcs):
                 if not isinstance(tc, dict):
@@ -490,9 +530,13 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
                 low = {str(k).lower(): _agy_unquote(v) for k, v in args.items()}
                 tid = f'agy-{si}-{idx}'
                 tdict = dict(id=tid, name=name, detail=detail, state='doing', start=ts, end=None)
+                if history and name == 'Bash':
+                    tdict['detail'] = str(low.get('commandline') or low.get('command') or detail)
                 if name == 'Read':
                     mark_image(tdict, low.get('path') or low.get('absolutepath') or low.get('file_path'))
                 tools.append(tdict)
+                if history:
+                    process.append(dict(kind='tool', tool=tdict))
 
                 ln = str(tc.get('name') or '').lower()
                 agent_key = None
@@ -531,6 +575,8 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
                 agent_key = None
                 tdict = dict(id=f'agy-step-{si}', name='工具', detail='', state='doing', start=t_start, end=None)
                 tools.append(tdict)
+                if history:
+                    process.append(dict(kind='tool', tool=tdict))
 
             if t_start and not tdict['start']:
                 tdict['start'] = t_start
@@ -615,6 +661,8 @@ def parse_agy_entries(entries, messages=None, full_by_step=None, now=None, mtime
         model=model,
         images=collect_images(tools),
     )
+    if history:
+        res.update(process=process, incomplete=incomplete)
     return res
 
 
@@ -689,7 +737,7 @@ def agy_last_reply(path, tail=400_000):
 
 _CODEX_SHELL_WRAPPER = re.compile(r'^(?:/bin/)?(?:zsh|bash|sh)$')
 _CODEX_BG_SID_RE = re.compile(r'"session_id"\s*:\s*(\d+)|Process running with session ID\s+(\d+)', re.I)
-_CODEX_EXIT_RE = re.compile(r'"exit_code"\s*:\s*(-?\d+)|exit\s+code\s*[:=]\s*(-?\d+)', re.I)
+_CODEX_EXIT_RE = re.compile(r'"exit_code"\s*:\s*(-?\d+)|(?:exited with|exit)\s+code\s*[:=]?\s*(-?\d+)', re.I)
 _CODEX_JS_PLAN_RE = re.compile(r'update_plan\s*\(\s*(\{.*?\})\s*\)', re.S)
 
 
@@ -832,7 +880,7 @@ def _codex_item_completed_tool(item, start_ts, end_ts):
     return None
 
 
-def parse_codex_entries(entries, now=None, mtime=None):
+def parse_codex_entries(entries, now=None, mtime=None, *, history=False):
     """解析 Codex rollout jsonl 条目列表 → 统一结构。"""
     now = time.time() if now is None else float(now)
     res = empty_detail()
@@ -848,6 +896,18 @@ def parse_codex_entries(entries, now=None, mtime=None):
     ctx_window = None
     context_pct = None
     last_agent_message = ''
+    process, seen_calls, seen_items = [], set(), set()
+    last_public = None
+    previous_total_out = None
+
+    def add_public(kind, text, source):
+        nonlocal last_public
+        # 同一段内容可能分别写进 event_msg 和 response_item。
+        if last_public and last_public[:2] == (kind, text) and last_public[2] != source:
+            last_public = None
+            return
+        process.append(dict(kind=kind, text=text))
+        last_public = (kind, text, source)
 
     launched = {}           # id → dict (agents / shells)
     finished = {}           # id → (state, ts)
@@ -869,6 +929,8 @@ def parse_codex_entries(entries, now=None, mtime=None):
         if t == 'event_msg':
             if pt == 'task_started':
                 texts, tools, pending = [], [], {}
+                process, seen_calls, seen_items = [], set(), set()
+                last_public = None
                 thinking, turn_start, turn_out = '', ts, 0
                 last_agent_message = ''
                 if p.get('model_context_window'):
@@ -893,20 +955,30 @@ def parse_codex_entries(entries, now=None, mtime=None):
             elif pt == 'token_count' and isinstance(p.get('info'), dict):
                 info = p['info']
                 last = info.get('last_token_usage') or {}
-                if isinstance(last.get('output_tokens'), (int, float)):
+                total_out = (info.get('total_token_usage') or {}).get('output_tokens')
+                if isinstance(last.get('output_tokens'), (int, float)) and (
+                        not history or total_out is None or total_out != previous_total_out):
                     turn_out += int(last['output_tokens'])
+                previous_total_out = total_out
                 ctx_window = info.get('model_context_window') or ctx_window
                 if ctx_window and last:
                     used = (last.get('input_tokens') or 0) + (last.get('output_tokens') or 0)
                     context_pct = min(1.0, used / float(ctx_window))
             elif pt == 'agent_reasoning' and (p.get('text') or '').strip():
                 thinking = p['text'].strip()
+            elif history and pt == 'agent_message' and p.get('phase') in (None, 'commentary') and p.get('message'):
+                add_public('progress', p['message'].strip(), 'event')
             elif pt == 'plan_update':
                 parsed_td = _extract_todos(p.get('plan'))
                 if parsed_td:
                     todos = parsed_td
             elif pt == 'item_completed' and isinstance(p.get('item'), dict):
                 item = p['item']
+                iid = item.get('id')
+                if history and iid:
+                    if iid in seen_items:
+                        continue
+                    seen_items.add(iid)
                 # 后台 shell 结束：新版 Codex 不一定再 write_stdin 轮询，结束只记在 CommandExecution 的 item_completed 里
                 pid = item.get('process_id')
                 if item.get('type') == 'CommandExecution' and pid is not None and item.get('status') not in (None, 'in_progress', 'running'):
@@ -919,6 +991,8 @@ def parse_codex_entries(entries, now=None, mtime=None):
                         joined = '\n'.join(str(x).strip() for x in stxt if str(x).strip())
                         if joined:
                             thinking = joined
+                            if history:
+                                add_public('summary', joined, 'event')
                 else:
                     s_ts = parse_ts(p.get('started_at_ms')) or ts
                     e_ts = parse_ts(p.get('completed_at_ms')) or ts
@@ -933,9 +1007,12 @@ def parse_codex_entries(entries, now=None, mtime=None):
                                 tools.insert(idx, td)
                             except ValueError:
                                 tools.append(td)
+                            if history:
+                                process.append(dict(kind='tool', tool=td))
                         else:
                             # 标准模式：如果当前有未完成的同名调用，就地补全，不重复追加
-                            matched = next((v for v in reversed(list(pending.values()))
+                            matched = pending.get(str(iid)) if history and iid else None
+                            matched = matched or next((v for v in reversed(list(pending.values()))
                                             if not v['is_exec'] and v['tool']['name'] == td['name'] and v['tool']['state'] == 'doing'), None)
                             if matched:
                                 matched['tool'].update(state=td['state'], end=td['end'] or ts)
@@ -943,6 +1020,8 @@ def parse_codex_entries(entries, now=None, mtime=None):
                                     matched['tool']['detail'] = td['detail']
                             else:
                                 tools.append(td)
+                                if history:
+                                    process.append(dict(kind='tool', tool=td))
             continue
 
         if t == 'response_item':
@@ -956,17 +1035,27 @@ def parse_codex_entries(entries, now=None, mtime=None):
                         parts.append(s.strip())
                 if parts:
                     thinking = '\n'.join(parts)
+                    if history:
+                        add_public('summary', thinking, 'response')
             elif pt == 'message' and p.get('role') == 'assistant':
                 for b in p.get('content') or []:
                     if isinstance(b, dict) and b.get('type') == 'output_text' and (b.get('text') or '').strip():
                         texts.append(b['text'].strip())
+                        if history and p.get('phase') in (None, 'commentary'):
+                            add_public('progress', texts[-1], 'response')
             elif pt in ('function_call', 'custom_tool_call', 'local_shell_call'):
                 cid = str(p.get('call_id') or p.get('id') or f'codex-{len(tools)}')
+                if history and cid in seen_calls:
+                    continue
+                seen_calls.add(cid)
                 name, detail, args = _codex_call_parts(p)
                 raw_name = str(p.get('name') or '')
                 is_exec = (pt == 'custom_tool_call' and raw_name == 'exec')
                 tdict = dict(id=cid, name=name, detail=detail, state='doing', start=ts, end=None)
                 tools.append(tdict)
+                if history:
+                    process.append(dict(kind='tool', tool=tdict))
+                    last_public = None
                 pending[cid] = dict(tool=tdict, raw_name=raw_name, args=args, is_exec=is_exec, expanded=False)
 
                 if raw_name == 'update_plan':
@@ -1069,6 +1158,9 @@ def parse_codex_entries(entries, now=None, mtime=None):
         ctx_window=ctx_window,
         images=collect_images(tools),
     )
+    if history:
+        visible_tools = {id(t) for t in tools}
+        res['process'] = [item for item in process if item['kind'] != 'tool' or id(item['tool']) in visible_tools]
     return res
 
 
@@ -1200,3 +1292,140 @@ def parse_opencode_file(path, now=None):
     except (OSError, ValueError):
         return empty_detail()
     return parse_opencode(d, now=now, mtime=st.st_mtime)
+
+
+def read_chat_turns(provider, path, after, before, *, grace=0):
+    """按已记录的轮次起点分组。只保留指定时间窗内开始的轮次，避免读到下一条回复。"""
+    if provider == 'opencode':
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return []
+        start = parse_ts(data.get('turn_start'))
+        if not start or not after < start <= before:
+            return []
+        detail = parse_opencode(data)
+        process = data.get('process')
+        if process is None:          # 已运行的旧插件只能提供轻量快照
+            process = [dict(kind='tool', tool=t) for t in detail['tools']]
+        return [dict(start=start, end=data.get('turn_end'), reply=detail['last_reply'], process=process,
+                     turn_out=detail['turn_out'], incomplete='process' not in data)]
+
+    # 1. 找到轮次边界，只在内存中保留时间窗内的条目。
+    groups = []
+    turn = None
+    last_agy_final = False
+    try:
+        with path.open('rb') as log:
+            for line in log:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(entry, dict) or entry.get('isSidechain'):
+                    continue
+                kind = entry.get('type')
+                ts = parse_ts(entry.get('created_at') or entry.get('timestamp'))
+                if provider == 'codex':
+                    payload = entry.get('payload') or {}
+                    boundary = kind == 'event_msg' and payload.get('type') == 'task_started'
+                elif provider == 'gemini':
+                    boundary = kind == 'USER_INPUT' or (kind == 'SYSTEM_MESSAGE' and last_agy_final
+                                                         and _AGY_SYS_MSG_RE.search(entry.get('content') or ''))
+                    if boundary or kind == 'PLANNER_RESPONSE':
+                        last_agy_final = (kind == 'PLANNER_RESPONSE' and not entry.get('tool_calls')
+                                          and entry.get('status') == 'DONE')
+                else:
+                    content = (entry.get('message') or {}).get('content')
+                    blocks = content if isinstance(content, list) else []
+                    boundary = (kind == 'user' and not entry.get('isMeta')
+                                and (isinstance(content, str) or any(b.get('type') == 'text' for b in blocks))
+                                and not any(b.get('type') == 'tool_result' for b in blocks))
+                if boundary:
+                    if ts and ts > before:
+                        break
+                    turn = None
+                    if ts and ts > after:
+                        turn = (ts, [])
+                        groups.append(turn)
+                if turn is not None and (ts is None or ts <= before + grace):
+                    turn[1].append(entry)
+    except OSError:
+        return []
+
+    # 2. 补齐 Gemini 长记录，并用现有平台解析器归并调用结果。
+    full = {}
+    if provider == 'gemini':
+        needed = {e.get('step_index') for _, entries in groups for e in entries if e.get('truncated_fields')}
+        if needed:
+            try:
+                with path.with_name('transcript_full.jsonl').open('rb') as log:
+                    for line in log:
+                        try:
+                            entry = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(entry, dict) and entry.get('step_index') in needed:
+                            full[entry['step_index']] = entry
+            except OSError:
+                pass
+
+    result = []
+    for start, entries in groups:
+        if provider == 'codex':
+            detail = parse_codex_entries(entries, history=True)
+            # 缺少 task_complete 时先保留引用，等 Stop 对应的记录写完。
+            end = next((parse_ts(e.get('timestamp')) for e in reversed(entries) if e['type'] == 'event_msg'
+                        and e['payload'].get('type') in ('task_complete', 'turn_aborted')), None)
+            turn_id = entries[0]['payload'].get('turn_id')
+        elif provider == 'gemini':
+            detail = parse_agy_entries(entries, full_by_step=full, history=True)
+            last = next((e for e in reversed(entries) if e['type'] == 'PLANNER_RESPONSE'), {})
+            end = parse_ts(last.get('created_at')) if last.get('status') == 'DONE' and not last.get('tool_calls') else None
+            turn_id = None
+        else:
+            result.append(claude_chat_turn(start, entries))
+            continue
+        result.append(dict(start=start, end=end, id=turn_id, reply=detail['last_reply'], process=detail['process'],
+                           turn_out=detail['turn_out'], incomplete=detail.get('incomplete', False)))
+    return result
+
+
+def claude_chat_turn(start, entries):
+    """Claude 的公开文字、调用状态和用量。保留同一消息中独立的工具块。"""
+    process, tools, seen_entries, usage = [], {}, set(), {}
+    last_text = ''
+    end = None
+    for entry in entries:
+        message = entry.get('message') or {}
+        blocks = message.get('content')
+        if not isinstance(blocks, list):
+            continue
+        uuid = entry.get('uuid')
+        if uuid and uuid in seen_entries:
+            continue
+        if uuid:
+            seen_entries.add(uuid)
+        ts = parse_ts(entry.get('timestamp'))
+        if entry.get('type') == 'assistant':
+            count = (message.get('usage') or {}).get('output_tokens')
+            if isinstance(count, int) and message.get('id'):
+                usage[message['id']] = max(count, usage.get(message['id'], 0))
+            for block in blocks:
+                kind = block.get('type')
+                if kind == 'text' and (block.get('text') or '').strip():
+                    last_text = block['text'].strip()
+                    process.append(dict(kind='progress', text=last_text))
+                    end = ts
+                elif kind == 'tool_use' and block.get('id') not in tools:
+                    name = block.get('name') or '工具'
+                    params = block.get('input') or {}
+                    detail = str(params.get('command') or '') if name == 'Bash' else Path(str(params.get('file_path') or '')).name
+                    tool = dict(name=name, detail=detail, state='doing', start=ts, end=None)
+                    tools[block.get('id')] = tool
+                    process.append(dict(kind='tool', tool=tool))
+        elif entry.get('type') == 'user':
+            for block in blocks:
+                if block.get('type') == 'tool_result' and block.get('tool_use_id') in tools:
+                    tools[block['tool_use_id']].update(state='error' if block.get('is_error') else 'done', end=ts)
+    return dict(start=start, end=end, reply=last_text, process=process, turn_out=sum(usage.values()), incomplete=False)
