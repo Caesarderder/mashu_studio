@@ -8715,8 +8715,8 @@ def read_transcript(path):
     return out
 
 
-def turn_progress(entries):
-    """最后一轮（最后一条真实用户输入之后）：(已写出的文字, 正在用的工具)。"""
+def turn_progress(entries, *, include_latest=False):
+    """取本轮文字和正在用的工具，需要时附上最后一个文字块。"""
     texts, tools = [], {}
     for d in entries:
         if d.get('isSidechain'):
@@ -8736,7 +8736,9 @@ def turn_progress(entries):
                     texts.append(b['text'])
                 elif b.get('type') == 'tool_use':
                     tools[b.get('id')] = tool_label(b)
-    return '\n\n'.join(texts).strip(), (list(tools.values())[-1] if tools else '')
+    text = '\n\n'.join(texts).strip()
+    tool = list(tools.values())[-1] if tools else ''
+    return (text, tool, texts[-1] if texts else '') if include_latest else (text, tool)
 
 
 def last_turn_text(entries):
@@ -8801,23 +8803,24 @@ def live_detail_of(conn, cam, tail=1_500_000):
     return res
 
 
-def turn_progress_of(conn, cam, tail=256_000):
+def turn_progress_of(conn, cam, tail=256_000, *, include_latest=False):
     """读 transcript 末尾算当前这一轮的进度；文件没变就用缓存。四家 CLI 均支持。"""
     prov = cam_provider(conn, cam)
-    if not cam['claude_sid'] and prov != 'opencode':
-        return '', ''
     if prov in ('gemini', 'codex', 'opencode'):
         d = live_detail_of(conn, cam, tail=max(tail, 1_500_000))
-        return d.get('text') or '', d.get('tool') or ''
+        out = d['text'], d['tool'], d['last_reply']
+        return out if include_latest else out[:2]
+    if not cam['claude_sid']:
+        return ('', '', '') if include_latest else ('', '')
     try:
         p = transcript_file(conn, cam)
         st = p.stat()
     except (OSError, RuntimeError, AttributeError):
-        return '', ''
+        return ('', '', '') if include_latest else ('', '')
     key = (st.st_size, st.st_mtime)
     hit = _LIVE_CACHE.get(p)
     if hit and hit[0] == key:
-        return hit[1]
+        return hit[1] if include_latest else hit[1][:2]
     with p.open('rb') as fh:
         if st.st_size > tail:
             fh.seek(st.st_size - tail)
@@ -8829,9 +8832,9 @@ def turn_progress_of(conn, cam, tail=256_000):
             entries.append(json.loads(line))
         except ValueError:
             continue
-    out = turn_progress(entries)
+    out = turn_progress(entries, include_latest=True)
     _LIVE_CACHE[p] = (key, out)
-    return out
+    return out if include_latest else out[:2]
 
 
 def bg_pending_list(entries):
@@ -9240,6 +9243,7 @@ def live_replies(conn):
         if prov in ('gemini', 'codex', 'opencode'):
             det = live_detail_of(conn, c)
             text, tool = det.get('text') or '', det.get('tool') or ''
+            latest_text = det.get('last_reply') or ''
             imgs = det.get('images') or []
             tl = det.get('tools') or []
             rtools = [dict(name=t['name'], detail=t.get('detail') or '', state=t.get('state') or 'done') for t in tl[-8:]]
@@ -9248,7 +9252,7 @@ def live_replies(conn):
             det_turn_start = det.get('turn_start')
             det_turn_input = det.get('turn_input') or ''
         else:
-            text, tool = turn_progress_of(conn, c)
+            text, tool, latest_text = turn_progress_of(conn, c, include_latest=True)
             rtools, ttotal = None, 0
             try:
                 sd = session_detail(conn, c)
@@ -9265,6 +9269,7 @@ def live_replies(conn):
         if det_turn_start and c['last_stop'] and det_turn_start < c['last_stop'] - 5:
             turn_start = c['last_active'] or c['started_at'] or None
             det_turn_input = ''
+            latest_text, tool = '', ''
         else:
             turn_start = det_turn_start or c['last_active'] or c['started_at'] or None
         turn_trigger = _turn_trigger_of(conn, c, turn_start, det_turn_input)
@@ -9282,6 +9287,7 @@ def live_replies(conn):
         seen = _health_seen.get(c['id'])      # health_guard 记的「最近一次屏幕或记录有变化」的时间
         entry = dict(role=c['role'], name=c['name'], crew_role=c['crew_role'], film_id=c['film_id'],
                      provider=prov, text=text, tool=tool, waiting=False,
+                     progress_text=_preview_msg_text(latest_text, 64),
                      thinking_preview=thinking_preview,
                      turn_trigger=turn_trigger,
                      turn_start=turn_start,

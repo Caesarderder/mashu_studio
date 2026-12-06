@@ -660,7 +660,10 @@ class TestStudio(Base):
         self.assertEqual((live['waiting'], live['text']), (False, ''))
         with tp.open('a') as fh:
             fh.write(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '在的'}]}}) + '\n')
-        self.assertEqual(studio.live_replies(self.conn)['assistant']['text'], '在的')
+            fh.write(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '正在查状态\n这行在详情里'}]}}) + '\n')
+        live = studio.live_replies(self.conn)['assistant']
+        self.assertEqual(live['text'], '在的\n\n正在查状态\n这行在详情里')
+        self.assertEqual(live['progress_text'], '正在查状态')
         self.conn.execute('UPDATE cameras SET last_stop=? WHERE id=?', (time.time() + 1, a['id']))
         self.conn.commit()
         self.assertNotIn('assistant', studio.live_replies(self.conn))

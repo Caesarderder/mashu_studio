@@ -395,11 +395,15 @@ if (h1.indexOf('先停一下看日志') > h1.indexOf('<details') || h1.indexOf('
 
 // 2. 有后端 turn_trigger -> 准确展示本轮触发，且有 l.text 时思考降为次级行
 opened.add('live:builda/f1');
-const h2 = liveHtml({{ role: 'crew', name: '橄榄树', film_id: 'builda', text: '收到插话，已改读 b.txt。', tool: '',
+const h2 = liveHtml({{ role: 'crew', name: '橄榄树', film_id: 'builda',
+  text: '开始读 a.txt。\\n\\n收到插话，已改读 b.txt。', progress_text: '收到插话，已改读 b.txt。', tool: '',
   thinking_preview: '已读完 a.txt 准备切换', turn_trigger: '[请示 #633 已答复] 改用方案 A', turn_start: {now_sec - 10} }});
 if (!h2.includes('收到：[请示 #633 已答复] 改用方案 A')) throw new Error('missing turn_trigger in h2');
 if (!h2.includes('lv-think sub') || !h2.includes('lv-text')) throw new Error('missing sub thinking or text in h2');
-if (!/<details[^>]+ open>/.test(h2) || h2.indexOf('lv-text') > h2.indexOf('<details')) throw new Error('reply stays visible and next update preserves the open disclosure');
+const foldAt = h2.indexOf('<details');
+if (!/<details[^>]+ open>/.test(h2) || h2.indexOf('lv-text') < foldAt) throw new Error('full progress belongs in the open disclosure');
+const collapsed = h2.slice(0, foldAt);
+if (!collapsed.includes('已改读 b.txt') || collapsed.includes('开始读 a.txt')) throw new Error('only latest progress is visible outside the disclosure');
 
 // 3. 本地本轮新发的用户消息（>= turn_start - 15）在无 turn_trigger 时允许兜底展示
 mockMsgs.push({{ sender: 'executive', kind: 'chat', ts: {json.dumps(cur_iso)}, text: '本轮刚发的最新消息' }});

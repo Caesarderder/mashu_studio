@@ -2928,19 +2928,22 @@ function liveHtml(l) {
   const totalTools = hasServerTools ? Math.max(l.tools_total || 0, shown.length) : (liveTools[current] || []).length;
   const lvIcon = (s) => s === 'doing' ? icon('loader', 14, 'spin') : (s === 'error' ? icon('x', 14) : icon('check', 14));
   const lvSt = (s) => s === 'doing' ? '进行中' : (s === 'error' ? '出错' : '已完成');
+  // 气泡里只显示最新一条进度，完整的过程文字留在折叠区。
+  const progress = l.waiting ? '等待接收' : l.progress_text
+    || (l.tool ? '正在用 ' + toolName(l.tool.split(' · ', 1)[0]) : '正在处理');
   return `<div class="msg ${l.role} live" id="liveMsg">${avOf(m)}<div class="body">
     <div class="who"><b>${esc(name)}</b></div>
     <div class="bubble live-card">
       ${healthBanner(l)}
-      <div class="lv-title"><span>${l.waiting ? '等待接收' : l.text ? '正在回复' : '正在处理'}</span><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
+      <div class="lv-title"><span>${esc(progress)}</span><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
       ${livePendingHtml(l)}
-      ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
       ${!l.waiting || got || stats ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${detailsOpen(key)}>
         <summary>${icon('chev-r', 14)}思考过程${totalTools ? `<span class="fold-count">${totalTools} 次工具调用</span>` : ''}</summary>
         ${stats}
         ${l.waiting ? '' : `<div class="lv-process-head"><span>${esc(liveText(current))}</span><button class="term-link" type="button" data-screen>看终端</button></div>`}
         ${got ? `<div class="lv-got">收到：${esc(got)}</div>` : ''}
         ${liveThinkingHtml(l)}
+        ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
         ${shown.length ? `<div class="lv-tools">${totalTools > shown.length ? `<div class="lv-more">前面还用过 ${totalTools - shown.length} 次工具</div>` : ''}${shown.map((t) =>
           `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}
         ${imgStripHtml(l.images, 'lv-imgs')}
