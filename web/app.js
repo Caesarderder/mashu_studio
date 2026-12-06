@@ -81,6 +81,8 @@ const ICONS = {
   mail: '<path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
   board: '<rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18M15 3v18"/>',
   monitor: '<rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/>',
+  fullscreen: '<path d="M9 3H3v6m12-6h6v6m0 6v6h-6m-6 0H3v-6"/>',
+  landscape: '<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M18 11v2"/>',
   notebook: '<path d="M2 6h4M2 10h4M2 14h4M2 18h4"/><rect x="4" y="2" width="16" height="20" rx="2"/><path d="M16 2v20"/>',
   library: '<path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/>',
   wallet: '<path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/>',
@@ -780,6 +782,9 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
 
   const prevView = view;
   view = layout.mainActive;
+  if (!nextVis.has('chat') && document.body.dataset.chatDisplay) {
+    toggleChatDisplay(document.body.dataset.chatDisplay);
+  }
   save('mashu.view', view);
   document.body.dataset.page = view;
   if (!noHash && prevView !== view) pushHash();
@@ -973,24 +978,12 @@ function renderTabs() {
       if (b._html !== h) { b.innerHTML = h; b._html = h; }
     }
   }
-  renderDrawerNav();
+  $('#mMenuDot').hidden = !(state.inbox || []).length;
   renderDockHeader('right');
   renderDockHeader('bottom');
   const lb = $('[data-layout-menu]');
   if (lb) lb.classList.toggle('active', layout.right.length > 0 || layout.bottom.length > 0);
   requestAnimationFrame(moveTabInd);
-}
-// 手机抽屉顶部的页面切换（聊天/笔记/会话监控/模型池/自迭代），跟 #tabsBar 同源，选中态和角标一致
-const DRAWER_VIEWS = ['chat', 'notes', 'wall', 'accounts', 'selfiter'];
-function renderDrawerNav() {
-  const nav = $('#drawerNav');
-  if (!nav) return;
-  const h = '<option value="" disabled>工作台页面</option>' + DRAWER_VIEWS.map((v) =>
-    `<option value="${v}">${esc(VIEW_META[v].label)}</option>`).join('');
-  if (nav._html !== h) { nav.innerHTML = h; nav._html = h; }
-  nav.value = DRAWER_VIEWS.includes(layout.mainActive) ? layout.mainActive : '';
-  const dot = $('#mMenuDot');
-  if (dot) dot.hidden = !(state.inbox || []).length;
 }
 function moveTabInd() {
   const bar = $('#tabsBar');
@@ -2182,8 +2175,13 @@ function renderProjectBoard(project) {
 function renderHead() {
   renderProjectBoard(isFilmCh(current) ? filmOf(current) : null);
   const real = $('#chatHead');
+  const display = document.body.dataset.chatDisplay;
+  const displayButtons = [
+    ['fullscreen', '全屏聊天'],
+    ['landscape', '横屏聊天'],
+  ].map(([mode, label]) => `<button type="button" class="ghost-btn" data-chat-display="${mode}" aria-pressed="${display === mode}" aria-label="${label}" title="${display === mode ? '退出' : ''}${label}">${icon(mode, 15)}</button>`).join('');
   // 内容没变不重画；正在选模型 / 思考程度时也不重画，免得下拉框被关掉
-  const el = { set innerHTML(h) { h += `<button class="head-more" data-head-more title="模型、用量与操作" aria-label="详情">${icon('chev-d', 14)}</button>`; if (real._html !== h && !(real.contains(document.activeElement) && document.activeElement.tagName === 'SELECT')) { real.innerHTML = h; real._html = h; } } };
+  const el = { set innerHTML(h) { h += `<div class="chat-display-actions">${displayButtons}</div><button class="head-more" data-head-more title="模型、用量与操作" aria-label="详情">${icon('chev-d', 14)}</button>`; if (real._html !== h && !(real.contains(document.activeElement) && document.activeElement.tagName === 'SELECT')) { real.innerHTML = h; real._html = h; } } };
   const input = $('#input');
   if (current === MAIN) {
     const a = state.assistant;
@@ -6152,7 +6150,6 @@ $('#drawerFilter').addEventListener('change', (ev) => {
   sideFilter = ev.target.value === 'all' ? null : ev.target.value;
   renderSide();
 });
-$('#drawerNav').addEventListener('change', (ev) => openDrawerView(ev.target.value));
 $('#drawerQuota').addEventListener('click', (ev) => {
   const button = ev.currentTarget;
   button.setAttribute('aria-expanded', button.getAttribute('aria-expanded') === 'false');
@@ -6706,6 +6703,46 @@ function openDrawerView(v) {
   return slotOfView(v) !== 'main' ? undockView(v, true) : setView(v);
 }
 
+let chatDisplayChanging = false;
+let chatOrientationLocked = false;
+async function toggleChatDisplay(mode) {
+  if (chatDisplayChanging) return;
+  chatDisplayChanging = true;
+  const page = document.body;
+  const next = page.dataset.chatDisplay === mode ? '' : mode;
+  try {
+    // 1. 先切换聊天布局，原生全屏或旋转不可用时也能继续使用。
+    if (chatOrientationLocked && next !== 'landscape') {
+      screen.orientation.unlock();
+      chatOrientationLocked = false;
+    }
+    if (next) page.dataset.chatDisplay = next;
+    else delete page.dataset.chatDisplay;
+    renderHead();
+
+    // 2. 在浏览器允许时进入原生全屏，并为横屏模式锁定方向。
+    const root = document.documentElement;
+    if (!next) {
+      if (document.fullscreenElement === root) await document.exitFullscreen().catch(() => {});
+      return;
+    }
+    if (document.fullscreenEnabled && !document.fullscreenElement) {
+      await root.requestFullscreen().catch(() => {});
+    }
+    if (next === 'landscape' && document.fullscreenElement === root && screen.orientation?.lock) {
+      chatOrientationLocked = await screen.orientation.lock('landscape').then(() => true, () => false);
+    }
+  } finally {
+    chatDisplayChanging = false;
+  }
+}
+document.addEventListener('fullscreenchange', () => {
+  if (document.fullscreenElement || !document.body.dataset.chatDisplay) return;
+  chatOrientationLocked = false;
+  delete document.body.dataset.chatDisplay;
+  renderHead();
+});
+
 // 顶部 Tab 栏与停靠栏点击委托
 document.addEventListener('click', (ev) => {
   if (suppressTabClick) return;
@@ -6715,6 +6752,8 @@ document.addEventListener('click', (ev) => {
   if (ev.target.closest('[data-drawer-close]')) return closeDrawer();
   const drawerView = ev.target.closest('button[data-drawer-view]');
   if (drawerView) return openDrawerView(drawerView.dataset.drawerView);
+  const displayBtn = ev.target.closest('button[data-chat-display]');
+  if (displayBtn) return toggleChatDisplay(displayBtn.dataset.chatDisplay);
   if (ev.target.closest('[data-head-more]')) { $('#chatHead').classList.toggle('more-open'); return; }
   const undockBtn = ev.target.closest('[data-undock]');
   if (undockBtn) { ev.stopPropagation(); return undockView(undockBtn.dataset.undock, false); }
@@ -7069,7 +7108,7 @@ function refreshState(force) {
     state = s;
     live = s.live || {};
     trackLive();
-    syncStatus('state', '');
+    syncStatus('state', s.server?.snapshot_age != null ? '项目状态正在更新，暂时显示上次结果…' : '');
     if (isViewVisible('wall') && renderWall() && $('#wallTerminals').open) refreshScreens();
     if (isViewVisible('accounts')) {
       const ap = $('#view-accounts'), h = acctPageHtml();
@@ -7141,17 +7180,42 @@ async function refreshReports() {
 }
 function refresh(force = true) { return Promise.all([refreshState(force), refreshMessages(force)]); }
 let pollTimer = null;
+let eventStream = null;
 function startEvents() {
   if (!window.EventSource) return poll();
-  const es = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
+  const es = eventStream = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
   let t = null;
   es.onmessage = () => { clearTimeout(t); t = setTimeout(() => refresh(false), 160); };
   es.addEventListener('live', (ev) => { try { live = JSON.parse(ev.data); } catch { return; } trackLive(); renderLive(); renderSide(); renderHead(); });
-  es.onerror = () => { if (es.readyState === EventSource.CLOSED) { poll(); } };
+  // 推送正在重连时也开始轮询。连通后立即补齐状态与消息，再交回推送。
+  es.onerror = () => poll();
+  es.onopen = () => {
+    if (pollTimer === null) return;
+    clearInterval(pollTimer);
+    pollTimer = null;
+    refresh();
+  };
 }
-function poll() { clearInterval(pollTimer); pollTimer = setInterval(() => refresh(false), 5000); }
+function poll() {
+  if (pollTimer !== null) return;
+  refresh(false);
+  pollTimer = setInterval(() => {
+    if (!navigator.onLine) return;
+    refresh(false);
+    reconnectEvents();
+  }, 5000);
+}
+function reconnectEvents() {
+  if (eventStream && eventStream.readyState === EventSource.CLOSED) startEvents();
+}
 setInterval(() => refresh(false), 15000);   // SSE 未推送的状态变化
-window.addEventListener('online', () => refresh());
+window.addEventListener('online', () => {
+  reconnectEvents();
+  refresh();
+});
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refresh(false);
+});
 const initial = readHash();
 if (initial) { current = initial.channel; focusEl = initial.focus; layout = layoutActivate(layout, initial.view); }
 let chatCache;

@@ -4,6 +4,8 @@ import http.client
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 import threading
 import unittest
@@ -70,3 +72,67 @@ class TestWeakNetworkHttp(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertNotIn('Content-Encoding', plain)
             self.assertEqual(json.loads(body), {'messages': data})
+
+
+class TestWeakNetworkReconnect(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), '需要 node 执行浏览器重连逻辑')
+    def test_reconnecting_stream_polls_once_and_recovers_immediately(self):
+        source = (ROOT / 'web/app.js').read_text(encoding='utf-8')
+        code = source[source.index('let pollTimer = null;'):source.index('const initial = readHash();')]
+        harness = r"""
+        const assert = require('node:assert/strict');
+        const calls = [], intervals = new Map();
+        let timer = 0;
+        function refresh(force = true) { calls.push(force); }
+        function setInterval(fn, delay) { intervals.set(++timer, { fn, delay }); return timer; }
+        function clearInterval(id) { intervals.delete(id); }
+        class EventSource {
+          static CONNECTING = 0;
+          static CLOSED = 2;
+          readyState = EventSource.CONNECTING;
+          addEventListener() {}
+        }
+        const listeners = {};
+        const addEventListener = (name, fn) => { listeners[name] = fn; };
+        const window = { EventSource, addEventListener };
+        const document = { hidden: true, addEventListener };
+        const navigator = { onLine: true };
+        const TOKEN = 'fixture';
+        """
+        checks = r"""
+        startEvents();
+        eventStream.onopen();
+        assert.deepEqual(calls, []);
+        eventStream.onerror();
+        eventStream.onerror();
+        assert.deepEqual(calls, [false]);
+        const fastPoll = [...intervals.values()].filter(item => item.delay === 5000);
+        assert.equal(fastPoll.length, 1);
+        navigator.onLine = false;
+        fastPoll[0].fn();
+        assert.equal(calls.length, 1);
+        navigator.onLine = true;
+        fastPoll[0].fn();
+        eventStream.onopen();
+        assert.deepEqual(calls, [false, false, true]);
+        assert.deepEqual([...intervals.values()].map(item => item.delay), [15000]);
+        let closedStream = eventStream;
+        closedStream.readyState = EventSource.CLOSED;
+        closedStream.onerror();
+        [...intervals.values()].find(item => item.delay === 5000).fn();
+        assert.notEqual(eventStream, closedStream);
+        eventStream.onopen();
+        closedStream = eventStream;
+        closedStream.readyState = EventSource.CLOSED;
+        listeners.online();
+        assert.notEqual(eventStream, closedStream);
+        assert.equal(calls.at(-1), true);
+        const before = calls.length;
+        listeners.visibilitychange();
+        assert.equal(calls.length, before);
+        document.hidden = false;
+        listeners.visibilitychange();
+        assert.equal(calls.length, before + 1);
+        assert.equal(calls.at(-1), false);
+        """
+        subprocess.run(['node', '-'], input=harness + code + checks, text=True, check=True)

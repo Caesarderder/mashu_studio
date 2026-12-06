@@ -189,16 +189,18 @@ class WebMobileAdaptTests(unittest.TestCase):
         self.assertIn('interactive-widget=resizes-content', self.html)
 
     def test_drawer_entry_and_view_nav_present(self):
-        for must in ('id="mMenu"', 'data-drawer-open', 'id="drawerMask"', 'id="drawerNav"', 'data-drawer-close'):
+        for must in ('id="mMenu"', 'data-drawer-open', 'id="drawerMask"', 'data-drawer-close'):
             self.assertIn(must, self.html)
         # 桌面默认隐藏，手机才出现
         self.assertIn('.m-menu, .drawer-head, .drawer-mask, .head-more { display: none; }', self.css)
         self.assertIn('body.drawer-open .side', self.mobile)
-        for must in ('function openDrawer', 'function closeDrawer', 'function renderDrawerNav', 'data-drawer-view'):
+        for must in ('function openDrawer', 'function closeDrawer', 'data-drawer-view'):
             self.assertIn(must, self.js)
 
-    def test_drawer_nav_covers_five_views_and_closes_on_session_pick(self):
-        self.assertIn("const DRAWER_VIEWS = ['chat', 'notes', 'wall', 'accounts', 'selfiter'];", self.js)
+    def test_page_tabs_replace_drawer_selector_and_drawer_closes_on_session_pick(self):
+        self.assertNotIn('id="drawerNav"', self.html)
+        for view in ('chat', 'notes', 'wall', 'accounts', 'selfiter'):
+            self.assertIn(f'data-view="{view}"', self.html)
         self.assertIn("ev.target.closest('#side [data-go]')", self.js)
 
     def test_tabs_swipeable_on_mobile(self):

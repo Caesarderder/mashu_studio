@@ -561,6 +561,23 @@ button:active:not(:disabled) { transform: scale(.97); }
 .brand-acts { margin-left: auto; display: flex; gap: 4px; }
 .ghost-btn { border: 1px solid transparent; background: none; color: var(--muted); border-radius: 8px; height: 28px; min-width: 28px; padding: 0 6px; font-size: 13px; display: inline-flex; align-items: center; gap: 4px; }
 .ghost-btn:hover { background: var(--hover); color: var(--text); }
+.chat-display-actions { display: inline-flex; flex: none; gap: 2px; }
+.chat-display-actions .ghost-btn { width: 32px; height: 32px; justify-content: center; padding: 0; }
+.chat-display-actions .ghost-btn[aria-pressed="true"] { color: var(--accent); background: var(--accent-soft); }
+#view-chat.wf-mode .chat-display-actions { display: none; }
+
+/* 浏览器没有原生全屏或旋转权限时，聊天仍可独占视口。 */
+body[data-chat-display] #view-chat.show { position: fixed; inset: 0; z-index: 44; background: var(--main); }
+body[data-chat-display] .chat-head { padding-top: max(8px, env(safe-area-inset-top)); }
+@media (orientation: portrait) {
+  body[data-chat-display="landscape"] #view-chat.show {
+    inset: 0 auto auto 100%;
+    width: 100dvh;
+    height: 100dvw;
+    transform: rotate(90deg);
+    transform-origin: top left;
+  }
+}
 .kbd { font-family: var(--mono); font-size: 10.5px; color: var(--faint); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 5px; padding: 0 4px; line-height: 15px; background: var(--card); }
 
 /* 左侧 */
@@ -2731,10 +2748,9 @@ body.is-tab-dragging * {
   body.drawer-open .side { transform: none; visibility: visible; box-shadow: 8px 0 32px rgba(20, 18, 14, .22); }
   .drawer-mask { display: block; position: fixed; inset: 0; z-index: 45; background: rgba(20, 18, 14, .4); opacity: 0; pointer-events: none; transition: opacity .2s; }
   body.drawer-open .drawer-mask { opacity: 1; pointer-events: auto; }
-  .drawer-head { display: flex; flex: none; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--line); }
-  .drawer-nav { margin-right: auto; min-width: 132px; }
-  .drawer-nav, #drawerFilter { height: 38px; padding: 0 7px; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--card); color: var(--text); font-size: 16px; }
-  .drawer-close { flex: none; width: 40px; height: 40px; display: inline-flex; align-items: center; justify-content: center; border: none; border-radius: 10px; background: none; color: var(--muted); }
+  .drawer-head { display: flex; flex: none; justify-content: flex-end; padding: 2px 8px 0; }
+  #drawerFilter { height: 38px; padding: 0 7px; border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--card); color: var(--text); font-size: 16px; }
+  .drawer-close { flex: none; width: 36px; height: 36px; display: inline-flex; align-items: center; justify-content: center; border: none; border-radius: 10px; background: none; color: var(--muted); }
 
   /* 手机上当前会话和待办排在同一个滚动区的最前面。 */
   .side-scroll { display: block; min-height: 0; flex: 1; overflow-y: auto; overscroll-behavior-y: contain; padding-bottom: 8px; }
