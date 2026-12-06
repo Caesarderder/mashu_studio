@@ -2978,7 +2978,7 @@ function fmtDur(sec) {
   return sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 3600)}h ${Math.floor(sec % 3600 / 60)}m`;
 }
 function resetIn(ts) { if (!ts) return ''; const s = ts - Date.now() / 1000; return s > 0 ? `${fmtDur(s).replace(/ \d+s$/, '')}后重置` : ''; }
-function detailHtml(d) {
+function detailHtml(d, cam) {
   const st = d.status || {}, now = Date.now() / 1000;
   const m = st.model || {}, ws = st.workspace || {}, cost = st.cost || {}, cw = st.context_window || {};
   const L = d.limits || st.rate_limits || {};
@@ -2998,12 +2998,18 @@ function detailHtml(d) {
       ? [L.today != null ? chip('今日花费', `$${(+L.today).toFixed(2)}`, L.week != null ? `本周 $${(+L.week).toFixed(2)}` : '') : '',
         L.week != null ? chip('本周花费', `$${(+L.week).toFixed(2)}`) : '']
       : L.billing === 'usage' ? [chip('额度', '按量')] : [lim('5h', L.five_hour), lim('7d', L.seven_day)]);
+  // 会话用量统一留在折叠的诊断区，各平台沿用已有的会话统计。
+  let duration = cost.total_duration_ms == null ? null : cost.total_duration_ms / 1000;
+  if (duration == null && cam.started_at) {
+    duration = Math.max(cam.started_at, cam.last_active || 0, cam.last_stop || 0, d.busy ? now : 0) - cam.started_at;
+  }
   const stat = [
     chip('模型', m.display_name || m.id || ''), chip('思考', (st.effort || {}).level || ''), d.code_mode ? chip('Code Mode', '开') : '',
     chip('目录', cwd, ws.project_dir || ''),
     cw.used_percentage != null ? chip('上下文', `${Math.round(cw.used_percentage)}%`, cw.context_window_size ? `窗口 ${fmtTok(cw.context_window_size)}` : '') : '',
     cost.total_cost_usd != null ? chip('花费', `$${(+cost.total_cost_usd).toFixed(2)}`) : '',
-    cost.total_duration_ms != null ? chip('时长', fmtDur(cost.total_duration_ms / 1000), cost.total_api_duration_ms != null ? `API ${fmtDur(cost.total_api_duration_ms / 1000)}` : '') : '',
+    duration != null ? chip('会话耗时', fmtDur(duration), cost.total_api_duration_ms != null ? `API ${fmtDur(cost.total_api_duration_ms / 1000)}` : '') : '',
+    cam.tokens != null ? chip('累计 token', fmtTok(cam.tokens), cam.tokens.toLocaleString('zh-CN')) : '',
     cost.total_lines_added != null ? chip('改动', `+${cost.total_lines_added} / -${cost.total_lines_removed || 0} 行`) : '',
     ...limChips,
     chip('输出风格', (st.output_style || {}).name && st.output_style.name !== 'default' ? st.output_style.name : ''),
@@ -3037,7 +3043,7 @@ function renderDetail() {
   if (!box) return;
   let el = box.querySelector('#sessDetail');
   const cam = camOfChannel(current);
-  const html = detailOn && detailData && cam && cam.id === detailFor ? detailHtml(detailData) : '';
+  const html = detailOn && detailData && cam && cam.id === detailFor ? detailHtml(detailData, cam) : '';
   if (!html) { el?.remove(); return; }
   const open = el?.querySelector('details')?.open;
   if (!el || el._html !== html) {
