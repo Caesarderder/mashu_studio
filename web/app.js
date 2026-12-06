@@ -3862,10 +3862,10 @@ function mountNotesView() {
       ev.preventDefault();
       const rel = im.dataset.noteImg;
       const u = noteAssetUrl(rel);
-      openModal(`<div class="lightbox"><img src="${esc(u)}" alt="${esc(rel)}">
+      openModal(`<div class="lightbox"><header class="lb-head"><button type="button" class="btn lb-close" data-close>${icon('x', 16)}关闭</button></header>
+        <img src="${esc(u)}" alt="${esc(rel)}">
         <div class="lb-bar"><span class="path">${esc(rel)}</span>
-          <a class="btn" href="${esc(u)}" target="_blank" rel="noopener">新标签打开</a>
-          <button class="btn" data-close>关闭</button></div></div>`);
+          <a class="btn" href="${esc(u)}" target="_blank" rel="noopener">新标签打开</a></div></div>`);
       $('#modalBox').classList.add('wide');
     }
   });
@@ -5678,12 +5678,12 @@ document.addEventListener('drop', (ev) => {
   addFiles(entries.filter((e) => e.isFile).map((e) => ev.dataTransfer.files[entries.indexOf(e)]).filter(Boolean));
 });
 function lightbox(p) {
-  openModal(`<div class="lightbox"><img src="${esc(blobUrl(p))}" alt="${esc(baseName(p))}">
+  openModal(`<div class="lightbox"><header class="lb-head"><button type="button" class="btn lb-close" data-close>${icon('x', 16)}关闭</button></header>
+    <img src="${esc(blobUrl(p))}" alt="${esc(baseName(p))}">
     <div class="lb-bar"><span class="path">${esc(p)}</span>
       <button class="btn" data-copy="${esc(p)}">复制路径</button>
       <button class="btn" data-reveal="${esc(p)}">${REVEAL_LABEL}</button>
-      <a class="btn" href="${esc(blobUrl(p))}" target="_blank" rel="noopener">新标签打开</a>
-      <button class="btn" data-close>关闭</button></div></div>`);
+      <a class="btn" href="${esc(blobUrl(p))}" target="_blank" rel="noopener">新标签打开</a></div></div>`);
   $('#modalBox').classList.add('wide');
 }
 // 聊天里的 .md 附件：点开直接在网页里排版显示，图片（绝对路径或相对 md 所在目录）经 /api/blob 显示

@@ -810,7 +810,9 @@ th { background: var(--card-2); }
 .dz-s { font-size: 12px; color: var(--muted); margin-top: 6px; }
 
 .modal-box.wide { width: auto; max-width: 94vw; padding: 12px; }
-.lightbox img { display: block; max-width: 90vw; max-height: 78vh; margin: 0 auto; border-radius: 10px; background: var(--card-2); }
+.lb-head { position: sticky; top: -12px; z-index: 1; display: flex; justify-content: flex-end; padding-bottom: 8px; background: var(--main); }
+.lb-head .lb-close { min-height: 44px; padding: 0 12px; }
+.lightbox img { display: block; max-width: min(100%, 90vw); max-height: 78vh; margin: 0 auto; border-radius: 10px; background: var(--card-2); }
 .lb-bar { display: flex; gap: 8px; align-items: center; margin-top: 10px; }
 .lb-bar .path { flex: 1; font-size: 12px; color: var(--muted); font-family: var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lb-bar a.btn { text-decoration: none; }
