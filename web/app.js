@@ -1,6 +1,6 @@
 'use strict';
 const TOKEN = window.MASHU_TOKEN;
-const AVATAR = '/static/mashu.jpg';
+let AVATAR = '/static/device-avatar.png';
 const MAIN = 'assistant';
 const $ = (s) => document.querySelector(s);
 const NOTES_EDITOR_SRC = document.currentScript?.dataset.notesEditor;
@@ -35,8 +35,15 @@ function openDrawer() {
   if (!isMobile()) return;
   $('#sideScroll').scrollTop = 0;
   document.body.classList.add('drawer-open');
+  $('#mMenu').setAttribute('aria-expanded', 'true');
+  $('.drawer-close').focus({ preventScroll: true });
 }
-function closeDrawer() { document.body.classList.remove('drawer-open'); }
+function closeDrawer() {
+  if (!document.body.classList.contains('drawer-open')) return;
+  document.body.classList.remove('drawer-open');
+  $('#mMenu').setAttribute('aria-expanded', 'false');
+  if (isMobile() && $('#side').contains(document.activeElement)) $('#mMenu').focus({ preventScroll: true });
+}
 function toggleDrawer() { document.body.classList.contains('drawer-open') ? closeDrawer() : openDrawer(); }
 
 // ---------- 术语 ----------
@@ -411,6 +418,49 @@ function letterAv(name, cls = 'av', light = '') {
 }
 function mashuAv(cls = 'av', light = '') {
   return `<div class="${cls}"><img src="${AVATAR}" alt="麻薯">${light ? `<span class="light ${light}"></span>` : ''}</div>`;
+}
+function deviceAvatar() {
+  return !REMOTE || GW_ME?.perm === 'control'
+    ? `<button type="button" class="av device-avatar" data-device-avatar title="更换设备头像" aria-label="更换设备头像"><img src="${AVATAR}" alt=""></button>`
+    : mashuAv();
+}
+async function saveDeviceAvatar(form, file) {
+  const inputs = form.querySelectorAll('input, button');
+  inputs.forEach((input) => { input.disabled = true; });
+  try {
+    let body;
+    if (file) {
+      if (!/^image\/(?:jpeg|png|webp|gif)$/.test(file.type) || file.size > 12 * 1024 * 1024) {
+        throw new Error('请选择 12 MB 以内的 JPG、PNG、WebP 或 GIF 图片');
+      }
+      // 裁成正方形并缩到 256 像素，使用统一格式上传。
+      const url = URL.createObjectURL(file);
+      try {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        const size = Math.min(img.naturalWidth, img.naturalHeight);
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 256;
+        canvas.getContext('2d').drawImage(img, (img.naturalWidth - size) / 2, (img.naturalHeight - size) / 2, size, size, 0, 0, 256, 256);
+        body = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+        if (!body) throw new Error('头像图片转换失败');
+      } finally { URL.revokeObjectURL(url); }
+    }
+    const response = await fetch('/api/device-avatar', {
+      method: 'POST', headers: { 'X-Mashu-Token': TOKEN, 'Content-Type': 'image/png' }, body,
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || '保存头像失败');
+    AVATAR = `/static/device-avatar.png?v=${encodeURIComponent(result.version)}`;
+    if (form.isConnected) closeModal();
+    renderAll(false);
+    toast(file ? '设备头像已更新' : '已恢复默认头像');
+  } catch (e) { toast(e.message); }
+  finally {
+    form.querySelector('input[type="file"]').value = '';
+    inputs.forEach((input) => { input.disabled = false; });
+  }
 }
 function camLight(c) {
   if (!c) return '';
@@ -792,6 +842,11 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
   const hasRight = layout.right.length > 0;
   const hasBottom = layout.bottom.length > 0;
   document.body.classList.toggle('side-off', layout.sideCollapsed);
+  const sideToggle = $('#sideToggle');
+  const sideLabel = layout.sideCollapsed ? '展开侧栏' : '收起侧栏';
+  sideToggle.setAttribute('aria-expanded', !layout.sideCollapsed);
+  sideToggle.setAttribute('aria-label', sideLabel);
+  sideToggle.title = `${sideLabel}（⌘B）`;
   document.body.classList.toggle('dock-right-on', hasRight);
   document.body.classList.toggle('dock-right-collapsed', hasRight && layout.rightCollapsed);
   document.body.classList.toggle('dock-bottom-on', hasBottom);
@@ -1693,7 +1748,7 @@ function renderStatusBoard() {
   const counts = FILTERS.map(([id, label]) => [id, label, keys.filter((k) => inFilter(k, id)).length]);
   const html = counts.map(([id, label, n]) => {
     const on = (sideFilter || 'all') === id;
-    return `<button class="fcap f-${id} ${on ? 'on' : ''} ${n ? '' : 'zero'}" data-sfilter="${id}" title="只看「${label}」的功能">${label}<b>${n}</b></button>`;
+    return `<button class="fcap f-${id} ${on ? 'on' : ''} ${n ? '' : 'zero'}" data-sfilter="${id}" aria-pressed="${on}" title="只看「${label}」的功能">${label}<b>${n}</b></button>`;
   }).join('');
   const el = $('#statusBoard');
   if (el._html !== html) { el.innerHTML = html; el._html = html; }
@@ -1711,6 +1766,9 @@ function renderSide() {
   const pass = (k) => inFilter(k);
   const showingMatches = Boolean(q || sideFilter);
   const mobile = isMobile();
+  const identity = $('#drawerIdentity');
+  const identityHtml = `${deviceAvatar()}<b>${esc(MASHU_NAME || '麻薯')}</b>`;
+  if (identity._html !== identityHtml) { identity.innerHTML = identityHtml; identity._html = identityHtml; }
   // 1. 主脑入口
   const aState = needOf(inboxOf(null)) || camState(a, 'off');
   const aLive = liveBusy(MAIN);
@@ -1718,7 +1776,7 @@ function renderSide() {
   const aTone = detailTone(aState, aLive);
   const boxHtml = `<div class="mashu-box">
     <div class="row main-row ${current === MAIN ? 'active' : ''}" data-go="${MAIN}" title="麻薯主脑：主对话">
-      ${mashuAv('av')}
+      ${deviceAvatar()}
       <div class="meta"><div class="t">${esc(MASHU_NAME || '麻薯')}</div>
         <div class="s st-line ${aTone}" title="${esc(aDet.full)}">${sdot(aLive ? liveKey(MAIN) : aState)}<span class="st-t">${esc(aDet.text || ST[aState] || '')}</span>${aDet.age ? `<span class="st-age">${esc(aDet.age)}</span>` : ''}${ctxChip(a)}</div></div>
       ${unreadBadge([MAIN])}</div>
@@ -2163,13 +2221,27 @@ function renderProjectBoard(project) {
 function renderHead() {
   renderProjectBoard(isFilmCh(current) ? filmOf(current) : null);
   const real = $('#chatHead');
+  if (real.dataset.channel !== current) {
+    real.dataset.channel = current;
+    real.classList.remove('more-open');
+  }
   const display = document.body.dataset.chatDisplay;
   const displayButtons = [
     ['fullscreen', '全屏聊天'],
     ['landscape', '横屏聊天'],
   ].map(([mode, label]) => `<button type="button" class="ghost-btn" data-chat-display="${mode}" aria-pressed="${display === mode}" aria-label="${label}" title="${display === mode ? '退出' : ''}${label}">${icon(mode, 15)}</button>`).join('');
   // 内容没变不重画；正在选模型 / 思考程度时也不重画，免得下拉框被关掉
-  const el = { set innerHTML(h) { h += `<div class="chat-display-actions">${displayButtons}</div><button type="button" class="head-more" data-head-more title="模型和会话操作" aria-label="详情" aria-expanded="${real.classList.contains('more-open')}">${icon('chev-d', 14)}</button>`; if (real._html !== h && !(real.contains(document.activeElement) && document.activeElement.tagName === 'SELECT')) { real.innerHTML = h; real._html = h; } } };
+  const el = { set innerHTML(h) {
+    const focused = document.activeElement;
+    const expanded = real.classList.contains('more-open');
+    const label = expanded ? '收起会话设置' : '展开会话设置';
+    h += `<div class="chat-display-actions">${displayButtons}</div>`;
+    if (h.includes('id="headActions"')) h += `<button type="button" class="head-more" data-head-more title="${label}" aria-label="${label}" aria-controls="headActions" aria-expanded="${expanded}">${icon('chev-d', 14)}</button>`;
+    if (real._html === h || (real.contains(focused) && focused.tagName === 'SELECT' && focused.dataset.ch === current)) return;
+    real.innerHTML = h;
+    real._html = h;
+    if (focused?.hasAttribute('data-head-more')) real.querySelector('[data-head-more]')?.focus({ preventScroll: true });
+  } };
   const input = $('#input');
   if (current === MAIN) {
     const a = state.assistant;
@@ -2178,7 +2250,7 @@ function renderHead() {
     el.innerHTML = `${mashuAv('av')}
       <div class="meta"><div class="t">麻薯 · 主脑</div>
         ${headStatus(MAIN, ak, '<span class="sub">· 主对话 · 项目管理</span>', aDet)}</div>
-      <div class="head-acts">${sessCtl(MAIN, 'assistant', a, true)}</div>`;
+      <div class="head-acts" id="headActions">${sessCtl(MAIN, 'assistant', a, true)}</div>`;
     input.placeholder = '和麻薯说点什么…';
     return;
   }
@@ -2192,7 +2264,7 @@ function renderHead() {
       <div class="meta"><div class="t"><a class="crumb" data-go="${MAIN}">麻薯</a><span class="crumb-sep">${icon('chev-r', 14)}</span>${esc(f.title)}</div>
         ${headStatus(f.id, bk, `<span class="sub">· 子脑</span><span class="path">${esc(f.path)}</span>`, fDet)}</div>
       <div class="seg proj-mode" role="tablist"><button class="${projMode[f.id] === 'wf' ? '' : 'active'}" data-projmode="chat">${icon('chat', 14)}对话</button><button class="${projMode[f.id] === 'wf' ? 'active' : ''}" data-projmode="wf">${icon('board', 14)}工作流</button></div>
-      <div class="head-acts">${sessCtl(f.id, 'producer', p, true)}
+      <div class="head-acts" id="headActions">${sessCtl(f.id, 'producer', p, true)}
       ${p ? `<button class="btn" data-cam="producer-off" data-film="${esc(f.id)}" title="关掉子脑会话，有事会自动叫醒">${icon('moon', 15)}<span class="bt">休息</span></button>` :
         `<button class="btn" data-cam="producer-call" data-film="${esc(f.id)}" title="叫醒子脑">${icon('sun', 15)}<span class="bt">叫醒</span></button>`}
       <button class="btn primary" data-pitch="${esc(f.id)}" title="给这个项目开新功能">${icon('plus', 15)}<span class="bt">新功能</span></button></div>`;
@@ -2210,7 +2282,7 @@ function renderHead() {
       ${segBar(s)}
       ${s.stages.length > 1 && s.playbook && s.playbook.name ? `<span class="tag">工作流 ${esc(s.playbook.name)} v${esc(s.playbook.version)}</span>` : ''}
       ${c ? `<span class="sub">${esc(roleName(c.crew_role))}「${esc(c.name)}」</span>` : ''}`, sDet)}</div>
-    <div class="head-acts">${sessCtl(ref, 'crew', c, false)}
+    <div class="head-acts" id="headActions">${sessCtl(ref, 'crew', c, false)}
     ${k === 'archived' ? `<button class="btn" data-cam="unarchive" data-ref="${esc(ref)}" title="移回左栏列表">${icon('undo', 14)}<span class="bt">取消归档</span></button>` : `<button class="btn" data-cam="archive" data-ref="${esc(ref)}" title="收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 14)}<span class="bt">归档</span></button>`}
     <button class="btn" data-cam="retake" data-ref="${esc(ref)}" title="换一个新执行者重来">${icon('restart', 14)}<span class="bt">重启</span></button></div>`;
   input.placeholder = '给执行者发消息…';
@@ -2902,13 +2974,13 @@ function liveHtml(l) {
       ${livePendingHtml(l)}
       ${!l.waiting || got || camOfChannel(current) ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${detailsOpen(key)}>
         <summary>${icon('chev-r', 14)}思考过程${totalTools ? `<span class="fold-count">${totalTools} 次工具调用</span>` : ''}</summary>
-        <dl class="lv-metrics" hidden></dl>
         ${got || !l.waiting ? `<div class="lv-process-head">${got ? `<span class="lv-got" title="${esc(got)}">收到：${esc(got)}</span>` : ''}${l.waiting ? '' : '<button class="term-link" type="button" data-screen>看终端</button>'}</div>` : ''}
         ${liveThinkingHtml(l)}
         ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
         ${shown.length ? `<div class="lv-tools">${totalTools > shown.length ? `<div class="lv-more">前面还用过 ${totalTools - shown.length} 次工具</div>` : ''}${shown.map((t) =>
           `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}
         ${imgStripHtml(l.images, 'lv-imgs')}
+        <dl class="lv-metrics" hidden></dl>
       </details>` : ''}
     </div></div></div>`;
 }
@@ -6035,8 +6107,19 @@ document.addEventListener('click', async (ev) => {
   }
   const ol = ev.target.closest('[data-open-lib]');
   if (ol) return openLib(ol.dataset.openLib, ol.dataset.path);
-  const t = ev.target.closest('[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn');
+  const t = ev.target.closest('[data-device-avatar],[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn');
   if (!t) { if (ev.target.id === 'modal') closeModal(); return; }
+  if ('deviceAvatar' in t.dataset) {
+    openModal(`<h2>设备头像</h2><div class="form" id="deviceAvatarForm">
+      ${mashuAv()}
+      <label>选择图片<input type="file" accept="image/jpeg,image/png,image/webp,image/gif"></label>
+      <div class="api-actions"><button type="button" class="btn" id="deviceAvatarReset">恢复默认</button></div>
+    </div>`);
+    const form = $('#deviceAvatarForm');
+    form.querySelector('input').onchange = (e) => { if (e.target.files[0]) saveDeviceAvatar(form, e.target.files[0]); };
+    $('#deviceAvatarReset').onclick = () => saveDeviceAvatar(form);
+    return;
+  }
   if (t.dataset.bkApprove) return batchApproveKickoff(t.dataset.bkApprove, t);
   if (t.dataset.toggle) {
     ev.stopPropagation();
@@ -6802,9 +6885,8 @@ document.addEventListener('fullscreenchange', () => {
 
 // 顶部 Tab 栏与停靠栏点击委托
 document.addEventListener('click', (ev) => {
-  if (suppressTabClick) return;
   const tabBtn = ev.target.closest('#tabsBar button[data-view]');
-  if (tabBtn) return setView(tabBtn.dataset.view);
+  if (tabBtn) { if (!suppressTabClick) setView(tabBtn.dataset.view); return; }
   if (ev.target.closest('[data-drawer-open]')) return toggleDrawer();
   if (ev.target.closest('[data-drawer-close]')) return closeDrawer();
   const drawerView = ev.target.closest('button[data-drawer-view]');
@@ -6813,7 +6895,11 @@ document.addEventListener('click', (ev) => {
   if (displayBtn) return toggleChatDisplay(displayBtn.dataset.chatDisplay);
   const headMore = ev.target.closest('[data-head-more]');
   if (headMore) {
-    headMore.setAttribute('aria-expanded', $('#chatHead').classList.toggle('more-open'));
+    const expanded = $('#chatHead').classList.toggle('more-open');
+    headMore.setAttribute('aria-expanded', expanded);
+    const label = expanded ? '收起会话设置' : '展开会话设置';
+    headMore.setAttribute('aria-label', label);
+    headMore.title = label;
     return;
   }
   const undockBtn = ev.target.closest('[data-undock]');
@@ -7065,7 +7151,8 @@ function markDoneSeen() {
 // 有要用户审批 / 处理 / 回复的事时，浏览器标签页图标右上角加红点
 function setFaviconDot(on) {
   const st = setFaviconDot;
-  if (st.on === on) return;
+  if (st.on === on && st.avatar === AVATAR) return;
+  if (st.avatar !== AVATAR) { st.avatar = AVATAR; st.img = null; }
   st.on = on;
   const link = document.querySelector('link[rel="icon"]');
   if (!link) return;
@@ -7168,17 +7255,40 @@ function syncFailed(part, error) {
     syncStatus(part, messages.length || stateLoaded ? '连接不稳定，正在更新…' : '正在重连麻薯…');
   }
 }
+let stateRefreshTimer = null;
+let stateRefreshPending = false;
 function refreshState(force) {
-  if (stateRequest) return force ? stateRequest.then(() => refreshState(true)) : stateRequest;
-  if (!force && Date.now() - lastStateStart < 5000) return;
+  if (stateRequest) {
+    if (force) return stateRequest.then(() => refreshState(true));
+    stateRefreshPending = true;
+    return stateRequest;
+  }
+  // 五秒内的连续推送合成一次尾部刷新，最后一次状态变更不能被丢掉。
+  const wait = 5000 - (Date.now() - lastStateStart);
+  if (!force && wait > 0) {
+    if (stateRefreshTimer === null) stateRefreshTimer = setTimeout(() => {
+      stateRefreshTimer = null;
+      refreshState(false);
+    }, wait);
+    return;
+  }
+  clearTimeout(stateRefreshTimer);
+  stateRefreshTimer = null;
   lastStateStart = Date.now();
-  const slow = setTimeout(() => syncStatus('state', '项目状态更新较慢…'), 2500);
-  stateRequest = api('/api/state', undefined, 25000).then((s) => {
+  const slow = setTimeout(() => { if (!stateLoaded) syncStatus('state', '正在同步项目状态…'); }, 2500);
+  stateRequest = api('/api/state', undefined, 12000).then((s) => {
+    const snapshotAge = s.server?.snapshot_age;
+    if (snapshotAge != null) {
+      stateRefreshPending = true;
+      syncStatus('state', !stateLoaded || snapshotAge >= 10 ? '正在同步项目状态…' : '');
+      if (stateLoaded) return;
+    } else {
+      syncStatus('state', '');
+    }
     stateLoaded = true;
     state = s;
     // SSE 已提供更新的实时内容，较慢的状态响应只补项目数据。
     if (!livePushed) { live = s.live || {}; trackLive(); }
-    syncStatus('state', s.server?.snapshot_age != null ? '项目状态正在更新，暂时显示上次结果…' : '');
     if (isViewVisible('wall') && renderWall() && $('#wallTerminals').open) refreshScreens();
     if (isViewVisible('accounts')) {
       const ap = $('#view-accounts'), h = acctPageHtml();
@@ -7190,6 +7300,10 @@ function refreshState(force) {
   }).catch((error) => syncFailed('state', error)).finally(() => {
     clearTimeout(slow);
     stateRequest = null;
+    if (stateRefreshPending) {
+      stateRefreshPending = false;
+      refreshState(false);
+    }
   });
   return stateRequest;
 }
@@ -7289,6 +7403,10 @@ function poll() {
     reconnectEvents();
   }, 5000);
 }
+// 聊天推送正常时也补取后台额度和磁盘上的项目状态，避免只等下一条聊天事件。
+setInterval(() => {
+  if (pollTimer === null && !document.hidden && navigator.onLine) refreshState(false);
+}, 15000);
 function reconnectEvents() {
   if (eventStream && eventStream.readyState === EventSource.CLOSED) startEvents();
 }

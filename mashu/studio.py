@@ -3296,7 +3296,7 @@ def find_codex_rollout(sid):
     return plat.find_codex_session(codex_homes(), sid)[0]
 
 
-def codex_acct_quota(a):
+def codex_acct_quota(a, *, background=False):
     """Codex 号的额度：它自己目录里 rollout 的 rate_limits（本机默认号再加上 ~/.codex/sessions）。缓存 60 秒。"""
     if a.get('kind') == 'api':
         return {'billing': 'usage'}
@@ -3304,12 +3304,15 @@ def codex_acct_quota(a):
     if hit and time.time() - hit[0] < 60:
         return hit[1]
     dirs = [codex_acct_home(a) / 'sessions'] + ([CODEX_USER_HOME / 'sessions'] if a.get('source') == 'local' else [])
+    if background and not os.environ.get('MASHU_NO_BG_REFRESH'):
+        _swr_schedule(_ACCT_Q, a['id'], 60, lambda: plat.find_codex_rate_limits(dirs), 'codex-account-quota', False)
+        return hit[1] if hit else None
     q = plat.find_codex_rate_limits(dirs)
     _ACCT_Q[a['id']] = (time.time(), q)
     return q
 
 
-def cli_accounts(platform=None):
+def cli_accounts(platform=None, *, background=False):
     """账号池（不含令牌）：Codex 号带上各自 rollout 里的额度，标出默认号、Gemini 钥匙串里现在是哪个号。"""
     p = pool()
     if not p.exists():
@@ -3318,7 +3321,7 @@ def cli_accounts(platform=None):
     defaults = {pl: (p.default(pl) or {}).get('id') for pl in acct.PLATFORMS}
     for a in out:
         if a['platform'] == 'codex':
-            a['quota'] = codex_acct_quota(a)
+            a['quota'] = codex_acct_quota(a, background=background)
             if a.get('kind') == 'api':
                 a['models'] = _API_MODELS.get(a['id'], [])
         a['default'] = defaults.get(a['platform']) == a['id']
@@ -3326,13 +3329,17 @@ def cli_accounts(platform=None):
     if any(a['platform'] == 'gemini' for a in out):
         hit = _ACCT_Q.get('gemini-active')
         if not hit or time.time() - hit[0] > 30:
-            try:
-                hit = (time.time(), gemini_ops().active_id())
-            except Exception:
-                hit = (time.time(), None)
-            _ACCT_Q['gemini-active'] = hit
+            if background and not os.environ.get('MASHU_NO_BG_REFRESH'):
+                _swr_schedule(_ACCT_Q, 'gemini-active', 30, lambda: gemini_ops().active_id(), 'gemini-active', False)
+            else:
+                try:
+                    hit = (time.time(), gemini_ops().active_id())
+                except Exception:
+                    hit = (time.time(), None)
+                _ACCT_Q['gemini-active'] = hit
+        active = hit[1] if hit else None
         for a in out:
-            a['active'] = a['platform'] == 'gemini' and a['id'] == hit[1]
+            a['active'] = a['platform'] == 'gemini' and a['id'] == active
     return out
 
 
@@ -6979,7 +6986,8 @@ def _swr_worker():
                 cache, ck, ttl, compute, name, disk = _SWR_QUEUE.pop(0)
             try:
                 val = compute()
-                cache[ck] = (_cache_stamp(ttl), val)
+                if cache is not None:
+                    cache[ck] = (_cache_stamp(ttl), val)
                 if disk:
                     _git_disk_save()
             except Exception:
@@ -10587,10 +10595,13 @@ def collect_limits(home=None):
     return res
 
 
-def read_limits():
+def read_limits(*, background=False):
     now = time.time()
     if _LIMITS_CACHE['data'] is not None and now - _LIMITS_CACHE['at'] < 60:
         return _LIMITS_CACHE['data']
+    if background and not os.environ.get('MASHU_NO_BG_REFRESH'):
+        _swr_schedule(None, 'limits', 60, read_limits, 'limits', False)
+        return _LIMITS_CACHE['data'] or {}
     data = collect_limits()
     _LIMITS_CACHE['data'] = data
     _LIMITS_CACHE['at'] = now
@@ -13177,7 +13188,6 @@ def timed_status_data(conn, source='api', fn=None, conn_factory=None):
     网页来源超过 5 秒还没返回时看门线程先通知主脑（不等它返回），并记一条 pending 的 slow-state（带到当时为止的分段）；
     返回后按耗时记 slow-state；CLI 来源只记日志。
     #122：进程内第一次调用是冷启动，看门线程不通知，记录时也不计入。"""
-    fn = fn or status_data
     done = threading.Event()
     limit = SLOW_STATE_SECONDS
     cold = not _SLOW_STATE.get('warm')
@@ -13205,7 +13215,7 @@ def timed_status_data(conn, source='api', fn=None, conn_factory=None):
     t0 = time.time()
     _STATE_TRACE.cur = tr
     try:
-        d = fn(conn)
+        d = fn(conn) if fn else status_data(conn, background=source == 'api')
     finally:
         _STATE_TRACE.cur = None
         done.set()
@@ -13218,7 +13228,7 @@ def timed_status_data(conn, source='api', fn=None, conn_factory=None):
     return d
 
 
-def status_data(conn):
+def status_data(conn, *, background=False):
     alive = alive_panes()
     _trace_mark('tmux')
     out_films = []
@@ -13360,6 +13370,12 @@ def status_data(conn):
     _trace_mark('platforms')
     sbb = stale_blocking_banner(conn)
     _trace_mark('banner')
+    # 项目状态先用已有额度，钥匙串和历史记录扫描由后台补齐。
+    limits = read_limits(background=background)
+    accounts = cli_accounts(background=background)
+    _trace_mark('quotas')
+    runtime = runtime_info(git_timeout=0.5 if background else 15)
+    _trace_mark('runtime')
     return dict(
         assistant=asst, assistant_detail=a_det, assistant_detail_since=a_det_since, films=out_films, cameras=cams,
         stages=dict(used=crew_slots(conn)[0], max=0,
@@ -13370,14 +13386,14 @@ def status_data(conn):
         decisions_pending=one(conn, 'SELECT COUNT(*) n FROM decisions WHERE status="待追认"')['n'],
         self_iterate_pending=selfiter_call('pending_count', conn, default=0),
         tmux=session_name(), stage_names=STAGES, approval_ttl_hours=cfg('approval_ttl_hours'),
-        live=live_map, limits=read_limits(), cli_accounts=cli_accounts(), vendors=vendor_info(),
+        live=live_map, limits=limits, cli_accounts=accounts, vendors=vendor_info(),
         today_usage=dict(tokens=today_tokens, cost=today_cost if today_cost > 0 else None),
         prefs={r['k'][5:]: json.loads(r['v'] or '{}') for r in rows(conn, 'SELECT k, v FROM meta WHERE k LIKE "pref:%"')},
         pref_defaults=pref_defaults,
         presets=ps, role_presets=rp, preset_fallback_pct=cfg('preset_fallback_pct'),
         model_choices=MODELS, effort_choices=EFFORTS, gemini_model_choices=gemini_models(), provider_choices=PROVIDERS,
         gemini_models_cached=(HOME / 'gemini-models.json').exists(), platforms=plat,
-        runtime=runtime_info(), stale_blocking_banner=sbb)
+        runtime=runtime, stale_blocking_banner=sbb)
 
 
 def platforms_view():
@@ -13642,9 +13658,9 @@ def write_runtime_meta(data):
     os.replace(tmp, p)
 
 
-def _git_output(repo, *args):
+def _git_output(repo, *args, timeout=15):
     try:
-        r = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True, timeout=15)
+        r = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout.strip(), r.stderr.strip()
     except (OSError, subprocess.SubprocessError):
         return 1, '', ''
@@ -13672,26 +13688,27 @@ def _release_in_progress(meta=None):
     return None
 
 
-def runtime_info():
+def runtime_info(*, git_timeout=15):
     """返回线上运行快照状态：{sha, head, released_at, released_by, ahead, dirty, last_result, last_rollback, last_same_restart, in_progress, quarantined_head}。"""
     repo = CONTENT
     meta = read_runtime_meta()
     rdir = runtime_dir()
     active = rdir.is_dir() and (rdir / 'mashu' / 'studio.py').is_file()
-    head = git_head(repo) or ''
+    repo_is_git = is_git(repo)
+    head = _git_output(repo, 'rev-parse', 'HEAD', timeout=git_timeout)[1] if repo_is_git else ''
     if active:
-        rc, out, _ = _git_output(rdir, 'rev-parse', 'HEAD')
+        rc, out, _ = _git_output(rdir, 'rev-parse', 'HEAD', timeout=git_timeout)
         sha = out if rc == 0 and out else (meta.get('sha') or '')
     else:
         sha = meta.get('sha') or head
     ahead = 0
-    if sha and head and sha != head and is_git(repo):
-        rc, out, _ = _git_output(repo, 'rev-list', '--count', f'{sha}..{head}')
+    if sha and head and sha != head and repo_is_git:
+        rc, out, _ = _git_output(repo, 'rev-list', '--count', f'{sha}..{head}', timeout=git_timeout)
         if rc == 0 and out.isdigit():
             ahead = int(out)
     dirty = False
-    if is_git(repo):
-        rc, out, _ = _git_output(repo, 'status', '--porcelain')
+    if repo_is_git:
+        rc, out, _ = _git_output(repo, 'status', '--porcelain', timeout=git_timeout)
         dirty = bool(rc == 0 and out)
     return dict(
         sha=sha,

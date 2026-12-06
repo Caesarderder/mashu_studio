@@ -192,7 +192,7 @@ class WebMobileAdaptTests(unittest.TestCase):
         for must in ('id="mMenu"', 'data-drawer-open', 'id="drawerMask"', 'data-drawer-close'):
             self.assertIn(must, self.html)
         # 桌面默认隐藏，手机才出现
-        self.assertIn('.tabs .m-menu, .drawer-head, .drawer-mask, .head-more { display: none; }', self.css)
+        self.assertIn('.tabs .m-menu, .drawer-head, .drawer-mask { display: none; }', self.css)
         self.assertIn('body.drawer-open .side', self.mobile)
         for must in ('function openDrawer', 'function closeDrawer', 'data-drawer-view'):
             self.assertIn(must, self.js)
@@ -211,7 +211,8 @@ class WebMobileAdaptTests(unittest.TestCase):
 
     def test_chat_head_collapses_details(self):
         self.assertIn('data-head-more', self.js)
-        self.assertIn('.chat-head .proj-mode, .chat-head .head-acts { display: none; }', self.mobile)
+        self.assertIn('.chat-head .proj-mode { display: none; }', self.mobile)
+        self.assertIn('.chat-head .head-acts { display: none; }', self.css)
         self.assertIn('.chat-head.more-open .head-acts', self.mobile)
 
     def test_composer_safe_area_and_bubbles(self):
@@ -239,7 +240,7 @@ class WebMobileAdaptTests(unittest.TestCase):
           return nodes.get(key);
         };
         const esc = String;
-        const icon = () => '', sdot = icon, mashuAv = icon, ctxChip = icon, segBar = icon;
+        const icon = () => '', sdot = icon, deviceAvatar = icon, ctxChip = icon, segBar = icon;
         const applyTheme = () => {}, detailsOpen = icon, liveKey = () => 'busy';
         const pill = (key) => ST[key];
         const liveBusy = () => false, detailTone = icon, unreadBadge = icon, unreadList = () => [];

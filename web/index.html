@@ -6,19 +6,20 @@
   <meta name="mashu-remote" content="__REMOTE__">
   <meta name="mashu-device" content="__DEVICE__">
   <title>麻薯电脑秘书</title>
-  <link rel="icon" href="/static/mashu.jpg">
+  <link rel="icon" href="/static/device-avatar.png">
   <link rel="stylesheet" href="/static/style.css?v=__V__">
   <script>try { const t = localStorage.getItem('mashu.theme') || 'auto'; document.documentElement.dataset.theme = t === 'dark' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light'; } catch (e) {}</script>
 </head>
 <body>
   <div class="drawer-mask" id="drawerMask" data-drawer-close></div>
   <aside class="side" id="side">
+    <div class="drawer-head">
+      <div id="drawerIdentity"></div>
+      <button type="button" class="ghost-btn drawer-close" data-drawer-close aria-label="关闭侧栏" title="关闭侧栏"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+    </div>
     <div class="side-scroll" id="sideScroll">
       <div class="drawer-only drawer-quick">
-        <div class="drawer-head">
-          <h2 id="drawerSessionTitle">当前会话</h2>
-          <button type="button" class="ghost-btn drawer-close" data-drawer-close aria-label="关闭侧栏" title="关闭侧栏"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-        </div>
+        <h2 id="drawerSessionTitle">当前会话</h2>
         <div id="drawerSessions"></div>
       </div>
       <div id="assistantItem"></div>
@@ -27,7 +28,7 @@
         <select class="drawer-only" id="drawerFilter" aria-label="按状态筛选"></select>
         <button class="icon-btn" id="greenlightBtn" aria-label="登记项目" title="登记项目"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg><span class="drawer-only">登记</span></button>
       </div>
-      <div class="status-board" id="statusBoard"></div>
+      <div class="status-board" id="statusBoard" role="group" aria-label="功能状态筛选"></div>
       <nav id="slate" aria-label="项目与功能"></nav>
       <div class="drawer-only drawer-actions">
         <button id="drawerQuota" aria-expanded="false" aria-controls="sideFoot">额度与用量 <span class="caret" aria-hidden="true">›</span></button>
@@ -37,11 +38,12 @@
       <div class="side-foot" id="sideFoot"></div>
     </div>
   </aside>
-  <div class="split-grip side-grip" id="sideGrip" title="拖动调整左侧栏宽度；拖到极窄松手自动收起；双击恢复默认"><div class="sg-line"></div><button class="sg-btn" data-side-toggle title="收起 / 展开左侧栏（⌘B）"></button></div>
+  <div class="split-grip side-grip" id="sideGrip" title="拖动调整左侧栏宽度；拖到极窄松手自动收起；双击恢复默认"><div class="sg-line"></div></div>
 
   <main class="main" id="workspaceMain">
     <nav class="tabs" id="tabs">
-      <button class="m-menu" id="mMenu" data-drawer-open title="会话列表" aria-label="打开会话列表"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg><i class="m-menu-dot" id="mMenuDot" hidden></i></button>
+      <button type="button" class="m-menu" id="mMenu" data-drawer-open title="会话列表" aria-label="打开会话列表" aria-controls="side" aria-expanded="false"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg><i class="m-menu-dot" id="mMenuDot" hidden></i></button>
+      <button type="button" id="sideToggle" class="ghost-btn side-toggle" data-side-toggle aria-label="收起侧栏" title="收起侧栏（⌘B）" aria-controls="side" aria-expanded="true"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg></button>
       <div class="tabs-bar" id="tabsBar">
         <button data-view="chat"><span>聊天</span></button>
         <button data-view="notes"><span>笔记</span></button>
