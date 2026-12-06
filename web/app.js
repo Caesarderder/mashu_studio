@@ -1760,8 +1760,8 @@ function renderSide() {
       const fallback = who ? `「${who}」` : (s.num != null ? `#${s.num}` : '');
       const subTxt = sDet.text || (mobile ? '' : fallback);
       const rowTip = `${f.title} #${s.num ?? ''} ${s.title}${who ? ` · 「${who}」` : ''}${sDet.full ? `\n${sDet.full}` : ''}`;
-      const act = k === 'archived' ? `<button class="row-act" data-cam="unarchive" data-ref="${esc(ch)}" aria-label="取消归档" title="取消归档">${icon('undo', 13)}</button>`
-        : `<button class="row-act" data-cam="archive" data-ref="${esc(ch)}" aria-label="归档" title="归档：收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 13)}</button>`;
+      const act = k !== 'archived' ? `<button class="row-act" data-cam="archive" data-ref="${esc(ch)}" aria-label="归档" title="归档：收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 13)}</button>`
+        : `<button class="row-act" data-cam="unarchive" data-ref="${esc(ch)}" aria-label="取消归档" title="取消归档">${icon('undo', 13)}</button>`;
       html.push(`<div class="row seq-row ${s.num != null ? 'has-num' : ''} ${current === ch ? 'active' : ''} ${busy ? 'is-busy' : ''} ${fresh ? 'fresh' : ''}" data-go="${esc(ch)}" title="${esc(rowTip)}">
         ${fresh ? '<span class="fresh-dot" title="已完成，还没看结果"></span>' : ''}
         ${s.num != null ? `<span class="seq-num">${esc(s.num)}</span>` : ''}
