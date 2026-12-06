@@ -12485,7 +12485,8 @@ def cam_view(c, alive):
     live = c['state'] in LIVE and c['pane'] in alive
     return dict(id=c['id'], name=c['name'], role=c['role'], crew_role=c['crew_role'], state=c['state'], alive=live,
                 busy=live and c['last_active'] > c['last_stop'], ended_reason=c['ended_reason'], pane=c['pane'],
-                context_pct=c['context_pct'], effort=c['effort'], tokens=(c['tokens_in'] or 0) + (c['tokens_out'] or 0) + (c['cache_read'] or 0) +
+                context_pct=c['context_pct'], context_window_size=c.get('ctx_window'), effort=c['effort'],
+                tokens=(c['tokens_in'] or 0) + (c['tokens_out'] or 0) + (c['cache_read'] or 0) +
                 (c['cache_write'] or 0), cost=c['cost'], model=c['model'], started_at=c['started_at'],
                 last_active=c['last_active'], last_stop=c['last_stop'], updated=c['updated'], wrap=bool(c['wrap_reason']),
                 health=c['health'] if live else None, health_note=c['health_note'] if live else None,

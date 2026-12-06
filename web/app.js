@@ -2111,7 +2111,6 @@ function sessCtl(ch, role, cam, buttons) {
   const opts = (list, cur, now, none) => `<option value="">${now ? esc(now) : none}</option>`
     + (cur && !list.includes(cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}</option>` : '')
     + list.map((x) => `<option value="${esc(x)}" ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
-  const ctx = cam && cam.alive && cam.context_pct != null ? cam.context_pct : null;
   const prov = eff.cli, pl = platOf(prov), camProv = cam && cam.alive ? cam.provider || 'claude' : '';
   const nowModel = cam && (cam.provider || 'claude') === prov ? cam.model : '';
   const ex = featExec(ch);
@@ -2141,7 +2140,6 @@ ${esc(pl.label)} 模型${nowModel ? `（现在：${esc(nowModel)}）` : ''}。�
       <label class="sel" title="Claude Code 实验性 Code Mode（用 JavaScript 一次跑多个工具）。开了以后 Chrome 浏览器、computer use 用不了；只对新会话（新会话 / 交接）生效，恢复会话沿用原模式">
         <select data-pref="code" data-ch="${esc(ch)}">
           <option value="off" ${!eff.code ? 'selected' : ''}>Code 关</option><option value="on" ${eff.code ? 'selected' : ''}>Code 开</option></select></label>`}
-      ${ctx != null ? `<span class="sp-ctx ${ctxLvl(ctx)}" title="上下文 ${pct(ctx)}（75% 会被要求交接）"><i style="--p:${Math.round(ctx * 100)}"></i>上下文 ${Math.round(ctx * 100)}%</span>` : ''}
     </div>
     <button class="btn ${detailOn ? 'on' : ''}" data-detail aria-pressed="${detailOn}" title="切换会话诊断：模型状态、工具参数、后台任务和待办">${icon('terminal', 15)}<span class="bt">会话诊断</span></button>
     ${buttons ? `<button class="btn" data-sess="handoff" title="交接：让它整理交接文档（handoff.md），然后在原窗格换新会话接着做" ${cam && cam.alive ? '' : 'disabled'}>${icon('swap', 15)}<span class="bt">交接</span></button>
@@ -2181,7 +2179,7 @@ function renderHead() {
     ['landscape', '横屏聊天'],
   ].map(([mode, label]) => `<button type="button" class="ghost-btn" data-chat-display="${mode}" aria-pressed="${display === mode}" aria-label="${label}" title="${display === mode ? '退出' : ''}${label}">${icon(mode, 15)}</button>`).join('');
   // 内容没变不重画；正在选模型 / 思考程度时也不重画，免得下拉框被关掉
-  const el = { set innerHTML(h) { h += `<div class="chat-display-actions">${displayButtons}</div><button class="head-more" data-head-more title="模型、用量与操作" aria-label="详情">${icon('chev-d', 14)}</button>`; if (real._html !== h && !(real.contains(document.activeElement) && document.activeElement.tagName === 'SELECT')) { real.innerHTML = h; real._html = h; } } };
+  const el = { set innerHTML(h) { h += `<div class="chat-display-actions">${displayButtons}</div><button type="button" class="head-more" data-head-more title="模型和会话操作" aria-label="详情" aria-expanded="${real.classList.contains('more-open')}">${icon('chev-d', 14)}</button>`; if (real._html !== h && !(real.contains(document.activeElement) && document.activeElement.tagName === 'SELECT')) { real.innerHTML = h; real._html = h; } } };
   const input = $('#input');
   if (current === MAIN) {
     const a = state.assistant;
@@ -2824,7 +2822,11 @@ function renderMessages(stick) {
 const liveTools = {};   // 频道 → [{name, done}]
 function trackLive() {
   for (const ch of Object.keys(liveTools)) if (!liveBusy(ch)) delete liveTools[ch];
-  for (const key of openDetails) if (key.startsWith('live:') && !live[key.slice(5)]) openDetails.delete(key);
+  for (const key of openDetails) {
+    if (!key.startsWith('live:')) continue;
+    const ch = key.slice(5);
+    if (!live[ch] && !camOfChannel(ch)) openDetails.delete(key);
+  }
   for (const [ch, l] of Object.entries(live)) {
     if (l.waiting) continue;
     const list = liveTools[ch] || (liveTools[ch] = []);
@@ -2895,8 +2897,27 @@ function imgStripHtml(list, cls = '') {
   if (!ps.length) return '';
   return `<div class="img-strip ${cls}" title="这一轮看过 ${ps.length} 张图（左右滑动，点开放大）">${ps.map((p) => imgHtml(p)).join('')}</div>`;
 }
+function thinkingStatsHtml(cam, active) {
+  if (!cam) return '';
+  // 用现有状态里的会话记录，展开思考过程时无需额外请求会话诊断。
+  const end = active ? Date.now() / 1000 : Math.max(cam.last_active || 0, cam.last_stop || 0);
+  const context = [
+    cam.context_pct != null ? pct(cam.context_pct) : '',
+    cam.context_window_size ? `窗口 ${fmtTok(cam.context_window_size)}` : '',
+  ].filter(Boolean).join(' · ');
+  const stats = [
+    ['累计 token', cam.tokens != null ? fmtTok(cam.tokens) : '', cam.tokens?.toLocaleString('zh-CN')],
+    ['上下文', context, '当前会话上下文使用比例及窗口大小'],
+    ['会话耗时', cam.started_at && end >= cam.started_at ? fmtDur(end - cam.started_at) : '', '从会话启动到最近活动的时长'],
+  ].filter(([, value]) => value !== '');
+  return stats.length ? `<div class="thinking-stats">${stats.map(([label, value, tip]) =>
+    `<span title="${esc(tip || value)}"><small>${esc(label)}</small><b>${esc(value)}</b></span>`).join('')}</div>` : '';
+}
 function liveHtml(l) {
-  if (!l) return '';
+  const stats = thinkingStatsHtml(camOfChannel(current), !!l && !l.waiting);
+  const key = `live:${current}`;
+  if (!l) return stats ? `<details id="liveMsg" class="chat-fold thinking-process-idle" data-dkey="${esc(key)}" ${detailsOpen(key)}>
+    <summary>${icon('chev-r', 14)}思考过程</summary>${stats}</details>` : '';
   const m = { sender: l.role, film_id: l.film_id, camera_name: l.name };
   const [name] = l.role === 'crew' ? [`「${l.name || ''}」`] : whoOf(m);
   const got = liveGotText(l);
@@ -2907,7 +2928,6 @@ function liveHtml(l) {
   const totalTools = hasServerTools ? Math.max(l.tools_total || 0, shown.length) : (liveTools[current] || []).length;
   const lvIcon = (s) => s === 'doing' ? icon('loader', 14, 'spin') : (s === 'error' ? icon('x', 14) : icon('check', 14));
   const lvSt = (s) => s === 'doing' ? '进行中' : (s === 'error' ? '出错' : '已完成');
-  const key = `live:${current}`;
   return `<div class="msg ${l.role} live" id="liveMsg">${avOf(m)}<div class="body">
     <div class="who"><b>${esc(name)}</b></div>
     <div class="bubble live-card">
@@ -2915,8 +2935,9 @@ function liveHtml(l) {
       <div class="lv-title"><span>${l.waiting ? '等待接收' : l.text ? '正在回复' : '正在处理'}</span><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
       ${livePendingHtml(l)}
       ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
-      ${!l.waiting || got ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${detailsOpen(key)}>
-        <summary>${icon('chev-r', 14)}工作过程${totalTools ? `<span class="fold-count">${totalTools} 次工具调用</span>` : ''}</summary>
+      ${!l.waiting || got || stats ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${detailsOpen(key)}>
+        <summary>${icon('chev-r', 14)}思考过程${totalTools ? `<span class="fold-count">${totalTools} 次工具调用</span>` : ''}</summary>
+        ${stats}
         ${l.waiting ? '' : `<div class="lv-process-head"><span>${esc(liveText(current))}</span><button class="term-link" type="button" data-screen>看终端</button></div>`}
         ${got ? `<div class="lv-got">收到：${esc(got)}</div>` : ''}
         ${liveThinkingHtml(l)}
@@ -2930,9 +2951,9 @@ function healthBanner(l) {
   if (l.waiting) return '';
   const since = l.health_at ? `，从 ${new Date(l.health_at * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} 开始` : '';
   if (l.health === 'apierr') return `<div class="lv-health bad">${icon('x', 14)}<div><b>${esc(l.health_note || 'API 报错')}</b>
-    <span>网络或接口可能不稳定${since}。麻薯会自动重试（最多 3 次）。可展开「工作过程」看终端，或打断后再发「继续」。</span></div></div>`;
+    <span>网络或接口可能不稳定${since}。麻薯会自动重试（最多 3 次）。可展开「思考过程」看终端，或打断后再发「继续」。</span></div></div>`;
   if (l.health === 'stuck') return `<div class="lv-health bad">${icon('x', 14)}<div><b>${esc(l.health_note || '可能卡住了')}</b>
-    <span>屏幕和对话记录都没有变化${since}。可展开「工作过程」看终端，或打断后再发「继续」。</span></div></div>`;
+    <span>屏幕和对话记录都没有变化${since}。可展开「思考过程」看终端，或打断后再发「继续」。</span></div></div>`;
   if (l.stalled_min >= STALL_HINT_MIN) return `<div class="lv-health warn">${icon('loader', 14, 'spin')}<div><b>已经 ${l.stalled_min} 分钟没有新动静</b>
     <span>可能在跑长命令，也可能在等接口；到 15 分钟还没动静会标「可能卡住」并提醒你。</span></div></div>`;
   return '';
@@ -2947,7 +2968,7 @@ function renderLive() {
   const keepX = [...(el?.querySelectorAll('.img-strip') || [])].map((s) => s.scrollLeft);
   el?.remove();
   if (html) {
-    box.querySelector('.empty')?.remove();
+    if (live[current]) box.querySelector('.empty')?.remove();
     box.insertAdjacentHTML('beforeend', html);
     box.lastElementChild._html = html;
     box.lastElementChild.querySelectorAll('.img-strip').forEach((s, i) => { s.scrollLeft = keepX[i] || 0; });
@@ -2976,9 +2997,9 @@ function fmtDur(sec) {
   return sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 3600)}h ${Math.floor(sec % 3600 / 60)}m`;
 }
 function resetIn(ts) { if (!ts) return ''; const s = ts - Date.now() / 1000; return s > 0 ? `${fmtDur(s).replace(/ \d+s$/, '')}后重置` : ''; }
-function detailHtml(d, cam) {
+function detailHtml(d) {
   const st = d.status || {}, now = Date.now() / 1000;
-  const m = st.model || {}, ws = st.workspace || {}, cost = st.cost || {}, cw = st.context_window || {};
+  const m = st.model || {}, ws = st.workspace || {}, cost = st.cost || {};
   const L = d.limits || st.rate_limits || {};
   const cwd = (ws.current_dir || st.cwd || '').replace(/^\/Users\/[^/]+/, '~');
   const chip = (k, v, t = '') => v === '' || v == null ? '' : `<span class="sd-chip" ${t ? `title="${esc(t)}"` : ''}><i>${esc(k)}</i>${esc(v)}</span>`;
@@ -2996,24 +3017,15 @@ function detailHtml(d, cam) {
       ? [L.today != null ? chip('今日花费', `$${(+L.today).toFixed(2)}`, L.week != null ? `本周 $${(+L.week).toFixed(2)}` : '') : '',
         L.week != null ? chip('本周花费', `$${(+L.week).toFixed(2)}`) : '']
       : L.billing === 'usage' ? [chip('额度', '按量')] : [lim('5h', L.five_hour), lim('7d', L.seven_day)]);
-  // 会话用量统一留在折叠的诊断区，各平台沿用已有的会话统计。
-  let duration = cost.total_duration_ms == null ? null : cost.total_duration_ms / 1000;
-  if (duration == null && cam.started_at) {
-    duration = Math.max(cam.started_at, cam.last_active || 0, cam.last_stop || 0, d.busy ? now : 0) - cam.started_at;
-  }
   const stat = [
     chip('模型', m.display_name || m.id || ''), chip('思考', (st.effort || {}).level || ''), d.code_mode ? chip('Code Mode', '开') : '',
     chip('目录', cwd, ws.project_dir || ''),
-    cw.used_percentage != null ? chip('上下文', `${Math.round(cw.used_percentage)}%`, cw.context_window_size ? `窗口 ${fmtTok(cw.context_window_size)}` : '') : '',
     cost.total_cost_usd != null ? chip('花费', `$${(+cost.total_cost_usd).toFixed(2)}`) : '',
-    duration != null ? chip('会话耗时', fmtDur(duration), cost.total_api_duration_ms != null ? `API ${fmtDur(cost.total_api_duration_ms / 1000)}` : '') : '',
-    cam.tokens != null ? chip('累计 token', fmtTok(cam.tokens), cam.tokens.toLocaleString('zh-CN')) : '',
     cost.total_lines_added != null ? chip('改动', `+${cost.total_lines_added} / -${cost.total_lines_removed || 0} 行`) : '',
     ...limChips,
     chip('输出风格', (st.output_style || {}).name && st.output_style.name !== 'default' ? st.output_style.name : ''),
     chip('版本', st.version || ''),
   ].join('');
-  const turn = d.busy && d.turn_start ? `<div class="sd-turn">${icon('loader', 13, 'spin')}这一轮 ${fmtDur(now - d.turn_start)} · ↓ ${fmtTok(d.turn_out)} tokens</div>` : '';
   const stIcon = (s) => s === 'doing' || s === 'running' ? icon('loader', 13, 'spin') : s === 'error' || s === 'failed' || s === 'killed' ? icon('x', 13) : icon('check', 13);
   const tools = (d.tools || []).slice(-10);      // 只显示最近 10 次
   const toolsHtml = tools.length ? `<div class="sd-sec"><div class="sd-h">工具 · 这一轮 ${d.tools_total} 次${d.tools_total > tools.length ? `（显示最近 ${tools.length}）` : ''}</div>
@@ -3034,14 +3046,14 @@ function detailHtml(d, cam) {
   const key = `diagnostics:${current}`;
   return `<details class="sess-detail chat-fold" id="sessDetail" data-dkey="${esc(key)}" ${detailsOpen(key)}>
     <summary>${icon('chev-r', 14)}会话诊断</summary>
-    <div class="sd-content"><div class="sd-stat">${stat || '<span class="sd-chip">状态栏还没报上来</span>'}</div>${turn}${agHtml}${shHtml}${tdHtml}${toolsHtml}${th}</div></details>`;
+    <div class="sd-content"><div class="sd-stat">${stat || '<span class="sd-chip">状态栏还没报上来</span>'}</div>${agHtml}${shHtml}${tdHtml}${toolsHtml}${th}</div></details>`;
 }
 function renderDetail() {
   const box = $('#messages');
   if (!box) return;
   let el = box.querySelector('#sessDetail');
   const cam = camOfChannel(current);
-  const html = detailOn && detailData && cam && cam.id === detailFor ? detailHtml(detailData, cam) : '';
+  const html = detailOn && detailData && cam && cam.id === detailFor ? detailHtml(detailData) : '';
   if (!html) { el?.remove(); return; }
   const open = el?.querySelector('details')?.open;
   if (!el || el._html !== html) {
@@ -6709,7 +6721,10 @@ let chatOrientationLocked = false;
 function applyChatDisplay(mode) {
   if (mode) document.body.dataset.chatDisplay = mode;
   else delete document.body.dataset.chatDisplay;
-  if (mode === 'landscape') closeDrawer();
+  if (mode === 'landscape') {
+    closeDrawer();
+    $('#chatHead').classList.remove('more-open');
+  }
   clampLayoutForViewport();
   renderSide();
   renderHead();
@@ -6761,7 +6776,11 @@ document.addEventListener('click', (ev) => {
   if (drawerView) return openDrawerView(drawerView.dataset.drawerView);
   const displayBtn = ev.target.closest('button[data-chat-display]');
   if (displayBtn) return toggleChatDisplay(displayBtn.dataset.chatDisplay);
-  if (ev.target.closest('[data-head-more]')) { $('#chatHead').classList.toggle('more-open'); return; }
+  const headMore = ev.target.closest('[data-head-more]');
+  if (headMore) {
+    headMore.setAttribute('aria-expanded', $('#chatHead').classList.toggle('more-open'));
+    return;
+  }
   const undockBtn = ev.target.closest('[data-undock]');
   if (undockBtn) { ev.stopPropagation(); return undockView(undockBtn.dataset.undock, false); }
   const undockFocus = ev.target.closest('[data-undock-focus]');
