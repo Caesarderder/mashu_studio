@@ -6192,8 +6192,26 @@ async function mdViewer(p) {
     <div class="md-viewer-body" data-md-dir="${esc(dir)}">${md(text)}</div></div>`);
   $('#modalBox').classList.remove('wide');
 }
-document.addEventListener('error', (ev) => {        // 图片打不开（文件不在 / 不让看）：换成文字
-  if (ev.target.classList?.contains('md-img')) ev.target.closest('.img-wrap')?.classList.add('broken');
+document.addEventListener('error', (ev) => {
+  const img = ev.target;
+  if (!img.classList?.contains('md-img')) return;
+  const wrap = img.closest('.img-wrap');
+  if (!wrap) return;
+  const raw = wrap.dataset.img;
+  // 旧版把文件 URL 只去前缀就存进缩略图列表。原路径读取失败后，按 URL 路径解码一次。
+  if (wrap.closest('.img-strip') && !img.dataset.pathRetried && /%[\da-f]{2}/i.test(raw)) {
+    let path = raw;
+    try { path = decodeURI(raw); } catch { /* 非法转义沿用原错误提示 */ }
+    if (path !== raw) {
+      img.dataset.pathRetried = '1';
+      wrap.dataset.img = path;
+      wrap.title = path;
+      if (wrap.dataset.name === baseName(raw)) wrap.dataset.name = img.alt = baseName(path);
+      img.src = blobUrl(path);
+      return;
+    }
+  }
+  wrap.classList.add('broken');
 }, true);
 
 document.addEventListener('click', async (ev) => {

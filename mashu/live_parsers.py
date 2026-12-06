@@ -22,6 +22,7 @@ import json
 from pathlib import Path
 import re
 import time
+from urllib.parse import unquote
 
 import platforms as plat
 
@@ -34,7 +35,7 @@ def image_file_path(fp):
     """Read / ImageView 读的文件是图片时返回它的绝对路径，否则返回 ''。"""
     s = str(fp or '').strip()
     if s.startswith('file://'):
-        s = s[len('file://'):]
+        s = unquote(s[len('file://'):])
     if not s.startswith('/') or not s.lower().endswith(IMG_READ_EXTS):
         return ''
     return s
@@ -874,9 +875,12 @@ def _codex_item_completed_tool(item, start_ts, end_ts):
         return dict(id=iid or f'ext-{start_ts}', name=name, detail=detail,
                     state='error' if failed else 'done', start=start_ts, end=end_ts)
     if itype == 'ImageView':
-        fp = str(item.get('path') or '').replace('file://', '')
-        return mark_image(dict(id=iid or f'img-{start_ts}', name='Read', detail=Path(fp).name if fp else '',
+        fp = str(item.get('path') or '')
+        tool = mark_image(dict(id=iid or f'img-{start_ts}', name='Read', detail='',
                                state='done', start=start_ts, end=end_ts), fp)
+        if fp:
+            tool['detail'] = Path(tool.get('img') or fp).name
+        return tool
     return None
 
 

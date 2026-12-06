@@ -25,6 +25,7 @@ class ImagePathHelpers(unittest.TestCase):
     def test_image_file_path_accepts_only_absolute_image_paths(self):
         self.assertEqual(lp.image_file_path('/a/b/shot.PNG'), '/a/b/shot.PNG')
         self.assertEqual(lp.image_file_path('file:///a/b/c.jpeg'), '/a/b/c.jpeg')
+        self.assertEqual(lp.image_file_path('/a/b/literal%20name.png'), '/a/b/literal%20name.png')
         self.assertEqual(lp.image_file_path('/a/b/readme.md'), '')
         self.assertEqual(lp.image_file_path('relative/x.png'), '')
         self.assertEqual(lp.image_file_path(None), '')
@@ -44,10 +45,12 @@ class ImagePathHelpers(unittest.TestCase):
         self.assertEqual(len(lp.collect_images(tools)), lp.IMAGES_LIMIT)
 
     def test_codex_image_view_carries_full_path(self):
-        td = lp._codex_item_completed_tool({'type': 'ImageView', 'path': 'file:///Users/x/compare.jpg', 'id': 'iv1'}, 1.0, 2.0)
+        td = lp._codex_item_completed_tool({
+            'type': 'ImageView', 'path': 'file:///Users/x/%E6%88%AA%E5%9B%BE.jpg', 'id': 'iv1',
+        }, 1.0, 2.0)
         self.assertEqual(td['name'], 'Read')
-        self.assertEqual(td['detail'], 'compare.jpg')
-        self.assertEqual(td['img'], '/Users/x/compare.jpg')
+        self.assertEqual(td['detail'], '截图.jpg')
+        self.assertEqual(td['img'], '/Users/x/截图.jpg')
 
     def test_codex_turn_collects_image_views(self):
         entries = [
@@ -217,6 +220,29 @@ class WebStripMarkup(unittest.TestCase):
             " (imgStripHtml(['/a.png', '/b.jpg', ''], 'lv-imgs').match(/data-img=\"[^\"]+\"/g) || []).length,"
             " imgStripHtml(['/a.png'], 'lv-imgs').startsWith('<div class=\"img-strip lv-imgs\"')]));")
         self.assertEqual(json.loads(out), ['', '', 2, True])
+
+    def test_legacy_encoded_thumbnail_retries_only_once(self):
+        src = APP_JS.read_text(encoding='utf-8')
+        start = src.index("document.addEventListener('error',")
+        end = src.index("document.addEventListener('click',", start)
+        out = self.run_node(r'''
+let onError;
+const document = { addEventListener: (_, callback) => { onError = callback; } };
+''' + src[start:end] + r'''
+const encoded = '/uploads/%E6%88%AA%E5%9B%BE.png';
+const broken = [];
+const wrap = { dataset: { img: encoded, name: baseName(encoded) },
+  closest: (selector) => selector === '.img-strip', classList: { add: (name) => broken.push(name) } };
+const img = { dataset: {}, classList: { contains: () => true }, closest: () => wrap };
+const event = { target: img };
+onError(event);
+const repaired = [img.src, wrap.dataset.img, wrap.dataset.name, img.alt, broken.length];
+onError(event);
+console.log(JSON.stringify([repaired, broken]));
+''')
+        self.assertEqual(json.loads(out), [
+            ['blob:/uploads/截图.png', '/uploads/截图.png', '截图.png', '截图.png', 0], ['broken'],
+        ])
 
 
 class WebStripStyles(unittest.TestCase):
