@@ -9479,7 +9479,7 @@ def live_replies(conn):
         progress = _preview_msg_text(latest_text, limit=None)
         progress = re.split(r'(?<=[。！？])|(?<=[.!?])(?=\s)', progress, maxsplit=1)[0]
         entry = dict(role=c['role'], name=c['name'], crew_role=c['crew_role'], film_id=c['film_id'], camera_id=c['id'],
-                     provider=prov, text=latest_text[:240], tool=tool, waiting=False,
+                     provider=prov, text=text[-4096:], tool=tool, waiting=False,
                      progress_text=progress,
                      thinking_preview=thinking_preview,
                      turn_trigger=turn_trigger,
