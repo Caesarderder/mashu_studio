@@ -192,7 +192,7 @@ class WebMobileAdaptTests(unittest.TestCase):
         for must in ('id="mMenu"', 'data-drawer-open', 'id="drawerMask"', 'data-drawer-close'):
             self.assertIn(must, self.html)
         # 桌面默认隐藏，手机才出现
-        self.assertIn('.m-menu, .drawer-head, .drawer-mask, .head-more { display: none; }', self.css)
+        self.assertIn('.tabs .m-menu, .drawer-head, .drawer-mask, .head-more { display: none; }', self.css)
         self.assertIn('body.drawer-open .side', self.mobile)
         for must in ('function openDrawer', 'function closeDrawer', 'data-drawer-view'):
             self.assertIn(must, self.js)
@@ -258,7 +258,7 @@ class WebMobileAdaptTests(unittest.TestCase):
         // 1. 默认折叠空闲项目，但两个宽度共用的计数包含该项目的归档。
         const capture = () => {
           renderSide();
-          return { filter: $('#drawerFilter').innerHTML, board: $('#statusBoard').innerHTML,
+          return { title: $('#drawerSessionTitle').innerHTML, filter: $('#drawerFilter').innerHTML, board: $('#statusBoard').innerHTML,
                    list: $('#slate').innerHTML, quick: $('#drawerSessions').innerHTML };
         };
         const initial = capture();
@@ -293,7 +293,8 @@ class WebMobileAdaptTests(unittest.TestCase):
         self.assertIn('data-go="idle/past-50"', result['search']['list'])
         self.assertNotIn('data-go="idle/past-49"', result['search']['list'])
         self.assertEqual(initial['list'], result['cleared']['list'])
-        self.assertTrue(initial['quick'].startswith('<h2>当前会话</h2>'))
+        self.assertEqual(initial['title'], '当前会话')
+        self.assertTrue(initial['quick'].startswith('<button class="drawer-session active"'))
         self.assertNotIn('<h2>需要我</h2>', initial['quick'])
         quick = result['pending']['quick']
         self.assertEqual(quick.count('data-go="project/current"'), 1)

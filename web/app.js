@@ -29,7 +29,8 @@ function save(k, v) { try { localStorage.setItem(k, typeof v === 'string' ? v : 
 
 // ---------- 手机端：左侧会话抽屉（≤760px，#42） ----------
 const MOBILE_MQ = window.matchMedia ? window.matchMedia('(max-width: 760px)') : { matches: false };
-const isMobile = () => MOBILE_MQ.matches;
+const isMobile = () => MOBILE_MQ.matches && document.body.dataset.chatDisplay !== 'landscape';
+const isRotatedWorkspace = () => document.body.dataset.chatDisplay === 'landscape' && matchMedia('(orientation: portrait)').matches;
 function openDrawer() {
   if (!isMobile()) return;
   $('#sideScroll').scrollTop = 0;
@@ -766,7 +767,7 @@ function clampLayoutForViewport() {
   const maxBH = Math.max(180, Math.min(availH - 200, Math.floor(availH * 0.65)));
   const rw = Math.max(260, Math.min(layout.rightWidth, maxRW));
   const bh = Math.max(160, Math.min(layout.bottomHeight, maxBH));
-  const sw = Math.max(200, Math.min(layout.sideWidth, Math.min(460, Math.floor(window.innerWidth * 0.36))));
+  const sw = Math.max(200, Math.min(layout.sideWidth, Math.min(460, Math.floor(document.body.clientWidth * 0.36))));
   document.documentElement.style.setProperty('--sw', `${sw}px`);
   document.documentElement.style.setProperty('--dock-rw', `${rw}px`);
   document.documentElement.style.setProperty('--dock-bh', `${bh}px`);
@@ -782,9 +783,7 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
 
   const prevView = view;
   view = layout.mainActive;
-  if (!nextVis.has('chat') && document.body.dataset.chatDisplay) {
-    toggleChatDisplay(document.body.dataset.chatDisplay);
-  }
+  if (!nextVis.has('chat') && document.body.dataset.chatDisplay === 'fullscreen') toggleChatDisplay('fullscreen');
   save('mashu.view', view);
   document.body.dataset.page = view;
   if (!noHash && prevView !== view) pushHash();
@@ -1879,9 +1878,10 @@ function renderSide() {
     const needLinks = links.filter((item) => item.need && item.ch !== current)
       .sort((x, y) => ST_RANK[x.need] - ST_RANK[y.need]);
     const mainLink = links.find((item) => item.ch === MAIN && item.ch !== current && !item.need);
+    setH('#drawerSessionTitle', currentLink ? '当前会话' : needLinks.length ? '需要我' : '会话');
     setH('#drawerSessions',
-      (currentLink ? `<h2>当前会话</h2>${currentLink.html}` : '') +
-      (needLinks.length ? `<h2>需要我</h2>${needLinks.map((item) => item.html).join('')}` : '') +
+      (currentLink?.html || '') +
+      (needLinks.length ? (currentLink ? '<h2>需要我</h2>' : '') + needLinks.map((item) => item.html).join('') : '') +
       (mainLink?.html || ''));
   }
   setH('#slate', html.join(''));
@@ -6333,7 +6333,7 @@ function wireSplitGrip(el, opts) {
     scheduleSync();
   });
   el.addEventListener('pointerdown', (ev) => {
-    if (ev.button !== 0 || ev.target.closest('.sg-btn')) return;
+    if (ev.button !== 0 || ev.target.closest('.sg-btn') || isRotatedWorkspace()) return;
     ev.preventDefault();
     drag = { x: ev.clientX, y: ev.clientY, moved: false, startSize: opts.getSize() };
     el.setPointerCapture(ev.pointerId);
@@ -6609,6 +6609,7 @@ let suppressTabClick = false;
   document.addEventListener('pointerdown', (ev) => {
     if (ev.button !== 0) return;
     if (isMobile()) return;   // 手机上标签不拖拽，横向滑动
+    if (isRotatedWorkspace()) return;   // 页面旋转时拖拽坐标仍由竖屏视口提供
     if (ev.target.closest('.dt-x, .dock-act')) return;
     const mainTab = ev.target.closest('#tabsBar button[data-view]');
     const dockTab = ev.target.closest('.dock-tab[data-dock-tab]');
@@ -6705,20 +6706,27 @@ function openDrawerView(v) {
 
 let chatDisplayChanging = false;
 let chatOrientationLocked = false;
+function applyChatDisplay(mode) {
+  if (mode) document.body.dataset.chatDisplay = mode;
+  else delete document.body.dataset.chatDisplay;
+  if (mode === 'landscape') closeDrawer();
+  clampLayoutForViewport();
+  renderSide();
+  renderHead();
+  moveTabInd();
+}
 async function toggleChatDisplay(mode) {
   if (chatDisplayChanging) return;
   chatDisplayChanging = true;
   const page = document.body;
   const next = page.dataset.chatDisplay === mode ? '' : mode;
   try {
-    // 1. 先切换聊天布局，原生全屏或旋转不可用时也能继续使用。
+    // 1. 全屏只展示聊天，横屏保留整个桌面工作台。
     if (chatOrientationLocked && next !== 'landscape') {
       screen.orientation.unlock();
       chatOrientationLocked = false;
     }
-    if (next) page.dataset.chatDisplay = next;
-    else delete page.dataset.chatDisplay;
-    renderHead();
+    applyChatDisplay(next);
 
     // 2. 在浏览器允许时进入原生全屏，并为横屏模式锁定方向。
     const root = document.documentElement;
@@ -6739,8 +6747,7 @@ async function toggleChatDisplay(mode) {
 document.addEventListener('fullscreenchange', () => {
   if (document.fullscreenElement || !document.body.dataset.chatDisplay) return;
   chatOrientationLocked = false;
-  delete document.body.dataset.chatDisplay;
-  renderHead();
+  applyChatDisplay('');
 });
 
 // 顶部 Tab 栏与停靠栏点击委托

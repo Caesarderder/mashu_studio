@@ -13,11 +13,14 @@
 <body>
   <div class="drawer-mask" id="drawerMask" data-drawer-close></div>
   <aside class="side" id="side">
-    <div class="drawer-head" id="drawerHead">
-      <button class="drawer-close" data-drawer-close aria-label="关闭侧栏" title="关闭侧栏"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
-    </div>
     <div class="side-scroll" id="sideScroll">
-      <div class="drawer-only" id="drawerSessions"></div>
+      <div class="drawer-only drawer-quick">
+        <div class="drawer-head">
+          <h2 id="drawerSessionTitle">当前会话</h2>
+          <button type="button" class="ghost-btn drawer-close" data-drawer-close aria-label="关闭侧栏" title="关闭侧栏"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </div>
+        <div id="drawerSessions"></div>
+      </div>
       <div id="assistantItem"></div>
       <div class="side-tools">
         <input id="search" type="search" placeholder="搜索项目或会话" aria-label="搜索项目、功能或会话名" autocomplete="off">
@@ -46,6 +49,7 @@
         <button data-view="accounts"><span>模型池</span></button>
         <button data-view="selfiter"><span>自迭代</span></button>
       </div>
+      <button type="button" class="ghost-btn landscape-exit" data-chat-display="landscape" aria-label="退出横屏" title="退出横屏"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       <span class="tabs-right" id="tabsRight"></span>
     </nav>
     <div class="ws-stage" id="wsStage">
