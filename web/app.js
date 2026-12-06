@@ -1003,26 +1003,26 @@ function moveTabInd() {
 
 // ---------- 左侧：状态 ----------
 // 统一的执行状态（侧栏只用直白说法，一眼能看懂）
-// 会话状态：空闲 / 执行中 / 阻塞 / 待回复 / 待审批 / 等待后台任务 / 已完成（待查看带小点）/ 已归档（手点归档）
+// 会话状态：空闲 / 执行中 / 阻塞（要你动手）/ 等待（等别人推进）/ 待回复 / 待审批 / 等待后台任务 / 已完成（待查看带小点）/ 已归档（手点归档）
 const ST = {
   approve: '待审批', answer: '待回复', relay: '待回复', busy: '执行中', queued: '排队中', waiting: '等后台', peer: '等会话',
   followup: '收尾后追加中', close_pending: '等结单审核',
-  idle: '空闲', blocked: '阻塞', done: '已完成', archived: '已归档', off: '空闲', rest: '空闲',
+  idle: '空闲', blocked: '阻塞', wait: '等待', done: '已完成', archived: '已归档', off: '空闲', rest: '空闲',
   stuck: '可能卡住', apierr: 'API 报错',
 };
-const ST_TIP = { relay: '在等子脑回复', queued: '排队等空位', waiting: '等待后台任务完成', peer: '发了点对点消息，在等对方会话回复', off: '还没启动', rest: '会话在休息，有事会自动叫醒',
+const ST_TIP = { blocked: '要你动手才能推进（回卡、外部操作、给指令或授权）', wait: '等别人推进（主脑 / 子脑 / 别的功能 / 外部服务），不需要你动手', relay: '在等子脑回复', queued: '排队等空位', waiting: '等待后台任务完成', peer: '发了点对点消息，在等对方会话回复', off: '还没启动', rest: '会话在休息，有事会自动叫醒',
   followup: '功能已完成或归档，但仍有会话在运行或被唤起追加修改', close_pending: '已提交结单请求或刚被打回，等结单审核（不自动归档）',
   stuck: '忙碌中但很久没有任何进展，可能卡住了', apierr: '调用接口报错，麻薯会自动让它继续' };
 const SEQ_ST = { stuck: 'stuck', apierr: 'apierr', sign: 'answer', asking: 'relay', queued: 'queued', shooting: 'busy', waiting: 'waiting', peer: 'peer',
-  followup: 'followup', close_pending: 'close_pending', idle: 'idle', blocked: 'blocked',
+  followup: 'followup', close_pending: 'close_pending', idle: 'idle', blocked: 'blocked', wait: 'wait',
   done: 'done', closed: 'done', archived: 'archived', stopped: 'off' };
 // 左侧筛选胶囊：每类对应哪些状态（已归档只在「全部」底下的折叠组里）
-const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'answer', 'blocked']], ['busy', '执行中', ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer', 'close_pending']],
+const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'answer', 'blocked']], ['busy', '执行中', ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer', 'wait', 'close_pending']],
   ['idle', '空闲', ['idle', 'off', 'rest']], ['done', '已完成', ['done']]];
 let sideFilter = null;   // 只看某类
 function inFilter(k, f = sideFilter) { const x = FILTERS.find((y) => y[0] === f); return !x || !x[2] || x[2].includes(k); }
 // 侧栏功能排序：需要我 → 执行中 → 等后台 / 等会话回复 → 已完成 → 空闲（已归档另收进折叠组）
-const ST_RANK = { approve: 0, answer: 0, blocked: 1, relay: 2, busy: 2, followup: 2, close_pending: 3, queued: 3, waiting: 3, peer: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
+const ST_RANK = { approve: 0, answer: 0, blocked: 1, relay: 2, busy: 2, followup: 2, close_pending: 3, queued: 3, waiting: 3, peer: 3, wait: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
 const unseenDone = (s) => s.seen === false && SEQ_ST[s.status] === 'done';   // 老服务没有 seen 字段时不显示小点
 function needOf(list) {
   if (!list.length) return null;
@@ -1140,6 +1140,7 @@ function compactSideDetail(rawDetail, since, k, ch, waits, waitedBy) {
   if (!text) return { text: '', age, full };
   text = text.replace(/\s*在等它回复/g, ' 等回复');
   if (k === 'blocked') text = text.replace(/^阻塞[：:]\s*/, '');
+  else if (k === 'wait') text = text.replace(/^等待[：:]\s*/, '');
   else if (k === 'queued') text = text.replace(/^排队[：:]\s*/, '').replace(/已满\s*/, '满 ').replace(/^本项目已有\s*/, '本项目 ');
   else if (k === 'waiting') text = text.replace(/^后台[：:]\s*/, '');
   else if (k === 'followup') text = text.replace(/^收尾后追加中(?:\s*[·・]\s*)?/, '');
@@ -3234,7 +3235,7 @@ function panelInto(p) {
   }).join('');
   const kv = (k, v) => (v ? `<div class="kv"><span class="k">${k}</span><div class="v">${md(v)}</div></div>` : '');
   p.innerHTML = `<h3>功能状态 <span class="h3-sub">${esc((s.playbook || {}).name || '')} v${esc((s.playbook || {}).version || '')}</span></h3>${stages}
-    ${s.blocker ? kv(`${icon('ban', 12)}阻塞`, s.blocker) : ''}
+    ${s.blocker ? kv(s.status === 'wait' || s.blocker_kind === 'wait' ? `${icon('clock', 12)}等待` : `${icon('ban', 12)}阻塞`, s.blocker) : ''}
     ${kv('做到', h.progress)}${kv('下一步', h.next)}${kv('待确认', h.confirm)}${kv('事实', h.context)}${kv('注意', h.risk)}
     ${s.reports.length ? `<h3>未结上报单</h3>${s.reports.map((r) => `<div class="inbox-item" data-go="${esc(current)}" data-focus="raised-${r.id}"><div class="o">#${r.id} · ${esc(KIND[r.kind] || r.kind)} · 在${LEVEL[r.holder]}手上</div>${esc(r.summary)}</div>`).join('')}` : ''}
     <h3>执行者</h3>
@@ -3376,13 +3377,13 @@ function wfCard(f, s, fd, w, compact) {
   const when = fd ? (done ? (fd.done_at ? `完成于 ${dayText(fd.done_at)}` : '') : (fd.since ? `这一步 ${ago(fd.since)}` : '')) : '';
   const ac = (s.ac || []).length ? `<span class="wf-ac" title="验收标准通过数">${icon('check-c', 12)}${s.ac.filter((a) => a.passes).length}/${s.ac.length}</span>` : '';
   const entryWait = fd && !done && w.stages[fd.col - 1] && (s.stages[fd.col - 1] || '未开始') === '未开始' && w.stages[fd.col - 1].entry;
-  return `<div class="wcard${need ? ' need' : ''}${k === 'blocked' ? ' blocked' : ''}${compact ? ' compact' : ''}" data-go="${esc(f.id)}/${esc(s.key)}" title="打开 #${esc(s.num)} 的功能对话">
+  return `<div class="wcard${need ? ' need' : ''}${k === 'blocked' ? ' blocked' : ''}${k === 'wait' ? ' wait' : ''}${compact ? ' compact' : ''}" data-go="${esc(f.id)}/${esc(s.key)}" title="打开 #${esc(s.num)} 的功能对话">
     ${cover && !compact ? `<div class="wc-cover"><img loading="lazy" src="${esc(blobUrl(cover.value))}" alt="${esc(cover.name || '')}"></div>` : ''}
     <div class="wc-body">
       <div class="wc-top"><span class="wc-num">#${esc(s.num ?? s.key)}</span><span class="wc-t">${esc(s.title)}</span>${need ? `<span class="wc-need">${icon('hand', 12)}等你</span>` : ''}</div>
       ${title ? `<div class="wc-title" title="${esc(title.value)}">${esc(title.value)}</div>` : ''}
       <div class="wc-meta">${sdot(k)}<span>${esc(entryWait && !need ? '等确认进入' : (ST[k] || statusName(s)))}</span>${who ? `<span>· ${esc(who)}</span>` : ''}${when ? `<span class="wc-when">${icon('clock', 11)}${esc(when)}</span>` : ''}${ac}</div>
-      ${s.blocker && !done ? `<div class="wc-block">${icon('alert', 12)}<span>${esc(s.blocker)}</span></div>` : ''}
+      ${s.blocker && !done ? (s.blocker_kind === 'wait' ? `<div class="wc-block wait">${icon('clock', 12)}<span>${esc(s.blocker)}</span></div>` : `<div class="wc-block">${icon('alert', 12)}<span>${esc(s.blocker)}</span></div>`) : ''}
       ${!compact && rest.length ? `<div class="wc-fields">${rest.map(wfField).join('')}</div>` : ''}
     </div></div>`;
 }
@@ -3429,7 +3430,7 @@ function renderDash() {
   const kpi = [
     ['进行中', shown.filter((s) => !doneNow(s)).length, 'busy'],
     ['等你处理', shown.filter((s) => needOf(inboxOf(f.id, s.key))).length, 'approve'],
-    ['阻塞', shown.filter((s) => !doneNow(s) && (s.status === 'blocked' || s.blocker)).length, 'blocked'],
+    ['阻塞', shown.filter((s) => !doneNow(s) && (s.status === 'blocked' || (s.blocker && s.blocker_kind !== 'wait'))).length, 'blocked'],   // 只数要你动手的
     ['本周完成', all.filter((s) => doneNow(s) || s.status === 'archived').filter((s) => ((feats[s.key] || {}).done_at || 0) >= wk).length, 'idle'],
   ];
   const kpis = kpi.map(([t, n, c]) => `<div class="wf-kpi st-${c}${n ? '' : ' zero'}"><b>${n}</b><span>${t}</span></div>`).join('')

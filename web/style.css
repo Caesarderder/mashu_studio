@@ -1337,6 +1337,7 @@ table { border-radius: var(--r-card); box-shadow: var(--shadow-card); border: 1p
 .st-followup { --c: var(--amber); }
 .st-close_pending { --c: #8a6fb0; }
 .st-archived { --c: var(--faint); }
+.st-wait { --c: #8c93a0; }
 .pill.st-waiting { color: var(--blue); background: color-mix(in srgb, var(--blue) 12%, transparent); }
 .pill.st-peer { color: #0d9488; background: color-mix(in srgb, #0d9488 12%, transparent); }
 .pill.st-followup { color: var(--amber); background: color-mix(in srgb, var(--amber) 14%, transparent); }
@@ -1469,6 +1470,8 @@ table { border-radius: var(--r-card); box-shadow: var(--shadow-card); border: 1p
 .wcard:hover { border-color: var(--line-strong); box-shadow: var(--shadow); transform: translateY(-1px); }
 .wcard.need { border-color: color-mix(in srgb, var(--amber) 55%, var(--line)); box-shadow: 0 0 0 1px color-mix(in srgb, var(--amber) 25%, transparent); }
 .wcard.blocked { border-left: 3px solid var(--red); }
+.wcard.wait { border-left: 3px solid #8c93a0; }
+.wc-block.wait { color: var(--muted); }
 .wc-cover { height: 150px; background: var(--card-2); border-bottom: 1px solid var(--line); overflow: hidden; }
 .wc-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .wc-body { padding: 9px 11px 10px; display: flex; flex-direction: column; gap: 5px; }

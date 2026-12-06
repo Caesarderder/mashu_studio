@@ -787,8 +787,8 @@ def sec_features(conn, since):
             out.append(f'\n### {studio.seq_label(f, s["key"])}')
             out.append('- 阶段：' + ' → '.join(f'{name(st["id"])}[{st["status"]}]' for st in data.get('stages', []))
                        + (f'；耗时 {"、".join(spans)}' if spans else '') + f'；重启 {retakes} 次')
-            if data.get('blocker'):
-                out.append(f'- 阻塞：{short(data["blocker"], 200)}')
+            if data.get('blocker'):     # #44：只有要用户动手的才叫阻塞，等别人推进的写「等待」
+                out.append(f'- {"等待" if studio.blocker_kind(data) == "wait" else "阻塞"}：{short(data["blocker"], 200)}')
             h = data.get('handoff') or {}
             if h:
                 out.append(f'- 交接：做到 {short(h.get("progress"), 200)}；下一步 {short(h.get("next"), 200)}')

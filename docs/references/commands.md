@@ -91,8 +91,9 @@ related:
 | `mashu send #<编号> "…"`（旧 `note`） | 给执行者补充指令 |
 | `mashu feature status --ref <项目>/<编号>` | 看某个功能的状态 |
 | `mashu feature budget --ref <项目>/<编号> [--budget <合计>] [--confirm-over] [--reason <原因> --remaining <剩余工作量>]` | 给功能设置或补写结构化 token 预算（第 2 次起追加必须带 `--reason` 和 `--remaining`，缺一拒收；预算只作展示，不影响开工与拉起） |
-| `mashu feature block --ref <项目>/<编号> --text "暂停：等…"` / `--clear` | 标阻塞 / 暂停：执行者 finish 时不自动申请下一阶段、直接收工；解除后发消息再拉起 |
-| `mashu feature block --until-done '#30,#32' --text "等…"` | 等同项目其他功能：全部完成 / 归档或相对登记时有新提交后，调度器（`feature_wait_tick`，约 15 秒一拍）自动清阻塞、写审计与频道通知并唤醒等待方；依赖已满足时拒收（`already_satisfied`）。执行者 `sleep` 超 300 秒 / `watch` / cron 类排程会被 PreToolUse 拦截并记 `poll-detected` 事件 |
+| `mashu feature block --ref <项目>/<编号> --text "暂停：等…"` / `--clear` | 标阻塞 / 暂停：执行者 finish 时不自动申请下一阶段、直接收工；解除后发消息再拉起。缺省 `blocker_kind=user`（要用户动手，显示「阻塞」，计入「需要我」与 KPI 阻塞）；`--clear` 同时清 `blocker_kind` |
+| `mashu feature block --wait --text "等主脑发布…"` | 标「等待」（`blocker_kind=wait`）：等主脑 / 子脑 / 别的功能 / 外部服务推进，用户不用管；收工行为同阻塞，状态显示「等待」、归入「执行中」筛选，不进「需要我」和 KPI 阻塞。请示超时挂起（`等请示 #N 回复`）按回复人自动定：在用户手上 = 阻塞，在子脑 / 主脑手上 = 等待 |
+| `mashu feature block --until-done '#30,#32' --text "等…"` | 显示「等待」（`blocker_kind=wait`）。等同项目其他功能：全部完成 / 归档或相对登记时有新提交后，调度器（`feature_wait_tick`，约 15 秒一拍）自动清阻塞、写审计与频道通知并唤醒等待方；依赖已满足时拒收（`already_satisfied`）。执行者 `sleep` 超 300 秒 / `watch` / cron 类排程会被 PreToolUse 拦截并记 `poll-detected` 事件 |
 | `mashu inbox` / `reply` / `forward` / `close` | 处理收件箱；`forward <id> user` 发到项目对话给用户；`close` 清理过时卡 |
 | `mashu waive <项目>/<编号> --reason "…"` | 自动检查失败但不是这个功能造成的，豁免一次 |
 | `mashu send boss "…"`（旧 `report`） | 跨项目的事交给主脑 |

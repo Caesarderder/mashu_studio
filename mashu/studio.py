@@ -1429,7 +1429,7 @@ def feature_view(conn, f, key):
     return dict(key=key, num=seq_num(key), slug=str(key).split('-', 1)[1] if '-' in str(key) else str(key),
                 title=data.get('title') or key, summary=data.get('summary') or '', data=data,
                 adapter=data.get('adapter') or {}, workdir=data.get('workdir') or '', dir=set_dir(f, key),
-                done=seq_done(data), blocker=data.get('blocker') or '',
+                done=seq_done(data), blocker=data.get('blocker') or '', blocker_kind=blocker_kind(data),
                 open_cards=[r['meta'].get('ref') for r in external_cards(conn, f['id']) if r['seq_key'] == key])
 
 
@@ -2046,6 +2046,30 @@ def seq_done(data):
 def done_label(data):
     """收尾的功能：全部阶段都跳过的显示「已关闭」（没做、并入别处），否则「已完成」。"""
     return '已关闭' if all(s['status'] == '跳过' for s in data['stages']) else '已完成'
+
+
+BLOCKER_KINDS = ('user', 'wait')     # #44：user = 要用户动手（阻塞）；wait = 等主脑 / 子脑 / 别的功能 / 外部推进（等待）
+
+
+def blocker_kind(data):
+    """功能挂着的阻塞类型：没阻塞返回 ''；显式 blocker_kind 优先；老数据带 wait_for（--until-done）算 wait，其余缺省 user。"""
+    if not data or not str(data.get('blocker') or '').strip():
+        return ''
+    k = data.get('blocker_kind')
+    if k in BLOCKER_KINDS:
+        return k
+    return 'wait' if data.get('wait_for') else 'user'
+
+
+def set_blocker(data, text, kind='user'):
+    """写 / 清阻塞：blocker_kind 随 blocker 一起写，清空时一起清。"""
+    text = text or ''
+    data['blocker'] = text
+    if text and kind in BLOCKER_KINDS:
+        data['blocker_kind'] = kind
+    else:
+        data.pop('blocker_kind', None)
+    return data
 
 
 def seq_num(key):
@@ -2709,7 +2733,9 @@ def status_text(f, key):
         else:
             lines.append('全部阶段已完成')
     if data.get('blocker'):
-        lines.append(f'阻塞：{data["blocker"]}')
+        bk = blocker_kind(data)
+        lines.append(f'{"等待" if bk == "wait" else "阻塞"}：{data["blocker"]}（blocker_kind={bk}：'
+                     f'{"等别人推进，不用用户动手" if bk == "wait" else "要用户动手"}）')
     hp = seq_dir(f, key) / 'handoff.md'
     if hp.is_file():
         lines.append(f'交接文档：{hp}（写于 {datetime.datetime.fromtimestamp(hp.stat().st_mtime).strftime("%m-%d %H:%M")}）')
@@ -4929,7 +4955,7 @@ def _resume_after_user_reply(conn, r, reply_text='', already_notified_crew=False
     matched = (data.get('auto_block_report') == r['id']) or (f'等用户 #{r["id"]}' in blocker)
     if not matched:
         return unparked
-    data['blocker'] = ''
+    set_blocker(data, '')
     data.pop('auto_block_report', None)
     save_state(f, r['seq_key'], data)
     ch = f'{f["id"]}/{r["seq_key"]}'
@@ -4945,6 +4971,20 @@ def _resume_after_user_reply(conn, r, reply_text='', already_notified_crew=False
 def ask_parked(data):
     """功能是否因执行者请示超时被挂起（ask_park_report 记卡号，blocker 还在）。"""
     return bool(data) and bool(data.get('ask_park_report')) and bool((data.get('blocker') or '').strip())
+
+
+def _sync_park_kind(conn, r, holder):
+    """#44：请示超时挂起后卡被上交（子脑 → 主脑 → 用户），阻塞类型跟着回复人走：到用户手上 = user，否则 wait。"""
+    if not (r.get('film_id') and r.get('seq_key')):
+        return
+    f = film(conn, r['film_id'])
+    data = seq_state(f, r['seq_key']) if f else None
+    if not ask_parked(data) or data.get('ask_park_report') != r['id']:
+        return
+    kind = 'user' if holder == 'executive' else 'wait'
+    if data.get('blocker_kind') != kind:
+        data['blocker_kind'] = kind
+        save_state(f, r['seq_key'], data)
 
 
 def crew_ask_park(conn, now=None):
@@ -4998,7 +5038,9 @@ def crew_ask_park(conn, now=None):
         if not data or seq_done(data) or (data.get('blocker') or '').strip() or not c or c['state'] not in LIVE or c['wrap_reason']:
             continue
         mins = int((now - (r['created_at'] or now)) / 60)
-        data['blocker'] = f'等请示 #{r["id"]} 回复：{_short_text(r["summary"] or r["text"], 40)}'
+        # #44：回复人是用户 = 阻塞（要用户动手）；子脑 / 主脑 = 等待
+        set_blocker(data, f'等请示 #{r["id"]} 回复：{_short_text(r["summary"] or r["text"], 40)}',
+                    'user' if r['holder'] == 'executive' else 'wait')
         data['ask_park_report'] = r['id']
         save_state(f, r['seq_key'], data)
         m['ask_parked_at'] = now
@@ -5032,7 +5074,7 @@ def ask_unpark(conn, r, reply_text='', notified=False):
         return False
     data.pop('ask_park_report', None)
     if (data.get('blocker') or '').startswith(f'等请示 #{r["id"]} '):
-        data['blocker'] = ''
+        set_blocker(data, '')
     save_state(f, r['seq_key'], data)
     ch = f'{f["id"]}/{r["seq_key"]}'
     notice(conn, ch, f'请示 #{r["id"]} 有结果了，已解除挂起' + ('' if data.get('blocker') else '，执行者续做'))
@@ -5139,7 +5181,7 @@ def triage_reports(conn, notify_remind=True, now=None):
                             f = film(conn, r['film_id'])
                             data = seq_state(f, r['seq_key']) if f else None
                             if f and data is not None:
-                                data['blocker'] = f'等用户 #{r["id"]}'
+                                set_blocker(data, f'等用户 #{r["id"]}', 'user')
                                 data['auto_block_report'] = r['id']
                                 save_state(f, r['seq_key'], data)
                                 if not seq_done(data) and not wrote_handoff(c):
@@ -5445,6 +5487,7 @@ def pass_report(conn, rid, cam, note, auto=False, recommend=None, why=None, to_h
         log_event(conn, 'human-card-reassigned', level='warn', film=r['film_id'], seq=r['seq_key'], report=rid, to=up, via='pass')
     conn.execute('UPDATE reports SET holder=?, holder_since=? WHERE id=?', (up, time.time(), rid))
     conn.commit()
+    _sync_park_kind(conn, r, up)
     if r['film_id']:
         if up != 'executive':
             notice(conn, r['film_id'], f'#{rid} 由{who}上交给{LEVEL_LABEL[up]}' + (f'：{note}' if note else ''))
@@ -6675,7 +6718,7 @@ def feature_wait_tick(conn, force=False):
             if not why or not all(w for _, w in why):
                 continue
             desc = '、'.join(f'#{t["num"]} {w}' for t, w in why)
-            data['blocker'] = ''
+            set_blocker(data, '')
             data.pop('wait_for', None)
             save_state(f, s['key'], data)
             ch = f'{f["id"]}/{s["key"]}'
@@ -7882,9 +7925,10 @@ def digest_text(conn, since):
         cnt = {}
         for s in sequences(conn, f):
             data = seq_state(f, s['key'])
-            k = done_label(data) if seq_done(data) else ('阻塞' if (data or {}).get('blocker') else '进行中')
+            bk = blocker_kind(data)
+            k = done_label(data) if seq_done(data) else ({'user': '阻塞', 'wait': '等待'}.get(bk) or '进行中')
             cnt[k] = cnt.get(k, 0) + 1
-            if (data or {}).get('blocker'):
+            if bk == 'user':        # #44：只列要用户动手的阻塞
                 stuck.append(f'{seq_label(f, s["key"])} 阻塞：{data["blocker"]}')
         out.append(f'   - {f["title"]}：' + ('，'.join(f'{k} {v}' for k, v in cnt.items()) or '还没有功能'))
     for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder IN ("producer","assistant")'):
@@ -12711,7 +12755,8 @@ def seq_status(crew, reports_open, data, executive_open, archived=False, waits=N
     if archived:
         return 'archived', '已归档'
     if data and data.get('blocker'):
-        return 'blocked', '阻塞'
+        # #44：要用户动手 = 阻塞；等主脑 / 子脑 / 别的功能 / 外部推进 = 等待
+        return ('wait', '等待') if blocker_kind(data) == 'wait' else ('blocked', '阻塞')
     # #76：wf 结单待审或刚被打回保持「等结单审核」
     if seq_close_pending(data):
         return 'close_pending', '等结单审核'
@@ -12878,6 +12923,12 @@ def seq_detail(status_key, status_label, crew, last, ro, exec_ro, data, waits=No
         detail = '已归档'
     elif status_key == 'blocked':
         detail = f'阻塞：{_short_text((data or {}).get("blocker") or "", 40)}'
+    elif status_key == 'wait':
+        detail = f'等待：{_short_text((data or {}).get("blocker") or "", 40)}'
+        try:
+            since = datetime.datetime.fromisoformat(((data or {}).get('wait_for') or {}).get('at') or '').timestamp()
+        except (TypeError, ValueError):
+            since = None
     elif status_key in ('done', 'closed'):
         ho = (data or {}).get('handoff') or {}
         nxt = str(ho.get('next') or '').strip()
@@ -13450,7 +13501,7 @@ def status_data(conn):
                 status=st[0], status_label=st[1], detail=det, detail_since=det_since,
                 waits=s_waits, waited_by=s_waited_by,
                 crew=crew, last=last, reports=ro, priority=s.get('priority') or 0,
-                blocker=(data or {}).get('blocker', ''), handoff=(data or {}).get('handoff') or {},
+                blocker=(data or {}).get('blocker', ''), blocker_kind=blocker_kind(data), handoff=(data or {}).get('handoff') or {},
                 branch=s.get('branch') or '', set_dir=str(set_dir(f, s['key'])), worktree=feature_worktree(data), summary=(data or {}).get('summary', ''),
                 done=seq_done(data), updated=(data or {}).get('updated_at', ''),
                 seen=seq_flag(conn, f, s['key'], 'seen', data),
@@ -13754,7 +13805,8 @@ def cmd_callsheet(args):
             print(f'  - #{s["num"]} {s["key"]}：{s["title"]}｜' + (f'{names.get(s["account"], s["account"])}｜' if names and s['account'] else '') +
                   (f'阶段 {st["id"]} {st["name"]}·{st["status"]}｜' if st and s['status'] != 'archived' else '') + f'{s["status_label"]}｜{who}' +
                   (f'｜{det}' if show_det else '') +
-                  (f'｜阻塞：{s["blocker"]}' if s['blocker'] and not (show_det and det.startswith('阻塞：')) else '') +
+                  (f'｜{"等待" if s.get("blocker_kind") == "wait" else "阻塞"}：{s["blocker"]}'
+                   if s['blocker'] and not (show_det and det.startswith(('阻塞：', '等待：'))) else '') +
                   (f'｜下一镜：{s["handoff"].get("next")}' if s['handoff'].get('next') and not (show_det and s['status'] in ('done', 'closed')) else ''))
         if not f['sequences']:
             print('  （还没有功能）')
@@ -16223,7 +16275,7 @@ def cmd_seq(args):
     elif args.action == 'block':
         until = getattr(args, 'until_done', None)
         if args.clear:
-            data['blocker'] = ''
+            set_blocker(data, '')
             data.pop('wait_for', None)
         elif until:
             try:
@@ -16235,10 +16287,10 @@ def cmd_seq(args):
                 fail('already_satisfied', '依赖的功能都已完成或归档，不用等：直接继续做',
                      fix='mashu feature status --ref <项目>/<编号>', exit_code=EXIT_RULE)
             labels = '、'.join(f'#{t["num"]}' for t in targets)
-            data['blocker'] = args.text or f'等 {labels} 完成或有新提交'
+            set_blocker(data, args.text or f'等 {labels} 完成或有新提交', 'wait')
             data['wait_for'] = dict(targets=targets, at=now_iso(), text=args.text or '')
         else:
-            data['blocker'] = args.text or ''
+            set_blocker(data, args.text or '', 'wait' if getattr(args, 'wait', False) else 'user')
             data.pop('wait_for', None)
     elif args.action == 'budget':
         try:
@@ -16843,6 +16895,7 @@ def build_parser(include_selfiter=True):
         s.add_argument(f'--{k}')
     s.add_argument('--text'); s.add_argument('--clear', action='store_true')
     s.add_argument('--until-done', dest='until_done', help="block 用：等同项目其他功能完成 / 归档 / 有新提交后自动解除阻塞并唤醒，如 '#30,#32'")
+    s.add_argument('--wait', action='store_true', help='block 用：等主脑 / 子脑 / 别的功能 / 外部服务推进（显示「等待」，不算用户的阻塞）；缺省 = 要用户动手')
     s.add_argument('--budget', help='功能合计 token 预算（如 4000万 / 40M）')
     s.add_argument('--session-budget', help=argparse.SUPPRESS)   # 已取消单会话预算，参数仅为兼容旧命令，忽略
     s.add_argument('--confirm-over', action='store_true', help='存量功能累计已超预算时确认继续')
