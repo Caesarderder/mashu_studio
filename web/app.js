@@ -175,9 +175,12 @@ let gwMeRequest;
 function loadGwMe() {
   if (!REMOTE || GW_ME !== undefined) return gwMeRequest;
   GW_ME = null;
-  gwMeRequest = api('/__gw/me', undefined, 4000).then((j) => {
-    if (j && j.username) { GW_ME = j; renderSide(); }
-  }).catch(() => {});
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 4000);
+  gwMeRequest = fetch('/__gw/me', { credentials: 'same-origin', cache: 'no-store', redirect: 'error', signal: ctl.signal })
+    .then((res) => res.ok ? res.json() : null).then((j) => {
+      if (j && j.username) { GW_ME = j; renderSide(); }
+    }).catch(() => {}).finally(() => clearTimeout(timer));
   return gwMeRequest;
 }
 const GW_ROLE = { admin: '管理员', member: '开发者', guest: '访客' };
@@ -6769,7 +6772,11 @@ function syncStatus(part, notice) {
 }
 function restoreChatCache(owner, cache) {
   cacheOwner = owner;
-  if (!cache || cache.owner !== owner || Date.now() - cache.savedAt > 12 * 3600 * 1000) return;
+  if (!cache) return;
+  if (cache.owner !== owner || Date.now() - cache.savedAt > 12 * 3600 * 1000) {
+    try { sessionStorage.removeItem(CHAT_CACHE_KEY); } catch { /* 隐私模式 */ }
+    return;
+  }
   if (!stateLoaded && cache.state) state = { ...state, ...cache.state };
   if (!messagesSynced && !messagesRequest && cache.messages?.length) {
     messages = cache.messages;
@@ -6783,6 +6790,7 @@ function saveChatCache() {
   if (!cacheOwner || cacheTimer) return;
   cacheTimer = setTimeout(() => {
     cacheTimer = null;
+    if (!cacheOwner) return;
     const { films, cameras, assistant, stages, desks, reads, stage_names } = state;
     const snapshot = { owner: cacheOwner, savedAt: Date.now(), state: { films, cameras, assistant, stages, desks, reads, stage_names },
       messages, complete: messagesSynced || !!lastId };
