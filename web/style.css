@@ -1612,22 +1612,53 @@ details.sd-sec summary { cursor: pointer; }
 .df-r.all { color: var(--accent); font-weight: 600; }
 .df-acts { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; font-size: 13px; }
 
-/* 模型池（#4 + #14）：预设管理、角色默认与各家账号 */
-.pr-card { margin: 2px 0 14px; }
-.acct-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 10px; }
-.acct-sections { margin: 0; }
+/* 模型池：分区和主操作共用工具栏，预设用分隔线组织。 */
+.acct-title h2 { margin: 0 0 8px; }
+.acct-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+.acct-sections { display: flex; align-items: stretch; gap: 16px; }
+.acct-sections button { min-height: 44px; padding: 0 2px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--muted); font-size: var(--text-body); }
+.acct-sections button.active { border-bottom-color: var(--accent); color: var(--text); font-weight: 600; }
+.acct-bar > .btn { margin-bottom: 4px; }
 .rp-refresh > span { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; }
-.vd-h.pr-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: nowrap; gap: 12px; }
-.vd-h.pr-head > button { flex: none; }
-.pr-list { display: flex; flex-direction: column; gap: 6px; }
-.pr-row { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--card-2, transparent); }
-.pr-ord { display: flex; gap: 2px; }
-.pr-ord .btn { padding: 2px 6px; min-width: 24px; }
-.pr-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
-.pr-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13.5px; }
-.pr-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
-.pr-fb { color: var(--accent); }
-.pr-acts { display: flex; gap: 6px; flex-wrap: wrap; }
+.pr-list { margin-bottom: 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--card); }
+.pr-empty { padding: 16px; }
+.pr-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px 16px; align-items: center; padding: 14px 16px; }
+.pr-row + .pr-row { border-top: 1px solid var(--line); }
+.pr-main { display: grid; gap: 4px; min-width: 0; }
+.pr-name, .pr-meta { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 10px; overflow-wrap: anywhere; }
+.pr-name { font-size: var(--text-title); line-height: 1.35; }
+.pr-roles { color: var(--text-2); font-size: var(--text-meta); padding: 2px 6px; border-radius: 4px; background: var(--card-2); }
+.pr-name .ac-tag { margin-left: 0; }
+.pr-meta { color: var(--muted); font-size: var(--text-ui); line-height: 1.45; }
+.pr-model, .pr-value { color: var(--text-2); }
+.pr-tools, .pr-ord, .pr-acts { display: flex; align-items: center; }
+.pr-tools { gap: 10px; }
+.pr-acts { gap: 4px; }
+
+/* 触屏按压用轻微缩放反馈，避免浏览器高亮和驻留的悬停底色。 */
+:is(#acctPage, .acct-dialog) :is(button, summary) { -webkit-tap-highlight-color: transparent; touch-action: manipulation; }
+:is(#acctPage, .acct-dialog) button { transition: transform .08s var(--ease); }
+:is(#acctPage, .acct-dialog) .btn { background: var(--card); color: var(--text); border-color: var(--line); box-shadow: none; }
+:is(#acctPage, .acct-dialog) .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+:is(#acctPage, .acct-dialog) .btn.danger { color: var(--red); border-color: var(--line); }
+#acctPage .pr-icon { width: 32px; padding: 0; border-color: transparent; background: transparent; color: var(--muted); }
+#acctPage .pr-icon[data-preset-del] { color: var(--red); }
+#acctPage [data-preset-move="up"] .ic { transform: rotate(180deg); }
+#acctPage .pr-edit { border-color: transparent; background: transparent; }
+#acctPage .chat-fold > summary { color: var(--text-2); }
+#acctPage .ac-row { background: transparent; }
+@media (hover: hover) and (pointer: fine) {
+  :is(#acctPage, .acct-dialog) button:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; }
+}
+@media (pointer: coarse) {
+  :is(#acctPage, .acct-dialog) .btn { min-height: 44px; }
+  #acctPage .pr-icon { width: 44px; }
+  #acctPage .chat-fold > summary { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  :is(#acctPage, .acct-dialog) button { transition: none; }
+  :is(#acctPage, .acct-dialog) button:active:not(:disabled) { transform: none; }
+}
 .ac-tag.bad { color: var(--red); border-color: var(--red); }
 .rp-grid { display: grid; grid-template-columns: repeat(3, minmax(180px, 1fr)); gap: 10px; }
 .rp-item { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--muted); }
@@ -1639,7 +1670,6 @@ details.sd-sec summary { cursor: pointer; }
 .ep-grid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
 .ep-grid label[hidden], .api-form label[hidden], .kick-exec select[hidden] { display: none !important; }
 .exec-picker select { height: 30px; padding: 0 6px; border: 1px solid var(--line); border-radius: 7px; background: var(--card); color: var(--text); font-size: 12.5px; }
-@media (max-width: 720px) { .rp-grid { grid-template-columns: 1fr; } .pr-row { grid-template-columns: 1fr; } }
 
 #acctPage { max-width: 1180px; }
 .vd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(520px, 1fr)); gap: 14px; margin: 10px 0 14px; }
@@ -2691,12 +2721,7 @@ body.is-tab-dragging * {
   grid-template-columns: repeat(auto-fill, minmax(min(100%, 440px), 1fr));
 }
 @container pane (max-width: 720px) {
-  .vd-h.pr-head { align-items: flex-start; }
   .rp-grid { grid-template-columns: 1fr; }
-  .pr-row { grid-template-columns: auto 1fr; gap: 6px; }
-  .pr-main { grid-column: 1 / -1; grid-row: 1; }
-  .pr-acts { justify-content: flex-end; }
-  .pr-name, .pr-meta { overflow-wrap: anywhere; }
   .vd-card .ac-row,
   .ac-row {
     grid-template-columns: 38px 1fr auto;
@@ -2707,10 +2732,16 @@ body.is-tab-dragging * {
   .vd-qr { grid-template-columns: minmax(76px, 110px) minmax(56px, 1fr) 54px auto; gap: 6px; font-size: 12px; }
 }
 @container pane (max-width: 440px) {
+  .pr-row { grid-template-columns: minmax(0, 1fr); gap: 3px; padding: 10px 12px 4px; }
+  .pr-tools { justify-content: space-between; margin-inline: -6px; }
   .vd-card { padding: 10px 11px; }
-  .vd-qr { grid-template-columns: 1fr auto; row-gap: 3px; }
-  .vd-qr .vd-bar { grid-column: 1 / -1; }
-  .vd-h.pr-head { flex-wrap: wrap; }
+  .vd-card .ac-row, .vd-card .ac-row.one { grid-template-columns: max-content minmax(0, 1fr) auto; padding-inline: 0; border-radius: 0; }
+  .vd-card .ac-row + .ac-row { border-top: 1px solid var(--line); padding-top: 8px; }
+  .vd-card .ac-name { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
+  .vd-qr { grid-template-columns: minmax(0, 1fr) auto; row-gap: 4px; }
+  .vd-qr .vd-bar { grid-column: 1 / -1; grid-row: 2; }
+  .vd-qr b:not(.vd-unk) { grid-column: 2; grid-row: 1; }
+  .vd-qr .vd-bar + b + .q-dim { grid-column: 1 / -1; }
 }
 
 /* 5) 自迭代（#view-selfiter）：日期支持横向滚动，详细数据按需查看 */
