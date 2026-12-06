@@ -4141,7 +4141,8 @@ def codex_cmd(conn, c, cwd, sid, as_file, no_prompt, exec_override=None):
     pref = (dict(provider='codex', model=exec_override.get('model') or '', effort=exec_override.get('effort') or '', speed=exec_override.get('speed', ''))
             if exec_override else session_pref(conn, c, 'codex'))
     cmd = [cfg('codex')] + (['resume', sid] if sid else [])
-    cmd += ['--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-C', str(cwd)]
+    # 受管会话依赖麻薯的 hooks 回传回复和拦截工具调用，不继承桌面端的关闭设置。
+    cmd += ['--enable', 'hooks', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-C', str(cwd)]
     for d in extra_dirs(conn, c):
         cmd += ['--add-dir', str(d)]
     if pref['model']:
