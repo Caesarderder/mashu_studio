@@ -2044,15 +2044,18 @@ ${esc(pl.label)} 模型${nowModel ? `（现在：${esc(nowModel)}）` : ''}。�
           <option value="off" ${!eff.code ? 'selected' : ''}>Code 关</option><option value="on" ${eff.code ? 'selected' : ''}>Code 开</option></select></label>`}
       ${ctx != null ? `<span class="sp-ctx ${ctxLvl(ctx)}" title="上下文 ${pct(ctx)}（75% 会被要求交接）"><i style="--p:${Math.round(ctx * 100)}"></i>上下文 ${Math.round(ctx * 100)}%</span>` : ''}
     </div>
-    <button class="btn ${detailOn ? 'on' : ''}" data-detail title="详细：像 Claude Code 终端一样显示工具参数、子代理、后台任务、待办、思考和状态栏">${icon('terminal', 15)}<span class="bt">${detailOn ? '详细' : '简洁'}</span></button>
+    <button class="btn ${detailOn ? 'on' : ''}" data-detail aria-pressed="${detailOn}" title="切换会话诊断：模型状态、工具参数、后台任务和待办">${icon('terminal', 15)}<span class="bt">会话诊断</span></button>
     ${buttons ? `<button class="btn" data-sess="handoff" title="交接：让它整理交接文档（handoff.md），然后在原窗格换新会话接着做" ${cam && cam.alive ? '' : 'disabled'}>${icon('swap', 15)}<span class="bt">交接</span></button>
       <button class="btn" data-sess="new-session" title="新会话：选择预设并新开一个会话，不带上一段对话、不读交接">${icon('sparkle', 15)}<span class="bt">新会话</span></button>` : ''}</div>`;
 }
 function headStatus(ch, k, extra = '', detail = '') {
   const isLive = liveBusy(ch);
-  const txt = detail || (isLive ? liveText(ch) : ST[k]);
+  const full = detail || (isLive ? liveText(ch) : ST[k]);
+  const active = live[ch];
+  const compact = isMobile() && isLive && !active.health && !(active.stalled_min >= STALL_HINT_MIN);
+  const txt = compact ? (active.text ? '正在回复' : '正在处理') : full;
   const tone = detailTone(k, isLive);
-  return `<div class="s">${sdot(isLive ? liveKey(ch) : k)}<span class="st-t ${tone}" title="${esc(txt)}">${esc(txt)}</span>${extra}</div>`;
+  return `<div class="s">${sdot(isLive ? liveKey(ch) : k)}<span class="st-t ${tone}" title="${esc(full)}">${esc(txt)}</span>${extra}</div>`;
 }
 function renderProjectBoard(project) {
   let board = $('#projectBoard');
@@ -2084,7 +2087,7 @@ function renderHead() {
       <div class="meta"><div class="t">麻薯 · 主脑</div>
         ${headStatus(MAIN, ak, '<span class="sub">· 主对话 · 项目管理</span>', aDet)}</div>
       <div class="head-acts">${sessCtl(MAIN, 'assistant', a, true)}</div>`;
-    input.placeholder = '和麻薯说点什么… Enter 发送，Shift+Enter 换行';
+    input.placeholder = '和麻薯说点什么…';
     return;
   }
   const [f, s] = seqOf(current);
@@ -2101,7 +2104,7 @@ function renderHead() {
       ${p ? `<button class="btn" data-cam="producer-off" data-film="${esc(f.id)}" title="关掉子脑会话，有事会自动叫醒">${icon('moon', 15)}<span class="bt">休息</span></button>` :
         `<button class="btn" data-cam="producer-call" data-film="${esc(f.id)}" title="叫醒子脑">${icon('sun', 15)}<span class="bt">叫醒</span></button>`}
       <button class="btn primary" data-pitch="${esc(f.id)}" title="给这个项目开新功能">${icon('plus', 15)}<span class="bt">新功能</span></button></div>`;
-    input.placeholder = `和 ${f.title} 的子脑说… Enter 发送`;
+    input.placeholder = '给子脑发消息…';
     return;
   }
   const c = s.crew;
@@ -2118,7 +2121,7 @@ function renderHead() {
     <div class="head-acts">${sessCtl(ref, 'crew', c, false)}
     ${k === 'archived' ? `<button class="btn" data-cam="unarchive" data-ref="${esc(ref)}" title="移回左栏列表">${icon('undo', 14)}<span class="bt">取消归档</span></button>` : `<button class="btn" data-cam="archive" data-ref="${esc(ref)}" title="收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 14)}<span class="bt">归档</span></button>`}
     <button class="btn" data-cam="retake" data-ref="${esc(ref)}" title="换一个新执行者重来">${icon('restart', 14)}<span class="bt">重启</span></button></div>`;
-  input.placeholder = `直接对这个功能的执行者说…（没有在运行的会自动启动）`;
+  input.placeholder = '给执行者发消息…';
 }
 
 // ---------- 消息 ----------
@@ -2362,8 +2365,15 @@ function cardActions(r) {
 const openDetails = new Set();
 document.addEventListener('toggle', (ev) => {
   const k = ev.target.dataset?.dkey;
-  if (k) { if (ev.target.open) openDetails.add(k); else openDetails.delete(k); }
+  if (k && ev.target.isConnected) { if (ev.target.open) openDetails.add(k); else openDetails.delete(k); }
 }, true);
+document.addEventListener('click', (ev) => {
+  const fold = ev.target.closest('.chat-fold > summary')?.parentElement;
+  if (!fold) return;
+  // 原生 toggle 事件可能晚于下一次刷新，先记住这次点击的展开状态。
+  if (fold.open) openDetails.delete(fold.dataset.dkey);
+  else openDetails.add(fold.dataset.dkey);
+});
 function detailsOpen(k) { return openDetails.has(k) ? 'open' : ''; }
 function goLink(attrs, label = '查看') { return `<a class="card-go" ${attrs}>${label}${icon('arrow-r', 13)}</a>`; }
 function renderCard(m) {
@@ -2486,9 +2496,33 @@ function renderMsg(m) {
     const opts = qm[1].split(/\s*[|｜]\s*/).filter(Boolean).slice(0, 6);
     quick = `<div class="quick">${opts.map((o) => `<button class="btn opt" ${live ? '' : 'disabled'} data-quick="${esc(o)}">${esc(o)}</button>`).join('')}</div>`;
   }
+  // 长回复优先保留开头的结论。遇到代码、表格等结构时，正文整体保留在折叠区。
+  const reply = text.trim();
+  let body;
+  if (m.kind === 'reply' && ['assistant', 'producer', 'crew'].includes(m.sender)
+      && (reply.length > 200 || reply.split(/\r?\n/).filter((line) => line.trim()).length > 6)
+      && !/^!?\[[^\n]*\]\([^\n]*\)$/.test(reply)) {
+    const opening = reply.match(/^([^\r\n]{12,112})\r?\n(?:[ \t]*\r?\n|(?=[ \t]*(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|>|\x60{3}|\|)))/);
+    const lead = opening && !/^(?:#{1,6}\s|[-*+]\s|\d+[.)]\s|[>|]|!\[)|\x60{3}/.test(opening[1]) ? opening[1] : '';
+    const key = `reply:${m.id}`;
+    let preview = lead ? `<div class="reply-lead">${mdCardRefs(lead, m.sender)}</div>` : '';
+    if (!lead) {
+      const line = reply.split(/\r?\n/, 1)[0];
+      if (!/^(?:[|]|!\[|\x60{3})/.test(line)) {
+        const template = document.createElement('template');
+        template.innerHTML = md(line);
+        const excerpt = template.content.textContent.trim();
+        if (excerpt) preview = `<div class="reply-preview">${esc(excerpt)}</div>`;
+      }
+    }
+    const rest = lead ? reply.slice(opening[0].length).trimStart() : reply;
+    body = `${preview}<details class="chat-fold reply-fold${lead ? '' : ' reply-full'}" data-dkey="${key}" ${detailsOpen(key)}>
+      <summary>${icon('chev-r', 14)}<span class="fold-closed">${lead ? '查看详情' : '查看完整回复'}</span><span class="fold-open">收起详情</span></summary>
+      <div class="reply-detail">${mdCardRefs(rest, m.sender)}</div></details>`;
+  } else body = mdCardRefs(text, m.sender);
   return `<div class="msg ${m.kind === 'forward' ? 'small' : ''} ${m.sender}">${avOf(m)}<div class="body">
     ${whoLine(name, role, m.ts, `${tag ? `<span class="tag gold">${tag}</span>` : ''}${copyBtn(m)}`)}
-    <div class="bubble">${mdCardRefs(text, m.sender)}</div>${galleryHtml(text)}${imgStripHtml(imagesOf(m).filter((p) => !text.includes(p)), 'msg-imgs')}${quick}</div></div>`;
+    <div class="bubble">${body}</div>${galleryHtml(text)}${imgStripHtml(imagesOf(m).filter((p) => !text.includes(p)), 'msg-imgs')}${quick}</div></div>`;
 }
 function copyBtn(m) { return `<button class="msg-copy" data-copymsg="${m.id}" title="复制这条">${icon('copy', 12)}复制</button>`; }
 function renderEvent(m) {
@@ -2686,6 +2720,7 @@ function renderMessages(stick) {
 const liveTools = {};   // 频道 → [{name, done}]
 function trackLive() {
   for (const ch of Object.keys(liveTools)) if (!liveBusy(ch)) delete liveTools[ch];
+  for (const key of openDetails) if (key.startsWith('live:') && !live[key.slice(5)]) openDetails.delete(key);
   for (const [ch, l] of Object.entries(live)) {
     if (l.waiting) continue;
     const list = liveTools[ch] || (liveTools[ch] = []);
@@ -2760,38 +2795,40 @@ function liveHtml(l) {
   if (!l) return '';
   const m = { sender: l.role, film_id: l.film_id, camera_name: l.name };
   const [name] = l.role === 'crew' ? [`「${l.name || ''}」`] : whoOf(m);
-  const st = liveText(current);
   const got = liveGotText(l);
   const hasServerTools = Array.isArray(l.tools) && l.tools.length > 0;
-  const hasDetailPanel = !!(detailOn && detailData && camOfChannel(current)?.id === detailFor);
-  const shown = hasDetailPanel ? [] : (hasServerTools
+  const shown = hasServerTools
     ? l.tools.slice(-8).map((t) => ({ name: toolName(t.name), detail: t.detail || '', state: t.state || 'done' }))
-    : (liveTools[current] || []).slice(-8).map((t) => ({ name: t.name, detail: '', state: t.done ? 'done' : 'doing' })));
+    : (liveTools[current] || []).slice(-8).map((t) => ({ name: t.name, detail: '', state: t.done ? 'done' : 'doing' }));
   const totalTools = hasServerTools ? Math.max(l.tools_total || 0, shown.length) : (liveTools[current] || []).length;
   const lvIcon = (s) => s === 'doing' ? icon('loader', 14, 'spin') : (s === 'error' ? icon('x', 14) : icon('check', 14));
   const lvSt = (s) => s === 'doing' ? '进行中' : (s === 'error' ? '出错' : '已完成');
+  const key = `live:${current}`;
   return `<div class="msg ${l.role} live" id="liveMsg">${avOf(m)}<div class="body">
-    <div class="who"><b>${esc(name)}</b><span class="sep">·</span><span>${l.waiting ? '排队中' : '正在执行'}</span>${l.waiting ? '' : `<span class="sep">·</span><a class="term-link" data-screen title="看它的终端画面">看终端</a>`}</div>
+    <div class="who"><b>${esc(name)}</b></div>
     <div class="bubble live-card">
       ${healthBanner(l)}
-      <div class="lv-title"><span>${esc(st)}</span><span class="dots"><i></i><i></i><i></i></span>
-        ${l.waiting ? '' : `<button class="live-stop" data-interrupt title="打断这一轮，会话不关">${icon('stop', 11)}打断 <span class="kbd">Esc</span></button>`}</div>
-      ${got ? `<div class="lv-got">收到：${esc(got)}</div>` : ''}
+      <div class="lv-title"><span>${l.waiting ? '等待接收' : l.text ? '正在回复' : '正在处理'}</span><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
       ${livePendingHtml(l)}
-      ${shown.length ? `<div class="lv-tools">${totalTools > shown.length ? `<div class="lv-more">前面还用过 ${totalTools - shown.length} 次工具</div>` : ''}${shown.map((t) =>
-        `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}
-      ${imgStripHtml(l.images, 'lv-imgs')}
-      ${liveThinkingHtml(l)}
       ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
+      ${!l.waiting || got ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${detailsOpen(key)}>
+        <summary>${icon('chev-r', 14)}工作过程${totalTools ? `<span class="fold-count">${totalTools} 次工具调用</span>` : ''}</summary>
+        ${l.waiting ? '' : `<div class="lv-process-head"><span>${esc(liveText(current))}</span><button class="term-link" type="button" data-screen>看终端</button></div>`}
+        ${got ? `<div class="lv-got">收到：${esc(got)}</div>` : ''}
+        ${liveThinkingHtml(l)}
+        ${shown.length ? `<div class="lv-tools">${totalTools > shown.length ? `<div class="lv-more">前面还用过 ${totalTools - shown.length} 次工具</div>` : ''}${shown.map((t) =>
+          `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}
+        ${imgStripHtml(l.images, 'lv-imgs')}
+      </details>` : ''}
     </div></div></div>`;
 }
 function healthBanner(l) {
   if (l.waiting) return '';
   const since = l.health_at ? `，从 ${new Date(l.health_at * 1000).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })} 开始` : '';
   if (l.health === 'apierr') return `<div class="lv-health bad">${icon('x', 14)}<div><b>${esc(l.health_note || 'API 报错')}</b>
-    <span>多半是网络或接口不稳定${since}。麻薯会自动让它继续（最多 3 次）；一直不好就点「看终端」确认，或打断后再发一句「继续」。</span></div></div>`;
+    <span>网络或接口可能不稳定${since}。麻薯会自动重试（最多 3 次）。可展开「工作过程」看终端，或打断后再发「继续」。</span></div></div>`;
   if (l.health === 'stuck') return `<div class="lv-health bad">${icon('x', 14)}<div><b>${esc(l.health_note || '可能卡住了')}</b>
-    <span>屏幕和对话记录都没有变化${since}。如果它在跑渲染、构建这类长命令可以等；否则点「看终端」确认，或打断后再发一句「继续」。</span></div></div>`;
+    <span>屏幕和对话记录都没有变化${since}。可展开「工作过程」看终端，或打断后再发「继续」。</span></div></div>`;
   if (l.stalled_min >= STALL_HINT_MIN) return `<div class="lv-health warn">${icon('loader', 14, 'spin')}<div><b>已经 ${l.stalled_min} 分钟没有新动静</b>
     <span>可能在跑长命令，也可能在等接口；到 15 分钟还没动静会标「可能卡住」并提醒你。</span></div></div>`;
   return '';
@@ -2816,7 +2853,7 @@ function renderLive() {
 }
 
 // ---------- 「详细」模式：Claude Code 终端里能看到的信息（/api/session，每 2 秒拉一次） ----------
-let detailOn = load('mashu.detail', '1') !== '0';
+let detailOn = load('mashu.detail', '0') === '1';
 let detailData = null, detailFor = null, detailTimer = null;
 function pollDetail() {
   clearTimeout(detailTimer);
@@ -2884,7 +2921,10 @@ function detailHtml(d) {
   const tdHtml = td.length ? `<div class="sd-sec"><div class="sd-h">待办</div>
     ${td.map((x) => `<div class="sd-todo ${esc(x.state)}">${x.state === 'completed' ? '☑' : x.state === 'in_progress' ? '◐' : '☐'} ${esc(x.text)}</div>`).join('')}</div>` : '';
   const th = d.thinking ? `<details class="sd-sec sd-think"><summary class="sd-h">思考片段</summary><div class="sd-think-t">${esc(d.thinking)}</div></details>` : '';
-  return `<div class="sess-detail" id="sessDetail"><div class="sd-stat">${stat || '<span class="sd-chip">状态栏还没报上来</span>'}</div>${turn}${agHtml}${shHtml}${tdHtml}${toolsHtml}${th}</div>`;
+  const key = `diagnostics:${current}`;
+  return `<details class="sess-detail chat-fold" id="sessDetail" data-dkey="${esc(key)}" ${detailsOpen(key)}>
+    <summary>${icon('chev-r', 14)}会话诊断</summary>
+    <div class="sd-content"><div class="sd-stat">${stat || '<span class="sd-chip">状态栏还没报上来</span>'}</div>${turn}${agHtml}${shHtml}${tdHtml}${toolsHtml}${th}</div></details>`;
 }
 function renderDetail() {
   const box = $('#messages');
@@ -5468,7 +5508,11 @@ async function camAction(btn) {
     toast(d.result); await refresh();
   } catch (e) { toast(e.message); } finally { btn.disabled = false; }
 }
-function autosize() { const t = $('#input'); t.style.height = 'auto'; t.style.height = Math.min(200, t.scrollHeight) + 'px'; }
+function autosize() {
+  const input = $('#input');
+  input.style.height = '';
+  if (input.value) input.style.height = `${input.scrollHeight + input.offsetHeight - input.clientHeight}px`;
+}
 
 // ---------- 聊天框：附件（粘贴 / 拖进来 / 附件按钮）、打断、斜杠命令、草稿 ----------
 let attach = [];   // {id, name, size, mime, image, path, url, status: up|ok|err, job}
@@ -6527,7 +6571,6 @@ document.addEventListener('click', (ev) => {
   if (cc) { const code = cc.parentElement.querySelector('pre code'); if (code) navigator.clipboard?.writeText(code.textContent).then(() => toast('已复制'), () => {}); return; }
   const cm = ev.target.closest('[data-copymsg]');
   if (cm) { const m = messages.find((x) => x.id === Number(cm.dataset.copymsg)); if (m) navigator.clipboard?.writeText(m.text).then(() => toast('已复制'), () => {}); }
-  if (ev.target.closest('[data-interrupt]')) return interruptNow();
   if (ev.target.closest('[data-screen]')) { const c = camOfChannel(current); return c && c.alive ? zoom(c.id) : toast('这个对话现在没有运行中的会话'); }
   const mu = ev.target.closest('[data-mute]');
   if (mu) return muteReport(mu.dataset.mute);
