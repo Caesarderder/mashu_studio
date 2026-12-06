@@ -830,7 +830,8 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
   if (nextVis.has('notes') && !prevVis.has('notes') && typeof renderNotes === 'function') renderNotes();
   else if (nextVis.has('notes')) remeasureNotes();
   if (nextVis.has('board') && !prevVis.has('board') && typeof renderBoard === 'function') renderBoard();
-  if (nextVis.has('wall') && !prevVis.has('wall') && typeof renderWall === 'function') renderWall();
+  if (nextVis.has('wall') && !prevVis.has('wall')) { renderWall(); refreshScreens(); }
+  if (!nextVis.has('wall') && prevVis.has('wall')) refreshScreens();
   if (nextVis.has('accounts') && !prevVis.has('accounts') && typeof renderAccounts === 'function') renderAccounts();
   if (nextVis.has('decisions') && !prevVis.has('decisions') && typeof renderDecisions === 'function') renderDecisions();
   if (nextVis.has('budget') && !prevVis.has('budget') && typeof renderBudget === 'function') renderBudget();
@@ -1534,14 +1535,31 @@ function todayUsageSummary() {
   }
   return { tokens, cost: hasCost && cost > 0 ? cost : null };
 }
+function providerHasUsage(prov) {
+  const limits = state.limits || {};
+  const quota = limits[prov] || (prov === 'claude' ? limits : {});
+  // 左下角只展示可核对的用量。额度为 0% 是有效记录，缺字段才表示未知。
+  if (prov === 'gemini') return quota.available && geminiQuotaReal(quota);
+  if (prov === 'opencode') return Number(quota.today) > 0 || Number(quota.week) > 0;
+  if (prov === 'codex') {
+    const configured = cliAccts('codex');
+    const accounts = configured.length ? configured : (quota.accounts || []);
+    const samples = accounts.length ? accounts.filter((a) => !a.disabled && (!a.status || a.status === 'ok') && a.kind !== 'api' && a.quota?.billing !== 'usage').map((a) => a.quota || {}) : [quota];
+    return samples.some((q) => codexLiveWin(q.five_hour)?.used_percentage != null || codexLiveWin(q.seven_day)?.used_percentage != null);
+  }
+  return quota.five_hour?.used_percentage != null || quota.seven_day?.used_percentage != null;
+}
+function providerInUse(prov) {
+  return slotsForProv(prov).used > 0 || (state.cameras || []).some((c) => c.alive && c.provider === prov);
+}
 function sideFootHtml() {
   const L = state.limits || {};
   const claude = L.claude || (L.five_hour || L.seven_day ? L : null);
   const cards = [
-    renderClaudeCard(claude),
-    renderCodexCard(L.codex),
-    renderGeminiCard(L.gemini),
-    renderOpenCodeCard(L.opencode),
+    providerInUse('claude') || providerHasUsage('claude') ? renderClaudeCard(claude) : '',
+    providerInUse('codex') || providerHasUsage('codex') ? renderCodexCard(L.codex) : '',
+    providerInUse('gemini') || providerHasUsage('gemini') ? renderGeminiCard(L.gemini) : '',
+    providerInUse('opencode') || providerHasUsage('opencode') ? renderOpenCodeCard(L.opencode) : '',
   ].join('');
   const tu = todayUsageSummary();
   const tokHtml = `今日 <b>${esc(fmtTok(tu.tokens || 0))}</b>${tu.cost ? ` · <b>$${Number(tu.cost).toFixed(2)}</b>` : ''}`;
@@ -1551,7 +1569,7 @@ function sideFootHtml() {
   const execTip = '当前在跑执行者（不限并发）' + (byAcct.length ? '\n' + byAcct.map((x) => `${x.label}：${x.used} 个在跑`).join('\n') : '');
   const desks = state.desks || { used: 0, max: 3 };
   const reads = state.reads && state.reads.used ? ` · 只读 ${state.reads.used}/${state.reads.max}` : '';
-  return `<div class="qf-wrap">${cards}</div>
+  return `${cards ? `<div class="qf-wrap">${cards}</div>` : ''}
     <div class="qf-sum">
       <span class="qf-st" title="${esc(tokTip)}">${tokHtml}</span>
       <span class="qf-st" title="${esc(execTip)}">在跑 <b>${st.used || 0}</b></span>
@@ -1650,8 +1668,14 @@ document.addEventListener('click', (ev) => {
   if (goBtn) {
     const prov = goBtn.dataset.qpopGo;
     closeQuotaPop();
+    closeDrawer();
+    acctSection = 'providers';
     setView('accounts');
-    requestAnimationFrame(() => { const card = $(`#vd-${prov}`); if (card) card.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); });
+    renderAccounts();
+    const card = document.getElementById(`vd-${prov}`);
+    const group = card?.closest('details');
+    if (group) { openDetails.add(group.dataset.dkey); group.open = true; }
+    if (card) flashTo(card.id);
     return;
   }
   const card = ev.target.closest('[data-quota-pop]');
@@ -1686,7 +1710,8 @@ function renderSide() {
   const q = query.trim().toLowerCase();
   const hit = (...xs) => !q || xs.join(' ').toLowerCase().includes(q);
   const pass = (k) => inFilter(k);
-  // 麻薯：主脑（主对话，管项目）+ 每个项目一个子脑
+  const showingMatches = Boolean(q || sideFilter);
+  // 1. 主脑入口
   const aState = needOf(inboxOf(null)) || camState(a, 'off');
   const aLive = liveBusy(MAIN);
   const aDet = compactSideDetail(a?.detail || state.assistant_detail || '', a?.detail_since ?? state.assistant_detail_since, aState, MAIN);
@@ -1702,7 +1727,8 @@ function renderSide() {
   if ($('#assistantItem')._html !== boxHtml) { $('#assistantItem').innerHTML = boxHtml; $('#assistantItem')._html = boxHtml; applyTheme(); }
 
   const html = [];
-  const archAll = [];      // 各项目的已归档功能：统一收到侧栏最下面一个小列表，不占注意力
+  // 2. 项目与功能：已读结果收起，未读、当前会话和筛选结果保留在列表
+  const archAll = [];
   for (const f of state.films) {
     const all = f.sequences.map((s) => {
       const k = seqStateKey(f, s);
@@ -1712,7 +1738,7 @@ function renderSide() {
       .sort((x, y) => (ST_RANK[x[1]] ?? 9) - (ST_RANK[y[1]] ?? 9));
     const bk = brainState(f);
     if ((q || sideFilter) && !seqs.length && !(pass(bk) && hit(f.title, f.id))) continue;
-    const open = !collapsed[f.id] || !!sideFilter;
+    const open = !collapsed[f.id] || showingMatches;
     const nRun = all.filter(([, k]) => ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
     const nLive = all.filter(([, , k]) => k !== 'archived').length;   // 已归档的不计数、不算未读
     const nDone = all.filter(([s, , k]) => k === 'done' && !s.blocker && (!s.check_review || s.check_review.status !== 'pending')).length;
@@ -1732,9 +1758,6 @@ function renderSide() {
       </div>
       ${fDet.text ? `<div class="fh-detail ${fTone}" title="${esc(fDet.full)}"><span class="st-dt">${esc(fDet.text)}</span>${fDet.age ? `<span class="st-age">${esc(fDet.age)}</span>` : ''}</div>` : ''}</div>`);
     if (!open) { html.push('</div>'); continue; }
-    if (nDone > 0) {
-      html.push(`<div class="film-bulk"><button class="bulk-arch-btn" data-cam="archive-all-done" data-film="${esc(f.id)}" title="一键归档本项目全部已完成的功能">${icon('archive', 12)}<span>归档全部已完成（${nDone}）</span></button></div>`);
-    }
     const seqRow = ([s, , k]) => {
       const ch = `${f.id}/${s.key}`;
       const c = s.crew;
@@ -1756,22 +1779,41 @@ function renderSide() {
     };
     const arch = seqs.filter((x) => x[1] === 'archived').sort((x, y) => (y[0].archived_at || 0) - (x[0].archived_at || 0));   // 归档越晚越靠上
     const cur = seqs.filter((x) => x[1] !== 'archived');
-    if (acctsOf(f)) {        // 按账号分组：组标题 + 计数，可收起
-      for (const [a, items] of acctGroups(f, cur, (x) => x[0])) {
-        if (!items.length && (q || sideFilter)) continue;
+    const completed = new Set(showingMatches ? [] : cur.filter(([s, displayState, k]) => {
+      const ch = `${f.id}/${s.key}`;
+      return k === 'done' && displayState === 'done' && ch !== current && !unseenDone(s) && !unreadList(ch).length;
+    }));
+    const active = cur.filter((row) => !completed.has(row));
+    if (acctsOf(f)) {
+      for (const [a, items] of acctGroups(f, active, (x) => x[0])) {
+        if (!items.length) continue;
         const ak = `acct:${f.id}:${a.id}`;
-        const aOpen = !collapsed[ak] || !!q;
+        const aOpen = !collapsed[ak] || showingMatches;
         html.push(`<div class="acct-head" data-toggle="${esc(ak)}" title="${esc(a.account ? `账号「${a.account}」` : a.name)} · ${aOpen ? '收起' : '展开'}">
           <span class="caret ${aOpen ? 'open' : ''}">${icon('chev-r', 11)}</span>${acctDot(f, a.id)}<span>${esc(a.name)}</span><b>${items.length}</b></div>`);
         if (aOpen) items.forEach(seqRow);
       }
-    } else cur.forEach(seqRow);
+    } else active.forEach(seqRow);
+    if (completed.size || nDone) {
+      const key = `side-done:${f.id}`;
+      html.push(`<details class="chat-fold side-done" data-dkey="${esc(key)}" ${detailsOpen(key)}><summary>${icon('chev-r', 11)}${completed.size ? `已读完成（${completed.size}）` : '归档已完成'}</summary>`);
+      if (acctsOf(f)) {
+        for (const [a, items] of acctGroups(f, [...completed], (x) => x[0])) {
+          if (!items.length) continue;
+          html.push(`<div class="arch-film">${acctDot(f, a.id)} ${esc(a.name)}</div>`);
+          items.forEach(seqRow);
+        }
+      } else completed.forEach(seqRow);
+      if (nDone) html.push(`<div class="film-bulk"><button class="bulk-arch-btn" data-cam="archive-all-done" data-film="${esc(f.id)}" title="一键归档本项目全部已完成的功能">${icon('archive', 12)}<span>归档全部已完成（${nDone}）</span></button></div>`);
+      html.push('</details>');
+    }
     if (arch.length) archAll.push([f, arch, seqRow]);
     if (!f.sequences.length) html.push(`<div class="cand seq-empty"><span>还没有功能</span><button data-pitch="${esc(f.id)}">${icon('plus', 12)}新功能</button></div>`);
     html.push('</div>');
   }
   if (!state.films.length) html.push(`<div class="cand"><span>还没有项目。点上面的 ＋ 登记，或在主对话里让麻薯登记。</span></div>`);
   else if (sideFilter && !html.length) html.push(`<div class="cand"><span>没有「${(FILTERS.find((x) => x[0] === sideFilter) || [])[1] || ''}」的功能</span></div>`);
+  // 3. 项目之外的历史与登记入口
   const nArch = archAll.reduce((n, [, xs]) => n + xs.length, 0);
   if (nArch) {
     const aOpen = !!collapsed['archOpen:_all'] || !!q;
@@ -3745,13 +3787,17 @@ function mountNotesView() {
         <span class="notes-status" id="notesStatus"></span>
         <div class="notes-bar-right">
           <div class="seg notes-mode-seg" title="切换模式（⌘E 切换编辑 / 阅读）">
-            <button data-note-mode="edit">${icon('edit', 13)}编辑</button>
-            <button data-note-mode="split">${icon('columns', 13)}分栏</button>
-            <button data-note-mode="read">${icon('eye', 13)}阅读</button>
+            <button data-note-mode="edit" title="编辑">${icon('edit', 13)}编辑</button>
+            <button data-note-mode="read" title="阅读">${icon('eye', 13)}阅读</button>
           </div>
-          <span class="kbd notes-kbd" title="编辑 / 阅读快捷键">⌘E</span>
-          <button class="ghost-btn" data-note-act="insert-img" title="插入图片（也可直接 ⌘V 粘贴或拖入）">${icon('image', 15)}</button>
-          <button class="ghost-btn" data-note-act="reveal" title="在访达中打开笔记目录">${icon('folder', 15)}</button>
+          <details class="notes-more">
+            <summary class="ghost-btn" aria-label="更多笔记操作" title="更多笔记操作">${icon('chev-d', 15)}</summary>
+            <div class="notes-more-menu">
+              <button data-note-mode="split">${icon('columns', 14)}分栏</button>
+              <button data-note-act="insert-img" title="也可直接 ⌘V 粘贴或拖入">${icon('image', 14)}插入图片</button>
+              <button data-note-act="reveal">${icon('folder', 14)}在访达中打开</button>
+            </div>
+          </details>
           <input type="file" id="notesImgInput" accept="image/*" hidden>
         </div>
       </div>
@@ -3880,6 +3926,8 @@ function mountNotesView() {
 
   // 笔记视图内部按钮与树点击委托
   root.addEventListener('click', (ev) => {
+    const more = root.querySelector('.notes-more');
+    if (!ev.target.closest('.notes-more > summary')) more.open = false;
     const modeBtn = ev.target.closest('[data-note-mode]');
     if (modeBtn) return setNotesMode(modeBtn.dataset.noteMode);
 
@@ -3982,7 +4030,13 @@ function mountNotesView() {
 function applyNotesModeUi() {
   const body = $('#notesBody');
   if (body) body.dataset.mode = notesState.mode;
-  document.querySelectorAll('[data-note-mode]').forEach((b) => b.classList.toggle('active', b.dataset.noteMode === notesState.mode));
+  document.querySelectorAll('[data-note-mode]').forEach((b) => {
+    const active = b.dataset.noteMode === notesState.mode;
+    b.classList.toggle('active', active);
+    b.setAttribute('aria-pressed', String(active));
+  });
+  const more = $('#view-notes .notes-more > summary');
+  if (more) more.classList.toggle('active', notesState.mode === 'split');
   if (notesState.mode !== 'edit') drawNotePreview();
   if (notesState.mode !== 'read') setTimeout(() => notesState.editor?.focus(), 20);
 }
@@ -4440,13 +4494,9 @@ async function renderNotes() {
 
 // ---------- 会话监控 ----------
 let wallTimer = null;
+let wallScreenRequest = 0;
 let zoomCam = null;
-// 默认设置已移到模型池页；会话监控页只留一行跳转
 const ROLE_CN = { assistant: '主脑', producer: '子脑', crew: '执行者' };
-function defaultsHtml() {
-  return `<div class="defaults-move card-lite"><span>${icon('gear', 15)}默认平台、模型、预设与模型列表刷新已移到 <b>模型池</b></span>
-    <button class="btn small primary" data-view-go="accounts">前往模型池 →</button></div>`;
-}
 document.addEventListener('click', async (ev) => {
   const b = ev.target.closest('[data-gmrefresh],[data-ocrefresh]');
   if (!b) return;
@@ -4456,10 +4506,10 @@ document.addEventListener('click', async (ev) => {
     toast(d.result);
     await refresh();
     if (isViewVisible('accounts')) renderAccounts();
-    if (isViewVisible('wall')) renderWall();
   } catch (e) { toast(e.message); } finally { b.disabled = false; }
 });
 // ---------- 模型池（#4 + #14）：预设管理、角色默认 + 各家账号与额度 ----------
+let acctSection = 'presets';
 let acctJob = loadJSON('mashu.acctjob', null);
        // 正在进行的网页登录：{ id, platform }
 function cliAccts(prov) { return (state.cli_accounts || []).filter((a) => !prov || a.platform === prov); }
@@ -4526,9 +4576,13 @@ function acctJobHtml() {
     ${done || bad ? '<button class="btn small" data-acct-jobclose>知道了</button>' : '<button class="btn small" data-acct-jobcancel>取消</button>'}
     ${j.output && !done && !j.url ? `<pre class="ac-out">${esc(j.output.slice(-600))}</pre>` : ''}</div>`;
 }
-// 账号池页（顶部「账号池」标签）：各家的账号、额度、加号 / 导入、体检和选号规则
 function vendCard(id, title, sub, body, acts = '') {
-  return `<section class="vd-card" id="vd-${id}"><div class="vd-h"><b>${title}</b>${sub ? `<span class="hint-inline">${sub}</span>` : ''}</div>${body}${acts ? `<div class="ac-adds">${acts}</div>` : ''}</section>`;
+  const key = `acct-platform:${id}`;
+  return `<section class="vd-card" id="vd-${id}"><div class="vd-h"><b>${title}</b></div>
+    ${body}${acts ? `<div class="ac-adds">${acts}</div>` : ''}
+    <details class="chat-fold item-fold" data-dkey="${key}" ${detailsOpen(key)}>
+      <summary>${icon('chev-r', 12)}平台说明</summary><div class="hint">${sub}</div>
+    </details></section>`;
 }
 function quotaBars(rows) {
   return `<div class="vd-q">${rows.map(([label, pctUsed, tip]) => {
@@ -4573,7 +4627,7 @@ function presetsSectionHtml() {
   }).join('');
   return `<section class="vd-card pr-card" id="vd-presets">
     <div class="vd-h pr-head">
-      <div><b>预设</b><span class="hint-inline">把 CLI + 模型 + 思考 + 账号 + Code Mode 打包成一个预设，在 ⚙ / 新会话 / 新功能 / 开工卡里一键选用；可指定备选预设在异常或额度不足时自动切换</span></div>
+      <b>模型预设</b>
       <button class="btn small primary" data-preset-new>${icon('plus', 13)}新建预设</button>
     </div>
     <div class="pr-list">${rows || '<div class="hint">还没有预设：点右上角「新建预设」创建一个</div>'}</div>
@@ -4582,27 +4636,24 @@ function presetsSectionHtml() {
 function roleDefaultsSectionHtml() {
   const ps = presetsList();
   const rp = state.role_presets || {};
-  const oc = platOf('opencode');
   const nOver = Object.keys(state.prefs || {}).filter((k) => Object.keys(state.prefs[k] || {}).length).length;
   const pctLim = state.preset_fallback_pct ?? 95;
   const roleSel = (role) => `<label class="rp-item"><span>${ROLE_CN[role]}</span><select data-role-preset="${role}">
     <option value="">（CLI 默认）</option>
     ${ps.map((p) => `<option value="${esc(p.id)}" ${rp[role] === p.id ? 'selected' : ''}>${esc(p.name)}（${esc(PROV_CN[p.cli] || p.cli)}${p.model ? ` · ${esc(p.model)}` : ''}）</option>`).join('')}
   </select></label>`;
-  return `<section class="vd-card rp-card" id="vd-roles">
-    <div class="vd-h"><b>角色默认</b><span class="hint-inline">各角色默认使用的预设；对话里单独改过的优先。开新会话时 CLI 不可用、号异常或额度 ≥ ${esc(String(pctLim))}% 自动切换备选预设</span></div>
+  return `<details class="chat-fold page-fold" id="vd-roles" data-dkey="acct-roles" ${detailsOpen('acct-roles')}>
+    <summary>${icon('chev-r', 13)}角色默认设置</summary>
+    <div class="vd-card">
+    <div class="hint">各角色默认使用的预设。对话里单独改过的优先。开新会话时 CLI 不可用、号异常或额度 ≥ ${esc(String(pctLim))}% 时自动切换备选预设。</div>
     <div class="rp-grid">${Object.keys(ROLE_CN).map(roleSel).join('')}</div>
     <div class="df-acts">
       <label><input type="checkbox" id="dfClear"> 同时清除各对话单独设置${nOver ? `（现有 ${nOver} 个）` : ''}</label>
       <button class="btn primary" data-rolesave>${icon('check', 14)}保存并切换</button>
       <span class="hint-inline">空闲会话会在原窗格重开（对话不丢），忙的这一轮做完再切</span>
     </div>
-    <div class="rp-refresh hint">
-      模型列表：
-      <button class="btn small" data-gmrefresh>${icon('swap', 13)}刷新 Gemini 模型列表</button>（${state.gemini_models_cached ? '已缓存 agy models' : '内置兜底列表'}）
-      <button class="btn small" data-ocrefresh>${icon('swap', 13)}刷新 OpenCode 模型列表</button>（${(oc.models || []).length} 个）
     </div>
-  </section>`;
+  </details>`;
 }
 function openPresetModal(editId = null) {
   const ps = presetsList();
@@ -4661,6 +4712,22 @@ function openPresetModal(editId = null) {
   $('#prName').focus();
 }
 function acctPageHtml() {
+  const showingProviders = acctSection === 'providers';
+  const header = `<div class="page-title"><h2>模型池</h2></div>
+    <div class="acct-bar">
+      <div class="seg acct-sections" role="group" aria-label="模型池分区">
+        <button data-acct-section="presets" class="${showingProviders ? '' : 'active'}" aria-pressed="${!showingProviders}">预设</button>
+        <button data-acct-section="providers" class="${showingProviders ? 'active' : ''}" aria-pressed="${showingProviders}">平台与账号</button>
+      </div>
+      ${showingProviders ? `<button class="btn small" data-acct-checkall title="马上给所有号体检一次（续期 + 查额度）">${icon('refresh', 13)}全部体检</button>` : ''}
+    </div><div id="acctJob">${acctJobHtml()}</div>`;
+  if (!showingProviders) return `<div id="acctPage">${header}${presetsSectionHtml()}${roleDefaultsSectionHtml()}
+    <details class="chat-fold page-fold" data-dkey="acct-preset-help" ${detailsOpen('acct-preset-help')}>
+      <summary>${icon('chev-r', 13)}预设怎么用</summary>
+      <p class="hint">把 CLI、模型、思考、账号和 Code Mode 存成预设，可在对话设置、新会话、新功能和开工卡里选用。指定备选预设后，新会话遇到 CLI、账号或额度问题时会自动尝试备选。</p>
+    </details></div>`;
+
+  // 1. 沿用各平台的账号入口和额度数据
   const L = state.limits || {}, V = state.vendors || {}, cl = L.claude || {}, oc = L.opencode || {};
   const ce = V.claude || {};
   const rst = (w) => (w && w.resets_at ? resetText(w.resets_at) : '');
@@ -4672,7 +4739,7 @@ function acctPageHtml() {
   const cx = cliAccts('codex');
   const codex = vendCard('codex', 'Codex', '每个号一个独立的 CODEX_HOME，几个执行者可以同时用不同的号；本机号和 ~/.codex 共用登录（不复制，避免 RT 轮换掉登录）',
     (cx.length ? cx.map(acctRow).join('') : '<div class="hint">还没有 Codex 号：先「登记本机登录」，再加别的号</div>')
-    + cx.filter((a) => a.quota && a.kind !== 'api').map((a) => `<div class="vd-sub">${esc(acctName(a))}</div>` + quotaBars([
+    + cx.filter((a) => a.quota && a.kind !== 'api').map((a) => (cx.length > 1 ? `<div class="vd-sub">${esc(acctName(a))}</div>` : '') + quotaBars([
       ['5 小时', a.quota.five_hour ? a.quota.five_hour.used_percentage : null, rst(a.quota.five_hour)],
       ['本周', a.quota.seven_day ? a.quota.seven_day.used_percentage : null, rst(a.quota.seven_day)]])).join(''),
     `<button class="btn small primary" data-acct-add="codex-api">${icon('plus', 13)}加 API 号</button>
@@ -4684,7 +4751,7 @@ function acctPageHtml() {
   const gmAge = gmReal ? geminiAgeLabel(gq.at, Boolean(g && g.error)) : '';
   const gmBody = !g ? '<div class="hint">还没登记：点「登记 / 同步本机 agy 登录」</div>'
     : acctRow(g) + (gmReal && (gq.models || []).length
-      ? `<details class="vd-models" open><summary>各组剩余额度（${gq.models.length} 个窗口，最低的是 ${esc(gq.low_model || '')}${gmAge ? ` · ${esc(gmAge)}` : ''}）</summary>${geminiQuotaBars(gq.models)}</details>`
+      ? `<details class="vd-models" data-dkey="acct-gemini-quota" ${detailsOpen('acct-gemini-quota')}><summary>各组剩余额度（${gq.models.length} 个窗口，最低的是 ${esc(gq.low_model || '')}${gmAge ? ` · ${esc(gmAge)}` : ''}）</summary>${geminiQuotaBars(gq.models)}</details>`
       : `<div class="hint">额度未知${g.error ? `（${esc(g.error)}）` : '（麻薯不再查 Gemini 额度，没有上次记下的数据）'}</div>`);
   const gemini = vendCard('gemini', 'Gemini（agy）', '只管本机 agy 当前登录的这一个号。麻薯已停用对 agy 的一切调用：不起 agy、不续期、不切号、不直连 Google，额度只显示上次手动登记时记下的值，不会自动刷新。要换号就自己在终端运行 agy 重新登录；麻薯不会替它切号',
     gmBody,
@@ -4692,17 +4759,36 @@ function acctPageHtml() {
   const opencode = vendCard('opencode', 'OpenCode', '按量付费，没有账号额度；提供方和密钥在 OpenCode 自己的配置里',
     oc.today != null || oc.week != null ? `<div class="vd-q"><div class="vd-qr"><span>今日花费</span><b class="vd-unk">$${Number(oc.today || 0).toFixed(2)}</b></div><div class="vd-qr"><span>本周花费</span><b class="vd-unk">$${Number(oc.week || 0).toFixed(2)}</b></div></div>`
       : `<div class="hint">${V.opencode && V.opencode.installed === false ? '没装 OpenCode' : '还没有花费数据'}</div>`);
-  const rules = vendCard('rules', '预设、选号与体检', '',
-    `<ul class="vd-rules"><li><b>预设与备选</b>：优先级为「对话单改字段 &gt; 对话选的预设 &gt; 功能开工配置 &gt; 角色默认预设 &gt; CLI 默认」。开新会话时若 CLI 不可用、指定号异常或已知额度 ≥ ${esc(String(state.preset_fallback_pct ?? 95))}%，自动按备选链切换（最多 3 跳，不改对话偏好，恢复会话不换）。</li>
+  // 2. 未登记且无用量的平台放在可展开区，保留首次登记入口
+  const cards = [
+    [claude, Boolean(ce.email) || providerHasUsage('claude') || providerInUse('claude')],
+    [codex, cx.length > 0 || providerHasUsage('codex') || providerInUse('codex')],
+    [gemini, gm.length > 0 || providerHasUsage('gemini') || providerInUse('gemini')],
+    [opencode, providerHasUsage('opencode') || providerInUse('opencode')],
+  ];
+  const used = cards.filter(([, visible]) => visible);
+  const others = cards.filter(([, visible]) => !visible);
+  const rules = `<ul class="vd-rules"><li><b>预设与备选</b>：优先级为「对话单改字段 &gt; 对话选的预设 &gt; 功能开工配置 &gt; 角色默认预设 &gt; CLI 默认」。开新会话时若 CLI 不可用、指定号异常或已知额度 ≥ ${esc(String(state.preset_fallback_pct ?? 95))}%，自动按备选链切换（最多 3 跳，不改对话偏好，恢复会话不换）。</li>
       <li><b>Codex 选号</b>：预设/对话指定的号 &gt; 自动（状态正常、没禁用、额度剩得最多；一样多时默认号优先）。API 号仅手动选择或设为默认时使用。只在新会话开工时选，会话中途不换号。</li>
       <li><b>体检</b>：Gemini 不再体检（不起 agy、不续期、不查额度，额度保留上次的值）；Codex 后台每 30 分钟一次读登录状态，麻薯自己持有的号超过 7 天没续期就续一次（本机号让 Codex 自己续）。</li>
-      <li><b>凭据</b>：统一存在 <code>state/studio.json</code>（0600）与各号运行时目录里，页面和日志里不显示。</li></ul>`,
-    `<button class="btn small" data-acct-checkall title="马上给所有号体检一次（续期 + 查额度）">${icon('refresh', 13)}全部体检</button>`);
-  return `<div id="acctPage"><h2>模型池</h2><p class="hint">管理模型预设、各角色默认预设，以及各家 CLI 的账号与额度。</p>
-    ${presetsSectionHtml()}
-    ${roleDefaultsSectionHtml()}
-    <div id="acctJob">${acctJobHtml()}</div>
-    <div class="vd-grid">${claude}${codex}${gemini}${opencode}</div>${rules}</div>`;
+      <li><b>凭据</b>：统一存在 <code>state/studio.json</code>（0600）与各号运行时目录里，页面和日志里不显示。</li></ul>`;
+  // 3. 体检保持可直接操作，说明和刷新模型列表按需展开
+  return `<div id="acctPage">${header}
+    ${used.length ? `<div class="vd-grid">${used.map(([card]) => card).join('')}</div>` : '<div class="empty">还没有已配置或有用量的平台，可展开「其他平台」登记。</div>'}
+    ${others.length ? `<details class="chat-fold page-fold" data-dkey="acct-other" ${detailsOpen('acct-other')}>
+      <summary>${icon('chev-r', 13)}其他平台<span class="fold-count">${others.length}</span></summary>
+      <div class="vd-grid">${others.map(([card]) => card).join('')}</div>
+    </details>` : ''}
+    <details class="chat-fold page-fold" data-dkey="acct-models" ${detailsOpen('acct-models')}>
+      <summary>${icon('chev-r', 13)}模型列表刷新</summary>
+      <div class="rp-refresh hint">
+        <span><button class="btn small" data-gmrefresh>${icon('swap', 13)}刷新 Gemini 模型列表</button>（${state.gemini_models_cached ? '已缓存 agy models' : '内置兜底列表'}）</span>
+        <span><button class="btn small" data-ocrefresh>${icon('swap', 13)}刷新 OpenCode 模型列表</button>（${(platOf('opencode').models || []).length} 个）</span>
+      </div>
+    </details>
+    <details class="chat-fold page-fold" data-dkey="acct-rules" ${detailsOpen('acct-rules')}>
+      <summary>${icon('chev-r', 13)}预设、选号与体检说明</summary>${rules}
+    </details></div>`;
 }
 let acctPageLast = '';
 function renderAccounts() {
@@ -4741,6 +4827,15 @@ async function acctStartJob(body, platform) {
   setTimeout(acctPoll, 800);
 }
 document.addEventListener('click', async (ev) => {
+  const section = ev.target.closest('[data-acct-section]');
+  if (section) {
+    if (acctSection !== section.dataset.acctSection) {
+      acctSection = section.dataset.acctSection;
+      renderAccounts();
+      $(`[data-acct-section="${acctSection}"]`).focus({ preventScroll: true });
+    }
+    return;
+  }
   const pn = ev.target.closest('[data-preset-new]');
   if (pn) return openPresetModal(null);
   const pe = ev.target.closest('[data-preset-edit]');
@@ -4822,19 +4917,43 @@ function acctOpts(prov, cur) {
 function renderWall() {
   const el = $('#view-wall');
   const cams = state.cameras.filter((c) => c.state !== 'queued');
-  el.innerHTML = `<div class="wall-head"><h2>会话监控</h2>
-    <div class="cfg-acts">
-      <button class="btn small" data-cfg-export title="导出 state/studio.json（可选是否带密钥）">${icon('arrow-d', 13)}导出配置</button>
-      <button class="btn small" data-cfg-import title="导入配置包（先显示差异，确认后备份并写入）">${icon('upload', 13)}导入配置</button>
-    </div></div>${defaultsHtml()}
-    <p class="hint">所有在运行会话的实时终端，2 秒刷新。要接管：终端里 <code>tmux attach -t ${esc(state.tmux)}</code>，麻薯在 <code>desk</code> 窗口，每个项目一个 <code>film-&lt;id&gt;</code> 窗口（Ctrl-b w 选窗口，Ctrl-b z 放大窗格，Ctrl-b d 退出不停止）。</p>
-    <div class="wall">${cams.map((c) => `<div class="tile"><div class="th" data-zoom="${c.id}">
-      ${c.role === 'assistant' ? mashuAv('av sm', camLight(c)) : letterAv(c.name, 'av sm', camLight(c))}
-      <span class="meta">${esc(c.title)}</span><span class="tag">${pct(c.context_pct)}</span></div>
-      <pre class="screen" id="scr-${c.id}"></pre></div>`).join('') || '<div class="empty">没有在运行的会话</div>'}</div>`;
-  renderWall.ready = !!state.platforms;
-  refreshScreens();
+  // 1. 首屏显示会话状态和上下文，点会话可查看单个终端
+  if (!$('#wallSessions')) el.innerHTML = `<div class="page-title"><h2>会话监控</h2></div>
+    <div id="wallSessions" class="wall-sessions"></div>
+    <details class="chat-fold page-fold" id="wallTerminals" data-dkey="wall-terminals" ${detailsOpen('wall-terminals')}>
+      <summary>${icon('chev-r', 13)}实时终端</summary>
+      <div class="wall" id="wallScreens"></div>
+    </details>
+    <details class="chat-fold page-fold" data-dkey="wall-config" ${detailsOpen('wall-config')}>
+      <summary>${icon('chev-r', 13)}接管与配置</summary>
+      <p class="hint">在终端运行 <code>tmux attach -t ${esc(state.tmux || 'mashu-studio')}</code>。麻薯在 <code>desk</code> 窗口，每个项目在对应的 <code>film-&lt;id&gt;</code> 窗口。Ctrl-b w 选窗口，Ctrl-b z 放大窗格，Ctrl-b d 退出接管。</p>
+      <div class="cfg-acts">
+        <button class="btn small" data-cfg-export title="导出 state/studio.json（可选是否带密钥）">${icon('arrow-d', 13)}导出配置</button>
+        <button class="btn small" data-cfg-import title="导入配置包（先显示差异，确认后备份并写入）">${icon('upload', 13)}导入配置</button>
+        <button class="btn small" data-view-go="accounts">${icon('gear', 13)}前往模型池</button>
+      </div>
+    </details>`;
+  const list = $('#wallSessions');
+  const status = cams.map((c) => `<button type="button" class="wall-session" data-zoom="${c.id}" title="查看终端">
+    ${c.role === 'assistant' ? mashuAv('av sm', camLight(c)) : letterAv(c.name, 'av sm', camLight(c))}
+    <span class="wall-session-name"><b>${esc(c.title)}</b><small>${esc([ROLE_CN[c.role], PROV_CN[c.provider] || c.provider].filter(Boolean).join(' · '))}</small></span>
+    ${pill(camState(c))}<span class="wall-context" title="上下文用量">${pct(c.context_pct)}</span>${icon('arrow-ur', 13)}
+  </button>`).join('') || '<div class="empty">没有在运行的会话</div>';
+  if (list._html !== status) { list.innerHTML = status; list._html = status; }
+
+  // 2. 终端列表仅在会话变化时重画，避免状态更新清空终端
+  const screens = $('#wallScreens');
+  const tiles = cams.map((c) => `<div class="tile"><button type="button" class="th" data-zoom="${c.id}">
+    <span class="meta">${esc(c.title)}</span>${icon('arrow-ur', 13)}</button>
+    <pre class="screen" id="scr-${c.id}"></pre></div>`).join('') || '<div class="empty">没有在运行的会话</div>';
+  if (screens._html === tiles) return false;
+  screens.innerHTML = tiles;
+  screens._html = tiles;
+  return true;
 }
+document.addEventListener('toggle', (ev) => {
+  if (ev.target.id === 'wallTerminals') refreshScreens();
+}, true);
 
 function openExportModal() {
   openModal(`<h2>导出主配置</h2>
@@ -4950,16 +5069,20 @@ document.addEventListener('click', (ev) => {
 });
 async function refreshScreens() {
   clearTimeout(wallTimer);
-  if (!isViewVisible('wall') && !zoomCam) return;
-  const ids = zoomCam ? [zoomCam] : state.cameras.filter((c) => c.state !== 'queued').map((c) => c.id);
+  const request = ++wallScreenRequest;
+  const zoomId = zoomCam;
+  if (!zoomId && (!isViewVisible('wall') || !$('#wallTerminals')?.open)) return;
+  const ids = zoomId ? [zoomId] : state.cameras.filter((c) => c.state !== 'queued').map((c) => c.id);
+  if (!ids.length) return;
   await Promise.all(ids.map(async (id) => {
     try {
       const d = await api(`/api/screen?camera=${id}`);
-      const el = document.getElementById(zoomCam ? 'zoomScreen' : `scr-${id}`);
-      if (el) { el.innerHTML = d.alive ? d.html : '<span style="color:#777">（会话已关闭）</span>'; if (!zoomCam) el.scrollTop = el.scrollHeight; }
+      if (request !== wallScreenRequest) return;
+      const el = document.getElementById(zoomId ? 'zoomScreen' : `scr-${id}`);
+      if (el) { el.innerHTML = d.alive ? d.html : '<span style="color:#777">（会话已关闭）</span>'; if (!zoomId) el.scrollTop = el.scrollHeight; }
     } catch { /* 忽略 */ }
   }));
-  wallTimer = setTimeout(refreshScreens, 2000);
+  if (request === wallScreenRequest) wallTimer = setTimeout(refreshScreens, 2000);
 }
 function zoom(id) {
   const c = state.cameras.find((x) => x.id === Number(id));
@@ -4976,7 +5099,7 @@ async function renderDecisions() {
   let list = [];
   try { list = (await api('/api/decisions')).decisions; } catch (e) { toast(e.message); }
   const shown = decisionFilter === '全部' ? list : list.filter((d) => d.status === decisionFilter);
-  el.innerHTML = `<h2>决策记录</h2><p class="hint">主脑和子脑自己拍板的事：日常决定直接「已执行」，觉得不对随时推翻；麻薯拿不准的才挂「待追认」。推翻 = 告诉麻薯安排补救（不会自动回滚）。</p>
+  el.innerHTML = `<h2>决策记录</h2>
     <div class="seg">${['待追认', '已执行', '已推翻', '已追认', '全部'].map((x) => `<button class="${x === decisionFilter ? 'active' : ''}" data-dfilter="${x}">${x}</button>`).join('')}</div>
     ${shown.map((d) => {
       const f = filmOf(d.film_id);
@@ -4989,7 +5112,11 @@ async function renderDecisions() {
           ${d.status === '待追认' ? `<button class="btn primary" data-decide="${d.id}" data-status="已追认">追认</button>` : ''}
           <input class="dnote" data-dnote="${d.id}" placeholder="推翻的原因（可选）">
           <button class="btn danger" data-decide="${d.id}" data-status="已推翻">推翻</button></div>` : ''}</div>`;
-    }).join('') || '<div class="empty">没有记录</div>'}`;
+    }).join('') || '<div class="empty">没有记录</div>'}
+    <details class="chat-fold page-fold" data-dkey="dec-help" ${detailsOpen('dec-help')}>
+      <summary>${icon('chev-r', 13)}决策记录说明</summary>
+      <p class="hint">主脑和子脑的日常决定直接记为「已执行」，需要您拍板的记为「待追认」。点「推翻」会请麻薯安排补救，历史操作需另行回退。</p>
+    </details>`;
 }
 
 // ---------- 资料库 ----------
@@ -5084,17 +5211,23 @@ async function renderBudget() {
   const cost = (x) => (x == null ? '未知' : `$${Number(x).toFixed(2)}`);
   const titleOf = (id) => (filmOf(id) ? filmOf(id).title : id);
   el.innerHTML = `<h2>用量</h2>
-    <p class="hint">token 来自每轮结束时读取的 transcript usage。${d.priced ? '' : '还没在 state/studio.json 里配置模型单价（prices），所以费用显示“未知”。'}</p>
+    ${d.priced ? '' : '<p class="hint">配置模型单价（prices）后可显示预估费用。</p>'}
     <h3>今天 · 按项目</h3>
-    <table><tr><th>项目</th><th>角色</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读</th><th class="num">缓存写</th><th class="num">费用</th></tr>
-    ${d.by_film.map((r) => `<tr><td>${esc(titleOf(r.film_id))}</td><td>${esc(LEVEL[r.role] || r.role)}</td><td class="num">${num(r.tin)}</td><td class="num">${num(r.tout)}</td><td class="num">${num(r.cr)}</td><td class="num">${num(r.cw)}</td><td class="num">${cost(r.cost)}</td></tr>`).join('') || '<tr><td colspan="7" class="hint">今天还没有用量</td></tr>'}</table>
+    <div class="si-table-wrap"><table><tr><th>项目</th><th>角色</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读</th><th class="num">缓存写</th><th class="num">费用</th></tr>
+    ${d.by_film.map((r) => `<tr><td>${esc(titleOf(r.film_id))}</td><td>${esc(LEVEL[r.role] || r.role)}</td><td class="num">${num(r.tin)}</td><td class="num">${num(r.tout)}</td><td class="num">${num(r.cr)}</td><td class="num">${num(r.cw)}</td><td class="num">${cost(r.cost)}</td></tr>`).join('') || '<tr><td colspan="7" class="hint">今天还没有用量</td></tr>'}</table></div>
     <h3>按天</h3>
-    <table><tr><th>日期</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读</th><th class="num">缓存写</th><th class="num">费用</th></tr>
-    ${d.by_day.map((r) => `<tr><td>${esc(r.day)}</td><td class="num">${num(r.tin)}</td><td class="num">${num(r.tout)}</td><td class="num">${num(r.cr)}</td><td class="num">${num(r.cw)}</td><td class="num">${cost(r.cost)}</td></tr>`).join('')}</table>
-    <h3>会话（最近 60 个）</h3>
-    <table><tr><th>会话名</th><th>身份</th><th>项目 / 功能</th><th>状态</th><th class="num">上下文</th><th class="num">累计 token</th><th class="num">费用</th></tr>
+    <div class="si-table-wrap"><table><tr><th>日期</th><th class="num">输入</th><th class="num">输出</th><th class="num">缓存读</th><th class="num">缓存写</th><th class="num">费用</th></tr>
+    ${d.by_day.map((r) => `<tr><td>${esc(r.day)}</td><td class="num">${num(r.tin)}</td><td class="num">${num(r.tout)}</td><td class="num">${num(r.cr)}</td><td class="num">${num(r.cw)}</td><td class="num">${cost(r.cost)}</td></tr>`).join('')}</table></div>
+    <details class="chat-fold page-fold" data-dkey="budget-sessions" ${detailsOpen('budget-sessions')}>
+    <summary>${icon('chev-r', 13)}会话用量（最近 60 个）</summary>
+    <div class="si-table-wrap"><table><tr><th>会话名</th><th>身份</th><th>项目 / 功能</th><th>状态</th><th class="num">上下文</th><th class="num">累计 token</th><th class="num">费用</th></tr>
     ${d.cameras.map((c) => `<tr><td>${esc(c.name)}</td><td>${esc(roleName(c.crew_role) || LEVEL[c.role])}</td><td>${esc(c.film_id ? titleOf(c.film_id) : '—')} ${esc(c.seq_key || '')}</td><td>${esc(c.state)}</td>
-      <td class="num">${pct(c.context_pct)}</td><td class="num">${num((c.tokens_in || 0) + (c.tokens_out || 0) + (c.cache_read || 0) + (c.cache_write || 0))}</td><td class="num">${cost(c.cost)}</td></tr>`).join('')}</table>`;
+      <td class="num">${pct(c.context_pct)}</td><td class="num">${num((c.tokens_in || 0) + (c.tokens_out || 0) + (c.cache_read || 0) + (c.cache_write || 0))}</td><td class="num">${cost(c.cost)}</td></tr>`).join('')}</table></div>
+    </details>
+    <details class="chat-fold page-fold" data-dkey="budget-help" ${detailsOpen('budget-help')}>
+      <summary>${icon('chev-r', 13)}用量统计说明</summary>
+      <p class="hint">Token 来自每轮结束时读取的会话记录。模型单价在 <code>state/studio.json</code> 的 <code>prices</code> 中配置。</p>
+    </details>`;
 }
 
 // ---------- 自迭代 ----------
@@ -5130,9 +5263,9 @@ async function renderSchedules() {
       ${(x.history || []).length ? `<details class="sch-hist"><summary>最近 ${x.history.length} 次</summary>${x.history.map((h) => `<div class="hint">${esc((h.at || '').slice(0, 16).replace('T', ' '))} · ${esc((ST[h.status] || [h.status])[0])}${h.slot ? ` · 计划 ${esc(h.slot.replace('T', ' '))}` : ''}${h.detail ? ` · ${esc(h.detail)}` : ''}</div>`).join('')}</details>` : ''}
     </div>`;
   el.innerHTML = `<h2>定时任务</h2>
-    <p class="hint">到点按写好的话投给主脑、某个项目的子脑或某个功能的执行者（没在跑的会自动拉起）。可以先跑一条检查命令（precheck），退出码不是 0 就跳过、不花 token。新建默认停用，看清楚再启用；服务停着错过的那次，在宽限分钟内补跑，超过就记为「错过」。命令行：<code>mashu schedule</code>。</p>
     ${(d.schedules || []).map(card).join('') || '<div class="kv"><span class="k">还没有定时任务</span></div>'}
-    <h3>新建</h3>
+    <details class="chat-fold page-fold" data-dkey="schedule-new" ${detailsOpen('schedule-new')}>
+    <summary>${icon('chev-r', 13)}新建定时任务</summary>
     <div class="sch-form">
       <label>编号<input id="schId" placeholder="小写字母数字和 -，如 morning-triage"></label>
       <label>名称<input id="schName" placeholder="工作日早上分拣"></label>
@@ -5144,7 +5277,11 @@ async function renderSchedules() {
       <label>宽限分钟<input id="schGrace" type="number" min="1" max="1440" value="30"></label>
       <label class="chk"><input id="schOn" type="checkbox"> 建好就启用</label>
       <div class="wide"><button class="btn primary" id="schAdd">新建定时任务</button></div>
-    </div>`;
+    </div></details>
+    <details class="chat-fold page-fold" data-dkey="schedule-help" ${detailsOpen('schedule-help')}>
+      <summary>${icon('chev-r', 13)}投递与补跑规则</summary>
+      <p class="hint">到点把消息投给指定会话，并自动启动未运行的会话。设置检查命令后，退出码为 0 才投递。新建默认停用。服务恢复后在宽限时间内补跑，超时记为「错过」。命令行：<code>mashu schedule</code>。</p>
+    </details>`;
 }
 document.addEventListener('click', async (ev) => {
   const w = ev.target.closest('[data-sch-when]');
@@ -5170,14 +5307,21 @@ async function renderSelfIter() {
   try { d = await api('/api/self-iterate' + (siDay ? `?day=${encodeURIComponent(siDay)}` : '')); } catch (e) { toast(e.message); return; }
   const ST_CLS = { 待定: 'gold', 采纳: 'si-ok', 不采纳: '', 已覆盖: 'si-ok', 过时: '' };
   const RUN = { ok: '完成', failed: '失败', skipped: '没活动，跳过', running: '进行中' };
-  const item = (x) => `<div class="dec"><div class="dh"><span class="tag ${ST_CLS[x.status] || ''}">${esc(x.status)}</span>
+  // 1. 建议先展示标题和改法，依据及验证记录按需展开
+  const item = (x) => {
+    const detailKey = `si-item:${x.id}`;
+    return `<div class="dec"><div class="dh"><span class="tag ${ST_CLS[x.status] || ''}">${esc(x.status)}</span>
       <b>#${x.id}</b>${x.section === 'suggestion' ? `<span class="tag">${esc(x.area)}</span>` : ''}${x.priority ? `<span class="tag">优先级 ${esc(x.priority)}</span>` : ''}${x.source && x.source !== '日报' ? `<span class="tag gold">${esc(x.source)}</span>` : ''}
       <span class="si-target">${esc(x.target || '')}</span></div>
       <div class="dt"><b>${esc(x.title)}</b></div>
-      ${x.evidence ? `<div class="si-row"><span>依据</span><div>${md(x.evidence)}</div></div>` : ''}
       ${x.change ? `<div class="si-row"><span>改法</span><div>${md(x.change)}</div></div>` : ''}
-      ${x.signal_text ? `<div class="si-row"><span>生效信号</span><div><code>${esc(x.signal_text)}</code></div></div>` : ''}
-      ${x.note || x.decided_by ? `<div class="hint" style="margin:4px 0 0">${esc(x.decided_by || '')}${x.note ? `：${esc(x.note)}` : ''}</div>` : ''}</div>`;
+      ${x.evidence || x.signal_text || x.note || x.decided_by ? `<details class="chat-fold item-fold" data-dkey="${esc(detailKey)}" ${detailsOpen(detailKey)}>
+        <summary>${icon('chev-r', 12)}依据与记录</summary>
+        ${x.evidence ? `<div class="si-row"><span>依据</span><div>${md(x.evidence)}</div></div>` : ''}
+        ${x.signal_text ? `<div class="si-row"><span>生效信号</span><div><code>${esc(x.signal_text)}</code></div></div>` : ''}
+        ${x.note || x.decided_by ? `<div class="hint" style="margin:4px 0 0">${esc(x.decided_by || '')}${x.note ? `：${esc(x.note)}` : ''}</div>` : ''}
+      </details>` : ''}</div>`;
+  };
   const items = d.items || [];
   const sugg = items.filter((x) => x.section === 'suggestion');
   const keep = items.filter((x) => x.section !== 'suggestion');
@@ -5191,21 +5335,40 @@ async function renderSelfIter() {
   const incHtml = (d.incidents || []).map((i) => `<h3>事故小复盘 #${i.run_id}：${esc((i.incident || {}).title || '')}</h3>
       <div class="dec"><div class="dt">${md(i.summary || '（无总结）')}</div>${(i.incident || {}).detail ? `<div class="hint" style="margin:4px 0 0">${esc(i.incident.detail)}</div>` : ''}</div>
       ${i.items.map(item).join('') || '<div class="hint">没有建议</div>'}`).join('');
-  el.innerHTML = `<h2>自迭代</h2>
-    <p class="hint">每天凌晨麻薯用便宜模型复盘最近 24 小时：会话 review、改进建议、可沉淀的记忆和工作流。主脑用 <code>mashu self-iterate adopt / reject / cover / outdated &lt;编号&gt;</code> 标记（采纳 / 不采纳 / 已被别的改动覆盖 / 过时），采纳和判已覆盖要带 <code>--signal</code>，之后的报告按它自动验效；出事故时当场做一次小复盘。网页只读。</p>
-    ${d.days.length ? `<div class="seg">${d.days.map((x) => `<button class="${x.day === d.day ? 'active' : ''}" data-siday="${esc(x.day)}">${esc(x.day.slice(5))}</button>`).join('')}</div>` : ''}
-    ${(d.runs || []).map((r) => `<div class="hint si-run">运行 #${r.id} · ${({ tick: '定时', incident: '事故复盘' })[r.trigger] || '手动'} · ${esc(r.model || '')} · <b>${esc(RUN[r.status] || r.status)}</b>
-      ${r.tokens_in != null ? ` · 输入 ${num(r.tokens_in)} / 输出 ${num(r.tokens_out)}` : ''}${r.cost != null ? ` · $${Number(r.cost).toFixed(4)}` : ''}
-      ${r.error ? ` · ${esc(r.error)}` : ''}</div>`).join('') || '<div class="empty">还没有自迭代报告</div>'}
+  // 2. 首屏保留日期、总结与建议，其余内容按用途展开
+  const runs = d.runs || [];
+  const sessions = rep.sessions || [];
+  const followups = rep.followups || [];
+  el.innerHTML = `<div class="page-title"><h2>自迭代</h2></div>
+    ${d.days.length ? `<div class="seg si-days" role="group" aria-label="报告日期">${d.days.map((x) => `<button class="${x.day === d.day ? 'active' : ''}" aria-pressed="${x.day === d.day}" data-siday="${esc(x.day)}">${esc(x.day.slice(5))}</button>`).join('')}</div>` : ''}
     ${d.run_id ? `<h3>总结</h3><div class="dec"><div class="dt">${md(rep.summary || '（无）')}</div></div>
       <h3>改进建议（${sugg.length}）</h3>${sugg.map(item).join('') || '<div class="hint">没有建议</div>'}
-      <h3>可沉淀项（${keep.length}）</h3>${keep.map((x) => item({ ...x, area: '' })).join('') || '<div class="hint">没有</div>'}
-      ${effHtml}
-      ${(rep.followups || []).length ? `<h3>已采纳改动的效果（${rep.followups.length}）</h3>${rep.followups.map((x) => `<div class="dec"><div class="dh"><span class="tag ${x.status === '生效' ? 'si-ok' : 'gold'}">${esc(x.status)}</span><b>${esc(x.item)}</b></div>${x.evidence ? `<div class="dt">${md(x.evidence)}</div>` : ''}</div>`).join('')}` : ''}
-      <h3>会话 review（${(rep.sessions || []).length}）</h3>
-      <div class="si-table-wrap"><table><tr><th>会话</th><th>角色</th><th>项目</th><th>目的</th><th>链路</th><th>效果</th><th>说明</th></tr>
-      ${(rep.sessions || []).map((s) => `<tr><td>${esc(s.session)}</td><td>${esc(s.role)}</td><td>${esc(s.project)}</td><td>${esc(s.purpose)}</td><td>${esc(s.chain)}</td><td>${esc(s.effect)}</td><td>${esc(s.comment)}</td></tr>`).join('')}</table></div>` : ''}
-    ${incHtml}`;
+      ${keep.length ? `<details class="chat-fold page-fold" data-dkey="si-keep" ${detailsOpen('si-keep')}>
+        <summary>${icon('chev-r', 13)}可沉淀项<span class="fold-count">${keep.length}</span></summary>${keep.map(item).join('')}
+      </details>` : ''}
+      ${effs.length || followups.length ? `<details class="chat-fold page-fold" data-dkey="si-effects" ${detailsOpen('si-effects')}>
+        <summary>${icon('chev-r', 13)}已采纳改动与验效</summary>${effHtml}
+        ${followups.map((x) => `<div class="dec"><div class="dh"><span class="tag ${x.status === '生效' ? 'si-ok' : 'gold'}">${esc(x.status)}</span><b>${esc(x.item)}</b></div>${x.evidence ? `<div class="dt">${md(x.evidence)}</div>` : ''}</div>`).join('')}
+      </details>` : ''}
+      ${sessions.length ? `<details class="chat-fold page-fold" data-dkey="si-sessions" ${detailsOpen('si-sessions')}>
+        <summary>${icon('chev-r', 13)}会话复盘<span class="fold-count">${sessions.length}</span></summary>
+        <div class="si-table-wrap"><table><tr><th>会话</th><th>角色</th><th>项目</th><th>目的</th><th>链路</th><th>效果</th><th>说明</th></tr>
+        ${sessions.map((s) => `<tr><td>${esc(s.session)}</td><td>${esc(s.role)}</td><td>${esc(s.project)}</td><td>${esc(s.purpose)}</td><td>${esc(s.chain)}</td><td>${esc(s.effect)}</td><td>${esc(s.comment)}</td></tr>`).join('')}</table></div>
+      </details>` : ''}` : `<div class="empty">${runs.length ? '这一天还没有可展示的报告' : '还没有自迭代报告'}</div>`}
+    ${runs.length ? `<details class="chat-fold page-fold" data-dkey="si-runs" ${detailsOpen('si-runs')}>
+      <summary>${icon('chev-r', 13)}运行记录<span class="fold-count">${runs.length}</span></summary>
+      ${runs.map((r) => `<div class="hint si-run">运行 #${r.id} · ${({ tick: '定时', incident: '事故复盘' })[r.trigger] || '手动'} · ${esc(r.model || '')} · <b>${esc(RUN[r.status] || r.status)}</b>
+      ${r.tokens_in != null ? ` · 输入 ${num(r.tokens_in)} / 输出 ${num(r.tokens_out)}` : ''}${r.cost != null ? ` · $${Number(r.cost).toFixed(4)}` : ''}
+      ${r.error ? ` · ${esc(r.error)}` : ''}</div>`).join('')}
+    </details>` : ''}
+    ${incHtml ? `<details class="chat-fold page-fold" data-dkey="si-incidents" ${detailsOpen('si-incidents')}>
+      <summary>${icon('chev-r', 13)}事故复盘<span class="fold-count">${d.incidents.length}</span></summary>${incHtml}
+    </details>` : ''}
+    <details class="chat-fold page-fold" data-dkey="si-help" ${detailsOpen('si-help')}>
+      <summary>${icon('chev-r', 13)}报告与批复说明</summary>
+      <p class="hint">每天凌晨复盘最近 24 小时。主脑通过 <code>mashu self-iterate adopt / reject / cover / outdated &lt;编号&gt;</code> 更新状态，采纳和已覆盖需提供 <code>--signal</code> 自动验效。网页供查看。</p>
+    </details>`;
+
   el.querySelectorAll('[data-siday]').forEach((b) => { b.onclick = () => { siDay = b.dataset.siday; renderSelfIter(); }; });
 }
 
@@ -5776,7 +5939,11 @@ document.addEventListener('click', async (ev) => {
   if (t.dataset.mail) { mailOpen.has(t.dataset.mail) ? mailOpen.delete(t.dataset.mail) : mailOpen.add(t.dataset.mail); return drawMail(); }
   if (t.dataset.mbox) { mailBox = t.dataset.mbox; save('mashu.mailbox', mailBox); mailOpen.clear(); mailData = null; drawMail(); return loadMail(); }
   if (t.dataset.mtab) { mailTab = t.dataset.mtab; save('mashu.mailtab', mailTab); return drawMail(); }
-  if (t.dataset.go) { ensureViewVisible('chat'); return go(t.dataset.go, t.dataset.focus); }
+  if (t.dataset.go) {
+    if (isMobile() && ev.target.closest('#side [data-go]')) closeDrawer();
+    ensureViewVisible('chat');
+    return go(t.dataset.go, t.dataset.focus);
+  }
   if (t.dataset.doc) return openDoc(t.dataset.doc, t.dataset.path);
   if (t.dataset.quick) {
     t.disabled = true;
@@ -6468,8 +6635,6 @@ document.addEventListener('click', (ev) => {
     return slotOfView(v) !== 'main' ? undockView(v, true) : setView(v);
   }
   if (ev.target.closest('[data-head-more]')) { $('#chatHead').classList.toggle('more-open'); return; }
-  // 手机抽屉里点了会话 / 项目（跳转）后自动收起
-  if (isMobile() && ev.target.closest('#side [data-go]')) closeDrawer();
   const undockBtn = ev.target.closest('[data-undock]');
   if (undockBtn) { ev.stopPropagation(); return undockView(undockBtn.dataset.undock, false); }
   const undockFocus = ev.target.closest('[data-undock-focus]');
@@ -6821,10 +6986,10 @@ function refreshState(force) {
     live = s.live || {};
     trackLive();
     syncStatus('state', '');
-    if (isViewVisible('wall') && !renderWall.ready && state.platforms) renderWall();
+    if (isViewVisible('wall') && renderWall() && $('#wallTerminals').open) refreshScreens();
     if (isViewVisible('accounts')) {
       const ap = $('#view-accounts'), h = acctPageHtml();
-      if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('details[open]')) { ap.innerHTML = h; acctPageLast = h; }
+      if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('#vd-roles[open]')) { ap.innerHTML = h; acctPageLast = h; }
     }
     renderAll(false);
     if (isViewVisible('board')) renderBoard();
