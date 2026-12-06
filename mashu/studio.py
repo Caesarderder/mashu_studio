@@ -7270,7 +7270,18 @@ def seq_check_failed(data):
     return False
 
 
-def run_check(f, key, stage_no, repos=None, baselines=None):
+def feature_scope_env(f, key, own_files=None):
+    """#43：注入项目 check.sh 的 MASHU_FEATURE_PATHS——本功能声明范围（glob）+ 本功能改过的文件，用 ':' 连接。
+    check.sh 据此只跑本功能相关的子工程（子工程 X 在范围内 ⇔ 某项就是 X，或匹配 X/* 、X/**）。"""
+    items = []
+    for p in list(claims_of(f, key)) + sorted(own_files or ()):
+        p = str(p).strip()
+        if p and p not in items and ':' not in p:
+            items.append(p)
+    return ':'.join(items)
+
+
+def run_check(f, key, stage_no, repos=None, baselines=None, own_files=None):
     root = Path(f['path']).resolve()
     script = film_docs(f) / 'check.sh'
     check_cwd = f['path']
@@ -7280,12 +7291,13 @@ def run_check(f, key, stage_no, repos=None, baselines=None):
     outputs = []
     code = 0
     ran_any_script = False
+    env_run = dict(os.environ, MASHU_FEATURE=key, MASHU_DOCS_MANAGED='1', MASHU_FEATURE_PATHS=feature_scope_env(f, key, own_files))
     if script.exists():
         ran_any_script = True
         try:
             r = subprocess.run(['bash', str(script)], cwd=check_cwd, capture_output=True, text=True,
                                timeout=cfg('check_timeout_minutes') * 60,
-                               env=dict(os.environ, MASHU_FEATURE=key, MASHU_DOCS_MANAGED='1'))
+                               env=env_run)
             outputs.append((r.stdout or '') + (r.stderr or ''))
             code = code or r.returncode
         except subprocess.TimeoutExpired:
@@ -7302,7 +7314,7 @@ def run_check(f, key, stage_no, repos=None, baselines=None):
             try:
                 r = subprocess.run(['bash', str(sub_script)], cwd=str(rp), capture_output=True, text=True,
                                    timeout=cfg('check_timeout_minutes') * 60,
-                                   env=dict(os.environ, MASHU_FEATURE=key, MASHU_DOCS_MANAGED='1'))
+                                   env=env_run)
                 rel_rp = rp.relative_to(root) if root in rp.parents else rp
                 outputs.append(f'=== {rel_rp}/.mashu/check.sh (exit {r.returncode}) ===\n' + (r.stdout or '') + (r.stderr or ''))
                 code = code or r.returncode
@@ -7327,7 +7339,141 @@ def run_check(f, key, stage_no, repos=None, baselines=None):
     p.write_text(f'# 自动检查 · 阶段 {stage_no}\n\n- 命令：bash .mashu/check.sh、caesar_docs.py validate\n- 退出码：{code}\n- 时间：{now_iso()}\n\n```\n'
                  + '\n'.join(lines[-200:]) + '\n```\n')
     return dict(ok=code == 0, docs_failed=failed, unconfigured='MASHU_CHECK_UNCONFIGURED' in out, tail='\n'.join(lines[-40:]),
-                path=str(p.relative_to(seq_dir(f, key))), code=code)
+                path=str(p.relative_to(seq_dir(f, key))), code=code, out=out)
+
+
+# ---------- #43：收尾自动检查失败归因——只追究本功能 ----------
+# 检查跑在共享工作区上，别的功能的半成品会让本功能的检查失败。失败输出里的文件路径逐条归属：
+# 本功能（声明范围 / 本功能提交 / 未提交改动）→ 照旧拦；全部落在别的功能上 → 判为非本功能失败，放行并通报；
+# 归不了因（输出无路径、文件无人声明也无人提交、本功能没声明范围）→ 照旧拦。
+CHECK_PATH_RE = re.compile(r'(?<![\w./@-])((?:/)?(?:[\w@+-][\w.@+-]*/)+[\w.@+-]*\.[A-Za-z0-9]{1,8})(?=[:\s"\'),\]]|$)', re.M)
+CHECK_MOD_RE = re.compile(r'\btests\.(test_\w+)\b')                       # unittest 的 (tests.test_x.Cls.test_y)
+CHECK_SUB_RE = re.compile(r'^=== (.+?)/\.mashu/check\.sh \(exit (\d+)\) ===', re.M)   # 嵌套仓库子检查的失败段头
+
+
+def _check_rel_path(raw, bases):
+    """输出里的路径规范成相对项目根的路径；项目外的绝对路径、.mashu/ 下的检查脚本本身不参与归因。"""
+    p = (raw or '').strip().rstrip('.,;')
+    if not p:
+        return None
+    if p.startswith('/'):
+        rel = None
+        for base in bases:
+            try:
+                rel = Path(p).resolve().relative_to(base).as_posix()
+                break
+            except (ValueError, OSError):
+                continue
+        if rel is None:
+            return None
+        p = rel
+    if p.startswith('./'):
+        p = p[2:]
+    if not p or p.startswith('.mashu/') or '..' in p.split('/'):
+        return None
+    return p
+
+
+def _check_fail_paths(out, bases):
+    """从检查的完整输出里抽出出错涉及的项目内路径（按出现顺序去重）。"""
+    raw = [f'{m.group(1)}/.mashu/check.sh' for m in CHECK_SUB_RE.finditer(out) if m.group(2) != '0']
+    raw += [m.group(1) for m in CHECK_PATH_RE.finditer(out)]
+    raw += [f'tests/{m.group(1)}.py' for m in CHECK_MOD_RE.finditer(out)]
+    seen, paths = set(), []
+    for r in raw:
+        rel = _check_rel_path(r, bases)
+        if rel and rel not in seen:
+            seen.add(rel)
+            paths.append(rel)
+    return paths
+
+
+def _last_commit_tag(repo, rel):
+    """路径最近一次提交的功能标签（如 mashu#42），没有则空串。"""
+    subj = git(repo, 'log', '-1', '--format=%s', '--', rel, check=False).strip()
+    tags = docs.TAG.findall(subj)
+    return tags[0] if tags else ''
+
+
+def _check_path_owner(f, key, rel, mine_pats, own_files, others):
+    """判定一条出错路径归谁：('own', []) 本功能 / ('other', [功能 key…]) 别的功能 / ('unknown', [])。
+    others = [(功能 key, 其声明范围)]，调用方预先取一次。"""
+    if rel in own_files or any(claim_match(rel, p) for p in mine_pats):
+        return 'own', []
+    owners = [k for k, pats in others if any(claim_match(rel, p) for p in pats)]
+    if owners:
+        return 'other', owners
+    tag = _last_commit_tag(Path(f['path']).resolve(), rel)       # 没人声明范围：按最近一次提交的功能标签找
+    if tag:
+        for k, _ in others:
+            if tag == f'{f["id"]}#{seq_num(k)}':
+                return 'other', [k]
+        if tag == f'{f["id"]}#{seq_num(key)}':
+            return 'own', []
+    return 'unknown', []
+
+
+def _check_failure_attribution(conn, f, key, data, res, own_files=None):
+    """#43：自动检查失败时的归因。返回 dict(attributed, reason, paths, own, unknown, owners{功能 key: [路径]})。
+    attributed=True 仅当每条出错路径都归到别的功能上；有任何一条归到本功能或归不了，都照旧拦。"""
+    bases = [Path(f['path']).resolve()]
+    wt = feature_worktree(data)
+    if wt and wt.get('path'):
+        bases.insert(0, Path(wt['path']).resolve())
+    paths = _check_fail_paths(res.get('out') or '', bases)
+    verdict = dict(attributed=False, reason='', paths=paths, own=[], unknown=[], owners={})
+    mine_pats = claims_of(f, key)
+    if not paths:
+        verdict['reason'] = 'no-path'
+        return verdict
+    if not [p for p in mine_pats if not p.startswith('.mashu/')]:    # pitch 自动登记的功能目录不算声明范围
+        verdict['reason'] = 'no-scope'      # 没声明改动范围，无法证明失败文件不是自己的
+        return verdict
+    others = [(s['key'], claims_of(f, s['key'])) for s in sequences(conn, f) if s['key'] != key]
+    for rel in paths:
+        kind, owners = _check_path_owner(f, key, rel, mine_pats, own_files or set(), others)
+        if kind == 'own':
+            verdict['own'].append(rel)
+        elif kind == 'other':
+            for o in owners:
+                verdict['owners'].setdefault(o, []).append(rel)
+        else:
+            verdict['unknown'].append(rel)
+    if verdict['own']:
+        verdict['reason'] = 'own-file'
+    elif verdict['unknown']:
+        verdict['reason'] = 'unknown-file'
+    else:
+        verdict['attributed'], verdict['reason'] = True, 'other-feature'
+    return verdict
+
+
+def _owners_text(f, verdict):
+    return '；'.join(f'{seq_label(f, o)}（{"、".join(ps[:6])}）' for o, ps in verdict['owners'].items())
+
+
+def _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict):
+    """归因为别的功能的失败：阶段记为已豁免（自动归因，不计失败），撤掉待复核；事件留痕；通报对方。"""
+    st['check_result'] = dict(ok=False, unconfigured=False, evidence=res['path'], at=now_iso(),
+                              waived_by='自动归因', waived_reason=_owners_text(f, verdict)[:200])
+    if isinstance(data.get('check_review'), dict) and data['check_review'].get('status') == 'pending':
+        data.pop('check_review', None)
+    log_event(conn, 'check-attributed', c, stage=n, code=res['code'], evidence=res['path'],
+              paths=verdict['paths'][:20], owners={o: ps[:20] for o, ps in verdict['owners'].items()})
+    tail = [l.strip() for l in (res.get('tail') or '').splitlines() if l.strip()][-3:]
+    for other, paths in verdict['owners'].items():
+        text = (f'{seq_label(f, key)} 阶段 {n} 收尾自动检查失败，失败只落在你的文件上（{"、".join(paths[:8])}），'
+                f'这次没有拦它结单。请修好这些文件（或确认是否属于你）。检查输出末尾：{" / ".join(tail)[-300:]}')
+        peer = active_crew(conn, f['id'], other)
+        if peer and peer['state'] in LIVE:
+            conn.execute('INSERT INTO peer_inbox(camera_id,text) VALUES(?,?)', (peer['id'], f'[收尾通报 #{seq_num(key)}] {text}'))
+            conn.commit()
+        else:
+            create_report(conn, 'tell', None, f['id'], other, text,
+                          summary=f'{seq_label(f, other)} 的文件收尾检查失败（未拦 #{seq_num(key)} 结单）', holder='producer',
+                          dedupe_key=f'check-attributed:{f["id"]}/{other}:{key}:{n}:{res["path"]}')
+    notice(conn, f['id'], f'{seq_label(f, key)} 阶段 {n} 自动检查失败只落在别的功能上（{_owners_text(f, verdict)}），'
+                          '判为非本功能失败，放行结单，已通报对方')
 
 
 def _create_check_review_card(conn, f, key, stage_no, code, evidence, tail):
@@ -7401,8 +7547,10 @@ def finish_checks(conn, c):
         if msg:
             warns.append(msg)
     git_repos = feature_git_repos(f, key)
+    own_files = set()      # #43：本功能改过的文件（未提交 + 本阶段提交），归因检查失败时用
     if d.get('writes', True) and git_repos:
         dirty = own_dirty(f, key)
+        own_files.update(dirty)
         if dirty:
             msg = ('你声明范围内还有未提交的改动：' + ', '.join(dirty[:10]) +
                    f'。只提交你自己的文件：git add <文件…> && git commit -m "{feature_tag(f, key)} 说明" -- <文件…>')
@@ -7426,6 +7574,7 @@ def finish_checks(conn, c):
                 if not p_raw:
                     continue
                 full_rel = str(rel_base / p_raw) if str(rel_base) != '.' else p_raw
+                own_files.add(full_rel)
                 w_others, b_others = _stage_commit_shared_check(conn, f, full_rel, key)
                 if w_others:
                     shared.append(full_rel)
@@ -7457,7 +7606,7 @@ def finish_checks(conn, c):
         elif reused_approved:
             notes.append(f'自动检查：沿用子脑已放行结论（{cr_prev.get("reason") or "无新代码改动"}）')
         else:
-            res = run_check(f, key, n, repos, data.setdefault('docs_baseline', {}))
+            res = run_check(f, key, n, repos, data.setdefault('docs_baseline', {}), own_files=own_files)
             if not res['unconfigured']:
                 meta_set(conn, f'ran_check:{c["id"]}', time.time())
             st['check_result'] = dict(ok=res['ok'], unconfigured=res['unconfigured'], evidence=res['path'], at=now_iso())
@@ -7465,16 +7614,25 @@ def finish_checks(conn, c):
                 notes.append('项目还没配置 .mashu/check.sh')
                 notice(conn, f['id'], f'{seq_label(f, key)} 阶段 {n} 跳过项目脚本：.mashu/check.sh 还没配置')
             if not res['ok']:
-                if strict or res['docs_failed']:
-                    st['status'] = '进行中'
-                    save_state(f, key, data)
-                    return False, (f'自动检查没通过（退出码 {res["code"]}，记录在 {res["path"]}）：\n{res["tail"]}\n'
-                                   f'修好后 mashu feature set {n} 已完成 再 mashu finish。如果失败不是你的改动造成的（同目录还有其他功能），'
-                                   'mashu ask 请子脑判断；子脑可以 mashu waive 豁免一次。')
-                check_failed_res = res
-                data['check_review'] = dict(status='pending', stage=n, code=res['code'],
-                                            evidence=res['path'], tail=(res['tail'] or '')[-800:], at=now_iso())
-                warns.append(f'自动检查没通过（退出码 {res["code"]}，记录在 {res["path"]}）')
+                verdict = None if res['docs_failed'] else _check_failure_attribution(conn, f, key, data, res, own_files)
+                if verdict and verdict['attributed']:
+                    _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict)
+                    notes.append(f'自动检查失败只落在别的功能上（{_owners_text(f, verdict)}），判为非本功能失败，放行结单，已通报对方')
+                else:
+                    reason = (verdict or {}).get('reason') or 'docs-failed'
+                    log_event(conn, 'check-own-fail', c, stage=n, code=res['code'], reason=reason, evidence=res['path'],
+                              paths=(verdict or {}).get('paths', [])[:20], own=(verdict or {}).get('own', [])[:20],
+                              unknown=(verdict or {}).get('unknown', [])[:20])
+                    if strict or res['docs_failed']:
+                        st['status'] = '进行中'
+                        save_state(f, key, data)
+                        return False, (f'自动检查没通过（退出码 {res["code"]}，记录在 {res["path"]}）：\n{res["tail"]}\n'
+                                       f'修好后 mashu feature set {n} 已完成 再 mashu finish。如果失败不是你的改动造成的（同目录还有其他功能），'
+                                       'mashu ask 请子脑判断；子脑可以 mashu waive 豁免一次。')
+                    check_failed_res = res
+                    data['check_review'] = dict(status='pending', stage=n, code=res['code'],
+                                                evidence=res['path'], tail=(res['tail'] or '')[-800:], at=now_iso())
+                    warns.append(f'自动检查没通过（退出码 {res["code"]}，记录在 {res["path"]}）')
             else:
                 if isinstance(data.get('check_review'), dict) and data['check_review'].get('status') == 'pending':
                     data.pop('check_review', None)
