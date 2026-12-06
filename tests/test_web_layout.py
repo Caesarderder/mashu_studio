@@ -221,3 +221,82 @@ class WebMobileAdaptTests(unittest.TestCase):
         head = self.mobile[:self.mobile.index('@media (max-width: 760px) {')]
         rules = [ln for ln in head.splitlines() if ln.strip() and not ln.strip().startswith('/*') and not ln.startswith('手机')]
         self.assertEqual(len(rules), 1, rules)   # 媒体查询之前只有「默认隐藏」一行，桌面样式不受影响
+
+    @unittest.skipUnless(shutil.which('node'), '需要 node 执行侧栏渲染')
+    def test_drawer_sessions_and_archive_counts(self):
+        src = self.js
+        states = src[src.index('const ST = {'):src.index('function pill(k)')]
+        side = src[src.index('function renderStatusBoard()'):src.index('  setH(\'#sideFoot\', sideFootHtml());')]
+        detail = src[src.index('function seqOf(ch)'):src.index('function seqLabel(')]
+        target = src[src.index('function pendingCardTarget('):src.index('function pendingCardMap(')]
+        code = '\n'.join((r"""
+        const MAIN = 'assistant', MASHU_NAME = '麻薯';
+        const nodes = new Map();
+        const $ = (key) => {
+          if (!nodes.has(key)) nodes.set(key, {});
+          return nodes.get(key);
+        };
+        const esc = String;
+        const icon = () => '', sdot = icon, mashuAv = icon, ctxChip = icon, segBar = icon;
+        const applyTheme = () => {}, detailsOpen = icon, liveKey = () => 'busy';
+        const pill = (key) => ST[key];
+        const liveBusy = () => false, detailTone = icon, unreadBadge = icon, unreadList = () => [];
+        const compactSideDetail = () => ({ text: '', full: '' });
+        const acctsOf = () => null, isMobile = () => mobile;
+        const filmOf = (id) => state.films.find((f) => f.id === id);
+        const archives = Array.from({ length: 50 }, (_, i) => ({
+          key: `past-${i + 1}`, title: `历史功能 ${i + 1}`, status: 'archived', archived_at: i + 1,
+        }));
+        const state = { inbox: [], films: [
+          { id: 'project', title: '麻薯工作', sequences: [{ key: 'current', title: '当前功能', status: 'done', seen: true }] },
+          { id: 'idle', title: '空闲项目', sequences: archives },
+        ] };
+        let mobile = true, current = 'project/current', query = '', candidates = null, collapsed = {};
+        """, states, detail, target, side, '}', r"""
+        // 1. 默认折叠空闲项目，但两个宽度共用的计数包含该项目的归档。
+        const capture = () => {
+          renderSide();
+          return { filter: $('#drawerFilter').innerHTML, board: $('#statusBoard').innerHTML,
+                   list: $('#slate').innerHTML, quick: $('#drawerSessions').innerHTML };
+        };
+        const initial = capture();
+        mobile = false;
+        const desktop = capture();
+        mobile = true;
+        query = '历史功能 50';
+        const search = capture();
+        query = '';
+        const cleared = capture();
+
+        // 2. 当前会话与待办合并，审批卡优先定位，阻塞进入功能对话。
+        state.films[0].sequences.push({ key: 'blocked', title: '阻塞功能', status: 'blocked' });
+        state.inbox.push({ id: 9, film_id: 'project', seq_key: 'current' },
+                         { id: 10, film_id: 'project', seq_key: 'current', gate: 'preview' },
+                         { id: 11, film_id: 'idle' });
+        const pending = capture();
+        sideFilter = 'done';
+        const filtered = capture();
+        process.stdout.write(JSON.stringify({ initial, desktop, search, cleared, pending, filtered }));
+        """))
+        proc = subprocess.run(['node', '-e', code], capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        result = json.loads(proc.stdout)
+        initial = result['initial']
+        self.assertIn('<option value="all">全部 1</option>', initial['filter'])
+        self.assertIn('全部<b>1</b>', result['desktop']['board'])
+        self.assertIn('已归档（50）', initial['list'])
+        self.assertIn('已归档（50）', result['desktop']['list'])
+        self.assertRegex(initial['list'], r'data-toggle="idle"[^>]+aria-expanded="false"')
+        self.assertNotIn('data-go="idle/past-50"', initial['list'])
+        self.assertIn('data-go="idle/past-50"', result['search']['list'])
+        self.assertNotIn('data-go="idle/past-49"', result['search']['list'])
+        self.assertEqual(initial['list'], result['cleared']['list'])
+        self.assertTrue(initial['quick'].startswith('<h2>当前会话</h2>'))
+        self.assertNotIn('<h2>需要我</h2>', initial['quick'])
+        quick = result['pending']['quick']
+        self.assertEqual(quick.count('data-go="project/current"'), 1)
+        self.assertIn('data-go="project/current" data-focus="raised-10"', quick)
+        self.assertIn('data-go="idle" data-focus="card-11"', quick)
+        self.assertIn('data-go="project/blocked"', quick)
+        self.assertNotIn('data-go="project/blocked"', result['filtered']['list'])
+        self.assertNotIn('已归档（50）', result['filtered']['list'])

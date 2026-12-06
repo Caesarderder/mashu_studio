@@ -14,17 +14,26 @@
   <div class="drawer-mask" id="drawerMask" data-drawer-close></div>
   <aside class="side" id="side">
     <div class="drawer-head" id="drawerHead">
-      <nav class="drawer-nav" id="drawerNav" aria-label="切换页面"></nav>
-      <button class="drawer-close" data-drawer-close title="关闭"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+      <select class="drawer-nav" id="drawerNav" data-drawer-view aria-label="切换工作台页面"></select>
+      <button class="drawer-close" data-drawer-close aria-label="关闭侧栏" title="关闭侧栏"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
     </div>
-    <div id="assistantItem"></div>
-    <div class="side-tools">
-      <input id="search" type="search" placeholder="搜索项目 / 功能 / 会话名" autocomplete="off">
-      <button class="icon-btn" id="greenlightBtn" title="登记一个项目"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>
+    <div class="side-scroll" id="sideScroll">
+      <div class="drawer-only" id="drawerSessions"></div>
+      <div id="assistantItem"></div>
+      <div class="side-tools">
+        <input id="search" type="search" placeholder="搜索项目或会话" aria-label="搜索项目、功能或会话名" autocomplete="off">
+        <select class="drawer-only" id="drawerFilter" aria-label="按状态筛选"></select>
+        <button class="icon-btn" id="greenlightBtn" aria-label="登记项目" title="登记项目"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg><span class="drawer-only">登记</span></button>
+      </div>
+      <div class="status-board" id="statusBoard"></div>
+      <nav id="slate" aria-label="项目与功能"></nav>
+      <div class="drawer-only drawer-actions">
+        <button id="drawerQuota" aria-expanded="false" aria-controls="sideFoot">额度与用量 <span class="caret" aria-hidden="true">›</span></button>
+        <button data-drawer-view="accounts">模型池</button>
+        <button data-theme-toggle>切换主题</button>
+      </div>
+      <div class="side-foot" id="sideFoot"></div>
     </div>
-    <div class="status-board" id="statusBoard"></div>
-    <nav id="slate"></nav>
-    <div class="side-foot" id="sideFoot"></div>
   </aside>
   <div class="split-grip side-grip" id="sideGrip" title="拖动调整左侧栏宽度；拖到极窄松手自动收起；双击恢复默认"><div class="sg-line"></div><button class="sg-btn" data-side-toggle title="收起 / 展开左侧栏（⌘B）"></button></div>
 

@@ -30,7 +30,11 @@ function save(k, v) { try { localStorage.setItem(k, typeof v === 'string' ? v : 
 // ---------- 手机端：左侧会话抽屉（≤760px，#42） ----------
 const MOBILE_MQ = window.matchMedia ? window.matchMedia('(max-width: 760px)') : { matches: false };
 const isMobile = () => MOBILE_MQ.matches;
-function openDrawer() { if (isMobile()) document.body.classList.add('drawer-open'); }
+function openDrawer() {
+  if (!isMobile()) return;
+  $('#sideScroll').scrollTop = 0;
+  document.body.classList.add('drawer-open');
+}
 function closeDrawer() { document.body.classList.remove('drawer-open'); }
 function toggleDrawer() { document.body.classList.contains('drawer-open') ? closeDrawer() : openDrawer(); }
 
@@ -981,11 +985,10 @@ const DRAWER_VIEWS = ['chat', 'notes', 'wall', 'accounts', 'selfiter'];
 function renderDrawerNav() {
   const nav = $('#drawerNav');
   if (!nav) return;
-  const h = DRAWER_VIEWS.map((v) => {
-    const m = VIEW_META[v] || { ic: 'circle', label: v };
-    return `<button class="${layout.mainActive === v ? 'active' : ''}" data-drawer-view="${v}">${icon(m.ic, 18)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}</button>`;
-  }).join('');
+  const h = '<option value="" disabled>工作台页面</option>' + DRAWER_VIEWS.map((v) =>
+    `<option value="${v}">${esc(VIEW_META[v].label)}</option>`).join('');
   if (nav._html !== h) { nav.innerHTML = h; nav._html = h; }
+  nav.value = DRAWER_VIEWS.includes(layout.mainActive) ? layout.mainActive : '';
   const dot = $('#mMenuDot');
   if (dot) dot.hidden = !(state.inbox || []).length;
 }
@@ -1668,9 +1671,9 @@ document.addEventListener('click', (ev) => {
   if (goBtn) {
     const prov = goBtn.dataset.qpopGo;
     closeQuotaPop();
-    closeDrawer();
     acctSection = 'providers';
-    setView('accounts');
+    if (isMobile()) openDrawerView('accounts');
+    else setView('accounts');
     renderAccounts();
     const card = document.getElementById(`vd-${prov}`);
     const group = card?.closest('details');
@@ -1694,14 +1697,18 @@ function curAcct(f) { const a = acctsOf(f); const v = a && acctSel[f.id]; return
 function acctGroups(f, list, sOf = (x) => x) { return acctsOf(f).accounts.map((a) => [a, list.filter((x) => acctOfSeq(f, sOf(x)) === a.id)]); }
 
 function renderStatusBoard() {
-  const keys = state.films.flatMap((f) => f.sequences.map((s) => seqStateKey(f, s)));
-  const html = FILTERS.map(([id, label]) => {
-    const n = keys.filter((k) => inFilter(k, id)).length;
+  const keys = state.films.flatMap((f) => f.sequences.filter((s) => s.status !== 'archived').map((s) => seqStateKey(f, s)));
+  const counts = FILTERS.map(([id, label]) => [id, label, keys.filter((k) => inFilter(k, id)).length]);
+  const html = counts.map(([id, label, n]) => {
     const on = (sideFilter || 'all') === id;
     return `<button class="fcap f-${id} ${on ? 'on' : ''} ${n ? '' : 'zero'}" data-sfilter="${id}" title="只看「${label}」的功能">${label}<b>${n}</b></button>`;
   }).join('');
   const el = $('#statusBoard');
   if (el._html !== html) { el.innerHTML = html; el._html = html; }
+  const select = $('#drawerFilter');
+  const options = counts.map(([id, label, n]) => `<option value="${id}">${label} ${n}</option>`).join('');
+  if (select._html !== options) { select.innerHTML = options; select._html = options; }
+  select.value = sideFilter || 'all';
 }
 
 function renderSide() {
@@ -1711,6 +1718,7 @@ function renderSide() {
   const hit = (...xs) => !q || xs.join(' ').toLowerCase().includes(q);
   const pass = (k) => inFilter(k);
   const showingMatches = Boolean(q || sideFilter);
+  const mobile = isMobile();
   // 1. 主脑入口
   const aState = needOf(inboxOf(null)) || camState(a, 'off');
   const aLive = liveBusy(MAIN);
@@ -1729,67 +1737,78 @@ function renderSide() {
   const html = [];
   // 2. 项目与功能：已读结果收起，未读、当前会话和筛选结果保留在列表
   const archAll = [];
+  const blocked = [];
   for (const f of state.films) {
-    const all = f.sequences.map((s) => {
+    const archived = f.sequences.filter((s) => s.status === 'archived');
+    const all = f.sequences.filter((s) => s.status !== 'archived').map((s) => {
       const k = seqStateKey(f, s);
+      if (mobile && k === 'blocked') blocked.push(`${f.id}/${s.key}`);
       return [s, liveBusy(`${f.id}/${s.key}`) && ST_RANK[k] > 2 ? 'busy' : k, k];
     });
-    const seqs = all.filter(([s, , k]) => pass(k) && hit(f.title, f.id, s.title, s.key, s.crew?.name || ''))
+    const matches = (s) => hit(f.title, f.id, s.title, s.key, s.crew?.name || s.last?.name || '');
+    const seqs = all.filter(([s, , k]) => pass(k) && matches(s))
       .sort((x, y) => (ST_RANK[x[1]] ?? 9) - (ST_RANK[y[1]] ?? 9));
-    const bk = brainState(f);
-    if ((q || sideFilter) && !seqs.length && !(pass(bk) && hit(f.title, f.id))) continue;
-    const open = !collapsed[f.id] || showingMatches;
-    const nRun = all.filter(([, k]) => ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
-    const nLive = all.filter(([, , k]) => k !== 'archived').length;   // 已归档的不计数、不算未读
-    const nDone = all.filter(([s, , k]) => k === 'done' && !s.blocker && (!s.check_review || s.check_review.status !== 'pending')).length;
-    const subChs = all.filter(([, , k]) => k !== 'archived').map(([s]) => `${f.id}/${s.key}`);
-    const fLive = liveBusy(f.id);
-    const fDet = compactSideDetail(f.detail || f.producer?.detail || '', f.detail_since ?? f.producer?.detail_since, bk, f.id, f.waits);
-    const fTone = detailTone(bk, fLive);
-    const inFilm = current === f.id || current.startsWith(f.id + '/');
-    html.push(`<div class="film-card ${inFilm ? 'cur' : ''} ${open && (nLive || acctsOf(f)) ? 'open' : ''}">`);   // 一个项目一张卡：子脑标题 + 它的功能会话
-    html.push(`<div class="film-head ${current === f.id ? 'active' : ''}" data-go="${esc(f.id)}" title="麻薯在 ${esc(f.title)} 的子脑 · ${esc(f.path)}">
-      <div class="fh-top">
-        <span class="caret ${open ? 'open' : ''}" data-toggle="${esc(f.id)}" title="${open ? '收起' : '展开'}功能">${icon('chev-r', 12)}</span>
-        ${sdot(fLive ? liveKey(f.id) : bk)}<span class="ft">${esc(f.title)}</span>
-        <span class="fc">${nLive || ''}${nRun ? ` · ${nRun} 在跑` : ''}</span>
-        ${unreadBadge(open ? [f.id] : [f.id, ...subChs])}${ctxChip(f.producer)}${fLive && !['busy', 'stuck', 'apierr'].includes(bk) ? pill(liveKey(f.id)) : pill(bk)}
-        <button class="mini-btn" data-pitch="${esc(f.id)}" title="新功能">${icon('plus', 13)}</button>
-      </div>
-      ${fDet.text ? `<div class="fh-detail ${fTone}" title="${esc(fDet.full)}"><span class="st-dt">${esc(fDet.text)}</span>${fDet.age ? `<span class="st-age">${esc(fDet.age)}</span>` : ''}</div>` : ''}</div>`);
-    if (!open) { html.push('</div>'); continue; }
+    // 先收集归档，项目被折叠或被搜索隐藏时仍可命中。
     const seqRow = ([s, , k]) => {
       const ch = `${f.id}/${s.key}`;
       const c = s.crew;
       const who = (c || s.last)?.name || '';
-      const busy = k === 'busy' || liveBusy(ch);
+      const busy = k === 'busy' || (k !== 'archived' && !inFilter(k, 'need') && liveBusy(ch));
       const fresh = k === 'done' && unseenDone(s);
       const sDet = compactSideDetail(s.detail || '', s.detail_since, k, ch, s.waits, s.waited_by);
       const sTone = detailTone(k, busy);
       const fallback = who ? `「${who}」` : (s.num != null ? `#${s.num}` : '');
-      const subTxt = sDet.text || fallback;
+      const subTxt = sDet.text || (mobile ? '' : fallback);
       const rowTip = `${f.title} #${s.num ?? ''} ${s.title}${who ? ` · 「${who}」` : ''}${sDet.full ? `\n${sDet.full}` : ''}`;
-      const act = k !== 'archived' ? `<button class="row-act" data-cam="archive" data-ref="${esc(ch)}" title="归档：收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 13)}</button>`
-        : k === 'archived' ? `<button class="row-act" data-cam="unarchive" data-ref="${esc(ch)}" title="取消归档">${icon('undo', 13)}</button>` : '';
+      const act = k === 'archived' ? `<button class="row-act" data-cam="unarchive" data-ref="${esc(ch)}" aria-label="取消归档" title="取消归档">${icon('undo', 13)}</button>`
+        : `<button class="row-act" data-cam="archive" data-ref="${esc(ch)}" aria-label="归档" title="归档：收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 13)}</button>`;
       html.push(`<div class="row seq-row ${s.num != null ? 'has-num' : ''} ${current === ch ? 'active' : ''} ${busy ? 'is-busy' : ''} ${fresh ? 'fresh' : ''}" data-go="${esc(ch)}" title="${esc(rowTip)}">
         ${fresh ? '<span class="fresh-dot" title="已完成，还没看结果"></span>' : ''}
         ${s.num != null ? `<span class="seq-num">${esc(s.num)}</span>` : ''}
         <div class="meta"><div class="t-line"><span class="t">${esc(s.title)}</span>${busy && !['busy', 'stuck', 'apierr'].includes(k) ? pill(liveKey(ch)) : pill(k)}${k === 'archived' ? '' : unreadBadge([ch])}${act}</div>
-          <div class="st-detail ${sDet.text ? sTone : 'dim'}" title="${esc(sDet.full || fallback)}">${busy ? '<span class="dots"><i></i><i></i><i></i></span>' : ''}<span class="st-dt">${esc(subTxt)}</span>${segBar(s)}${ctxChip(c)}${sDet.age ? `<span class="st-age">${esc(sDet.age)}</span>` : ''}</div></div></div>`);
+          <div class="st-detail ${sDet.text ? sTone : 'dim'}" title="${esc(sDet.full || fallback)}">${busy ? '<span class="dots"><i></i><i></i><i></i></span>' : ''}${subTxt ? `<span class="st-dt">${esc(subTxt)}</span>` : ''}${segBar(s)}${ctxChip(c)}${sDet.age ? `<span class="st-age">${esc(sDet.age)}</span>` : ''}</div></div></div>`);
     };
-    const arch = seqs.filter((x) => x[1] === 'archived').sort((x, y) => (y[0].archived_at || 0) - (x[0].archived_at || 0));   // 归档越晚越靠上
-    const cur = seqs.filter((x) => x[1] !== 'archived');
-    const completed = new Set(showingMatches ? [] : cur.filter(([s, displayState, k]) => {
+    if (archived.length && !sideFilter) {
+      const rows = archived.filter(matches).sort((x, y) => (y.archived_at || 0) - (x.archived_at || 0));
+      archAll.push([f, archived.length, rows, seqRow]);
+    }
+    const bk = brainState(f);
+    if (showingMatches && !seqs.length && !(pass(bk) && hit(f.title, f.id))) continue;
+    const nRun = all.filter(([, k]) => ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
+    const nLive = all.length;
+    const nDone = all.filter(([s, , k]) => k === 'done' && !s.blocker && (!s.check_review || s.check_review.status !== 'pending')).length;
+    const subChs = all.map(([s]) => `${f.id}/${s.key}`);
+    const fLive = liveBusy(f.id) && !inFilter(bk, 'need');
+    const fDet = compactSideDetail(f.detail || f.producer?.detail || '', f.detail_since ?? f.producer?.detail_since, bk, f.id, f.waits);
+    const fTone = detailTone(bk, fLive);
+    const inFilm = current === f.id || current.startsWith(f.id + '/');
+    const defaultClosed = mobile && !inFilm && !fLive && inFilter(bk, 'idle') &&
+      all.every(([s, k]) => (inFilter(k, 'idle') || (k === 'done' && !unseenDone(s))) && !unreadList(`${f.id}/${s.key}`).length) &&
+      !unreadList(f.id).length;
+    const closed = collapsed[f.id] ?? defaultClosed;
+    const open = !closed || showingMatches;
+    html.push(`<div class="film-card ${inFilm ? 'cur' : ''} ${open && (nLive || acctsOf(f)) ? 'open' : ''}">`);   // 一个项目一张卡：子脑标题 + 它的功能会话
+    html.push(`<div class="film-head ${current === f.id ? 'active' : ''}" data-go="${esc(f.id)}" title="麻薯在 ${esc(f.title)} 的子脑 · ${esc(f.path)}">
+      <div class="fh-top">
+        <button class="caret ${open ? 'open' : ''}" data-toggle="${esc(f.id)}" data-default-closed="${defaultClosed}" aria-expanded="${open}" aria-label="${open ? '收起' : '展开'}功能" ${showingMatches ? 'disabled' : ''}>${icon('chev-r', 12)}</button>
+        ${sdot(fLive ? liveKey(f.id) : bk)}<span class="ft">${esc(f.title)}</span>
+        <span class="fc">${nLive || ''}${nRun ? ` · ${nRun} 在跑` : ''}</span>
+        ${unreadBadge(open ? [f.id] : [f.id, ...subChs])}${ctxChip(f.producer)}${fLive && !['busy', 'stuck', 'apierr'].includes(bk) ? pill(liveKey(f.id)) : pill(bk)}
+        <button class="mini-btn" data-pitch="${esc(f.id)}" aria-label="新功能" title="新功能">${icon('plus', 13)}</button>
+      </div>
+      ${fDet.text ? `<div class="fh-detail ${fTone}" title="${esc(fDet.full)}"><span class="st-dt">${esc(fDet.text)}</span>${fDet.age ? `<span class="st-age">${esc(fDet.age)}</span>` : ''}</div>` : ''}</div>`);
+    if (!open) { html.push('</div>'); continue; }
+    const completed = new Set(showingMatches ? [] : seqs.filter(([s, displayState, k]) => {
       const ch = `${f.id}/${s.key}`;
       return k === 'done' && displayState === 'done' && ch !== current && !unseenDone(s) && !unreadList(ch).length;
     }));
-    const active = cur.filter((row) => !completed.has(row));
+    const active = seqs.filter((row) => !completed.has(row));
     if (acctsOf(f)) {
       for (const [a, items] of acctGroups(f, active, (x) => x[0])) {
         if (!items.length) continue;
         const ak = `acct:${f.id}:${a.id}`;
         const aOpen = !collapsed[ak] || showingMatches;
-        html.push(`<div class="acct-head" data-toggle="${esc(ak)}" title="${esc(a.account ? `账号「${a.account}」` : a.name)} · ${aOpen ? '收起' : '展开'}">
+        html.push(`<div class="acct-head"${showingMatches ? '' : ` data-toggle="${esc(ak)}"`} title="${esc(a.account ? `账号「${a.account}」` : a.name)}">
           <span class="caret ${aOpen ? 'open' : ''}">${icon('chev-r', 11)}</span>${acctDot(f, a.id)}<span>${esc(a.name)}</span><b>${items.length}</b></div>`);
         if (aOpen) items.forEach(seqRow);
       }
@@ -1807,25 +1826,29 @@ function renderSide() {
       if (nDone) html.push(`<div class="film-bulk"><button class="bulk-arch-btn" data-cam="archive-all-done" data-film="${esc(f.id)}" title="一键归档本项目全部已完成的功能">${icon('archive', 12)}<span>归档全部已完成（${nDone}）</span></button></div>`);
       html.push('</details>');
     }
-    if (arch.length) archAll.push([f, arch, seqRow]);
     if (!f.sequences.length) html.push(`<div class="cand seq-empty"><span>还没有功能</span><button data-pitch="${esc(f.id)}">${icon('plus', 12)}新功能</button></div>`);
     html.push('</div>');
   }
-  if (!state.films.length) html.push(`<div class="cand"><span>还没有项目。点上面的 ＋ 登记，或在主对话里让麻薯登记。</span></div>`);
-  else if (sideFilter && !html.length) html.push(`<div class="cand"><span>没有「${(FILTERS.find((x) => x[0] === sideFilter) || [])[1] || ''}」的功能</span></div>`);
   // 3. 项目之外的历史与登记入口
-  const nArch = archAll.reduce((n, [, xs]) => n + xs.length, 0);
-  if (nArch) {
+  const nArch = archAll.reduce((n, [, total]) => n + total, 0);
+  const archivedMatches = archAll.filter(([, , rows]) => rows.length);
+  if (!state.films.length) html.push('<div class="cand"><span>还没有项目。点上面的 ＋ 登记，或在主对话里让麻薯登记。</span></div>');
+  else if (showingMatches && !html.length && !archivedMatches.length) html.push('<div class="cand"><span>没有符合条件的项目或功能</span></div>');
+  if (archivedMatches.length) {
     const aOpen = !!collapsed['archOpen:_all'] || !!q;
-    html.push(`<div class="group-title arch-title" data-toggle="archOpen:_all" title="${aOpen ? '收起' : '展开'}已归档的功能"><span>${icon('archive', 11)}已归档 (${nArch})</span><span class="caret ${aOpen ? 'open' : ''}">${icon('chev-r', 12)}</span></div>`);
+    html.push(`<button class="group-title arch-title" data-toggle="archOpen:_all" aria-expanded="${aOpen}" ${q ? 'disabled' : ''}><span>${icon('archive', 11)}已归档（${nArch}）</span><span class="caret ${aOpen ? 'open' : ''}">${icon('chev-r', 12)}</span></button>`);
     if (aOpen) {
       html.push('<div class="arch-all">');
-      for (const [f, xs, row] of archAll) { html.push(`<div class="arch-film">${esc(f.title)}</div>`); xs.forEach(row); }
+      for (const [f, , rows, row] of archivedMatches) {
+        html.push(`<div class="arch-film">${esc(f.title)}</div>`);
+        rows.forEach((s) => row([s, 'archived', 'archived']));
+      }
       html.push('</div>');
     }
   }
-  html.push(`<div class="group-title" data-toggle="_cands"><span>未登记的文件夹${candidates ? ` (${candidates.length})` : ''}</span><span class="caret ${collapsed._cands ? '' : 'open'}">${icon('chev-r', 12)}</span></div>`);
-  if (!collapsed._cands) {
+  const candsClosed = collapsed._cands ?? true;
+  html.push(`<button class="group-title" data-toggle="_cands" data-default-closed="true" aria-expanded="${!candsClosed}"><span>未登记的文件夹${candidates ? `（${candidates.length}）` : ''}</span><span class="caret ${candsClosed ? '' : 'open'}">${icon('chev-r', 12)}</span></button>`);
+  if (!candsClosed) {
     if (!candidates) { html.push('<div class="cand"><span>扫描中…</span></div>'); loadCandidates(); } else {
       for (const c of candidates.slice(0, 80)) {
         html.push(`<div class="cand"><span title="${esc(c.path)}">${esc(c.name)}${c.git ? '' : ' <small>(非 git)</small>'}</span>
@@ -1835,6 +1858,39 @@ function renderSide() {
     }
   }
   const setH = (sel, h) => { const e = $(sel); if (e._html !== h) { e.innerHTML = h; e._html = h; } };
+  // 4. 手机快捷入口：按会话合并待办，优先定位审批卡。
+  if (mobile) {
+    const pending = new Map(blocked.map((ch) => [ch, []]));
+    for (const r of state.inbox || []) {
+      const { ch } = pendingCardTarget(r);
+      if (!pending.has(ch)) pending.set(ch, []);
+      pending.get(ch).push(r);
+    }
+    const links = [...new Set([current, ...pending.keys(), MAIN])].flatMap((ch) => {
+      const [f, s] = seqOf(ch);
+      if (ch !== MAIN && (!f || (ch.includes('/') && !s))) return [];
+      const list = pending.get(ch) || [];
+      const need = needOf(list) || (pending.has(ch) ? 'blocked' : null);
+      const r = need === 'approve' ? list.find((r) => r.gate || r.kind === 'confirm') : list[0];
+      let k = need || (s ? seqStateKey(f, s) : f ? brainState(f) : aState);
+      if (k !== 'archived' && !inFilter(k, 'need') && liveBusy(ch)) k = liveKey(ch);
+      const title = s ? s.title : f ? f.title : MASHU_NAME || '麻薯';
+      const subtitle = s ? f.title : f ? '项目对话' : '主脑';
+      const fresh = s && unseenDone(s);
+      const unread = unreadList(ch).length;
+      return [{ ch, need, html: `<button class="drawer-session ${ch === current ? 'active' : ''}" data-go="${esc(ch)}"${r ? ` data-focus="${esc(pendingCardTarget(r).focus)}"` : ''}>
+        <span class="drawer-session-label"><strong>${esc(title)}</strong><small>${esc(subtitle)}</small></span>
+        ${fresh && k === 'done' ? '<span class="pill st-done">完成待查看</span>' : pill(k)}${unread ? `<span class="badge" aria-label="${unread} 条未读">${unread}</span>` : ''}${icon('chev-r', 13)}</button>` }];
+    });
+    const currentLink = links.find((item) => item.ch === current);
+    const needLinks = links.filter((item) => item.need && item.ch !== current)
+      .sort((x, y) => ST_RANK[x.need] - ST_RANK[y.need]);
+    const mainLink = links.find((item) => item.ch === MAIN && item.ch !== current && !item.need);
+    setH('#drawerSessions',
+      (currentLink ? `<h2>当前会话</h2>${currentLink.html}` : '') +
+      (needLinks.length ? `<h2>需要我</h2>${needLinks.map((item) => item.html).join('')}` : '') +
+      (mainLink?.html || ''));
+  }
   setH('#slate', html.join(''));
   setH('#sideFoot', sideFootHtml());
   const sf = $('#sideFoot');
@@ -5931,7 +5987,13 @@ document.addEventListener('click', async (ev) => {
   const t = ev.target.closest('[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn');
   if (!t) { if (ev.target.id === 'modal') closeModal(); return; }
   if (t.dataset.bkApprove) return batchApproveKickoff(t.dataset.bkApprove, t);
-  if (t.dataset.toggle) { ev.stopPropagation(); collapsed[t.dataset.toggle] = !collapsed[t.dataset.toggle]; save('mashu.collapsed', collapsed); renderSide(); return; }
+  if (t.dataset.toggle) {
+    ev.stopPropagation();
+    collapsed[t.dataset.toggle] = !(collapsed[t.dataset.toggle] ?? (t.dataset.defaultClosed === 'true'));
+    save('mashu.collapsed', collapsed);
+    renderSide();
+    return;
+  }
   if (t.dataset.sfilter) { const v = t.dataset.sfilter === 'all' ? null : t.dataset.sfilter; sideFilter = sideFilter === v ? null : v; renderSide(); return; }
   if (t.dataset.pmbox || t.dataset.pmail) {
     return jumpFromPanelMail(t);
@@ -5940,7 +6002,10 @@ document.addEventListener('click', async (ev) => {
   if (t.dataset.mbox) { mailBox = t.dataset.mbox; save('mashu.mailbox', mailBox); mailOpen.clear(); mailData = null; drawMail(); return loadMail(); }
   if (t.dataset.mtab) { mailTab = t.dataset.mtab; save('mashu.mailtab', mailTab); return drawMail(); }
   if (t.dataset.go) {
-    if (isMobile() && ev.target.closest('#side [data-go]')) closeDrawer();
+    if (isMobile() && ev.target.closest('#side [data-go]')) {
+      closeDrawer();
+      if (slotOfView('chat') !== 'main') undockView('chat', true);
+    }
     ensureViewVisible('chat');
     return go(t.dataset.go, t.dataset.focus);
   }
@@ -6077,6 +6142,15 @@ window.addEventListener('resize', syncToBottom);
 new MutationObserver(syncToBottom).observe($('#messages'), { childList: true });
 $('#toBottom').addEventListener('click', () => { const box = $('#messages'); box.scrollTop = box.scrollHeight; syncToBottom(); });
 $('#search').addEventListener('input', (ev) => { query = ev.target.value; renderSide(); });
+$('#drawerFilter').addEventListener('change', (ev) => {
+  sideFilter = ev.target.value === 'all' ? null : ev.target.value;
+  renderSide();
+});
+$('#drawerNav').addEventListener('change', (ev) => openDrawerView(ev.target.value));
+$('#drawerQuota').addEventListener('click', (ev) => {
+  const button = ev.currentTarget;
+  button.setAttribute('aria-expanded', button.getAttribute('aria-expanded') === 'false');
+});
 
 
 // ---------- 主题、命令面板、快捷键 ----------
@@ -6085,7 +6159,7 @@ const darkMQ = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dar
 function applyTheme() {
   const dark = themePref === 'dark' || (themePref === 'auto' && darkMQ && darkMQ.matches);
   document.documentElement.dataset.theme = dark ? 'dark' : 'light';
-  const b = $('[data-theme-toggle]');
+  const b = $('#assistantItem [data-theme-toggle]');
   if (b) { b.innerHTML = icon({ auto: 'contrast', light: 'sun', dark: 'moon' }[themePref], 16); b.title = `主题：${{ auto: '跟随系统', light: '浅色', dark: '深色' }[themePref]}（点击切换）`; }
 }
 darkMQ?.addEventListener?.('change', applyTheme);
@@ -6621,6 +6695,11 @@ function openLayoutPop() {
   document.body.appendChild(pop);
 }
 
+function openDrawerView(v) {
+  closeDrawer();
+  return slotOfView(v) !== 'main' ? undockView(v, true) : setView(v);
+}
+
 // 顶部 Tab 栏与停靠栏点击委托
 document.addEventListener('click', (ev) => {
   if (suppressTabClick) return;
@@ -6628,12 +6707,8 @@ document.addEventListener('click', (ev) => {
   if (tabBtn) return setView(tabBtn.dataset.view);
   if (ev.target.closest('[data-drawer-open]')) return toggleDrawer();
   if (ev.target.closest('[data-drawer-close]')) return closeDrawer();
-  const drawerView = ev.target.closest('[data-drawer-view]');
-  if (drawerView) {
-    const v = drawerView.dataset.drawerView;
-    closeDrawer();
-    return slotOfView(v) !== 'main' ? undockView(v, true) : setView(v);
-  }
+  const drawerView = ev.target.closest('button[data-drawer-view]');
+  if (drawerView) return openDrawerView(drawerView.dataset.drawerView);
   if (ev.target.closest('[data-head-more]')) { $('#chatHead').classList.toggle('more-open'); return; }
   const undockBtn = ev.target.closest('[data-undock]');
   if (undockBtn) { ev.stopPropagation(); return undockView(undockBtn.dataset.undock, false); }
@@ -6785,7 +6860,10 @@ window.addEventListener('resize', () => { clampLayoutForViewport(); moveTabInd()
 $('#tabsBar')?.addEventListener('scroll', () => moveTabInd());
 // 手机抽屉：Esc / 变宽 / 向左滑 关闭
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeDrawer(); });
-if (MOBILE_MQ.addEventListener) MOBILE_MQ.addEventListener('change', (e) => { if (!e.matches) closeDrawer(); });
+if (MOBILE_MQ.addEventListener) MOBILE_MQ.addEventListener('change', (e) => {
+  if (!e.matches) closeDrawer();
+  renderSide();
+});
 (() => {
   let x0 = null, y0 = 0;
   const side = $('#side');
