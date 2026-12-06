@@ -2475,6 +2475,7 @@ document.addEventListener('click', (ev) => {
   // 原生 toggle 事件可能晚于下一次刷新，先记住这次点击的展开状态。
   if (fold.open) openDetails.delete(fold.dataset.dkey);
   else openDetails.add(fold.dataset.dkey);
+  if (fold.matches('.live-process, .sess-detail')) setTimeout(pollDetail, 0);
 });
 function detailsOpen(k) { return openDetails.has(k) ? 'open' : ''; }
 function goLink(attrs, label = '查看') { return `<a class="card-go" ${attrs}>${label}${icon('arrow-r', 13)}</a>`; }
@@ -2897,27 +2898,9 @@ function imgStripHtml(list, cls = '') {
   if (!ps.length) return '';
   return `<div class="img-strip ${cls}" title="这一轮看过 ${ps.length} 张图（左右滑动，点开放大）">${ps.map((p) => imgHtml(p)).join('')}</div>`;
 }
-function thinkingStatsHtml(cam, active) {
-  if (!cam) return '';
-  // 用现有状态里的会话记录，展开思考过程时无需额外请求会话诊断。
-  const end = active ? Date.now() / 1000 : Math.max(cam.last_active || 0, cam.last_stop || 0);
-  const context = [
-    cam.context_pct != null ? pct(cam.context_pct) : '',
-    cam.context_window_size ? `窗口 ${fmtTok(cam.context_window_size)}` : '',
-  ].filter(Boolean).join(' · ');
-  const stats = [
-    ['累计 token', cam.tokens != null ? fmtTok(cam.tokens) : '', cam.tokens?.toLocaleString('zh-CN')],
-    ['上下文', context, '当前会话上下文使用比例及窗口大小'],
-    ['会话耗时', cam.started_at && end >= cam.started_at ? fmtDur(end - cam.started_at) : '', '从会话启动到最近活动的时长'],
-  ].filter(([, value]) => value !== '');
-  return stats.length ? `<div class="thinking-stats">${stats.map(([label, value, tip]) =>
-    `<span title="${esc(tip || value)}"><small>${esc(label)}</small><b>${esc(value)}</b></span>`).join('')}</div>` : '';
-}
 function liveHtml(l) {
-  const stats = thinkingStatsHtml(camOfChannel(current), !!l && !l.waiting);
+  if (!l) return '';
   const key = `live:${current}`;
-  if (!l) return stats ? `<details id="liveMsg" class="chat-fold thinking-process-idle" data-dkey="${esc(key)}" ${detailsOpen(key)}>
-    <summary>${icon('chev-r', 14)}思考过程</summary>${stats}</details>` : '';
   const m = { sender: l.role, film_id: l.film_id, camera_name: l.name };
   const [name] = l.role === 'crew' ? [`「${l.name || ''}」`] : whoOf(m);
   const got = liveGotText(l);
@@ -2937,11 +2920,10 @@ function liveHtml(l) {
       ${healthBanner(l)}
       <div class="lv-title"><span>${esc(progress)}</span><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
       ${livePendingHtml(l)}
-      ${!l.waiting || got || stats ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${detailsOpen(key)}>
+      ${!l.waiting || got || camOfChannel(current) ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${detailsOpen(key)}>
         <summary>${icon('chev-r', 14)}思考过程${totalTools ? `<span class="fold-count">${totalTools} 次工具调用</span>` : ''}</summary>
-        ${stats}
-        ${l.waiting ? '' : `<div class="lv-process-head"><span>${esc(liveText(current))}</span><button class="term-link" type="button" data-screen>看终端</button></div>`}
-        ${got ? `<div class="lv-got">收到：${esc(got)}</div>` : ''}
+        <dl class="lv-metrics" hidden></dl>
+        ${got || !l.waiting ? `<div class="lv-process-head">${got ? `<span class="lv-got" title="${esc(got)}">收到：${esc(got)}</span>` : ''}${l.waiting ? '' : '<button class="term-link" type="button" data-screen>看终端</button>'}</div>` : ''}
         ${liveThinkingHtml(l)}
         ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
         ${shown.length ? `<div class="lv-tools">${totalTools > shown.length ? `<div class="lv-more">前面还用过 ${totalTools - shown.length} 次工具</div>` : ''}${shown.map((t) =>
@@ -2964,40 +2946,97 @@ function healthBanner(l) {
 function renderLive() {
   renderComposer();
   const box = $('#messages');
-  const html = liveHtml(live[current]);
+  const cam = camOfChannel(current);
+  const progress = live[current];
+  const key = `live:${current}`;
+  // 空闲时折叠留在消息末尾，接续这一会话的统计。
+  const html = progress ? liveHtml(progress) : cam ?
+    `<details class="chat-fold live-process idle-process" id="liveMsg" data-dkey="${esc(key)}" ${detailsOpen(key)}>
+      <summary>${icon('chev-r', 14)}思考过程</summary><dl class="lv-metrics" hidden></dl>
+    </details>` : '';
   const el = box.querySelector('#liveMsg');
-  if ((el ? el._html : '') === html) return;
-  const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
-  const keepX = [...(el?.querySelectorAll('.img-strip') || [])].map((s) => s.scrollLeft);
-  el?.remove();
-  if (html) {
-    if (live[current]) box.querySelector('.empty')?.remove();
-    box.insertAdjacentHTML('beforeend', html);
-    box.lastElementChild._html = html;
-    box.lastElementChild.querySelectorAll('.img-strip').forEach((s, i) => { s.scrollLeft = keepX[i] || 0; });
+  const changed = (el ? el._html : '') !== html;
+  const nearBottom = changed && box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+  if (changed) {
+    const focused = el?.querySelector('summary') === document.activeElement;
+    const keepX = [...(el?.querySelectorAll('.img-strip') || [])].map((s) => s.scrollLeft);
+    el?.remove();
+    if (html) {
+      if (progress) box.querySelector('.empty')?.remove();
+      box.insertAdjacentHTML('beforeend', html);
+      box.lastElementChild._html = html;
+      box.lastElementChild.querySelectorAll('.img-strip').forEach((s, i) => { s.scrollLeft = keepX[i] || 0; });
+      if (focused) box.lastElementChild.querySelector('summary')?.focus({ preventScroll: true });
+    }
+    renderDetail();
   }
-  renderDetail();
+  renderThinkingStats();
   if (nearBottom) box.scrollTop = box.scrollHeight;
 }
 
-// ---------- 「详细」模式：Claude Code 终端里能看到的信息（/api/session，每 2 秒拉一次） ----------
+// ---------- 思考过程与会话诊断共用会话详情，展开后才取 ----------
 let detailOn = load('mashu.detail', '0') === '1';
-let detailData = null, detailFor = null, detailTimer = null;
-function pollDetail() {
+let detailData = null, detailFor = null, detailTimer = null, detailRequest = null;
+document.addEventListener('visibilitychange', () => { if (!document.hidden) pollDetail(); });
+async function pollDetail() {
   clearTimeout(detailTimer);
   const cam = camOfChannel(current);
-  const next = () => { detailTimer = setTimeout(pollDetail, document.hidden ? 8000 : 2000); };
-  if (!detailOn || !cam || !cam.alive) { detailData = null; detailFor = null; renderDetail(); return next(); }
+  if (document.hidden || !cam?.alive || !$('#messages')?.querySelector('.live-process[open], .sess-detail[open]')) return;
+  renderThinkingStats();
+  if (detailRequest) return;
   const id = cam.id;
-  api(`/api/session?camera=${id}`).then((d) => {
-    if (camOfChannel(current)?.id !== id) return;
-    detailData = d; detailFor = id; renderDetail();
-  }).catch(() => {}).finally(next);
+  detailRequest = api(`/api/session?camera=${id}`, undefined, 6000);
+  try {
+    const d = await detailRequest;
+    if (camOfChannel(current)?.id === id) {
+      detailData = d;
+      detailFor = id;
+      renderThinkingStats();
+      renderDetail();
+    }
+  } catch { /* 保留已显示的统计，下轮再更新 */ }
+  finally {
+    detailRequest = null;
+    detailTimer = setTimeout(pollDetail, camOfChannel(current)?.id !== id ? 0 : liveBusy(current) ? 2000 : 8000);
+  }
 }
 function fmtTok(n) { n = +n || 0; return n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n); }
 function fmtDur(sec) {
   sec = Math.max(0, Math.round(sec || 0));
   return sec < 60 ? `${sec}s` : sec < 3600 ? `${Math.floor(sec / 60)}m ${sec % 60}s` : `${Math.floor(sec / 3600)}h ${Math.floor(sec % 3600 / 60)}m`;
+}
+function renderThinkingStats() {
+  const el = $('#liveMsg')?.querySelector('.lv-metrics');
+  if (!el) return;
+  const cam = camOfChannel(current);
+  const d = cam?.id === detailFor ? detailData : null;
+  const cw = d?.status?.context_window || {};
+  const cost = d?.status?.cost || {};
+  const l = live[current];
+  const now = Date.now() / 1000;
+  // 区分本轮输出和会话累计量。空闲时用结束时间，避免把闲置时间算进耗时。
+  const active = l && !l.waiting;
+  const turnStart = active ? l.turn_start : !l && !cam?.busy ? d?.turn_start : null;
+  const end = active ? now : cam?.last_stop;
+  const turnDuration = turnStart && end >= turnStart ? end - turnStart : null;
+  const turnOut = turnDuration != null && d?.turn_start >= turnStart - 5 ? d.turn_out : null;
+  const sessionDuration = cost.total_duration_ms != null ? cost.total_duration_ms / 1000 : cam?.started_at ?
+    Math.max(cam.started_at, cam.last_active || 0, cam.last_stop || 0, active ? now : 0) - cam.started_at : null;
+  const context = cw.used_percentage ?? (cam?.context_pct == null ? null : cam.context_pct * 100);
+  const windowSize = cw.context_window_size || cam?.context_window_size;
+  const ctx = [context == null ? '' : `${Math.round(context)}%`, windowSize ? `窗口 ${fmtTok(windowSize)}` : ''].filter(Boolean).join(' · ');
+  const metrics = [
+    [active ? '本轮耗时' : '上一轮耗时', turnDuration == null ? '' : fmtDur(turnDuration)],
+    [active ? '本轮输出' : '上一轮输出', turnOut > 0 ? `${fmtTok(turnOut)} tokens` : ''],
+    ['上下文', ctx],
+    ['累计 token', cam?.tokens == null ? '' : fmtTok(cam.tokens), cam?.tokens?.toLocaleString('zh-CN')],
+    ['会话耗时', sessionDuration == null ? '' : fmtDur(sessionDuration)],
+    ['API 耗时', cost.total_api_duration_ms == null ? '' : fmtDur(cost.total_api_duration_ms / 1000)],
+  ];
+  const html = metrics.filter(([, value]) => value).map(([label, value, title]) =>
+    `<div><dt>${label}</dt><dd${title ? ` title="${esc(title)}"` : ''}>${esc(value)}</dd></div>`).join('');
+  if (el._html !== html) { el.innerHTML = html; el._html = html; }
+  el.hidden = !html;
 }
 function resetIn(ts) { if (!ts) return ''; const s = ts - Date.now() / 1000; return s > 0 ? `${fmtDur(s).replace(/ \d+s$/, '')}后重置` : ''; }
 function detailHtml(d) {
@@ -3049,14 +3088,14 @@ function detailHtml(d) {
   const key = `diagnostics:${current}`;
   return `<details class="sess-detail chat-fold" id="sessDetail" data-dkey="${esc(key)}" ${detailsOpen(key)}>
     <summary>${icon('chev-r', 14)}会话诊断</summary>
-    <div class="sd-content"><div class="sd-stat">${stat || '<span class="sd-chip">状态栏还没报上来</span>'}</div>${agHtml}${shHtml}${tdHtml}${toolsHtml}${th}</div></details>`;
+    <div class="sd-content"><div class="sd-stat">${stat || '<span class="sd-chip">暂无诊断数据</span>'}</div>${agHtml}${shHtml}${tdHtml}${toolsHtml}${th}</div></details>`;
 }
 function renderDetail() {
   const box = $('#messages');
   if (!box) return;
   let el = box.querySelector('#sessDetail');
   const cam = camOfChannel(current);
-  const html = detailOn && detailData && cam && cam.id === detailFor ? detailHtml(detailData) : '';
+  const html = detailOn && cam?.alive ? detailHtml(cam.id === detailFor && detailData ? detailData : {}) : '';
   if (!html) { el?.remove(); return; }
   const open = el?.querySelector('details')?.open;
   if (!el || el._html !== html) {
@@ -6909,7 +6948,16 @@ document.addEventListener('click', (ev) => {
   if (ev.target.closest('[data-screen]')) { const c = camOfChannel(current); return c && c.alive ? zoom(c.id) : toast('这个对话现在没有运行中的会话'); }
   const mu = ev.target.closest('[data-mute]');
   if (mu) return muteReport(mu.dataset.mute);
-  if (ev.target.closest('[data-detail]')) { detailOn = !detailOn; save('mashu.detail', detailOn ? '1' : '0'); detailData = null; renderHead(); renderLive(); return pollDetail(); }
+  if (ev.target.closest('[data-detail]')) {
+    const key = `diagnostics:${current}`;
+    detailOn = !$('#sessDetail')?.open;
+    if (detailOn) openDetails.add(key);
+    else openDetails.delete(key);
+    save('mashu.detail', detailOn ? '1' : '0');
+    renderHead(); renderDetail();
+    if (detailOn) $('#sessDetail')?.scrollIntoView({ block: 'nearest' });
+    return pollDetail();
+  }
   const ss = ev.target.closest('[data-sess]');
   if (ss) return sessAction(ss);
   const ua = ev.target.closest('[data-unattach]');
@@ -7135,8 +7183,8 @@ function refreshState(force) {
   stateRequest = api('/api/state', undefined, 25000).then((s) => {
     stateLoaded = true;
     state = s;
-    live = s.live || {};
-    trackLive();
+    // SSE 已提供更新的实时内容，较慢的状态响应只补项目数据。
+    if (!livePushed) { live = s.live || {}; trackLive(); }
     syncStatus('state', s.server?.snapshot_age != null ? '项目状态正在更新，暂时显示上次结果…' : '');
     if (isViewVisible('wall') && renderWall() && $('#wallTerminals').open) refreshScreens();
     if (isViewVisible('accounts')) {
@@ -7210,14 +7258,28 @@ async function refreshReports() {
 function refresh(force = true) { return Promise.all([refreshState(force), refreshMessages(force)]); }
 let pollTimer = null;
 let eventStream = null;
+let livePushed = false;
 function startEvents() {
   if (!window.EventSource) return poll();
   const es = eventStream = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
-  let t = null;
-  es.onmessage = () => { clearTimeout(t); t = setTimeout(() => refresh(false), 160); };
-  es.addEventListener('live', (ev) => { try { live = JSON.parse(ev.data); } catch { return; } trackLive(); renderLive(); renderSide(); renderHead(); });
+  es.onmessage = async (ev) => {
+    let mid;
+    try { mid = JSON.parse(ev.data).msg; } catch { return; }
+    // 消息先走增量请求。若碰上一个已发出的旧请求，结束后按消息编号补齐。
+    if (mid > lastId) {
+      const pending = messagesRequest;
+      if (pending) await pending;
+      if (mid > lastId) refreshMessages(false);
+    }
+    refreshState(false);
+  };
+  es.addEventListener('live', (ev) => {
+    try { live = JSON.parse(ev.data); } catch { return; }
+    livePushed = true;
+    trackLive(); renderLive(); renderSide(); renderHead();
+  });
   // 推送正在重连时也开始轮询。连通后立即补齐状态与消息，再交回推送。
-  es.onerror = () => poll();
+  es.onerror = () => { livePushed = false; poll(); };
   es.onopen = () => {
     if (pollTimer === null) return;
     clearInterval(pollTimer);

@@ -1170,15 +1170,17 @@ body.panel-off .pg-btn::before { content: "‹"; }
 .item-fold { margin-top: 5px; }
 .chat-fold.item-fold > summary { font-size: 12px; }
 .reply-fold, .live-process { margin-top: 6px; border-top: 1px solid var(--line); }
-.thinking-process-idle { margin: 4px 0 6px; color: var(--muted); }
-.thinking-stats { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 3px 0 6px; color: var(--muted); font-size: var(--text-meta); }
-.thinking-stats span { display: inline-flex; align-items: baseline; gap: 4px; }
-.thinking-stats small { font-size: inherit; }
-.thinking-stats b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
 .bubble > .reply-fold:first-child { margin-top: 0; border-top: none; }
 .reply-detail { padding-top: 6px; }
 .lv-process-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 12px; }
-.lv-process-head button { background: transparent; border: 0; padding: 4px 0; font: inherit; white-space: nowrap; }
+.lv-process-head button { background: transparent; border: 0; margin-left: auto; min-height: 32px; padding: 4px 0; font: inherit; white-space: nowrap; }
+.idle-process { max-width: 530px; margin: 4px 0 10px 44px; }
+.lv-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(120px, 100%), 1fr)); gap: 10px 14px;
+  margin: 2px 0 6px; padding: 10px 12px; border-radius: 8px; background: var(--card-2); font-size: var(--text-meta); }
+.lv-metrics[hidden] { display: none; }
+.lv-metrics dt { color: var(--muted); }
+.lv-metrics dd { margin: 2px 0 0; color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+@container chat (max-width: 640px) { .idle-process { margin-left: 0; } }
 
 /* 卡片：上报 / 请示 / 通知 / 动态，和麻薯的消息对齐 */
 .card { display: flex; align-items: flex-start; gap: 12px; border-radius: var(--r-card); padding: 14px 16px; max-width: 796px; margin: 14px 0 14px 44px;
@@ -1228,7 +1230,7 @@ body.panel-off .pg-btn::before { content: "‹"; }
 .lv-title > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .lv-title .dots { padding: 0; flex: none; }
 .lv-title .dots i { background: var(--accent); width: 5px; height: 5px; }
-.lv-got { color: var(--muted); font-size: 12.5px; margin-top: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lv-got { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lv-tools { margin-top: 8px; display: flex; flex-direction: column; gap: 5px; border-top: 1px dashed var(--line); padding-top: 8px; }
 .lv-tool { display: flex; align-items: center; gap: 8px; font-size: 12.5px; min-width: 0; }
 .lv-tool.done .ic { color: var(--green); }
