@@ -6,7 +6,9 @@
 - 输出无路径、路径无人声明也无人提交 → 照旧拦
 - 没声明改动范围 → 无法归因，照旧拦
 - 按最近提交的功能标签归因（文件没声明范围）
-- docs 失败不走归因
+- docs 失败与其他失败同样归因（#43 主脑 12-07）；子工程输出的相对路径拼上子工程前缀
+- 未提交、无人声明、无标签的文件 = 无主半成品：放行并通报子脑
+- 两份真实收尾检查输出的回放（caesar_games 78 / 70）
 - MASHU_FEATURE_PATHS 注入项目 check.sh
 """
 
@@ -167,13 +169,27 @@ class FinishCheckAttributionTest(unittest.TestCase):
         self.assertEqual(len(own), 1)
         self.assertIn('no-path', own[0]['detail'])
 
-    def test_unowned_file_is_not_attributed(self):
-        # 没人声明、也没人提交过的文件：不能证明不是本功能的
+    def test_nonexistent_path_is_not_attributed(self):
+        # 输出里的路径在仓库里找不到（不存在、也没有提交）：不能证明不是本功能的
         self._write_check('echo "  File \\"src/loose/x.py\\", line 2"\nexit 1\n')
         ok, msg = self._finish()
         self.assertTrue(ok, msg)
         self.assertEqual(len(self._review_cards()), 1)
         self.assertIn('unknown-file', self._events('check-own-fail')[0]['detail'])
+
+    def test_untracked_unowned_file_passes_and_notifies_producer(self):
+        # #43 主脑 12-07 规则：未提交、没人声明范围、没有功能标签 → 无主半成品，放行并通报子脑
+        (self.repo / 'src/loose').mkdir(parents=True)
+        (self.repo / 'src/loose/x.py').write_text('x = 1\n')
+        self._write_check('echo "  File \\"src/loose/x.py\\", line 2"\nexit 1\n')
+        ok, msg = self._finish()
+        self.assertTrue(ok, msg)
+        self.assertEqual(self._review_cards(), [])
+        self.assertIn('"unowned": ["src/loose/x.py"]', self._events('check-attributed')[0]['detail'])
+        tell = studio.rows(self.conn, 'SELECT * FROM reports WHERE seq_key=? AND kind="tell"', self.key)
+        self.assertEqual(len(tell), 1)
+        self.assertIn('无主文件', tell[0]['text'])
+        self.assertIn('src/loose/x.py', tell[0]['text'])
 
     def test_feature_without_scope_is_not_attributed(self):
         f2, k2, c2 = studio.pitch(self.conn, 'demo', 'noscope', '没声明范围的功能')
@@ -201,16 +217,135 @@ class FinishCheckAttributionTest(unittest.TestCase):
         self.assertIn('判为非本功能失败', msg)
         self.assertEqual(self._review_cards(), [])
 
-    # ---- 5. docs 失败不走归因（仍照旧） ----
+    # ---- 5. docs 失败与其他失败一视同仁归因（#43 主脑 12-07） ----
 
-    def test_docs_failure_never_attributed(self):
-        self._write_check('echo "  File \\"src/other/a.py\\", line 3"\nexit 0\n')
+    def test_docs_failure_only_in_other_feature_is_attributed(self):
+        self._write_check('exit 0\n')
         with mock.patch.object(studio, 'run_check', return_value=dict(
                 ok=False, docs_failed=True, unconfigured=False, tail='docs bad', path='tests/x.md', code=1,
-                out='  File "src/other/a.py", line 3')):
+                out=f'ERROR {self.repo_real}/src/other：docs/a.md: missing opening frontmatter fence')):
+            ok, msg = self._finish(strict=False)
+        self.assertTrue(ok, msg)
+        self.assertIn('判为非本功能失败', msg)
+        self.assertEqual(self._review_cards(), [])
+
+    def test_docs_failure_with_own_file_still_blocks(self):
+        self._write_check('exit 0\n')
+        with mock.patch.object(studio, 'run_check', return_value=dict(
+                ok=False, docs_failed=True, unconfigured=False, tail='docs bad', path='tests/x.md', code=1,
+                out='ERROR knowledge-map validation failed:\n- src/mine/a.md: missing opening frontmatter fence')):
             ok, msg = self._finish(strict=False)
         self.assertFalse(ok)
         self.assertIn('自动检查没通过', msg)
+        self.assertEqual(self._events('check-own-fail')[0]['detail'].count('own-file'), 1)
+
+    # ---- 7. #43 主脑 12-07 回放：两份真实收尾检查输出（caesar_games） ----
+
+    def _replay(self, out, docs_failed, strict=False):
+        with mock.patch.object(studio, 'run_check', return_value=dict(
+                ok=False, docs_failed=docs_failed, unconfigured=False, tail=out.splitlines()[-1], path='tests/check-stage1-replay.md',
+                code=1, out=out)):
+            return self._finish(strict=strict)
+
+    def _docs_replay_out(self):
+        """caesar_games 阶段 1 检查 20261206-222208：xianxia_caveman 的 docs 缺 frontmatter（docs 失败，reason=docs-failed）。"""
+        r = self.repo_real
+        return '\n'.join([
+            'OK workspace docs',
+            'SKIP caesar_assets npm check（不在本功能范围）',
+            'SKIP gate_nine（已停用）',
+            'OK tidemark_camp docs',
+            'SKIP windup_roll_call（已停用）',
+            'ERROR xianxia_caveman docs',
+            'ERROR knowledge-map validation failed:',
+            '- docs/quality/playtest-human-2026-12-06-ch4-r2.md: missing opening frontmatter fence',
+            '- docs/quality/playtest-human-2026-12-06-ch4.md: missing opening frontmatter fence',
+            '- docs/quality/playtest-human-2026-12-06-ch5.md: missing opening frontmatter fence',
+            'OK xianxia_caveman npm check',
+            'docs validate 通过：' + str(r),
+            f'ERROR {r}/xianxia_caveman：docs/quality/playtest-human-2026-12-06-ch4-r2.md: missing opening frontmatter fence',
+            f'ERROR {r}/xianxia_caveman：docs/quality/playtest-human-2026-12-06-ch4.md: missing opening frontmatter fence',
+            f'ERROR {r}/xianxia_caveman：docs/quality/playtest-human-2026-12-06-ch5.md: missing opening frontmatter fence',
+            'docs validate 通过：' + str(r) + '/xianxia_caveman/engine',
+        ])
+
+    def _npm_replay_out(self):
+        """caesar_games 阶段 1 检查 20261206-154011：xianxia_caveman 的 npm check 报 tsc 错（docs 通过，reason 原为 no-path）。"""
+        return '\n'.join([
+            'OK workspace docs',
+            'SKIP caesar_assets npm check（不在本功能范围）',
+            'SKIP gate_nine（已停用）',
+            'OK shadiao_studio npm check',
+            'OK xianxia_caveman docs',
+            'ERROR xianxia_caveman npm check',
+            "tests/v2-free-edges.test.ts(123,5): error TS2540: Cannot assign to 'units' because it is a read-only property.",
+            'docs validate 通过：' + str(self.repo_real) + '/xianxia_caveman',
+        ])
+
+    def test_replay_docs_failure_on_untracked_diaries_passes(self):
+        # 78 的日记是别人写到一半的（未提交、无人声明）→ 无主半成品，放行并通报子脑
+        (self.repo / 'xianxia_caveman/docs/quality').mkdir(parents=True)
+        for name in ('ch4-r2', 'ch4', 'ch5'):
+            (self.repo / f'xianxia_caveman/docs/quality/playtest-human-2026-12-06-{name}.md').write_text('no frontmatter\n')
+        ok, msg = self._replay(self._docs_replay_out(), docs_failed=True)
+        self.assertTrue(ok, msg)
+        self.assertIn('判为非本功能失败', msg)
+        self.assertEqual(self._review_cards(), [])
+        ev = self._events('check-attributed')
+        self.assertEqual(len(ev), 1)
+        self.assertIn('"unowned"', ev[0]['detail'])
+        self.assertIn('xianxia_caveman/docs/quality/playtest-human-2026-12-06-ch4.md', ev[0]['detail'])
+        self.assertEqual(self._events('check-own-fail'), [])
+
+    def test_replay_docs_failure_on_other_feature_committed_diaries_passes(self):
+        # ch4、ch5 已被别的功能（按提交标签）提交：归到那个功能并通报它；ch4-r2 仍是无主的未提交文件
+        tag = studio.feature_tag(self.f, self.other)
+        _commit(self.repo, 'xianxia_caveman/docs/quality/playtest-human-2026-12-06-ch5.md', 'no frontmatter\n', f'{tag} ch5 diary')
+        _commit(self.repo, 'xianxia_caveman/docs/quality/playtest-human-2026-12-06-ch4.md', 'no frontmatter\n', f'{tag} ch4 diary')
+        (self.repo / 'xianxia_caveman/docs/quality/playtest-human-2026-12-06-ch4-r2.md').write_text('no frontmatter\n')
+        ok, msg = self._replay(self._docs_replay_out(), docs_failed=True)
+        self.assertTrue(ok, msg)
+        self.assertIn('判为非本功能失败', msg)
+        inbox = studio.rows(self.conn, 'SELECT * FROM reports WHERE seq_key=? AND kind="tell"', self.other)
+        self.assertEqual(len(inbox), 1)
+        self.assertIn('xianxia_caveman/docs/quality/playtest-human-2026-12-06-ch5.md', inbox[0]['text'])
+        self.assertNotIn('ch4-r2', inbox[0]['text'])
+
+    def test_replay_npm_tsc_error_untracked_passes(self):
+        (self.repo / 'xianxia_caveman/tests').mkdir(parents=True)
+        (self.repo / 'xianxia_caveman/tests/v2-free-edges.test.ts').write_text('x\n')
+        ok, msg = self._replay(self._npm_replay_out(), docs_failed=False)
+        self.assertTrue(ok, msg)
+        self.assertIn('判为非本功能失败', msg)
+        self.assertEqual(self._review_cards(), [])
+        self.assertIn('xianxia_caveman/tests/v2-free-edges.test.ts', self._events('check-attributed')[0]['detail'])
+
+    def test_replay_npm_tsc_error_on_other_feature_tag_passes(self):
+        tag = studio.feature_tag(self.f, self.other)
+        (self.repo / 'xianxia_caveman/tests').mkdir(parents=True)
+        (self.repo / 'xianxia_caveman/tests/v2-free-edges.test.ts').write_text('x\n')
+        _commit(self.repo, 'xianxia_caveman/tests/v2-free-edges.test.ts', 'x\n', f'{tag} edges')
+        (self.repo / 'xianxia_caveman/tests/v2-free-edges.test.ts').write_text('y\n')     # 之后又被改动、未提交：仍按提交标签归别的功能
+        ok, msg = self._replay(self._npm_replay_out(), docs_failed=False)
+        self.assertTrue(ok, msg)
+        self.assertIn('判为非本功能失败', msg)
+        self.assertEqual(self._review_cards(), [])
+
+    def test_replay_npm_tsc_error_on_own_scope_still_blocks(self):
+        # 本功能声明了 xianxia_caveman/tests/**：子工程相对路径拼上前缀后命中自己的范围 → 照旧拦
+        st = studio.seq_state(self.f, self.key)
+        st.setdefault('claims', {})['touches'] = ['xianxia_caveman/tests/**']
+        studio.save_state(self.f, self.key, st)
+        self.f = studio.film(self.conn, self.film['id'])
+        (self.repo / 'xianxia_caveman/tests').mkdir(parents=True)
+        (self.repo / 'xianxia_caveman/tests/v2-free-edges.test.ts').write_text('x\n')
+        ok, msg = self._replay(self._npm_replay_out(), docs_failed=False)
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(self._review_cards()), 1)
+        own = self._events('check-own-fail')
+        self.assertEqual(len(own), 1)
+        self.assertIn('own-file', own[0]['detail'])
+        self.assertEqual(self._events('check-attributed'), [])
 
     # ---- 6. 注入 MASHU_FEATURE_PATHS ----
 

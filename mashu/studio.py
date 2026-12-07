@@ -7357,12 +7357,18 @@ def run_check(f, key, stage_no, repos=None, baselines=None, own_files=None):
 
 
 # ---------- #43：收尾自动检查失败归因——只追究本功能 ----------
-# 检查跑在共享工作区上，别的功能的半成品会让本功能的检查失败。失败输出里的文件路径逐条归属：
-# 本功能（声明范围 / 本功能提交 / 未提交改动）→ 照旧拦；全部落在别的功能上 → 判为非本功能失败，放行并通报；
-# 归不了因（输出无路径、文件无人声明也无人提交、本功能没声明范围）→ 照旧拦。
-CHECK_PATH_RE = re.compile(r'(?<![\w./@-])((?:/)?(?:[\w@+-][\w.@+-]*/)+[\w.@+-]*\.[A-Za-z0-9]{1,8})(?=[:\s"\'),\]]|$)', re.M)
+# 检查跑在共享工作区上，别的功能的半成品会让本功能的检查失败。失败输出里的文件路径逐条归属（docs 失败同样处理）：
+# 本功能（声明范围 / 本功能提交 / 未提交改动）→ 照旧拦；
+# 全部落在别的功能上，或落在无主半成品上（未提交、没人声明、没有标签）→ 判为非本功能失败，放行并通报（别的功能 / 子脑）；
+# 归不了因（输出无路径、路径在仓库里找不到、已提交却无标签、本功能没声明范围）→ 照旧拦。
+# 路径后面可以是 ':'（grep/docs）、'('（tsc 的 path(行,列)）、全角 '：' 或空白等
+CHECK_PATH_RE = re.compile(r'(?<![\w./@-])((?:/)?(?:[\w@+-][\w.@+-]*/)+[\w.@+-]*\.[A-Za-z0-9]{1,8})(?=[:\s"\'),\]\[(（：，；;。]|$)', re.M)
 CHECK_MOD_RE = re.compile(r'\btests\.(test_\w+)\b')                       # unittest 的 (tests.test_x.Cls.test_y)
 CHECK_SUB_RE = re.compile(r'^=== (.+?)/\.mashu/check\.sh \(exit (\d+)\) ===', re.M)   # 嵌套仓库子检查的失败段头
+# 子工程段头：`OK|SKIP|ERROR <子工程> docs|npm check`；子工程名后面直接是（已停用）之类也算
+CHECK_HEAD_RE = re.compile(r'^(?:OK|SKIP|ERROR)\s+([\w.-]+)(?=\s+(?:docs|npm check)\b|（|\s*\(|\s*$)')
+# `ERROR /绝对子工程路径：相对路径…`：docs 校验按子仓库输出，路径前面是子仓库的绝对路径加全角冒号
+CHECK_ABS_BASE_RE = re.compile(r'(?:^|\s)(/[^\s：:]+)：')
 
 
 def _check_rel_path(raw, bases):
@@ -7389,10 +7395,34 @@ def _check_rel_path(raw, bases):
 
 
 def _check_fail_paths(out, bases):
-    """从检查的完整输出里抽出出错涉及的项目内路径（按出现顺序去重）。"""
-    raw = [f'{m.group(1)}/.mashu/check.sh' for m in CHECK_SUB_RE.finditer(out) if m.group(2) != '0']
-    raw += [m.group(1) for m in CHECK_PATH_RE.finditer(out)]
-    raw += [f'tests/{m.group(1)}.py' for m in CHECK_MOD_RE.finditer(out)]
+    """从检查的完整输出里抽出出错涉及的项目内路径（按出现顺序去重）。
+    子工程的输出是相对子工程的，要拼上子工程前缀才能归属：
+    - `ERROR <子工程> docs` / `ERROR <子工程> npm check` 段头之后的相对路径（子工程内的）；
+    - `=== <子工程>/.mashu/check.sh (exit N) ===` 嵌套仓库段内的相对路径；
+    - `ERROR /绝对子工程路径：相对路径` 这种行，子工程就是冒号前的绝对路径。
+    子工程绝对路径在项目外的行整行跳过（不是本项目的，不参与归因）。"""
+    raw, ctx = [], ''
+    for line in (out or '').splitlines():
+        sub = CHECK_SUB_RE.match(line)
+        if sub:
+            ctx = sub.group(1)
+            if sub.group(2) != '0':
+                raw.append(f'{ctx}/.mashu/check.sh')
+            continue
+        head = CHECK_HEAD_RE.match(line)
+        if head:
+            ctx = head.group(1)
+        base = ctx
+        ab = CHECK_ABS_BASE_RE.search(line)
+        if ab:
+            base = _check_rel_path(ab.group(1), bases)
+            if base is None:
+                continue
+            base = '' if base == '.' else base
+        for m in CHECK_PATH_RE.finditer(line):
+            p = m.group(1)
+            raw.append(p if (p.startswith('/') or not base) else f'{base}/{p}')
+    raw += [f'tests/{m.group(1)}.py' for m in CHECK_MOD_RE.finditer(out or '')]
     seen, paths = set(), []
     for r in raw:
         rel = _check_rel_path(r, bases)
@@ -7402,40 +7432,63 @@ def _check_fail_paths(out, bases):
     return paths
 
 
-def _last_commit_tag(repo, rel):
-    """路径最近一次提交的功能标签（如 mashu#42），没有则空串。"""
-    subj = git(repo, 'log', '-1', '--format=%s', '--', rel, check=False).strip()
+def _check_git_state(root, rel):
+    """项目内路径 rel 所在的真实 git 仓库（子仓库优先，取它的顶层）里：(最近一次提交的功能标签, 是否未提交)。
+    找不到仓库（不是 git）时返回 ('', False)。"""
+    d = (Path(root) / rel).parent
+    while not d.is_dir() and d != Path(root):
+        d = d.parent
+    top = git(d, 'rev-parse', '--show-toplevel', check=False).strip()
+    if not top:
+        return '', False
+    target = (Path(root) / rel).resolve()
+    try:
+        in_repo = target.relative_to(Path(top).resolve()).as_posix()
+    except ValueError:
+        return '', False
+    subj = git(top, 'log', '-1', '--format=%s', '--', in_repo, check=False).strip()
     tags = docs.TAG.findall(subj)
-    return tags[0] if tags else ''
+    dirty = bool(git(top, 'status', '--porcelain', '-uall', '--', in_repo, check=False).strip())
+    return (tags[0] if tags else ''), dirty
 
 
 def _check_path_owner(f, key, rel, mine_pats, own_files, others):
-    """判定一条出错路径归谁：('own', []) 本功能 / ('other', [功能 key…]) 别的功能 / ('unknown', [])。
+    """判定一条出错路径归谁：
+    ('own', []) 本功能 / ('other', [功能 key…]) 别的功能 / ('unowned', []) 无主半成品 / ('unknown', [])。
+    - 声明范围或本功能提交/未提交改动 → 本功能；
+    - 别人声明了范围 → 别的功能；
+    - 有提交标签 → 按标签找（标签是别的功能 → 别的功能；是本功能 → 本功能；认不出 → unknown）；
+    - 没声明、没标签，但未提交（写到一半的文件）→ 无主半成品，不属于本功能，放行并通报子脑；
+    - 其余（已提交但没标签、不在 git 里）→ unknown，照旧拦。
     others = [(功能 key, 其声明范围)]，调用方预先取一次。"""
     if rel in own_files or any(claim_match(rel, p) for p in mine_pats):
         return 'own', []
     owners = [k for k, pats in others if any(claim_match(rel, p) for p in pats)]
     if owners:
         return 'other', owners
-    tag = _last_commit_tag(Path(f['path']).resolve(), rel)       # 没人声明范围：按最近一次提交的功能标签找
+    tag, dirty = _check_git_state(Path(f['path']).resolve(), rel)
     if tag:
         for k, _ in others:
             if tag == f'{f["id"]}#{seq_num(k)}':
                 return 'other', [k]
         if tag == f'{f["id"]}#{seq_num(key)}':
             return 'own', []
+        return 'unknown', []
+    if dirty:
+        return 'unowned', []
     return 'unknown', []
 
 
 def _check_failure_attribution(conn, f, key, data, res, own_files=None):
-    """#43：自动检查失败时的归因。返回 dict(attributed, reason, paths, own, unknown, owners{功能 key: [路径]})。
-    attributed=True 仅当每条出错路径都归到别的功能上；有任何一条归到本功能或归不了，都照旧拦。"""
+    """#43：自动检查失败时的归因（docs 失败与其他失败一视同仁）。
+    返回 dict(attributed, reason, paths, own, unknown, unowned, owners{功能 key: [路径]})。
+    attributed=True 仅当每条出错路径都归到别的功能或无主半成品上；有任何一条归到本功能或归不了，都照旧拦。"""
     bases = [Path(f['path']).resolve()]
     wt = feature_worktree(data)
     if wt and wt.get('path'):
         bases.insert(0, Path(wt['path']).resolve())
     paths = _check_fail_paths(res.get('out') or '', bases)
-    verdict = dict(attributed=False, reason='', paths=paths, own=[], unknown=[], owners={})
+    verdict = dict(attributed=False, reason='', paths=paths, own=[], unknown=[], unowned=[], owners={})
     mine_pats = claims_of(f, key)
     if not paths:
         verdict['reason'] = 'no-path'
@@ -7451,6 +7504,8 @@ def _check_failure_attribution(conn, f, key, data, res, own_files=None):
         elif kind == 'other':
             for o in owners:
                 verdict['owners'].setdefault(o, []).append(rel)
+        elif kind == 'unowned':
+            verdict['unowned'].append(rel)
         else:
             verdict['unknown'].append(rel)
     if verdict['own']:
@@ -7458,12 +7513,16 @@ def _check_failure_attribution(conn, f, key, data, res, own_files=None):
     elif verdict['unknown']:
         verdict['reason'] = 'unknown-file'
     else:
-        verdict['attributed'], verdict['reason'] = True, 'other-feature'
+        verdict['attributed'] = True
+        verdict['reason'] = 'other-feature' if verdict['owners'] else 'unowned-file'
     return verdict
 
 
 def _owners_text(f, verdict):
-    return '；'.join(f'{seq_label(f, o)}（{"、".join(ps[:6])}）' for o, ps in verdict['owners'].items())
+    parts = [f'{seq_label(f, o)}（{"、".join(ps[:6])}）' for o, ps in verdict['owners'].items()]
+    if verdict.get('unowned'):
+        parts.append(f'无主半成品（{"、".join(verdict["unowned"][:6])}）')
+    return '；'.join(parts)
 
 
 def _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict):
@@ -7473,7 +7532,8 @@ def _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict):
     if isinstance(data.get('check_review'), dict) and data['check_review'].get('status') == 'pending':
         data.pop('check_review', None)
     log_event(conn, 'check-attributed', c, stage=n, code=res['code'], evidence=res['path'],
-              paths=verdict['paths'][:20], owners={o: ps[:20] for o, ps in verdict['owners'].items()})
+              paths=verdict['paths'][:20], owners={o: ps[:20] for o, ps in verdict['owners'].items()},
+              unowned=verdict.get('unowned', [])[:20])
     tail = [l.strip() for l in (res.get('tail') or '').splitlines() if l.strip()][-3:]
     for other, paths in verdict['owners'].items():
         text = (f'{seq_label(f, key)} 阶段 {n} 收尾自动检查失败，失败只落在你的文件上（{"、".join(paths[:8])}），'
@@ -7486,8 +7546,16 @@ def _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict):
             create_report(conn, 'tell', None, f['id'], other, text,
                           summary=f'{seq_label(f, other)} 的文件收尾检查失败（未拦 #{seq_num(key)} 结单）', holder='producer',
                           dedupe_key=f'check-attributed:{f["id"]}/{other}:{key}:{n}:{res["path"]}')
-    notice(conn, f['id'], f'{seq_label(f, key)} 阶段 {n} 自动检查失败只落在别的功能上（{_owners_text(f, verdict)}），'
-                          '判为非本功能失败，放行结单，已通报对方')
+    if verdict.get('unowned'):      # 无主半成品（未提交、没人声明）：不属于任何在跑功能，通报子脑确认归属
+        create_report(conn, 'tell', None, f['id'], key,
+                      f'{seq_label(f, key)} 阶段 {n} 收尾自动检查失败只落在无主文件上'
+                      f'（{"、".join(verdict["unowned"][:8])}：未提交、没人声明范围、也没有功能标签），'
+                      f'判为非本功能失败，这次没有拦 #{seq_num(key)} 结单。请确认这些文件归谁、要不要提交或清理。'
+                      f'检查输出末尾：{" / ".join(tail)[-300:]}',
+                      summary=f'无主半成品导致 {seq_label(f, key)} 收尾检查失败（已放行）', holder='producer',
+                      dedupe_key=f'check-unowned:{f["id"]}/{key}:{n}:{res["path"]}')
+    notice(conn, f['id'], f'{seq_label(f, key)} 阶段 {n} 自动检查失败只落在别的功能或无主文件上（{_owners_text(f, verdict)}），'
+                          '判为非本功能失败，放行结单，已通报')
 
 
 def _create_check_review_card(conn, f, key, stage_no, code, evidence, tail):
@@ -7628,15 +7696,15 @@ def finish_checks(conn, c):
                 notes.append('项目还没配置 .mashu/check.sh')
                 notice(conn, f['id'], f'{seq_label(f, key)} 阶段 {n} 跳过项目脚本：.mashu/check.sh 还没配置')
             if not res['ok']:
-                verdict = None if res['docs_failed'] else _check_failure_attribution(conn, f, key, data, res, own_files)
-                if verdict and verdict['attributed']:
+                verdict = _check_failure_attribution(conn, f, key, data, res, own_files)     # docs 失败与其他失败同样归因
+                if verdict['attributed']:
                     _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict)
-                    notes.append(f'自动检查失败只落在别的功能上（{_owners_text(f, verdict)}），判为非本功能失败，放行结单，已通报对方')
+                    notes.append(f'自动检查失败只落在别的功能或无主文件上（{_owners_text(f, verdict)}），判为非本功能失败，放行结单，已通报')
                 else:
-                    reason = (verdict or {}).get('reason') or 'docs-failed'
+                    reason = verdict['reason'] or ('docs-failed' if res['docs_failed'] else 'unknown')
                     log_event(conn, 'check-own-fail', c, stage=n, code=res['code'], reason=reason, evidence=res['path'],
-                              paths=(verdict or {}).get('paths', [])[:20], own=(verdict or {}).get('own', [])[:20],
-                              unknown=(verdict or {}).get('unknown', [])[:20])
+                              paths=verdict['paths'][:20], own=verdict['own'][:20],
+                              unknown=verdict['unknown'][:20])
                     if strict or res['docs_failed']:
                         st['status'] = '进行中'
                         save_state(f, key, data)
