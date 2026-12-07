@@ -14403,7 +14403,8 @@ def cmd_state_probe(args):
     if not (code / 'mashu' / 'studio.py').is_file():
         fail('not_found', f'{code} 下没有 mashu/studio.py', fix='--code 指向麻薯仓库根目录或运行快照目录', exit_code=EXIT_NOT_FOUND)
     lim = getattr(args, 'limit', None)
-    r = state_probe(code, limit=lim)
+    # --no-record：手动自测只测速，不写 events(state-probe)、不进基线历史；check.sh 与发布门禁仍记录
+    r = state_probe(code, limit=lim, record=not getattr(args, 'no_record', False))
     as_json = getattr(args, 'json', False)
     if r['status'] in ('pass', 'off'):
         return out_ok(r, _probe_text(r), as_json=as_json)
@@ -16623,6 +16624,7 @@ CMD_EXAMPLES = {
     'state-probe': [
         'mashu state-probe',
         'mashu state-probe --code state/runtime --json',
+        'mashu state-probe --no-record',
     ],
     'restart-server': [
         'mashu restart-server --reason "新代码已提交" --confirm',
@@ -16869,6 +16871,7 @@ def build_parser(include_selfiter=True):
     s = add('state-probe', help='状态接口测速：用指定代码和真实数据只读副本跑一次 status_data，超限 / 出错 / 未验证返回非 0')
     s.add_argument('--code', help='代码目录（默认工作区；可指运行快照 state/runtime）')
     s.add_argument('--limit', type=float, help='耗时上限秒数（默认 release_status_max_seconds=5）')
+    s.add_argument('--no-record', action='store_true', help='只测速，不写 events(state-probe)（不进基线历史）')
     add('tick')
     s = add('init', help='首次安装：检查依赖、建 state/、写默认配置（可重复跑）')
     s.add_argument('--scan-root', action='append', help='扫描未登记工程的根目录（可多次；默认 ~/workspace）')
