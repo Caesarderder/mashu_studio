@@ -9,10 +9,13 @@
 - docs 失败与其他失败同样归因（#43 主脑 12-07）；子工程输出的相对路径拼上子工程前缀
 - 未提交、无人声明、无标签的文件 = 无主半成品：放行并通报子脑；改动晚于本会话开始且有本会话写入记录 → 拦；拿不到记录 → 放行并标「可能是本会话写的」（#43 主脑 #2072）
 - owners 只收真声明了该路径的功能：字面路径优先；只有通配且并列 → 归属不清，不通报任何人；空范围 / 纯通配不算声明（#43 主脑 #2072）
+- owners 只算进行中的功能（阶段未全部完成/关闭的）；归属超过 ATTRIBUTE_NOTIFY_MAX（3）个功能时只给子脑发一张汇总（#43 主脑 #2112）
+- events 5145 回放（ReplayEvents5145Test）：临时库 + 临时仓库，真实声明范围与完成状态，断言通报条数 ≤ 1、通报对象只含进行中的功能
 - 两份真实收尾检查输出的回放（caesar_games 78 / 70）
 - MASHU_FEATURE_PATHS 注入项目 check.sh
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -468,6 +471,175 @@ class FinishCheckAttributionTest(unittest.TestCase):
 
     def _finish_state(self):
         return studio.seq_state(self.f, self.key)
+
+
+# ---- 10. #43 主脑 #2112 回放：events 5145（09:40 那次误发，32 张通报卡）----
+# 声明范围取自真实库（只留命中这四条失败路径的模式，其余模式与本次结果无关）；done=True 为阶段已全部完成/关闭。
+# 误发根因：others 把已完成未归档的功能也当成归属者，web/app.js 字面声明并列命中 21 个功能，逐个发卡。
+REPLAY_5145_PATHS = ['tests/test_agent_cli.py', 'web/app.js',
+                     'tests/test_incident13_release_ux.py', 'tests/test_parallel_worktree_collab.py']
+REPLAY_5145_FEATURES = [
+    ('1-cysj-takeover', True, ['web/**', 'tests/**']),
+    ('11-parallel-codex', True, ['web/app.js', 'tests/**']),
+    ('13-docs-governance', True, ['tests/**']),
+    ('14-model-pool', True, ['web/**']),
+    ('15-status-detail', True, ['web/app.js']),
+    ('16-agent-cli', True, ['web/*', 'tests/test_agent_cli.py']),
+    ('17-stable-runtime', True, ['web/*']),
+    ('18-gemini-quota', True, ['web/*']),
+    ('19-self-iterate-v2', True, ['web/app.js', 'tests/*']),
+    ('2-more-clis', True, ['web/**', 'tests/**']),
+    ('21-budget-stale-archive', True, ['web/*', 'tests/*']),
+    ('22-film', True, ['web/app.js']),
+    ('23-film', True, ['web/app.js']),
+    ('25-film', True, ['web/**']),
+    ('26-agy-live-ux', True, ['web/app.js']),
+    ('27-parallel-worktree-collab', True, ['tests/test_parallel_worktree_collab.py']),
+    ('29-selfiter-1201-harness', True, ['web/app.js']),
+    ('3-quota-all', True, ['web/app.js', 'tests/**']),
+    ('31-restart-release-intent', False, ['web/app.js']),
+    ('32-viewed-images-gallery', True, ['web/app.js']),
+    ('35-pending-cards-bar', True, ['web/app.js']),
+    ('36-terminal-prompt-alert', True, ['web/app.js']),
+    ('37-ask-multi-question-cards', True, ['web/app.js']),
+    ('38-kickoff-note-drop-budget', False, ['web/app.js']),
+    ('39-remote-gateway', True, ['web/app.js']),
+    ('4-account-pool', True, ['web/*']),
+    ('42-mobile-web-adapt', True, ['web/app.js']),
+    ('44-blocked-vs-waiting', False, ['web/app.js']),
+    ('5-session-launch-picker', False, ['web/app.js', 'tests/*']),
+    ('7-one-config-file', True, ['web/app.js']),
+    ('8-live-sync-other-clis', True, ['web/app.js']),
+    ('9-codex-api-account', True, ['web/app.js', 'tests/**']),
+]
+REPLAY_5145_ACTIVE = {'5-session-launch-picker', '31-restart-release-intent', '38-kickoff-note-drop-budget',
+                      '44-blocked-vs-waiting'}
+
+
+class ReplayEvents5145Test(unittest.TestCase):
+    """events 5145 的回放：临时库 + 临时仓库，不读写真实库。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix='mashu-t43-replay-')
+        self.base = Path(self.tmp.name)
+        self.home = self.base / 'state'
+        self.repo = self.base / 'proj'
+        _git_init(self.repo)
+        _commit(self.repo, 'README.md', '# proj\n', 'init')
+        for rel in REPLAY_5145_PATHS:
+            _commit(self.repo, rel, 'x = 1\n', 'seed ' + rel)
+        self._orig_home = studio.HOME
+        self._orig_overrides = dict(studio.CONFIG_OVERRIDES)
+        studio.HOME = self.home
+        studio.HOME.mkdir(parents=True, exist_ok=True)
+        studio.CONFIG_OVERRIDES.clear()
+        studio.CONFIG_OVERRIDES.update(notify=False, default_session_budget=30_000_000, strict_checks=False)
+        self.conn = studio.db()
+        self.film, _ = studio.greenlight(self.conn, str(self.repo), 'demo', '演示项目')
+        self.f, self.key, self.cam = studio.pitch(self.conn, 'demo', 'mine', '我的功能', touches=['src/mine/**'])
+        self.actual = {}
+        for fixture_key, done, pats in REPLAY_5145_FEATURES:
+            f, key, _ = studio.pitch(self.conn, 'demo', 'r' + fixture_key.split('-', 1)[0], fixture_key, touches=pats)
+            self.actual[fixture_key] = key
+            if done:
+                st = studio.seq_state(f, key)
+                st['stages'][0]['status'] = '已完成'
+                studio.save_state(f, key, st)
+        self.f = studio.film(self.conn, self.film['id'])
+        self.active = {self.actual[k] for k in REPLAY_5145_ACTIVE}
+        self.done = {self.actual[k] for k, d, _ in REPLAY_5145_FEATURES if d}
+
+    def tearDown(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        studio.HOME = self._orig_home
+        studio.CONFIG_OVERRIDES.clear()
+        studio.CONFIG_OVERRIDES.update(self._orig_overrides)
+        self.tmp.cleanup()
+
+    def _write_check(self, paths):
+        chk = studio.film_docs(self.f) / 'check.sh'
+        chk.parent.mkdir(parents=True, exist_ok=True)
+        body = ''.join(f'echo "  File \\"{p}\\", line 2"\n' for p in paths) + 'exit 1\n'
+        chk.write_text('#!/usr/bin/env bash\n' + body)
+        chk.chmod(0o755)
+
+    def _finish(self):
+        studio.CONFIG_OVERRIDES['strict_checks'] = False
+        st = studio.seq_state(self.f, self.key)
+        st['stages'][0]['status'] = '已完成'
+        st['handoff']['docs'] = '无需回写：单测'
+        studio.save_state(self.f, self.key, st)
+        self.conn.execute('UPDATE cameras SET started_at=? WHERE id=?', (time.time() - 300, self.cam['id']))
+        self.conn.commit()
+        return studio.finish_checks(self.conn, studio.camera(self.conn, self.cam['id']))
+
+    def _verdict(self, paths):
+        out = ''.join(f'  File "{p}", line 2\n' for p in paths)
+        res = dict(out=out, path='replay', code=1, tail='')
+        return studio._check_failure_attribution(self.conn, self.f, self.key, studio.seq_state(self.f, self.key),
+                                                 res, cam=self.cam)
+
+    def _tells(self):
+        return studio.rows(self.conn, 'SELECT * FROM reports WHERE kind="tell" AND text LIKE "%收尾%"')
+
+    def test_5145_replay_owners_are_only_active_features(self):
+        verdict = self._verdict(REPLAY_5145_PATHS)
+        self.assertTrue(verdict['attributed'], verdict['reason'])
+        self.assertEqual(set(verdict['owners']), self.active)
+        self.assertTrue(set(verdict['owners']).isdisjoint(self.done))
+        self.assertGreater(len(verdict['owners']), studio.ATTRIBUTE_NOTIFY_MAX)
+
+    def test_5145_replay_at_most_one_notification_and_only_active_targets(self):
+        self._write_check(REPLAY_5145_PATHS)
+        ok, msg = self._finish()
+        self.assertTrue(ok, msg)
+        tells = self._tells()
+        self.assertLessEqual(len(tells), 1)                       # 通报条数 ≤ 1（只给子脑一张汇总）
+        self.assertEqual(len(tells), 1)
+        self.assertEqual(tells[0]['seq_key'], self.key)           # 挂在本功能上，不挂到别的功能上
+        self.assertIn(f'共 {len(self.active)} 个功能', tells[0]['text'])
+        self.assertEqual(studio.rows(self.conn, 'SELECT * FROM peer_inbox'), [])
+        ev = studio.rows(self.conn, 'SELECT * FROM events WHERE kind="check-attributed"')
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(set(json.loads(ev[0]['detail'])['owners']), self.active)
+
+    def test_archived_feature_is_not_an_owner(self):
+        # 归档标记当前有效（stamp 与状态文件一致）的功能不算归属方；归档后只剩 3 个进行中的功能，逐个通报
+        arch = self.actual['31-restart-release-intent']
+        data = studio.seq_state(self.f, arch)
+        studio.meta_set(self.conn, f'archive:{self.f["id"]}/{arch}', studio.done_stamp(data))
+        self.assertFalse(studio.seq_in_progress(self.conn, self.f, arch))
+        verdict = self._verdict(REPLAY_5145_PATHS)
+        self.assertNotIn(arch, verdict['owners'])
+        self.assertEqual(set(verdict['owners']), self.active - {arch})
+        self.assertLessEqual(len(verdict['owners']), studio.ATTRIBUTE_NOTIFY_MAX)
+
+    def test_seq_in_progress_predicate(self):
+        active = self.actual['31-restart-release-intent']
+        done = self.actual['1-cysj-takeover']
+        self.assertTrue(studio.seq_in_progress(self.conn, self.f, active))
+        self.assertFalse(studio.seq_in_progress(self.conn, self.f, done))
+        self.assertFalse(studio.seq_in_progress(self.conn, self.f, 'no-such-feature'))
+        # 全部阶段跳过（已关闭）也不算进行中
+        st = studio.seq_state(self.f, active)
+        st['stages'][0]['status'] = '跳过'
+        studio.save_state(self.f, active, st)
+        self.assertFalse(studio.seq_in_progress(self.conn, self.f, active))
+
+    def test_three_or_fewer_active_owners_each_get_one_notification(self):
+        _commit(self.repo, 'src/two/a.py', 'a = 1\n', 'two commit')
+        _, k1, _ = studio.pitch(self.conn, 'demo', 'pa', '甲', touches=['src/two/a.py'])
+        _, k2, _ = studio.pitch(self.conn, 'demo', 'pb', '乙', touches=['src/two/a.py'])
+        self.f = studio.film(self.conn, self.film['id'])
+        self._write_check(['src/two/a.py'])
+        ok, msg = self._finish()
+        self.assertTrue(ok, msg)
+        tells = self._tells()
+        self.assertEqual(sorted(t['seq_key'] for t in tells), sorted([k1, k2]))   # 每人一张，不发汇总
+        self.assertTrue(all('共' not in t['text'] for t in tells))
 
 
 if __name__ == '__main__':

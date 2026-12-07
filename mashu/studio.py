@@ -7544,6 +7544,15 @@ def _unowned_by_session(rel, bases, c, records):
     return 'own' if any(str(p) in records for p in cands) else 'unowned'
 
 
+def seq_in_progress(conn, f, key):
+    """#43 主脑 #2112：功能是否进行中，只有进行中的功能才能当收尾检查失败的归属方。
+    未完成 = 阶段没全部完成/跳过（seq_done 已含「跳过」即已关闭）；未归档 = 没有当前有效的归档标记。"""
+    data = seq_state(f, key)
+    if not data or seq_done(data):
+        return False
+    return not seq_flag(conn, f, key, 'archive', data)
+
+
 def _check_failure_attribution(conn, f, key, data, res, own_files=None, cam=None):
     """#43：自动检查失败时的归因（docs 失败与其他失败一视同仁）。
     返回 dict(attributed, reason, paths, own, unknown, unowned, maybe, owners{功能 key: [路径]})。
@@ -7562,7 +7571,9 @@ def _check_failure_attribution(conn, f, key, data, res, own_files=None, cam=None
     if not [p for p in mine_pats if not p.startswith('.mashu/')]:    # pitch 自动登记的功能目录不算声明范围
         verdict['reason'] = 'no-scope'      # 没声明改动范围，无法证明失败文件不是自己的
         return verdict
-    others = [(s['key'], claims_of(f, s['key'])) for s in sequences(conn, f) if s['key'] != key]
+    # #43 主脑 #2112：归属只算进行中的功能（未完成、未跳过/关闭、未归档）；其余不当作声明方
+    others = [(s['key'], claims_of(f, s['key'])) for s in sequences(conn, f)
+              if s['key'] != key and seq_in_progress(conn, f, s['key'])]
     records = session_edit_records(conn, cam) if cam else None
     for rel in paths:
         kind, owners = _check_path_owner(f, key, rel, mine_pats, own_files or set(), others)
@@ -7600,6 +7611,9 @@ def _owners_text(f, verdict):
     return '；'.join(parts)
 
 
+ATTRIBUTE_NOTIFY_MAX = 3      # 归因命中的功能超过这个数，不逐个通报，只给子脑发一张汇总（#43 主脑 #2112）
+
+
 def _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict):
     """归因为别的功能的失败：阶段记为已豁免（自动归因，不计失败），撤掉待复核；事件留痕；通报对方。"""
     st['check_result'] = dict(ok=False, unconfigured=False, evidence=res['path'], at=now_iso(),
@@ -7610,17 +7624,26 @@ def _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict):
               paths=verdict['paths'][:20], owners={o: ps[:20] for o, ps in verdict['owners'].items()},
               unowned=verdict.get('unowned', [])[:20], maybe=verdict.get('maybe', [])[:20] or None)
     tail = [l.strip() for l in (res.get('tail') or '').splitlines() if l.strip()][-3:]
-    for other, paths in verdict['owners'].items():
-        text = (f'{seq_label(f, key)} 阶段 {n} 收尾自动检查失败，失败只落在你的文件上（{"、".join(paths[:8])}），'
-                f'这次没有拦它结单。请修好这些文件（或确认是否属于你）。检查输出末尾：{" / ".join(tail)[-300:]}')
-        peer = active_crew(conn, f['id'], other)
-        if peer and peer['state'] in LIVE:
-            conn.execute('INSERT INTO peer_inbox(camera_id,text) VALUES(?,?)', (peer['id'], f'[收尾通报 #{seq_num(key)}] {text}'))
-            conn.commit()
-        else:
-            create_report(conn, 'tell', None, f['id'], other, text,
-                          summary=f'{seq_label(f, other)} 的文件收尾检查失败（未拦 #{seq_num(key)} 结单）', holder='producer',
-                          dedupe_key=f'check-attributed:{f["id"]}/{other}:{key}:{n}:{res["path"]}')
+    if len(verdict['owners']) > ATTRIBUTE_NOTIFY_MAX:
+        # #43 主脑 #2112：命中的功能太多（多半是共用文件），不逐个通报，只给子脑发一张汇总
+        hits = '、'.join(seq_label(f, o) for o in verdict['owners'])
+        create_report(conn, 'tell', None, f['id'], key,
+                      f'{seq_label(f, key)} 阶段 {n} 收尾自动检查失败只落在别的功能的文件上（共 {len(verdict["owners"])} 个功能：{hits}），'
+                      f'这次没有拦它结单，也没有逐个通报。请子脑核对这些文件归谁。检查输出末尾：{" / ".join(tail)[-300:]}',
+                      summary=f'{seq_label(f, key)} 收尾检查失败归因多个功能（已放行，汇总给子脑）', holder='producer',
+                      dedupe_key=f'check-attributed-summary:{f["id"]}/{key}:{n}:{res["path"]}')
+    else:
+        for other, paths in verdict['owners'].items():
+            text = (f'{seq_label(f, key)} 阶段 {n} 收尾自动检查失败，失败只落在你的文件上（{"、".join(paths[:8])}），'
+                    f'这次没有拦它结单。请修好这些文件（或确认是否属于你）。检查输出末尾：{" / ".join(tail)[-300:]}')
+            peer = active_crew(conn, f['id'], other)
+            if peer and peer['state'] in LIVE:
+                conn.execute('INSERT INTO peer_inbox(camera_id,text) VALUES(?,?)', (peer['id'], f'[收尾通报 #{seq_num(key)}] {text}'))
+                conn.commit()
+            else:
+                create_report(conn, 'tell', None, f['id'], other, text,
+                              summary=f'{seq_label(f, other)} 的文件收尾检查失败（未拦 #{seq_num(key)} 结单）', holder='producer',
+                              dedupe_key=f'check-attributed:{f["id"]}/{other}:{key}:{n}:{res["path"]}')
     if verdict.get('unowned'):      # 无主半成品（未提交、没人声明）：不属于任何在跑功能，通报子脑确认归属
         maybe = verdict.get('maybe') or []
         maybe_text = (f'；其中 {"、".join(maybe[:8])} 改动时间晚于本会话开始，可能是本会话写的，请核对' if maybe else '')

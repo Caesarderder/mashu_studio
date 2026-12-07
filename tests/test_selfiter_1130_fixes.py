@@ -582,12 +582,12 @@ class TestPromptRules1130(unittest.TestCase):
         self.assertIn('提结单前清掉本单未决请求并核对服务上线表', crew)
         self.assertIn('同一单被打回两次不提第三次', crew)
         self.assertIn('「测试通过」「已合入」「已上线」', crew)
-        self.assertIn('下一步在已批范围内且不需要审批或真人操作时直接做', crew)
+        self.assertIn('下一步在已批范围内且无需审批或真人操作时直接做', crew)   # #43 压缩版提示词（#2114 A）
         self.assertIn('下一步：…', crew)
         self.assertIn('需要你：', crew)
         self.assertIn('用户让依次推进时', prod)
         self.assertIn('面向终端用户的游戏或产品', prod)
-        self.assertIn('目标受众、发布平台及限制、联机和商业化形态', prod)
+        self.assertIn('目标受众、发布平台限制、联机与商业化形态', prod)   # #43 压缩版提示词（#2114 A）
         self.assertIn('调研原型可先做但标明前提未定', prod)
 
 
