@@ -7452,20 +7452,39 @@ def _check_git_state(root, rel):
     return (tags[0] if tags else ''), dirty
 
 
+def _claim_rank(rel, pats):
+    """一组声明范围对路径 rel 的「真声明」强度（#43 主脑 #2072）：
+    2 = 字面路径（文件或目录）命中；1 = 带通配且有前缀的范围命中（tests/**、web/*）；
+    0 = 没命中，或空范围 / 纯通配（** 、* 这类匹配一切，不算声明一条具体路径）。"""
+    best = 0
+    for pat in pats:
+        p = (pat or '').strip()
+        if not p or not claim_match(rel, p):
+            continue
+        if not any(ch in p for ch in '*?['):
+            best = max(best, 2)
+        elif glob_prefix(p).strip('/'):
+            best = max(best, 1)
+    return best
+
+
 def _check_path_owner(f, key, rel, mine_pats, own_files, others):
     """判定一条出错路径归谁：
     ('own', []) 本功能 / ('other', [功能 key…]) 别的功能 / ('unowned', []) 无主半成品 / ('unknown', [])。
     - 声明范围或本功能提交/未提交改动 → 本功能；
-    - 别人声明了范围 → 别的功能；
+    - 别人真声明了这条路径 → 别的功能（只收声明强度最高的：字面路径优先；只有通配时必须唯一，多人并列说明归属不清，不通报任何人）；
     - 有提交标签 → 按标签找（标签是别的功能 → 别的功能；是本功能 → 本功能；认不出 → unknown）；
-    - 没声明、没标签，但未提交（写到一半的文件）→ 无主半成品，不属于本功能，放行并通报子脑；
+    - 没声明、没标签，但未提交（写到一半的文件）→ 无主半成品，由调用方判断是否属于本会话；
     - 其余（已提交但没标签、不在 git 里）→ unknown，照旧拦。
-    others = [(功能 key, 其声明范围)]，调用方预先取一次。"""
+    others = [(功能 key, 其声明范围)]，调用方预先取一次（sequences() 已排除归档功能）。"""
     if rel in own_files or any(claim_match(rel, p) for p in mine_pats):
         return 'own', []
-    owners = [k for k, pats in others if any(claim_match(rel, p) for p in pats)]
-    if owners:
-        return 'other', owners
+    ranks = {k: _claim_rank(rel, pats) for k, pats in others}
+    top = max(ranks.values(), default=0)
+    if top:
+        owners = [k for k, r in ranks.items() if r == top]
+        if top == 2 or len(owners) == 1:
+            return 'other', owners
     tag, dirty = _check_git_state(Path(f['path']).resolve(), rel)
     if tag:
         for k, _ in others:
@@ -7479,16 +7498,63 @@ def _check_path_owner(f, key, rel, mine_pats, own_files, others):
     return 'unknown', []
 
 
-def _check_failure_attribution(conn, f, key, data, res, own_files=None):
+EDIT_LOG_MAX = 500
+
+
+def record_edit(conn, c, fp):
+    """#43 主脑 #2072：记下本会话每次通过了 edit_guard 的 Edit/Write 目标文件（绝对路径，最多 EDIT_LOG_MAX 条）。
+    收尾归因时用它判断「未提交、无人声明的文件」是不是本会话写的。"""
+    if not c or not fp:
+        return
+    key = f'edit-log:{c["id"]}'
+    try:
+        paths = json.loads(meta_get(conn, key, '[]') or '[]')
+    except ValueError:
+        paths = []
+    p = str(Path(fp).resolve())
+    if p not in paths:
+        meta_set(conn, key, json.dumps((paths + [p])[-EDIT_LOG_MAX:], ensure_ascii=False))
+
+
+def session_edit_records(conn, c):
+    """本会话写过的文件（绝对路径集合）。没有任何写入记录（或记录读不出来）时返回 None，表示拿不到记录。"""
+    if not c:
+        return None
+    raw = meta_get(conn, f'edit-log:{c["id"]}')
+    if raw is None:
+        return None
+    try:
+        return set(json.loads(raw))
+    except ValueError:
+        return None
+
+
+def _unowned_by_session(rel, bases, c, records):
+    """无主未提交文件：返回 ('own'|'maybe'|'unowned')。
+    改动时间晚于本会话开始、且本会话写入记录里有它 → own（拦）；
+    改动时间晚于本会话开始但拿不到写入记录 → maybe（放行，但通报里标「可能是本会话写的」）；
+    其余 → unowned（放行，照旧通报子脑）。"""
+    cands = [(b / rel).resolve() for b in bases]
+    since = float((c or {}).get('started_at') or 0)
+    hit = next((p for p in cands if p.is_file()), None)
+    if hit is None or hit.stat().st_mtime <= since:
+        return 'unowned'
+    if records is None:
+        return 'maybe'
+    return 'own' if any(str(p) in records for p in cands) else 'unowned'
+
+
+def _check_failure_attribution(conn, f, key, data, res, own_files=None, cam=None):
     """#43：自动检查失败时的归因（docs 失败与其他失败一视同仁）。
-    返回 dict(attributed, reason, paths, own, unknown, unowned, owners{功能 key: [路径]})。
-    attributed=True 仅当每条出错路径都归到别的功能或无主半成品上；有任何一条归到本功能或归不了，都照旧拦。"""
+    返回 dict(attributed, reason, paths, own, unknown, unowned, maybe, owners{功能 key: [路径]})。
+    attributed=True 仅当每条出错路径都归到别的功能或无主半成品上；有任何一条归到本功能或归不了，都照旧拦。
+    无主半成品里改动时间晚于本会话开始的：有本会话写入记录的判为本功能（拦）；拿不到记录的放行，但记入 maybe。"""
     bases = [Path(f['path']).resolve()]
     wt = feature_worktree(data)
     if wt and wt.get('path'):
         bases.insert(0, Path(wt['path']).resolve())
     paths = _check_fail_paths(res.get('out') or '', bases)
-    verdict = dict(attributed=False, reason='', paths=paths, own=[], unknown=[], unowned=[], owners={})
+    verdict = dict(attributed=False, reason='', paths=paths, own=[], unknown=[], unowned=[], maybe=[], owners={})
     mine_pats = claims_of(f, key)
     if not paths:
         verdict['reason'] = 'no-path'
@@ -7497,8 +7563,17 @@ def _check_failure_attribution(conn, f, key, data, res, own_files=None):
         verdict['reason'] = 'no-scope'      # 没声明改动范围，无法证明失败文件不是自己的
         return verdict
     others = [(s['key'], claims_of(f, s['key'])) for s in sequences(conn, f) if s['key'] != key]
+    records = session_edit_records(conn, cam) if cam else None
     for rel in paths:
         kind, owners = _check_path_owner(f, key, rel, mine_pats, own_files or set(), others)
+        if kind == 'unowned':
+            sess = _unowned_by_session(rel, bases, cam, records)
+            if sess == 'own':
+                kind = 'own'
+            else:
+                if sess == 'maybe':
+                    verdict['maybe'].append(rel)
+                kind = 'unowned'
         if kind == 'own':
             verdict['own'].append(rel)
         elif kind == 'other':
@@ -7533,7 +7608,7 @@ def _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict):
         data.pop('check_review', None)
     log_event(conn, 'check-attributed', c, stage=n, code=res['code'], evidence=res['path'],
               paths=verdict['paths'][:20], owners={o: ps[:20] for o, ps in verdict['owners'].items()},
-              unowned=verdict.get('unowned', [])[:20])
+              unowned=verdict.get('unowned', [])[:20], maybe=verdict.get('maybe', [])[:20] or None)
     tail = [l.strip() for l in (res.get('tail') or '').splitlines() if l.strip()][-3:]
     for other, paths in verdict['owners'].items():
         text = (f'{seq_label(f, key)} 阶段 {n} 收尾自动检查失败，失败只落在你的文件上（{"、".join(paths[:8])}），'
@@ -7547,9 +7622,11 @@ def _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict):
                           summary=f'{seq_label(f, other)} 的文件收尾检查失败（未拦 #{seq_num(key)} 结单）', holder='producer',
                           dedupe_key=f'check-attributed:{f["id"]}/{other}:{key}:{n}:{res["path"]}')
     if verdict.get('unowned'):      # 无主半成品（未提交、没人声明）：不属于任何在跑功能，通报子脑确认归属
+        maybe = verdict.get('maybe') or []
+        maybe_text = (f'；其中 {"、".join(maybe[:8])} 改动时间晚于本会话开始，可能是本会话写的，请核对' if maybe else '')
         create_report(conn, 'tell', None, f['id'], key,
                       f'{seq_label(f, key)} 阶段 {n} 收尾自动检查失败只落在无主文件上'
-                      f'（{"、".join(verdict["unowned"][:8])}：未提交、没人声明范围、也没有功能标签），'
+                      f'（{"、".join(verdict["unowned"][:8])}：未提交、没人声明范围、也没有功能标签{maybe_text}），'
                       f'判为非本功能失败，这次没有拦 #{seq_num(key)} 结单。请确认这些文件归谁、要不要提交或清理。'
                       f'检查输出末尾：{" / ".join(tail)[-300:]}',
                       summary=f'无主半成品导致 {seq_label(f, key)} 收尾检查失败（已放行）', holder='producer',
@@ -7696,7 +7773,7 @@ def finish_checks(conn, c):
                 notes.append('项目还没配置 .mashu/check.sh')
                 notice(conn, f['id'], f'{seq_label(f, key)} 阶段 {n} 跳过项目脚本：.mashu/check.sh 还没配置')
             if not res['ok']:
-                verdict = _check_failure_attribution(conn, f, key, data, res, own_files)     # docs 失败与其他失败同样归因
+                verdict = _check_failure_attribution(conn, f, key, data, res, own_files, cam=c)     # docs 失败与其他失败同样归因
                 if verdict['attributed']:
                     _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict)
                     notes.append(f'自动检查失败只落在别的功能或无主文件上（{_owners_text(f, verdict)}），判为非本功能失败，放行结单，已通报')
@@ -12292,6 +12369,7 @@ def _pretool(tool, ti):
             if why:
                 audit(conn, actor_label(c), 'blocked-write', c['film_id'], c['seq_key'], why)
                 return deny(why)
+            record_edit(conn, c, ti.get('file_path') or ti.get('notebook_path') or '')     # #43：收尾归因要用「本会话写过哪些文件」
     hit = risky(tool, ti, f)
     if f and c['role'] in ('crew', 'producer') and has_adapter_hook(f, 'pretool'):
         # 项目适配器的闸门（例如工单系统的发布批准 / 结单前检查）：拒绝就拒绝；担保放行（True）就不再要麻薯的 prod 审批

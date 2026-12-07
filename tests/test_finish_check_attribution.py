@@ -7,11 +7,13 @@
 - 没声明改动范围 → 无法归因，照旧拦
 - 按最近提交的功能标签归因（文件没声明范围）
 - docs 失败与其他失败同样归因（#43 主脑 12-07）；子工程输出的相对路径拼上子工程前缀
-- 未提交、无人声明、无标签的文件 = 无主半成品：放行并通报子脑
+- 未提交、无人声明、无标签的文件 = 无主半成品：放行并通报子脑；改动晚于本会话开始且有本会话写入记录 → 拦；拿不到记录 → 放行并标「可能是本会话写的」（#43 主脑 #2072）
+- owners 只收真声明了该路径的功能：字面路径优先；只有通配且并列 → 归属不清，不通报任何人；空范围 / 纯通配不算声明（#43 主脑 #2072）
 - 两份真实收尾检查输出的回放（caesar_games 78 / 70）
 - MASHU_FEATURE_PATHS 注入项目 check.sh
 """
 
+import os
 import sys
 import tempfile
 import time
@@ -359,6 +361,110 @@ class FinishCheckAttributionTest(unittest.TestCase):
         self.assertIn('src/mine/**', val)
         self.assertIn('src/mine/b.py', val)
         self.assertNotIn('src/other', val)
+
+    # ---- 8. #43 主脑 #2072 误发修复：owners 只收真声明了该路径的功能 ----
+
+    def _others_tells(self, *keys):
+        """发给这些功能的收尾通报（子脑 tell 卡 + 活着的执行者 peer_inbox）。"""
+        tells = studio.rows(self.conn, 'SELECT * FROM reports WHERE kind="tell" AND text LIKE "%收尾自动检查%"')
+        tells = [r for r in tells if r['seq_key'] in keys]
+        inbox = []
+        for k in keys:
+            cam = studio.active_crew(self.conn, self.f['id'], k)
+            if cam:
+                inbox += studio.rows(self.conn, 'SELECT * FROM peer_inbox WHERE camera_id=?', cam['id'])
+        return tells, inbox
+
+    def test_path_nobody_declares_is_never_reported_to_other_features(self):
+        # 没有任何功能声明、也没标签、已提交：归不了 → 照旧拦，且不通报给任何别的功能
+        _commit(self.repo, 'src/nobody/a.py', 'n = 1\n', 'nobody commit')
+        self._write_check('echo "  File \\"src/nobody/a.py\\", line 2"\nexit 1\n')
+        ok, msg = self._finish()
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(self._review_cards()), 1)
+        self.assertIn('unknown-file', self._events('check-own-fail')[0]['detail'])
+        self.assertEqual(self._events('check-attributed'), [])
+        self.assertEqual(self._others_tells(self.other), ([], []))
+
+    def test_undeclared_untracked_path_is_not_reported_to_other_features(self):
+        # 未提交、没人声明：只能算无主，通报只能发给子脑（挂在本功能上），不能发给别的功能
+        (self.repo / 'src/nobody').mkdir(parents=True, exist_ok=True)
+        (self.repo / 'src/nobody/b.py').write_text('b = 1\n')
+        self._write_check('echo "  File \\"src/nobody/b.py\\", line 2"\nexit 1\n')
+        ok, msg = self._finish()
+        self.assertTrue(ok, msg)
+        self.assertEqual(self._others_tells(self.other), ([], []))
+        self.assertEqual(len(studio.rows(self.conn, 'SELECT * FROM reports WHERE seq_key=? AND kind="tell"', self.key)), 1)
+
+    def test_broad_glob_claims_tied_between_features_are_not_reported(self):
+        # 两个功能都只用通配（src/**、src/*）声明了同一个文件：归属不清，不能把通报同时发给它们
+        self.f3, k3, c3 = studio.pitch(self.conn, 'demo', 'third', '第三个功能', touches=['src/**'])
+        self.f4, k4, c4 = studio.pitch(self.conn, 'demo', 'fourth', '第四个功能', touches=['src/*'])
+        self.f = studio.film(self.conn, self.film['id'])
+        _commit(self.repo, 'src/shared/c.py', 'c = 1\n', 'shared commit')
+        self._write_check('echo "  File \\"src/shared/c.py\\", line 2"\nexit 1\n')
+        ok, msg = self._finish()
+        self.assertTrue(ok, msg)
+        self.assertEqual(self._events('check-attributed'), [])
+        self.assertEqual(len(self._review_cards()), 1)
+        self.assertEqual(self._others_tells(k3, k4, self.other), ([], []))
+
+    def test_wildcard_only_scope_declares_nothing(self):
+        self.assertEqual(studio._claim_rank('x/a.py', ['**']), 0)
+        self.assertEqual(studio._claim_rank('x/a.py', ['*']), 0)
+        self.assertEqual(studio._claim_rank('x/a.py', ['']), 0)
+        self.assertEqual(studio._claim_rank('x/a.py', ['x/**']), 1)
+        self.assertEqual(studio._claim_rank('x/a.py', ['x/a.py']), 2)
+        self.assertEqual(studio._claim_rank('x/a.py', ['x']), 2)
+
+    # ---- 9. #43 主脑 #2072 堵洞：无主未提交文件若是本会话写的，拦下 ----
+
+    def _write_unowned(self, rel='src/loose/x.py'):
+        p = self.repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('x = 1\n')
+        return p
+
+    def test_unowned_file_written_this_session_with_record_is_blocked(self):
+        p = self._write_unowned()
+        self._write_check(f'echo "  File \\"src/loose/x.py\\", line 2"\nexit 1\n')
+        # 本会话写过它（Edit/Write 放行时记下）；文件改动时间晚于会话开始（_finish 把会话开始设在 5 分钟前）
+        studio.record_edit(self.conn, studio.camera(self.conn, self.cam['id']), str(p))
+        ok, msg = self._finish()
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(self._review_cards()), 1)
+        own = self._events('check-own-fail')
+        self.assertEqual(len(own), 1)
+        self.assertIn('own-file', own[0]['detail'])
+        self.assertEqual(self._events('check-attributed'), [])
+
+    def test_unowned_file_fresh_without_record_passes_and_is_flagged_maybe_this_session(self):
+        self._write_unowned()
+        self._write_check('echo "  File \\"src/loose/x.py\\", line 2"\nexit 1\n')
+        ok, msg = self._finish()             # 拿不到写入记录：照旧放行
+        self.assertTrue(ok, msg)
+        self.assertEqual(self._review_cards(), [])
+        ev = self._events('check-attributed')
+        self.assertEqual(len(ev), 1)
+        self.assertIn('"maybe": ["src/loose/x.py"]', ev[0]['detail'])
+        tell = studio.rows(self.conn, 'SELECT * FROM reports WHERE seq_key=? AND kind="tell"', self.key)
+        self.assertEqual(len(tell), 1)
+        self.assertIn('可能是本会话写的', tell[0]['text'])
+        self.assertIn('src/loose/x.py', tell[0]['text'])
+
+    def test_unowned_file_older_than_session_is_not_flagged(self):
+        p = self._write_unowned()
+        old = time.time() - 3600               # 会话开始于 5 分钟前，这个文件改于 1 小时前：不是本会话写的
+        os.utime(p, (old, old))
+        self._write_check('echo "  File \\"src/loose/x.py\\", line 2"\nexit 1\n')
+        ok, msg = self._finish()
+        self.assertTrue(ok, msg)
+        ev = self._events('check-attributed')
+        self.assertEqual(len(ev), 1)
+        self.assertIn('"unowned": ["src/loose/x.py"]', ev[0]['detail'])
+        self.assertNotIn('"maybe"', ev[0]['detail'])
+        tell = studio.rows(self.conn, 'SELECT * FROM reports WHERE seq_key=? AND kind="tell"', self.key)
+        self.assertNotIn('可能是本会话写的', tell[0]['text'])
 
     def _finish_state(self):
         return studio.seq_state(self.f, self.key)
