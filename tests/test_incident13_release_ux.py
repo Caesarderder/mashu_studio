@@ -199,11 +199,11 @@ class TestIncident13ReleaseUX(StableRuntimeBase):
     def test_91_92_prompt_and_web_assets_and_invariants(self):
         """#91/#92：producer.md 规范齐全；web/app.js 含版本/上次结果/禁点/10 分钟重复重启确认且满足 invariants。"""
         prod = (ROOT / 'mashu' / 'prompts' / 'producer.md').read_text()
-        self.assertIn('用户要求更新麻薯网页服务时', prod)
-        self.assertIn('线上当前版本', prod)
+        self.assertIn('用户要更新麻薯网页服务', prod)
+        self.assertIn('线上版本', prod)
         self.assertIn('预计时间', prod)
         self.assertIn('由主脑发布', prod)
-        self.assertIn('不用点重启', prod)
+        self.assertIn('不点重启', prod)
         self.assertIn('--release-sha', prod)
 
         js = (ROOT / 'web' / 'app.js').read_text()
