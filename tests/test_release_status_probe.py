@@ -3,7 +3,9 @@
 全部在临时 git 仓库与临时 MASHU_HOME 中运行，不触碰真实 state/，不重启真实服务。
 """
 import json
+import os
 import unittest
+from pathlib import Path
 from unittest import mock
 
 from test_stable_runtime import StableRuntimeBase, _commit_all, _git
@@ -20,7 +22,19 @@ class TestReleaseStatusProbe(StableRuntimeBase):
                           'def status_data(conn, *, background=False):\n    time.sleep(1.5)\n', 1)
         (self.repo / 'mashu' / 'studio.py').write_text(src)
         _commit_all(self.repo, 'slow status v2')
-        with mock.patch.dict(studio.CONFIG_OVERRIDES, {'release_status_max_seconds': 1}):
+        # 基线（线上旧版）那一次只替身成「快」：这个用例要测的是「只有新版慢」的判定。
+        # 真实测速在机器负载高时（12-09 load 119）旧版也会超过 1s，判成「新旧都慢」，那是正确的，但不是这个用例要验的。
+        # 新版的两次（首测、复测）仍然是真实测速。
+        real_probe = studio._run_probe_once
+        base_dir = (self.home / 'runtime').resolve()
+
+        def probe(code_dir, ph, limit):
+            if Path(code_dir).resolve() == base_dir:
+                return dict(status='pass', seconds=0.05, error='', load=0.0, load1=0.0, ncpu=os.cpu_count() or 1, phases={})
+            return real_probe(code_dir, ph, limit)
+
+        with mock.patch.dict(studio.CONFIG_OVERRIDES, {'release_status_max_seconds': 1}), \
+                mock.patch.object(studio, '_run_probe_once', side_effect=probe):
             with self.assertRaises(studio.MashuError) as ctx:
                 studio.release_logged(self.conn, actor='executive', entry='cli', restart_fn=lambda: restarts.append('v2'))
         self.assertEqual(ctx.exception.code, 'check_failed')
