@@ -434,7 +434,7 @@ def stop_reason_of(reason, detail):
     if reason == 'wrap':
         return 'queue_preempt' if '让位' in detail else 'context' if ('上下文' in detail or '强制' in detail) else 'done'
     return {'cut': 'manual_stop', 'retake': 'manual_restart', 'restart': 'server_restart', 'offduty': 'idle',
-            'exited': 'lost', 'handoff-forced': 'context'}.get(reason, reason)
+            'exited': 'lost', 'handoff-forced': 'context', 'login-expired': 'login'}.get(reason, reason)
 
 
 def camera_minutes(c):
@@ -8103,6 +8103,11 @@ RETRYING_RE = re.compile(r'Retrying in|attempt \d+/\d+', re.I)
 # 余额 / 额度用完：重试没用，直接提醒用户（2026-11-25 cysj #11 OpenCode 的 DeepSeek 余额不足，用户问话没人回）
 BILLING_RE = re.compile(r'Insufficient Balance|insufficient_quota|credit balance is too low|Payment Required|'
                         r'exceeded your current quota|余额不足|欠费', re.I)
+# 登录过期：重试没用，要重开会话（能 --resume 就接回原对话）。2026-12-08 caesar-games「开始懂了」「余额」登录过期被当成
+# API 报错空转 ~1.5 小时。只认屏幕尾部行首的系统报错行，免得执行者把这句话当正文引用时误判。
+LOGIN_EXPIRED_RE = re.compile(r'^\s*(?:[⎿⏺✗✖!>│]\s*)*(?:API Error:?\s*)?(?:Invalid API key\s*·\s*)?'
+                              r'(?:Login reached its time limit|OAuth token (?:has )?expired|Please run /login)', re.I | re.M)
+LOGIN_RESTART_MAX = 2   # 同一位置 30 分钟内最多自动重开几次；再过期就提醒用户去终端 /login
 _health_seen = {}       # 机位 id → [屏幕签名, transcript 修改时间, 最近一次有进展的时间]
 _health_retry = {}      # 机位 id → [自动“继续”的次数, 上次时间]
 _health_tick = [0.0]
@@ -8135,9 +8140,42 @@ def set_health(conn, c, health, note=None):
     return True
 
 
+def login_restart(conn, c, title, err_text):
+    """登录过期：重开同一个身份的会话，能接回原对话就 --resume（同一位置 30 分钟内最多 LOGIN_RESTART_MAX 次）。
+    返回 False 表示没重开（次数用完、主脑 / 不支持的角色、功能还没批准开工），由调用方提醒用户去终端 /login。"""
+    if c['role'] not in ('crew', 'producer') or not c['film_id']:
+        return False
+    recent = one(conn, 'SELECT COUNT(*) AS n FROM cameras WHERE ended_reason="login-expired" AND role=? AND film_id=? '
+                       'AND IFNULL(seq_key,"")=? AND updated>?', c['role'], c['film_id'], c['seq_key'] or '', time.time() - 1800)
+    if recent['n'] >= LOGIN_RESTART_MAX:
+        return False
+    f = film(conn, c['film_id'])
+    key = c['seq_key']
+    if not f or (c['role'] == 'crew' and kickoff_pending(f, key)):
+        return False
+    sid = None
+    try:
+        if c['claude_sid'] and has_transcript(camera_cwd(conn, c), c['claude_sid']):
+            sid = c['claude_sid']
+    except RuntimeError:
+        sid = None
+    end_camera(conn, c['id'], 'login-expired', detail=f'登录过期（{err_text}），自动重开会话')
+    tip = ('[系统] 登录已过期，麻薯已替你重开会话' + ('并接回原对话。' if sid else '，原对话接不回，按功能状态文件接着做。')
+           + '先看一眼刚才做到哪，再从断点接着做；不用回复这条。')
+    if c['role'] == 'crew':
+        request_crew(conn, f, key, tip if sid else continue_prompt(f, key, tip), resume_sid=sid, last_from='health')
+    else:
+        create_camera(conn, 'producer', c['film_id'], None, tip if sid else producer_prompt(f, tip), resume_sid=sid,
+                      last_from='health')
+    event(conn, c['film_id'], key, f'「{title}」登录过期，已自动重开会话（{"接回原对话" if sid else "原对话接不回，重新开始"}）')
+    return True
+
+
 def health_guard(conn):
     """每 20 秒看一次在运行的会话：
+    - 屏幕上出现登录过期（Login reached its time limit / Please run /login）且不再动：自动重开会话、能接回就 --resume，30 分钟内最多 2 次，再过期提醒用户 /login；
     - 屏幕上出现 API 报错且不再动：标「API 报错」，自动发“继续”（最多 api_retry_max 次，间隔 2 分钟），第一次和重试用完时提醒用户；
+      重试次数只在 transcript 真有新进展时清零（自动“继续”的粘贴本身会改屏幕，不算进展）；
     - 忙碌中但屏幕（去掉数字）和 transcript 都 stuck_minutes 分钟没变化：标「可能卡住」并提醒一次；
     - 恢复进展后自动清掉标记。"""
     now = time.time()
@@ -8157,10 +8195,17 @@ def health_guard(conn):
         seen = _health_seen.get(c['id'])
         if not seen or seen[0] != sig or seen[1] != tmt:
             _health_seen[c['id']] = [sig, tmt, now]
-            if seen and c['health']:
-                set_health(conn, c, None)
-                _health_retry.pop(c['id'], None)
-                event(conn, c['film_id'], c['seq_key'], f'「{c["name"]}」恢复正常了')
+            if seen:
+                # 报错还挂在屏幕上就不算恢复。自动“继续”的粘贴本身会改屏幕，以前一改就清标记和重试次数，
+                # caesar-games 两个会话因此空转 1.5 小时（events「恢复正常了」每 1.5 分钟一次，813 + 623 次）。
+                shown = bool(API_ERROR_RE.search('\n'.join(lines[-12:])) or LOGIN_EXPIRED_RE.search('\n'.join(lines[-6:])))
+                # 重试次数只在 transcript 真有新进展（过了最近一次“继续” 30 秒之后有写入）且报错已消失时清零
+                retry = _health_retry.get(c['id'])
+                if retry and not shown and tmt > retry[1] + 30:
+                    _health_retry.pop(c['id'], None)
+                if c['health'] and not (c['health'] == 'apierr' and shown):
+                    set_health(conn, c, None)
+                    event(conn, c['film_id'], c['seq_key'], f'「{c["name"]}」恢复正常了')
             continue
         stalled = now - max(seen[2], c['last_active'] or 0)   # 从这一轮开始算：长时间没聊、刚发新消息不算卡
         title = camera_title(conn, c)
@@ -8169,6 +8214,15 @@ def health_guard(conn):
             note = f'模型余额 / 额度不足（{bill.group(0)}），需要充值或换模型'
             if set_health(conn, c, 'apierr', note):
                 health_alert(conn, f'{title}：{note}；它停在这里，不会自动重试')
+            continue
+        login = LOGIN_EXPIRED_RE.search('\n'.join(lines[-6:]))
+        if login and stalled >= 45:
+            # 登录过期：继续发“继续”没用，重开会话（接回原对话）；重开也过期就停下来提醒用户
+            if login_restart(conn, c, title, login.group(0).strip()):
+                continue
+            note = '登录已过期（Login reached its time limit），自动重开也没用，需要你在终端 /login 重新登录'
+            if set_health(conn, c, 'apierr', note):
+                health_alert(conn, f'{title}：{note}；它停在这里，不会再自动重试')
             continue
         err = API_ERROR_RE.search('\n'.join(lines[-12:]))
         if err and stalled >= 45:
@@ -8313,6 +8367,14 @@ def crew_linger_guard(conn):
         archived = bool(f) and seq_flag(conn, f, c['seq_key'], 'archive', data)
         if f and not archived and not seq_done(data):
             continue
+        # 收尾后追加的会话起了后台任务（试玩子代理、长命令）：等它跑完被唤醒，不收场，否则子代理跟着死、
+        # 起的服务成孤儿（12-08 caesar #76 r5a–r5d 连续 4 次，#2163）。归档照旧放掉。
+        if f and not archived:
+            try:
+                if bg_tasks_of(conn, c):
+                    continue
+            except Exception:
+                pass
         yield_ = c['film_id'] in queued   # 本项目有新功能在排队就让位
         if not f or archived or yield_ or limit <= 0 or time.time() - c['last_stop'] > limit:
             why = ('功能已归档' if archived else '让位给排队的新功能' if yield_
