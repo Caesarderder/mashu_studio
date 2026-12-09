@@ -16,7 +16,8 @@ class TestReleaseStatusProbe(StableRuntimeBase):
         studio.release_runtime(self.conn, actor='executive', restart_fn=lambda: restarts.append('v1'))
         # 新提交里把 status_data 改慢
         src = (self.repo / 'mashu' / 'studio.py').read_text()
-        src = src.replace('def status_data(conn):\n', 'def status_data(conn):\n    time.sleep(1.5)\n', 1)
+        src = src.replace('def status_data(conn, *, background=False):\n',
+                          'def status_data(conn, *, background=False):\n    time.sleep(1.5)\n', 1)
         (self.repo / 'mashu' / 'studio.py').write_text(src)
         _commit_all(self.repo, 'slow status v2')
         with mock.patch.dict(studio.CONFIG_OVERRIDES, {'release_status_max_seconds': 1}):
@@ -45,7 +46,8 @@ class TestReleaseStatusProbe(StableRuntimeBase):
     def test_74_both_slow_verdict_still_rejects_without_relaxing_limit(self):
         """#74：新旧版本在同份数据上都超限时，结论写「新旧都慢」，但上限不放宽、依然拒发。"""
         src = (self.repo / 'mashu' / 'studio.py').read_text()
-        src_slow = src.replace('def status_data(conn):\n', 'def status_data(conn):\n    time.sleep(1.2)\n', 1)
+        src_slow = src.replace('def status_data(conn, *, background=False):\n',
+                               'def status_data(conn, *, background=False):\n    time.sleep(1.2)\n', 1)
         (self.repo / 'mashu' / 'studio.py').write_text(src_slow)
         v_old = _commit_all(self.repo, 'slow v1')
         with mock.patch.dict(studio.CONFIG_OVERRIDES, {'release_status_max_seconds': 60}):

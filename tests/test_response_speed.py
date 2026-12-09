@@ -35,6 +35,8 @@ class TestResponseSpeed(PlatBase):
                 cmd, _, _, _ = studio.codex_cmd(
                     self.conn, cam, self.repo, sid, lambda name, value: value, True,
                     exec_override={'speed': speed})
+                # 受管新会话和恢复会话都必须覆盖用户关闭 hooks 的设置。
+                self.assertEqual(cmd[cmd.index('--enable') + 1], 'hooks')
                 tiers = [x for x in cmd if x.startswith('service_tier=')]
                 self.assertEqual(tiers, [expected] if expected else [])
                 self.assertEqual('features.fast_mode=true' in cmd, speed == 'fast')

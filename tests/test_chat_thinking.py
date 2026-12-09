@@ -9,6 +9,59 @@ from mashu import server
 
 
 class ChatThinkingTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('node'), '需要 Node.js 验证刷新顺序')
+    def test_state_refresh_catches_up_after_busy_request_and_snapshot(self):
+        app = (pathlib.Path(__file__).resolve().parents[1] / 'web/app.js').read_text(encoding='utf-8')
+        refresh = app[app.index('let stateRefreshTimer'):app.index('function refreshMessages(')]
+        script = '''
+const assert = require('node:assert/strict');
+let now = 10000, timers = new Map(), calls = [];
+let stateLoaded = true, state = { version: 1 }, stateRequest = null, lastStateStart = 0, livePushed = true;
+Date.now = () => now;
+const setTimeout = (fn, ms) => {
+    const key = Symbol();
+    timers.set(key, {fn, at: now + ms});
+    return key;
+};
+const clearTimeout = key => timers.delete(key);
+const api = () => new Promise(resolve => calls.push(resolve));
+const syncStatus = () => {}, saveChatCache = () => {}, renderAll = () => {};
+const isViewVisible = () => false;
+''' + refresh + '''
+async function advance(ms) {
+    now += ms;
+    for (const [key, timer] of timers) {
+        if (timer.at > now) continue;
+        timers.delete(key);
+        timer.fn();
+    }
+}
+(async () => {
+    // 已有请求时收到状态变化，结束后在节流窗口末尾补取。
+    const first = refreshState(true);
+    refreshState(false);
+    calls.shift()({version: 2});
+    await first;
+    assert.equal(state.version, 2);
+    await advance(4999);
+    assert.equal(calls.length, 0);
+    await advance(1);
+    const stale = stateRequest;
+    calls.shift()({version: 1, server: {snapshot_age: 2}});
+    await stale;
+    assert.equal(state.version, 2);
+    // 缓存回包不会覆盖较新的页面状态，即使没有新推送也会再取一次。
+    await advance(5000);
+    const final = stateRequest;
+    calls.shift()({version: 3});
+    await final;
+    assert.equal(state.version, 3);
+    assert.equal(timers.size, 0);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_event_stream_flushes_message_before_reading_live_transcripts(self):
         handler = object.__new__(server.Handler)
         handler.wfile = io.BytesIO()

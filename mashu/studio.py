@@ -22,6 +22,8 @@ import datetime
 import difflib
 import fcntl
 import fnmatch
+from functools import lru_cache
+import hashlib
 import inspect
 import json
 import os
@@ -271,6 +273,12 @@ CREATE TABLE IF NOT EXISTS cameras(
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, sender TEXT, camera_id INTEGER, camera_name TEXT, channel TEXT,
   film_id TEXT, seq_key TEXT, target TEXT, kind TEXT, text TEXT, report_id INTEGER, delivered INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS reply_process(
+  reply_id INTEGER PRIMARY KEY, turn_key TEXT UNIQUE, source TEXT, status TEXT NOT NULL,
+  retry_at REAL, stats TEXT);
+CREATE INDEX IF NOT EXISTS reply_process_retry ON reply_process(retry_at) WHERE retry_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS reply_process_events(
+  reply_id INTEGER, position INTEGER, event TEXT NOT NULL, PRIMARY KEY(reply_id, position));
 CREATE TABLE IF NOT EXISTS reports(
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, film_id TEXT, seq_key TEXT, source_camera INTEGER, source_role TEXT,
   source_name TEXT, text TEXT, summary TEXT, options TEXT, gate TEXT, confirm_stage INTEGER, holder TEXT, holder_since REAL,
@@ -502,7 +510,7 @@ def keep_temp_images(text):
     return re.sub(r'!\[([^\]]*)\]\(([^)\s]+)\)', one, text or '') if text and '](' in text else text
 
 
-def post(conn, sender, channel, kind, text, target='web', camera=None, report_id=None, images=None):
+def post(conn, sender, channel, kind, text, target='web', camera=None, report_id=None, images=None, turn_source=None):
     film, seq = split_channel(channel)
     text = keep_temp_images(text)
     imgs = []
@@ -515,8 +523,16 @@ def post(conn, sender, channel, kind, text, target='web', camera=None, report_id
         'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (now_iso(), sender, camera['id'] if camera else None, camera['name'] if camera else None, channel, film, seq,
          target, kind, text, report_id, 1 if target == 'web' else 0, json.dumps(imgs[:lp.IMAGES_LIMIT], ensure_ascii=False) if imgs else None))
+    mid = cur.lastrowid
+    if turn_source:
+        captured = conn.execute('INSERT INTO reply_process(reply_id, turn_key, source, status, retry_at) '
+                                'VALUES(?,?,?,"pending",?) ON CONFLICT(turn_key) DO NOTHING',
+                                (mid, turn_source['key'], json.dumps(turn_source), turn_source['before']))
+        if not captured.rowcount:
+            conn.execute('DELETE FROM messages WHERE id=?', (mid,))
+            mid = None
     conn.commit()
-    return cur.lastrowid
+    return mid
 
 
 def notice(conn, channel, text):
@@ -2643,7 +2659,8 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
                 f, key, f'[系统] {who}已批准开工。需求：\n{data2.get("summary") or brief}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
             return f, key, None
         create_report(conn, 'gate', by, f['id'], key, text, summary=f'批准开工 #{num}：{title or slug}',
-                      options=['批准开工', '先别'], gate='kickoff', meta=dict(exec=ex, budget=budget_cfg))
+                      options=['批准开工', '先别'], gate='kickoff', meta=dict(exec=ex, budget=budget_cfg,
+                          kickoff_title=f'批准开工 #{num}：{title or slug}', kickoff_brief=brief))
         return f, key, None
     existing_crews = []
     if not by:
@@ -3322,7 +3339,7 @@ def find_codex_rollout(sid):
     return plat.find_codex_session(codex_homes(), sid)[0]
 
 
-def codex_acct_quota(a):
+def codex_acct_quota(a, *, background=False):
     """Codex 号的额度：它自己目录里 rollout 的 rate_limits（本机默认号再加上 ~/.codex/sessions）。缓存 60 秒。"""
     if a.get('kind') == 'api':
         return {'billing': 'usage'}
@@ -3330,12 +3347,15 @@ def codex_acct_quota(a):
     if hit and time.time() - hit[0] < 60:
         return hit[1]
     dirs = [codex_acct_home(a) / 'sessions'] + ([CODEX_USER_HOME / 'sessions'] if a.get('source') == 'local' else [])
+    if background and not os.environ.get('MASHU_NO_BG_REFRESH'):
+        _swr_schedule(_ACCT_Q, a['id'], 60, lambda: plat.find_codex_rate_limits(dirs), 'codex-account-quota', False)
+        return hit[1] if hit else None
     q = plat.find_codex_rate_limits(dirs)
     _ACCT_Q[a['id']] = (time.time(), q)
     return q
 
 
-def cli_accounts(platform=None):
+def cli_accounts(platform=None, *, background=False):
     """账号池（不含令牌）：Codex 号带上各自 rollout 里的额度，标出默认号、Gemini 钥匙串里现在是哪个号。"""
     p = pool()
     if not p.exists():
@@ -3344,7 +3364,7 @@ def cli_accounts(platform=None):
     defaults = {pl: (p.default(pl) or {}).get('id') for pl in acct.PLATFORMS}
     for a in out:
         if a['platform'] == 'codex':
-            a['quota'] = codex_acct_quota(a)
+            a['quota'] = codex_acct_quota(a, background=background)
             if a.get('kind') == 'api':
                 a['models'] = _API_MODELS.get(a['id'], [])
         a['default'] = defaults.get(a['platform']) == a['id']
@@ -3352,13 +3372,17 @@ def cli_accounts(platform=None):
     if any(a['platform'] == 'gemini' for a in out):
         hit = _ACCT_Q.get('gemini-active')
         if not hit or time.time() - hit[0] > 30:
-            try:
-                hit = (time.time(), gemini_ops().active_id())
-            except Exception:
-                hit = (time.time(), None)
-            _ACCT_Q['gemini-active'] = hit
+            if background and not os.environ.get('MASHU_NO_BG_REFRESH'):
+                _swr_schedule(_ACCT_Q, 'gemini-active', 30, lambda: gemini_ops().active_id(), 'gemini-active', False)
+            else:
+                try:
+                    hit = (time.time(), gemini_ops().active_id())
+                except Exception:
+                    hit = (time.time(), None)
+                _ACCT_Q['gemini-active'] = hit
+        active = hit[1] if hit else None
         for a in out:
-            a['active'] = a['platform'] == 'gemini' and a['id'] == hit[1]
+            a['active'] = a['platform'] == 'gemini' and a['id'] == active
     return out
 
 
@@ -4160,7 +4184,8 @@ def codex_cmd(conn, c, cwd, sid, as_file, no_prompt, exec_override=None):
     pref = (dict(provider='codex', model=exec_override.get('model') or '', effort=exec_override.get('effort') or '', speed=exec_override.get('speed', ''))
             if exec_override else session_pref(conn, c, 'codex'))
     cmd = [cfg('codex')] + (['resume', sid] if sid else [])
-    cmd += ['--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-C', str(cwd)]
+    # 受管会话依赖麻薯的 hooks 回传回复和拦截工具调用，不继承桌面端的关闭设置。
+    cmd += ['--enable', 'hooks', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-C', str(cwd)]
     for d in extra_dirs(conn, c):
         cmd += ['--add-dir', str(d)]
     if pref['model']:
@@ -6051,6 +6076,9 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
             opts = ['批准开工', '先别']
         ex = kickoff_exec(conn, kf, key)
         meta['exec'] = ex
+        feature = seq_state(kf, key)
+        if feature.get('summary'):
+            meta['kickoff_brief'] = feature['summary']
         if '执行者：' not in q:
             q = q + f'\n\n执行者：{exec_label(ex["cli"], ex["model"], ex["effort"])}'
         plan = seq_dir(kf, key) / 'docs' / 'plan.md'
@@ -7022,7 +7050,8 @@ def _swr_worker():
                 cache, ck, ttl, compute, name, disk = _SWR_QUEUE.pop(0)
             try:
                 val = compute()
-                cache[ck] = (_cache_stamp(ttl), val)
+                if cache is not None:
+                    cache[ck] = (_cache_stamp(ttl), val)
                 if disk:
                     _git_disk_save()
             except Exception:
@@ -8455,7 +8484,8 @@ def reconcile_agy_stops(conn, alive=None, now=None):
         if text and text not in SKIP_REPLY:
             prev = one(conn, 'SELECT text FROM messages WHERE camera_id=? AND kind="reply" ORDER BY id DESC LIMIT 1', c['id'])
             if not prev or (prev['text'] or '').strip() != text:
-                _post_camera_reply(conn, camera(conn, c['id']), text)
+                current = camera(conn, c['id'])
+                _post_camera_reply(conn, current, text, turn_source=reply_process_source(conn, current, text, c['last_stop'], path=p))
 
 
 def report_timeouts(conn):
@@ -8878,6 +8908,7 @@ def _tick(conn, steps=None):
     _run('watch_stages', watch_stages, conn)
     _run('context_guard', context_guard, conn)
     _run('reconcile_agy_stops', reconcile_agy_stops, conn, alive)
+    _run('capture_reply_process', capture_due_reply_process, conn)
     s_wrap = time.time()
     for c in rows(conn, 'SELECT * FROM cameras WHERE wrap_reason IS NOT NULL AND state IN ("running","idle")'):
         if c['last_stop'] >= c['last_active']:
@@ -8965,6 +8996,174 @@ def tool_label(b):
     if inp.get('file_path'):
         detail = Path(detail).name
     return f'{b.get("name") or "工具"} · {detail[:60]}' if detail else (b.get('name') or '工具')
+
+
+PROCESS_PAGE_SIZE = 24
+PROCESS_RETRY_SECONDS = 120
+
+
+def reply_process_source(conn, cam, text, previous_stop, *, path=None, turn_id=None, interrupted=False):
+    path = path or transcript_file(conn, cam)
+    before = cam['last_stop']
+    if not path or not before:
+        return None
+    provider = cam_provider(conn, cam)
+    after = previous_stop or max(0, cam['started_at'] - 1)
+    # 结束钩子与手动打断共用上一轮结束时间，抢在同一轮写入时只保留第一条。
+    turn_key = f'{cam["id"]}:{after}'
+    return dict(key=turn_key, provider=provider, path=str(path), after=after, before=before, turn_id=turn_id,
+                digest=hashlib.sha256(text.strip().encode()).hexdigest(), interrupted=interrupted)
+
+
+def chat_process_snapshot(turn, *, end, interrupted=False):
+    events = []
+    tools = 0
+    # 保留事件顺序；长文本按字符分段，避免单条撑大分页响应。
+    last = next((i for i in range(len(turn['process']) - 1, -1, -1)
+                 if turn['process'][i]['kind'] == 'progress'), None)
+    for index, event in enumerate(turn['process']):
+        kind = event['kind']
+        if kind == 'tool':
+            t = event['tool']
+            state = 'interrupted' if interrupted and t['state'] == 'doing' else t['state']
+            duration = max(0, t['end'] - t['start']) if t.get('end') and t.get('start') else None
+            detail = lp.public_tool_detail(t['name'], t.get('detail') or '')
+            if acct.redact(detail) != detail:
+                detail = ''
+            events.append(dict(kind=kind, name=acct.redact(t['name'])[:160], detail=detail, state=state, duration=duration))
+            tools += 1
+        elif kind in ('progress', 'summary'):
+            if end is not None and not interrupted and (event.get('final') or (
+                    index == last and event['text'].strip() == turn['reply'].strip())):
+                continue
+            value = acct.redact(event['text'])
+            value = re.sub(r'(?i)(https?://)[^/\s@]+@', r'\1', value)
+            value = re.sub(r'(?i)([?&](?:token|api[_-]?key|password|signature|access_token)=)[^&\s<>]+', r'\1[已隐藏]', value)
+            for offset in range(0, len(value), 4000):
+                events.append(dict(kind=kind, text=value[offset:offset + 4000], continued=offset > 0))
+    stats = dict(start=turn['start'], duration=max(0, end - turn['start']) if end is not None else None,
+                 turn_out=turn['turn_out'], tools=tools, has_summary=any(e['kind'] == 'summary' for e in events))
+    return stats, events
+
+
+def capture_reply_process(conn, record):
+    source = json.loads(record['source'])
+    now = time.time()
+    expiry = source['before'] + PROCESS_RETRY_SECONDS
+    path = Path(source['path'])
+    turns = lp.read_chat_turns(source['provider'], path, source['after'], source['before'],
+                               grace=0 if source.get('historical') else PROCESS_RETRY_SECONDS)
+    matches = []
+    # 1. 只接受该机位时间窗内且最终正文吻合的唯一轮次。
+    for turn in turns:
+        if source['turn_id'] and turn.get('id') != source['turn_id']:
+            continue
+        if source['interrupted']:
+            matches.append(turn)
+            continue
+        if turn['end'] is None and not (source['provider'] == 'opencode' and turn['incomplete']):
+            continue
+        replies = [turn['reply']]
+        # Claude 的旧 Stop 没带最后一条消息时用整轮公开正文。
+        if source['provider'] == 'claude':
+            replies.append('\n\n'.join(e['text'] for e in turn['process'] if e['kind'] == 'progress'))
+        if any(hashlib.sha256(reply.strip().encode()).hexdigest() == source['digest'] for reply in replies):
+            matches.append(turn)
+
+    # 2. 原子替换补齐后的事件。并发读取和调度重试只允许当前版本写入一次。
+    turn = matches[0] if len(matches) == 1 else None
+    if turn:
+        stats, events = chat_process_snapshot(turn, end=turn['end'] or source['before'], interrupted=source['interrupted'])
+        status = 'partial' if turn['incomplete'] else 'ready'
+    elif record['status'] == 'partial':
+        conn.execute('UPDATE reply_process SET retry_at=?, source=? WHERE reply_id=? AND retry_at IS ?',
+                     (min(expiry, now + 5) if now < expiry else None, record['source'] if now < expiry else None,
+                      record['reply_id'], record['retry_at']))
+        conn.commit()
+        return
+    else:
+        stats, events = None, []
+        status = 'pending' if now < expiry else 'missing'
+    retry = min(expiry, now + 5) if status in ('pending', 'partial') and now < expiry else None
+    with conn:
+        saved = conn.execute('UPDATE reply_process SET status=?, retry_at=?, stats=?, source=? '
+                             'WHERE reply_id=? AND retry_at IS ?',
+                             (status, retry, json.dumps(stats) if stats else None, record['source'] if retry else None,
+                              record['reply_id'], record['retry_at']))
+        if saved.rowcount:
+            conn.execute('DELETE FROM reply_process_events WHERE reply_id=?', (record['reply_id'],))
+            conn.executemany('INSERT INTO reply_process_events VALUES(?,?,?)', (
+                (record['reply_id'], i, json.dumps(e, ensure_ascii=False)) for i, e in enumerate(events)))
+    if saved.rowcount and retry is None and source['provider'] == 'opencode' and path.parent == HOME / 'live' \
+            and re.fullmatch(r'\d+-\d+\.turn\.json', path.name):
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+def capture_due_reply_process(conn):
+    for record in rows(conn, 'SELECT * FROM reply_process WHERE retry_at<=? ORDER BY retry_at LIMIT 2', time.time()):
+        capture_reply_process(conn, record)
+
+
+@lru_cache(maxsize=8)
+def live_chat_process(provider, path, after, file_version):
+    # 同一文件版本的多页查询和重复展开共用一次解析。
+    turns = lp.read_chat_turns(provider, path, after, time.time())
+    if not turns:
+        return None
+    turn = turns[-1]
+    stats, events = chat_process_snapshot(turn, end=None)
+    return stats, events, ('partial' if turn['incomplete'] else 'live')
+
+
+def chat_process_page(conn, *, reply_id=None, cam=None, offset=0):
+    size = PROCESS_PAGE_SIZE
+    if reply_id is not None:
+        msg = one(conn, 'SELECT * FROM messages WHERE id=? AND kind="reply" AND camera_id IS NOT NULL', reply_id)
+        if not msg:
+            return None
+        record = one(conn, 'SELECT * FROM reply_process WHERE reply_id=?', reply_id)
+        if not record:
+            # 旧消息须以原始时间窗和正文对应到唯一的一轮，才允许回填。
+            old_cam = camera(conn, msg['camera_id'])
+            previous = one(conn, 'SELECT ts FROM messages WHERE camera_id=? AND kind="reply" AND id<? ORDER BY id DESC LIMIT 1',
+                           msg['camera_id'], reply_id)
+            if old_cam:
+                old_cam['last_stop'] = _iso_ts(msg['ts']) + 1
+                after = _iso_ts(previous['ts']) + 1 if previous else None
+                source = reply_process_source(conn, old_cam, msg['text'], after)
+                if source:
+                    source['historical'] = True
+                    conn.execute('INSERT OR IGNORE INTO reply_process(reply_id, source, status, retry_at) VALUES(?,?,"pending",?)',
+                                 (reply_id, json.dumps(source), min(time.time(), source['before'])))
+                    conn.commit()
+                    record = one(conn, 'SELECT * FROM reply_process WHERE reply_id=?', reply_id)
+        if record and record['retry_at'] is not None and record['retry_at'] <= time.time():
+            capture_reply_process(conn, record)
+        page = rows(conn, 'SELECT p.status, p.stats, p.retry_at, e.event FROM reply_process p LEFT JOIN reply_process_events e '
+                    'ON p.reply_id=e.reply_id AND e.position>=? AND e.position<? WHERE p.reply_id=? ORDER BY e.position',
+                    offset, offset + size + 1, reply_id)
+        status = page[0]['status'] if page else 'missing'
+        stats = json.loads(page[0]['stats']) if page and page[0]['stats'] else None
+        retrying = bool(page and page[0]['retry_at'] is not None)
+        events = [json.loads(r['event']) for r in page if r['event']]
+    else:
+        if not cam or cam['last_active'] <= cam['last_stop']:
+            return dict(status='waiting', events=[], stats=None, next=None)
+        path = transcript_file(conn, cam)
+        provider = cam_provider(conn, cam)
+        try:
+            snapshot = live_chat_process(provider, path, cam['last_stop'] or max(0, cam['started_at'] - 1),
+                                         _live_cache_key(provider, path)) if path else None
+        except OSError:
+            snapshot = None
+        if not snapshot:
+            return dict(status='waiting', events=[], stats=None, next=None)
+        stats, all_events, status = snapshot
+        retrying = True
+        events = all_events[offset:offset + size + 1]
+    return dict(status=status, stats=stats, events=events[:size], retrying=retrying,
+                next=offset + size if len(events) > size else None)
 
 
 _LIVE_CACHE = {}
@@ -9500,8 +9699,8 @@ def live_replies(conn):
         # 实时气泡展示最近一条进度的首句。没有句号时保留整句，交给页面自然换行。
         progress = _preview_msg_text(latest_text, limit=None)
         progress = re.split(r'(?<=[。！？])|(?<=[.!?])(?=\s)', progress, maxsplit=1)[0]
-        entry = dict(role=c['role'], name=c['name'], crew_role=c['crew_role'], film_id=c['film_id'],
-                     provider=prov, text=text, tool=tool, waiting=False,
+        entry = dict(role=c['role'], name=c['name'], crew_role=c['crew_role'], film_id=c['film_id'], camera_id=c['id'],
+                     provider=prov, text=text[-4096:], tool=tool, waiting=False,
                      progress_text=progress,
                      thinking_preview=thinking_preview,
                      turn_trigger=turn_trigger,
@@ -9542,7 +9741,13 @@ def interrupt(conn, c, by='用户'):
     conn.execute('UPDATE cameras SET state="idle", last_stop=? WHERE id=?', (time.time(), c['id']))
     conn.commit()
     if text:
-        post(conn, c['role'], channel_of(c), 'reply', text + '\n\n*（这一轮被打断）*', camera=c, images=imgs)
+        current = camera(conn, c['id'])
+        source = reply_process_source(conn, current, text, c['last_stop'], interrupted=True)
+        mid = post(conn, c['role'], channel_of(c), 'reply', text + '\n\n*（这一轮被打断）*', camera=c, images=imgs, turn_source=source)
+        if source and mid is not None:
+            record = one(conn, 'SELECT * FROM reply_process WHERE reply_id=? AND source IS NOT NULL', mid)
+            if record:
+                capture_reply_process(conn, record)
     post(conn, 'system', channel_of(c), 'handover',
          f'—— {by}打断了「{c["name"]}」这一轮{f"（当时在用 {tool}）" if tool else ""}，会话还在，等你下一句 ——')
     audit(conn, 'executive', 'interrupt', c['film_id'], c['seq_key'], c['name'])
@@ -10799,10 +11004,13 @@ def collect_limits(home=None):
     return res
 
 
-def read_limits():
+def read_limits(*, background=False):
     now = time.time()
     if _LIMITS_CACHE['data'] is not None and now - _LIMITS_CACHE['at'] < 60:
         return _LIMITS_CACHE['data']
+    if background and not os.environ.get('MASHU_NO_BG_REFRESH'):
+        _swr_schedule(None, 'limits', 60, read_limits, 'limits', False)
+        return _LIMITS_CACHE['data'] or {}
     data = collect_limits()
     _LIMITS_CACHE['data'] = data
     _LIMITS_CACHE['at'] = now
@@ -11935,10 +12143,16 @@ def turn_images_of(conn, c):
     return list(det.get('images') or [])
 
 
-def _post_camera_reply(conn, c, text):
+def _post_camera_reply(conn, c, text, *, turn_source=None):
     if text in SKIP_REPLY:
         return
-    post(conn, c['role'], channel_of(c), 'reply', text, camera=c, images=turn_images_of(conn, c))
+    mid = post(conn, c['role'], channel_of(c), 'reply', text, camera=c, images=turn_images_of(conn, c), turn_source=turn_source)
+    if mid is None:
+        return
+    if turn_source:
+        record = one(conn, 'SELECT * FROM reply_process WHERE reply_id=? AND source IS NOT NULL', mid)
+        if record:
+            capture_reply_process(conn, record)
     try:
         guard_reply_language(conn, c, text)
     except Exception:
@@ -11962,9 +12176,11 @@ def _hook_stop(payload, agy, fmt='claude'):
     c = hook_camera(conn, 'agy' if agy else fmt)
     if not c:
         return
+    previous_stop = c['last_stop']
+    path = payload.get('transcript_path')
+    if not agy and c['state'] == 'idle' and previous_stop and previous_stop >= c['last_active']:
+        return          # 打断或重复 Stop 已为这一轮入库。只有新提示才能开启下一轮。
     if fmt in ('codex', 'opencode'):
-        if c['state'] == 'idle' and c['last_stop'] >= c['last_active']:
-            return          # 已经被打断（interrupt 自己记了空闲、发了已写出的部分）：这一轮的 Stop 不再重复发
         sid = note_session(conn, c, fmt, payload.get('session_id'), payload.get('transcript_path'))
         conn.execute('UPDATE cameras SET state="idle", last_stop=? WHERE id=?', (time.time(), c['id']))
         conn.commit()
@@ -12011,7 +12227,12 @@ def _hook_stop(payload, agy, fmt='claude'):
         except Exception:  # 预算统计失败不影响回复
             pass
         text = (payload.get('last_assistant_message') or last_turn_text(entries) or '').strip()
-    _post_camera_reply(conn, c, text)
+    c = camera(conn, c['id'])
+    if fmt == 'opencode':
+        path = payload.get('process_path') or path
+    source = reply_process_source(conn, c, text, previous_stop, path=path,
+                                  turn_id=payload.get('turn_id') if fmt == 'codex' else None)
+    _post_camera_reply(conn, c, text, turn_source=source)
 
 
 def cmd_hook_notify(args):
@@ -13397,7 +13618,6 @@ def timed_status_data(conn, source='api', fn=None, conn_factory=None):
     网页来源超过 5 秒还没返回时看门线程先通知主脑（不等它返回），并记一条 pending 的 slow-state（带到当时为止的分段）；
     返回后按耗时记 slow-state；CLI 来源只记日志。
     #122：进程内第一次调用是冷启动，看门线程不通知，记录时也不计入。"""
-    fn = fn or status_data
     done = threading.Event()
     limit = SLOW_STATE_SECONDS
     cold = not _SLOW_STATE.get('warm')
@@ -13425,7 +13645,7 @@ def timed_status_data(conn, source='api', fn=None, conn_factory=None):
     t0 = time.time()
     _STATE_TRACE.cur = tr
     try:
-        d = fn(conn)
+        d = fn(conn) if fn else status_data(conn, background=source == 'api')
     finally:
         _STATE_TRACE.cur = None
         done.set()
@@ -13438,7 +13658,7 @@ def timed_status_data(conn, source='api', fn=None, conn_factory=None):
     return d
 
 
-def status_data(conn):
+def status_data(conn, *, background=False):
     alive = alive_panes()
     _trace_mark('tmux')
     out_films = []
@@ -13580,6 +13800,12 @@ def status_data(conn):
     _trace_mark('platforms')
     sbb = stale_blocking_banner(conn)
     _trace_mark('banner')
+    # 项目状态先用已有额度，钥匙串和历史记录扫描由后台补齐。
+    limits = read_limits(background=background)
+    accounts = cli_accounts(background=background)
+    _trace_mark('quotas')
+    runtime = runtime_info(git_timeout=0.5 if background else 15)
+    _trace_mark('runtime')
     return dict(
         assistant=asst, assistant_detail=a_det, assistant_detail_since=a_det_since, films=out_films, cameras=cams,
         stages=dict(used=crew_slots(conn)[0], max=0,
@@ -13590,14 +13816,14 @@ def status_data(conn):
         decisions_pending=one(conn, 'SELECT COUNT(*) n FROM decisions WHERE status="待追认"')['n'],
         self_iterate_pending=selfiter_call('pending_count', conn, default=0),
         tmux=session_name(), stage_names=STAGES, approval_ttl_hours=cfg('approval_ttl_hours'),
-        live=live_map, limits=read_limits(), cli_accounts=cli_accounts(), vendors=vendor_info(),
+        live=live_map, limits=limits, cli_accounts=accounts, vendors=vendor_info(),
         today_usage=dict(tokens=today_tokens, cost=today_cost if today_cost > 0 else None),
         prefs={r['k'][5:]: json.loads(r['v'] or '{}') for r in rows(conn, 'SELECT k, v FROM meta WHERE k LIKE "pref:%"')},
         pref_defaults=pref_defaults,
         presets=ps, role_presets=rp, preset_fallback_pct=cfg('preset_fallback_pct'),
         model_choices=MODELS, effort_choices=EFFORTS, gemini_model_choices=gemini_models(), provider_choices=PROVIDERS,
         gemini_models_cached=(HOME / 'gemini-models.json').exists(), platforms=plat,
-        runtime=runtime_info(), stale_blocking_banner=sbb)
+        runtime=runtime, stale_blocking_banner=sbb)
 
 
 def platforms_view():
@@ -13863,9 +14089,9 @@ def write_runtime_meta(data):
     os.replace(tmp, p)
 
 
-def _git_output(repo, *args):
+def _git_output(repo, *args, timeout=15):
     try:
-        r = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True, timeout=15)
+        r = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout.strip(), r.stderr.strip()
     except (OSError, subprocess.SubprocessError):
         return 1, '', ''
@@ -13893,26 +14119,27 @@ def _release_in_progress(meta=None):
     return None
 
 
-def runtime_info():
+def runtime_info(*, git_timeout=15):
     """返回线上运行快照状态：{sha, head, released_at, released_by, ahead, dirty, last_result, last_rollback, last_same_restart, in_progress, quarantined_head}。"""
     repo = CONTENT
     meta = read_runtime_meta()
     rdir = runtime_dir()
     active = rdir.is_dir() and (rdir / 'mashu' / 'studio.py').is_file()
-    head = git_head(repo) or ''
+    repo_is_git = is_git(repo)
+    head = _git_output(repo, 'rev-parse', 'HEAD', timeout=git_timeout)[1] if repo_is_git else ''
     if active:
-        rc, out, _ = _git_output(rdir, 'rev-parse', 'HEAD')
+        rc, out, _ = _git_output(rdir, 'rev-parse', 'HEAD', timeout=git_timeout)
         sha = out if rc == 0 and out else (meta.get('sha') or '')
     else:
         sha = meta.get('sha') or head
     ahead = 0
-    if sha and head and sha != head and is_git(repo):
-        rc, out, _ = _git_output(repo, 'rev-list', '--count', f'{sha}..{head}')
+    if sha and head and sha != head and repo_is_git:
+        rc, out, _ = _git_output(repo, 'rev-list', '--count', f'{sha}..{head}', timeout=git_timeout)
         if rc == 0 and out.isdigit():
             ahead = int(out)
     dirty = False
-    if is_git(repo):
-        rc, out, _ = _git_output(repo, 'status', '--porcelain')
+    if repo_is_git:
+        rc, out, _ = _git_output(repo, 'status', '--porcelain', timeout=git_timeout)
         dirty = bool(rc == 0 and out)
     return dict(
         sha=sha,

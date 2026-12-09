@@ -44,7 +44,7 @@ def restart_later():
 
 DASH_CACHE = {}           # 项目 id → (时间, 工作流面板数据)
 LAST_STATE = {}           # 上一份 /api/state 结果：全局锁被长时间占用时先回它（data / at）
-STATE_LOCK_WAIT = 2.0     # /api/state 已有快照时等全局锁的最长秒数（低于 5 秒状态上限，防被慢拍拖超时）
+STATE_LOCK_WAIT = 0.25    # 已有快照就尽快回页面，浏览器会在后台补取新状态
 FIRST_STATE_READY = threading.Event()  # 冷启动首条 /api/state 完成信号：调度器等它或超时再跑首拍（#648）
 SCHEDULER_BOOT_WAIT = 5.0              # 没人请求 /api/state 时调度器最多等这么久就开始首拍
 SCHEDULER_AFTER_STATE_WAIT = 1.0       # 首条 /api/state 完成后留短暂窗口给紧接着的缓存后检查，再跑首拍
@@ -228,6 +228,14 @@ class Handler(BaseHTTPRequestHandler):
             page = ((WEB / 'index.html').read_text().replace('__TOKEN__', self.token).replace('__V__', v)
                     .replace('__REMOTE__', '1' if remote else '').replace('__DEVICE__', html.escape(dev, quote=True)))
             return self.send_body(page.encode(), 'text/html; charset=utf-8')
+        if url.path == '/static/device-avatar.png':
+            try:
+                with (studio.HOME / 'device-avatar.png').open('rb') as f:
+                    stat = os.fstat(f.fileno())
+                    etag = f'W/"avatar-{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+                    return self.send_body(f.read(), 'image/png', cache='private, no-cache', etag=etag)
+            except FileNotFoundError:
+                return self.send_body((WEB / 'mashu.jpg').read_bytes(), 'image/jpeg', cache='private, no-cache')
         if url.path.startswith('/static/'):
             f = (WEB / url.path[len('/static/'):]).resolve()
             if WEB.resolve() not in f.parents or not f.is_file():
@@ -298,6 +306,18 @@ class Handler(BaseHTTPRequestHandler):
                 data = studio.rows(conn, f'SELECT {MSG_COLS} FROM messages WHERE id>? ORDER BY id LIMIT 1000',
                                    int(q.get('after', ['0'])[0]))
             return self.send_json({'messages': data}, compress=True)
+        if url.path == '/api/chat-process':
+            offset = int(q.get('offset', ['0'])[0])
+            keys = [key for key in ('reply', 'camera') if key in q]
+            if len(keys) != 1 or not 0 <= offset <= 2**31 - studio.PROCESS_PAGE_SIZE - 1:
+                raise ValueError('请指定一条回复或当前会话，以及有效的过程位置')
+            key = keys[0]
+            ref = int(q[key][0])
+            if not 0 < ref <= 2**63 - 1:
+                raise ValueError('回复或会话编号无效')
+            data = (studio.chat_process_page(conn, reply_id=ref, offset=offset) if key == 'reply'
+                    else studio.chat_process_page(conn, cam=studio.camera(conn, ref), offset=offset))
+            return self.send_json(data, compress=True) if data is not None else self.send_json({'error': '没有这条回复'}, 404)
         if url.path == '/api/reports':
             ids = [int(x) for x in q.get('ids', [''])[0].split(',') if x.isdigit()]
             sql = 'SELECT * FROM reports' + (f' WHERE id IN ({",".join("?" * len(ids))})' if ids else ' WHERE status="open"')
@@ -563,6 +583,35 @@ class Handler(BaseHTTPRequestHandler):
                 return self.upload()
             except OSError as exc:
                 return self.send_json({'error': f'保存失败：{exc}'}, 500)
+        if url.path == '/api/device-avatar':
+            try:
+                # 浏览器将头像统一转成 256 像素的 PNG。只保存到本设备状态目录。
+                n = int(self.headers.get('Content-Length') or 0)
+                avatar = studio.HOME / 'device-avatar.png'
+                if n == 0:
+                    avatar.unlink(missing_ok=True)
+                else:
+                    if not 36 <= n <= 512 * 1024 or self.headers.get('Content-Type') != 'image/png':
+                        self.close_connection = True
+                        return self.send_json({'error': '请选择不超过 512 KB 的头像 PNG'}, 400)
+                    data = self.rfile.read(n)
+                    if (len(data) != n or data[:24] != b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x01\x00\x00\x00\x01\x00'
+                            or not data.endswith(b'\x00\x00\x00\x00IEND\xaeB\x60\x82')):
+                        return self.send_json({'error': '头像必须是 256 × 256 的 PNG'}, 400)
+                    with tempfile.NamedTemporaryFile(dir=avatar.parent, prefix='.avatar-', delete=False) as temp:
+                        tmp = Path(temp.name)
+                        try:
+                            temp.write(data)
+                            temp.close()
+                            os.replace(tmp, avatar)
+                        finally:
+                            tmp.unlink(missing_ok=True)
+                return self.send_json({'version': str(time.time_ns())})
+            except ValueError:
+                self.close_connection = True
+                return self.send_json({'error': '头像大小无效'}, 400)
+            except OSError:
+                return self.send_json({'error': '保存头像失败'}, 500)
         if url.path == '/api/accounts':     # 账号池（#4）：要联网（Google / OpenAI），不占全局锁；令牌只进不出
             try:
                 data = self.body() or {}

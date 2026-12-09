@@ -1,6 +1,6 @@
 'use strict';
 const TOKEN = window.MASHU_TOKEN;
-const AVATAR = '/static/mashu.jpg';
+let AVATAR = '/static/device-avatar.png';
 const MAIN = 'assistant';
 const $ = (s) => document.querySelector(s);
 const NOTES_EDITOR_SRC = document.currentScript?.dataset.notesEditor;
@@ -35,8 +35,15 @@ function openDrawer() {
   if (!isMobile()) return;
   $('#sideScroll').scrollTop = 0;
   document.body.classList.add('drawer-open');
+  $('#mMenu').setAttribute('aria-expanded', 'true');
+  $('.drawer-close').focus({ preventScroll: true });
 }
-function closeDrawer() { document.body.classList.remove('drawer-open'); }
+function closeDrawer() {
+  if (!document.body.classList.contains('drawer-open')) return;
+  document.body.classList.remove('drawer-open');
+  $('#mMenu').setAttribute('aria-expanded', 'false');
+  if (isMobile() && $('#side').contains(document.activeElement)) $('#mMenu').focus({ preventScroll: true });
+}
 function toggleDrawer() { document.body.classList.contains('drawer-open') ? closeDrawer() : openDrawer(); }
 
 // ---------- 术语 ----------
@@ -299,7 +306,7 @@ function galleryHtml(text) {
   const list = bareImages(text);
   return list.length ? `<div class="att-gallery">${list.map((p) => imgHtml(p)).join('')}</div>` : '';
 }
-function mdLines(p) {
+function mdLines(p, headingOffset = 0) {
   let h = esc(String(p ?? '').replace(/\x00/g, ''));
   const stash = [];
   const codeRaw = {};
@@ -361,7 +368,10 @@ function mdLines(p) {
 
   // 5. 其余行内与行级格式（受 stash 保护，不会误伤代码与链接属性）
   h = h.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>');
-  h = h.replace(/^#{1,6}\s+(.+)$/gm, '<b>$1</b>');
+  h = h.replace(/^(#{1,6})[ \t]+(.+)$/gm, (_, marks, title) => {
+    const tag = headingOffset ? `h${Math.min(6, marks.length + headingOffset)}` : 'b';
+    return `<${tag}>${title}</${tag}>`;
+  });
   h = h.replace(/^([ \t]*)[-*]\s+/gm, (m, sp) => `${'&nbsp;'.repeat(sp.length * 2)}• `);
   h = h.replace(/^&gt;\s?(.*)$/gm, '<span class="quote">$1</span>');
   h = h.replace(/\n/g, '<br>');
@@ -380,7 +390,7 @@ function mdTable(lines) {
   return `<div class="md-table"><table><thead><tr>${mdCells(head).map((c) => `<th>${c}</th>`).join('')}</tr></thead>
     <tbody>${body.map((r) => `<tr>${mdCells(r).map((c) => `<td>${c}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`;
 }
-function md(text) {
+function md(text, headingOffset = 0) {
   const parts = String(text ?? '').split(/```[\w-]*\n?/);
   return parts.map((p, i) => {
     if (i % 2) return `<div class="code-wrap"><button class="code-copy" data-copycode title="复制代码">${icon('copy', 12)}复制</button><pre><code>${esc(p.replace(/\n$/, ''))}</code></pre></div>`;
@@ -392,14 +402,14 @@ function md(text) {
       if (MD_ROW.test(lines[j]) && MD_SEP.test(lines[j + 1] || '')) {
         let k = j + 2;
         while (k < lines.length && MD_ROW.test(lines[k])) k++;
-        if (buf.length) out.push(mdLines(buf.join('\n').replace(/\n+$/, '')));
+        if (buf.length) out.push(mdLines(buf.join('\n').replace(/\n+$/, ''), headingOffset));
         out.push(mdTable(lines.slice(j, k)));
         buf = [];
         j = k - 1;
         if (lines[k] === '') j = k;      // 表格后的空行不再多出一个换行
       } else buf.push(lines[j]);
     }
-    if (buf.length) out.push(mdLines(buf.join('\n')));
+    if (buf.length) out.push(mdLines(buf.join('\n'), headingOffset));
     return out.join('');
   }).join('');
 }
@@ -411,6 +421,49 @@ function letterAv(name, cls = 'av', light = '') {
 }
 function mashuAv(cls = 'av', light = '') {
   return `<div class="${cls}"><img src="${AVATAR}" alt="麻薯">${light ? `<span class="light ${light}"></span>` : ''}</div>`;
+}
+function deviceAvatar() {
+  return !REMOTE || GW_ME?.perm === 'control'
+    ? `<button type="button" class="av device-avatar" data-device-avatar title="更换设备头像" aria-label="更换设备头像"><img src="${AVATAR}" alt=""></button>`
+    : mashuAv();
+}
+async function saveDeviceAvatar(form, file) {
+  const inputs = form.querySelectorAll('input, button');
+  inputs.forEach((input) => { input.disabled = true; });
+  try {
+    let body;
+    if (file) {
+      if (!/^image\/(?:jpeg|png|webp|gif)$/.test(file.type) || file.size > 12 * 1024 * 1024) {
+        throw new Error('请选择 12 MB 以内的 JPG、PNG、WebP 或 GIF 图片');
+      }
+      // 裁成正方形并缩到 256 像素，使用统一格式上传。
+      const url = URL.createObjectURL(file);
+      try {
+        const img = new Image();
+        img.src = url;
+        await img.decode();
+        const size = Math.min(img.naturalWidth, img.naturalHeight);
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 256;
+        canvas.getContext('2d').drawImage(img, (img.naturalWidth - size) / 2, (img.naturalHeight - size) / 2, size, size, 0, 0, 256, 256);
+        body = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+        if (!body) throw new Error('头像图片转换失败');
+      } finally { URL.revokeObjectURL(url); }
+    }
+    const response = await fetch('/api/device-avatar', {
+      method: 'POST', headers: { 'X-Mashu-Token': TOKEN, 'Content-Type': 'image/png' }, body,
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.error || '保存头像失败');
+    AVATAR = `/static/device-avatar.png?v=${encodeURIComponent(result.version)}`;
+    if (form.isConnected) closeModal();
+    renderAll(false);
+    toast(file ? '设备头像已更新' : '已恢复默认头像');
+  } catch (e) { toast(e.message); }
+  finally {
+    form.querySelector('input[type="file"]').value = '';
+    inputs.forEach((input) => { input.disabled = false; });
+  }
 }
 function camLight(c) {
   if (!c) return '';
@@ -792,6 +845,11 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
   const hasRight = layout.right.length > 0;
   const hasBottom = layout.bottom.length > 0;
   document.body.classList.toggle('side-off', layout.sideCollapsed);
+  const sideToggle = $('#sideToggle');
+  const sideLabel = layout.sideCollapsed ? '展开侧栏' : '收起侧栏';
+  sideToggle.setAttribute('aria-expanded', !layout.sideCollapsed);
+  sideToggle.setAttribute('aria-label', sideLabel);
+  sideToggle.title = `${sideLabel}（⌘B）`;
   document.body.classList.toggle('dock-right-on', hasRight);
   document.body.classList.toggle('dock-right-collapsed', hasRight && layout.rightCollapsed);
   document.body.classList.toggle('dock-bottom-on', hasBottom);
@@ -1694,7 +1752,7 @@ function renderStatusBoard() {
   const counts = FILTERS.map(([id, label]) => [id, label, keys.filter((k) => inFilter(k, id)).length]);
   const html = counts.map(([id, label, n]) => {
     const on = (sideFilter || 'all') === id;
-    return `<button class="fcap f-${id} ${on ? 'on' : ''} ${n ? '' : 'zero'}" data-sfilter="${id}" title="只看「${label}」的功能">${label}<b>${n}</b></button>`;
+    return `<button class="fcap f-${id} ${on ? 'on' : ''} ${n ? '' : 'zero'}" data-sfilter="${id}" aria-pressed="${on}" title="只看「${label}」的功能">${label}<b>${n}</b></button>`;
   }).join('');
   const el = $('#statusBoard');
   if (el._html !== html) { el.innerHTML = html; el._html = html; }
@@ -1712,6 +1770,9 @@ function renderSide() {
   const pass = (k) => inFilter(k);
   const showingMatches = Boolean(q || sideFilter);
   const mobile = isMobile();
+  const identity = $('#drawerIdentity');
+  const identityHtml = `${deviceAvatar()}<b>${esc(MASHU_NAME || '麻薯')}</b>`;
+  if (identity._html !== identityHtml) { identity.innerHTML = identityHtml; identity._html = identityHtml; }
   // 1. 主脑入口
   const aState = needOf(inboxOf(null)) || camState(a, 'off');
   const aLive = liveBusy(MAIN);
@@ -1719,7 +1780,7 @@ function renderSide() {
   const aTone = detailTone(aState, aLive);
   const boxHtml = `<div class="mashu-box">
     <div class="row main-row ${current === MAIN ? 'active' : ''}" data-go="${MAIN}" title="麻薯主脑：主对话">
-      ${mashuAv('av')}
+      ${deviceAvatar()}
       <div class="meta"><div class="t">${esc(MASHU_NAME || '麻薯')}</div>
         <div class="s st-line ${aTone}" title="${esc(aDet.full)}">${sdot(aLive ? liveKey(MAIN) : aState)}<span class="st-t">${esc(aDet.text || ST[aState] || '')}</span>${aDet.age ? `<span class="st-age">${esc(aDet.age)}</span>` : ''}${ctxChip(a)}</div></div>
       ${unreadBadge([MAIN])}</div>
@@ -2108,7 +2169,10 @@ function sessCtl(ch, role, cam, buttons) {
   const defPr = (ex && presetById(ex.preset)) || rolePreset(role);
   const showCustom = eff.customized || (!p.preset && ex && !ex.preset && !execSame(eff, roleDefaultExec(role)));
   const full = `${eff.preset_name && !showCustom ? `预设：${eff.preset_name} · ` : ''}${PROV_CN[prov] || prov} · ${eff.model || nowModel || '默认模型'} · 思考 ${eff.effort || (cam && cam.effort) || '默认'}${['codex', 'claude'].includes(prov) ? ` · 速度 ${{fast: '快速', standard: '标准'}[eff.speed] || 'CLI 默认'}` : ''}`;
+  const prefsKey = `sess-prefs:${ch}`;
   return `<div class="sess-ctl">
+    <details class="sess-prefs" data-dkey="${esc(prefsKey)}" ${detailsOpen(prefsKey)}>
+      <summary class="btn">${icon('gear', 15)}模型设置</summary>
     <div class="sess-pill" title="${esc(full)}">
       <label class="sel preset" title="模型池预设：选了自动填好其余几格；单独改任意一格后显示「自定义」">
         <select data-pref="preset" data-ch="${esc(ch)}">${presetSelectOpts(p.preset || '', defPr, showCustom)}</select></label>
@@ -2132,6 +2196,7 @@ ${esc(pl.label)} 模型${nowModel ? `（现在：${esc(nowModel)}）` : ''}。�
         <select data-pref="code" data-ch="${esc(ch)}">
           <option value="off" ${!eff.code ? 'selected' : ''}>Code 关</option><option value="on" ${eff.code ? 'selected' : ''}>Code 开</option></select></label>`}
     </div>
+    </details>
     <button class="btn ${detailOn ? 'on' : ''}" data-detail aria-pressed="${detailOn}" title="切换会话诊断：模型状态、工具参数、后台任务和待办">${icon('terminal', 15)}<span class="bt">会话诊断</span></button>
     ${buttons ? `<button class="btn" data-sess="handoff" title="交接：让它整理交接文档（handoff.md），然后在原窗格换新会话接着做" ${cam && cam.alive ? '' : 'disabled'}>${icon('swap', 15)}<span class="bt">交接</span></button>
       <button class="btn" data-sess="new-session" title="新会话：选择预设并新开一个会话，不带上一段对话、不读交接">${icon('sparkle', 15)}<span class="bt">新会话</span></button>` : ''}</div>`;
@@ -2164,13 +2229,27 @@ function renderProjectBoard(project) {
 function renderHead() {
   renderProjectBoard(isFilmCh(current) ? filmOf(current) : null);
   const real = $('#chatHead');
+  if (real.dataset.channel !== current) {
+    real.dataset.channel = current;
+    real.classList.remove('more-open');
+  }
   const display = document.body.dataset.chatDisplay;
   const displayButtons = [
     ['fullscreen', '全屏聊天'],
     ['landscape', '横屏聊天'],
   ].map(([mode, label]) => `<button type="button" class="ghost-btn" data-chat-display="${mode}" aria-pressed="${display === mode}" aria-label="${label}" title="${display === mode ? '退出' : ''}${label}">${icon(mode, 15)}</button>`).join('');
   // 内容没变不重画；正在选模型 / 思考程度时也不重画，免得下拉框被关掉
-  const el = { set innerHTML(h) { h += `<div class="chat-display-actions">${displayButtons}</div><button type="button" class="head-more" data-head-more title="模型和会话操作" aria-label="详情" aria-expanded="${real.classList.contains('more-open')}">${icon('chev-d', 14)}</button>`; if (real._html !== h && !(real.contains(document.activeElement) && document.activeElement.tagName === 'SELECT')) { real.innerHTML = h; real._html = h; } } };
+  const el = { set innerHTML(h) {
+    const focused = document.activeElement;
+    const expanded = real.classList.contains('more-open');
+    const label = expanded ? '收起会话设置' : '展开会话设置';
+    h += `<div class="chat-display-actions">${displayButtons}</div>`;
+    if (h.includes('id="headActions"')) h += `<button type="button" class="head-more" data-head-more title="${label}" aria-label="${label}" aria-controls="headActions" aria-expanded="${expanded}">${icon('chev-d', 14)}</button>`;
+    if (real._html === h || (real.contains(focused) && focused.tagName === 'SELECT' && focused.dataset.ch === current)) return;
+    real.innerHTML = h;
+    real._html = h;
+    if (focused?.hasAttribute('data-head-more')) real.querySelector('[data-head-more]')?.focus({ preventScroll: true });
+  } };
   const input = $('#input');
   if (current === MAIN) {
     const a = state.assistant;
@@ -2179,7 +2258,7 @@ function renderHead() {
     el.innerHTML = `${mashuAv('av')}
       <div class="meta"><div class="t">麻薯 · 主脑</div>
         ${headStatus(MAIN, ak, '<span class="sub">· 主对话 · 项目管理</span>', aDet)}</div>
-      <div class="head-acts">${sessCtl(MAIN, 'assistant', a, true)}</div>`;
+      <div class="head-acts" id="headActions">${sessCtl(MAIN, 'assistant', a, true)}</div>`;
     input.placeholder = '和麻薯说点什么…';
     return;
   }
@@ -2193,7 +2272,7 @@ function renderHead() {
       <div class="meta"><div class="t"><a class="crumb" data-go="${MAIN}">麻薯</a><span class="crumb-sep">${icon('chev-r', 14)}</span>${esc(f.title)}</div>
         ${headStatus(f.id, bk, `<span class="sub">· 子脑</span><span class="path">${esc(f.path)}</span>`, fDet)}</div>
       <div class="seg proj-mode" role="tablist"><button class="${projMode[f.id] === 'wf' ? '' : 'active'}" data-projmode="chat">${icon('chat', 14)}对话</button><button class="${projMode[f.id] === 'wf' ? 'active' : ''}" data-projmode="wf">${icon('board', 14)}工作流</button></div>
-      <div class="head-acts">${sessCtl(f.id, 'producer', p, true)}
+      <div class="head-acts" id="headActions">${sessCtl(f.id, 'producer', p, true)}
       ${p ? `<button class="btn" data-cam="producer-off" data-film="${esc(f.id)}" title="关掉子脑会话，有事会自动叫醒">${icon('moon', 15)}<span class="bt">休息</span></button>` :
         `<button class="btn" data-cam="producer-call" data-film="${esc(f.id)}" title="叫醒子脑">${icon('sun', 15)}<span class="bt">叫醒</span></button>`}
       <button class="btn primary" data-pitch="${esc(f.id)}" title="给这个项目开新功能">${icon('plus', 15)}<span class="bt">新功能</span></button></div>`;
@@ -2211,7 +2290,7 @@ function renderHead() {
       ${segBar(s)}
       ${s.stages.length > 1 && s.playbook && s.playbook.name ? `<span class="tag">工作流 ${esc(s.playbook.name)} v${esc(s.playbook.version)}</span>` : ''}
       ${c ? `<span class="sub">${esc(roleName(c.crew_role))}「${esc(c.name)}」</span>` : ''}`, sDet)}</div>
-    <div class="head-acts">${sessCtl(ref, 'crew', c, false)}
+    <div class="head-acts" id="headActions">${sessCtl(ref, 'crew', c, false)}
     ${k === 'archived' ? `<button class="btn" data-cam="unarchive" data-ref="${esc(ref)}" title="移回左栏列表">${icon('undo', 14)}<span class="bt">取消归档</span></button>` : `<button class="btn" data-cam="archive" data-ref="${esc(ref)}" title="收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 14)}<span class="bt">归档</span></button>`}
     <button class="btn" data-cam="retake" data-ref="${esc(ref)}" title="换一个新执行者重来">${icon('restart', 14)}<span class="bt">重启</span></button></div>`;
   input.placeholder = '给执行者发消息…';
@@ -2442,7 +2521,9 @@ function cardActions(r) {
         <div class="acts reject" id="rej-${r.id}" hidden><input data-reject-input="${r.id}" placeholder="理由（可选，会转给提出的人）">
         <button class="btn danger" data-reject-go="${r.id}" data-label="${esc(opts[1])}">确认${esc(opts[1])}</button></div>`;
     }
-    return `${r.gate === 'kickoff' ? kickExecHtml(r) + kickBudgetHtml(r) : ''}<div class="acts">
+    const config = `kick-config:${r.id}`;
+    return `${r.gate === 'kickoff' ? `<details class="chat-fold kick-config" data-dkey="${config}" ${detailsOpen(config)}>
+      <summary>${icon('chev-r', 14)}执行配置</summary>${kickExecHtml(r)}${kickBudgetHtml(r)}</details>` : ''}<div class="acts">
       <button class="btn primary" data-answer="${r.id}" data-text="${esc(opts[0])}">${yes}</button>
       <button class="btn danger" data-reject="${r.id}" data-label="${esc(opts[1])}">${esc(opts[1])}…</button>
       ${muteBtn(r)}<span class="hint-inline">${r.gate ? `审批后 ${esc(String(state.approval_ttl_hours || 2))} 小时内有效` : ''}</span></div>
@@ -2459,9 +2540,10 @@ const openDetails = new Set();
 document.addEventListener('toggle', (ev) => {
   const k = ev.target.dataset?.dkey;
   if (k && ev.target.isConnected) { if (ev.target.open) openDetails.add(k); else openDetails.delete(k); }
+  if (ev.target.open && ev.target.isConnected && ev.target.dataset?.processRef) loadChatProcess(ev.target);
 }, true);
 document.addEventListener('click', (ev) => {
-  const fold = ev.target.closest('.chat-fold > summary')?.parentElement;
+  const fold = ev.target.closest('.chat-fold > summary, .sess-prefs > summary')?.parentElement;
   if (!fold) return;
   // 原生 toggle 事件可能晚于下一次刷新，先记住这次点击的展开状态。
   if (fold.open) openDetails.delete(fold.dataset.dkey);
@@ -2495,7 +2577,7 @@ function renderCard(m) {
     : (r.stale_reason && open ? `<span class="tag k-stale">已过时</span>` : (notify ? '<span class="tag k-note">通知</span>' : (open ? '' : '<span class="tag k-done">已回复</span>')));
   const typeTag = `<span class="tag mt-${esc(mtType)}">${esc(mtLabel)}</span>`;
   const kindText = KIND[r.kind] || r.kind;
-  const kindTag = kindText !== mtLabel ? `<span class="tag k-${kindCls}">${esc(kindText)}</span>` : '';
+  const kindTag = kindText !== mtLabel && r.gate !== 'kickoff' ? `<span class="tag k-${kindCls}">${esc(kindText)}</span>` : '';
   const head = `<div class="ch">${stTag}${typeTag}${kindTag}
       <span class="origin">${esc(r.origin)}</span><span class="rid">#${r.id}</span><span class="time">${timeText(m.ts)}</span></div>`;
   // 通知类（阶段完成、通报……）：一行标题，正文折叠
@@ -2507,7 +2589,7 @@ function renderCard(m) {
         ${more ? `<details class="ct-more" data-dkey="c${r.id}" ${detailsOpen(`c${r.id}`)}><summary>展开全文</summary><div class="ct">${md(r.text)}</div></details>` : ''}</div>${link}</div>`;
   }
   const chips = [];
-  if (r.gate) chips.push(`<span class="chip warn">${icon('pen', 12)}${esc(GATE[r.gate] || r.gate_label || r.gate)}</span>`);
+  if (r.gate && r.gate !== 'kickoff') chips.push(`<span class="chip warn">${icon('pen', 12)}${esc(GATE[r.gate] || r.gate_label || r.gate)}</span>`);
   if (r.kind === 'confirm' && r.stage_label) chips.push(`<span class="chip">${icon('arrow-r', 12)}申请进入 ${esc(r.stage_label)}</span>`);
   if (r.seq_key && primary) chips.push(`<button class="chip link" data-go="${esc(seqCh)}">${icon('clipboard', 12)}功能状态</button>`);
   for (const d of r.docs || []) chips.push(`<button class="chip link" data-doc="${esc(seqCh)}" data-path="${esc(d.path)}">${icon('doc', 12)}${esc(d.label)}</button>`);
@@ -2529,6 +2611,37 @@ function renderCard(m) {
   else if (open && !notify) foot = `<div class="done-line wait">${icon('clock', 13)}在${esc(holderName(r))}手上 · ${waited(r)}
       <button class="btn small" data-expand="${r.id}">直接批复</button></div>`;
   else if (!open) foot = closedLine(r);
+  if (r.gate === 'kickoff' && !isStale) {
+    // 1. 读已有结构，兼容旧卡把标题、配置、需求和方案拼在一起的格式。
+    const raw = String(r.text || '').trim();
+    const marker = /\n[ \t]*方案[（(]docs\/plan\.md[）)][：:][ \t]*\r?\n/.exec(raw);
+    const preface = marker ? raw.slice(0, marker.index).trim() : raw;
+    const plan = marker ? raw.slice(marker.index + marker[0].length).trim() : '';
+    const title = mt.kickoff_title || r.summary || firstLine(preface, 100);
+    const description = preface.match(/(?:^|\n)需求[：:]\s*([\s\S]*)/)?.[1]?.trim() || '';
+    const planSummary = plan.match(/^#{1,6}[ \t]+摘要[ \t]*\r?\n+([\s\S]*?)(?=\n[ \t]*\n|\n#{1,6}[ \t]|$)/m)?.[1]?.trim();
+    const prefaceText = preface.split(/\r?\n/).filter((line) => line.trim() && !/^(?:申请开工|执行者[：:]|工作区[：:]|token 预算[：:])/.test(line)).join('\n');
+    const summary = (planSummary || mt.kickoff_brief || description || prefaceText || mt.why || mt.impact || '')
+      .replace(/\s+/g, ' ').trim();
+    const preview = summary.length > 160 ? `${summary.slice(0, 160)}…` : summary;
+    const planKey = `kick-plan:${r.id}`;
+    const rawKey = `kick-original:${r.id}`;
+
+    // 2. 把摘要和批准操作留在正面，方案按原 Markdown 层次呈现。
+    const hasRequirement = /^#{1,6}[ \t]+需求[ \t]*$/m.test(plan);
+    return `<div class="card kickoff-card ${kindCls} ${mine ? 'need' : ''} ${open ? '' : 'closed'}" id="${domId}">${cardAv(r)}
+      <div class="card-main">${head}<div class="ct-title">${esc(title)}</div>
+      ${preview && preview !== title ? `<div class="kick-summary">${md(preview)}</div>` : ''}
+      <details class="chat-fold kick-plan" data-dkey="${planKey}" ${detailsOpen(planKey)}>
+        <summary>${icon('chev-r', 14)}查看方案</summary>
+        <div class="ct kick-plan-body">${!hasRequirement && description ? md(`## 需求\n\n${description}`, 1) : ''}${plan ? md(plan, 1) : (!description ? md(preface, 1) : '')}</div>
+        ${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}${acBox}
+        <details class="chat-fold" data-dkey="${rawKey}" ${detailsOpen(rawKey)}>
+          <summary>${icon('chev-r', 14)}申请原文</summary><div class="ct kick-plan-body">${md(raw)}</div></details>
+      </details>
+      ${recLine}${route ? `<div class="route"><div class="route-h">各级意见</div>${route}</div>` : ''}${foot}
+      ${open && canAct && mt.if_no_reply ? `<div class="hint-inline">不回复：${esc(mt.if_no_reply)}</div>` : ''}${link}</div></div>`;
+  }
   if (isStale) {
     const sumTitle = r.summary || firstLine(r.text, 70);
     const metaHead = `<div class="ch"><span class="origin">${esc(r.origin)}</span><span class="time">${timeText(m.ts)}</span></div>`;
@@ -2604,9 +2717,12 @@ function renderMsg(m) {
       <summary>${icon('chev-r', 14)}<span class="fold-closed">查看详情</span><span class="fold-open">收起详情</span></summary>
       <div class="reply-detail">${mdCardRefs(rest, m.sender)}</div></details>`;
   } else body = mdCardRefs(text, m.sender);
+  const process = m.kind === 'reply' && m.camera_id ? `<details class="chat-fold reply-process" data-dkey="process:${m.id}"
+      data-process-ref="reply=${m.id}" ${detailsOpen(`process:${m.id}`)}>
+      <summary>${icon('chev-r', 14)}思考过程</summary><div class="process-content" aria-live="polite"></div></details>` : '';
   return `<div class="msg ${m.kind === 'forward' ? 'small' : ''} ${m.sender}">${avOf(m)}<div class="body">
     ${whoLine(name, role, m.ts, `${tag ? `<span class="tag gold">${tag}</span>` : ''}${copyBtn(m)}`)}
-    <div class="bubble">${body}</div>${galleryHtml(text)}${imgStripHtml(imagesOf(m).filter((p) => !text.includes(p)), 'msg-imgs')}${quick}</div></div>`;
+    <div class="bubble">${body}${process}</div>${galleryHtml(text)}${imgStripHtml(imagesOf(m).filter((p) => !text.includes(p)), 'msg-imgs')}${quick}</div></div>`;
 }
 function copyBtn(m) { return `<button class="msg-copy" data-copymsg="${m.id}" title="复制这条">${icon('copy', 12)}复制</button>`; }
 function renderEvent(m) {
@@ -2901,15 +3017,15 @@ function liveHtml(l) {
       ${healthBanner(l)}
       <div class="lv-title"><span>${esc(progress)}</span><span class="dots" aria-hidden="true"><i></i><i></i><i></i></span></div>
       ${livePendingHtml(l)}
-      ${!l.waiting || got || camOfChannel(current) ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${detailsOpen(key)}>
+      ${!l.waiting || got || camOfChannel(current) ? `<details class="chat-fold live-process" data-dkey="${esc(key)}" ${l.camera_id ? `data-process-ref="camera=${l.camera_id}"` : ''} ${detailsOpen(key)}>
         <summary>${icon('chev-r', 14)}思考过程${totalTools ? `<span class="fold-count">${totalTools} 次工具调用</span>` : ''}</summary>
-        <dl class="lv-metrics" hidden></dl>
         ${got || !l.waiting ? `<div class="lv-process-head">${got ? `<span class="lv-got" title="${esc(got)}">收到：${esc(got)}</span>` : ''}${l.waiting ? '' : '<button class="term-link" type="button" data-screen>看终端</button>'}</div>` : ''}
-        ${liveThinkingHtml(l)}
+        ${imgStripHtml(l.images, 'lv-imgs')}
+        ${l.camera_id ? '<div class="process-content"></div>' : `${liveThinkingHtml(l)}
         ${l.text ? `<div class="lv-text">${md(l.text)}</div>` : ''}
         ${shown.length ? `<div class="lv-tools">${totalTools > shown.length ? `<div class="lv-more">前面还用过 ${totalTools - shown.length} 次工具</div>` : ''}${shown.map((t) =>
-          `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}
-        ${imgStripHtml(l.images, 'lv-imgs')}
+          `<div class="lv-tool ${t.state}">${lvIcon(t.state)}<b>${esc(t.name)}</b>${t.detail ? `<code>${esc(t.detail)}</code>` : ''}<span>${lvSt(t.state)}</span></div>`).join('')}</div>` : ''}`}
+        <dl class="lv-metrics" hidden></dl>
       </details>` : ''}
     </div></div></div>`;
 }
@@ -2933,7 +3049,7 @@ function renderLive() {
   // 空闲时折叠留在消息末尾，接续这一会话的统计。
   const html = progress ? liveHtml(progress) : cam ?
     `<details class="chat-fold live-process idle-process" id="liveMsg" data-dkey="${esc(key)}" ${detailsOpen(key)}>
-      <summary>${icon('chev-r', 14)}思考过程</summary><dl class="lv-metrics" hidden></dl>
+      <summary>${icon('chev-r', 14)}会话统计</summary><dl class="lv-metrics" hidden></dl>
     </details>` : '';
   const el = box.querySelector('#liveMsg');
   const changed = (el ? el._html : '') !== html;
@@ -2955,10 +3071,92 @@ function renderLive() {
   if (nearBottom) box.scrollTop = box.scrollHeight;
 }
 
+// ---------- 展开时按页读取本轮公开过程 ----------
+const processPages = new Map();
+let processTimer = null;
+async function loadChatProcess(fold, offset) {
+  const ref = fold.dataset.processRef;
+  const content = fold.querySelector('.process-content');
+  const currentPage = processPages.get(ref);
+  const liveTurn = ref.startsWith('camera=');
+  const turnStart = liveTurn ? live[current]?.turn_start : null;
+  if (offset == null) offset = currentPage && currentPage.turnStart === turnStart ? currentPage.offset : 0;
+
+  // 1. 消息区重画时立即恢复这一页，随后按需刷新进行中或晚到的记录。
+  if (currentPage?.turnStart === turnStart && currentPage.html && !content.innerHTML) content.innerHTML = currentPage.html;
+  if (currentPage?.request && currentPage.offset === offset && currentPage.turnStart === turnStart) return;
+  if (!liveTurn && currentPage?.offset === offset && currentPage.html && currentPage.done) return;
+  const page = { offset, turnStart, request: true };
+  processPages.set(ref, page);
+  if (!content.innerHTML) content.textContent = '正在读取过程…';
+  let html;
+  try {
+    const data = await api(`/api/chat-process?${ref}&offset=${offset}`, undefined, 10000);
+    const stats = data.stats;
+    page.status = data.status;
+    page.done = !data.retrying;
+    page.next = data.next;
+    const metrics = stats && !liveTurn ? [
+      ['本轮耗时', fmtDur(stats.duration)], ['本轮输出', stats.turn_out > 0 ? `${fmtTok(stats.turn_out)} tokens` : ''],
+      ['工具调用', String(stats.tools)],
+    ].filter(([, value]) => value).map(([label, value]) => `<div><dt>${label}</dt><dd>${esc(value)}</dd></div>`).join('') : '';
+    const hint = {
+      pending: '正在等平台写完本轮记录。', waiting: '正在等平台写入本轮记录。',
+      missing: '这条回复的过程记录不可用。', partial: '这里只显示平台目前可提供的记录。',
+    }[data.status] || (stats && !stats.has_summary ? '本轮没有可展示的思考摘要。' : '');
+
+    // 2. 渲染同一套事件与分页。保留文字换行，工具摘要由服务端过滤。
+    const events = data.events.map((e) => {
+      if (e.kind === 'tool') {
+        const status = { doing: '进行中', done: '已完成', error: '出错', interrupted: '已中断' }[e.state];
+        return `<li class="lv-tool ${esc(e.state)}">${icon(e.state === 'doing' ? 'loader' : e.state === 'done' ? 'check' : 'x', 14, e.state === 'doing' ? 'spin' : '')}<b>${esc(toolName(e.name))}</b>${e.detail ? `<code>${esc(e.detail)}</code>` : ''}<span>${esc(status || '')}${e.duration == null ? '' : ` · ${fmtDur(e.duration)}`}</span></li>`;
+      }
+      const label = e.kind === 'summary' ? '思考摘要' : '公开进展';
+      return `<li class="process-text">${e.continued ? '' : `<b>${label}</b>`}<div>${esc(e.text)}</div></li>`;
+    }).join('');
+    const hasPages = offset > 0 || data.next != null;
+    html = `${hint ? `<p class="process-hint">${hint}</p>` : ''}
+      ${events ? `<ol class="process-events">${events}</ol>` : ''}${hasPages ? `<nav class="process-pages" aria-label="过程分页">
+        <button class="btn small" data-process-page="prev" ${offset ? '' : 'disabled'}>上一页</button>
+        <button class="btn small" data-process-page="next" ${data.next == null ? 'disabled' : ''}>下一页</button></nav>` : ''}
+      ${metrics ? `<dl class="lv-metrics">${metrics}</dl>` : ''}`;
+    if (data.next != null) page.size = data.next - offset;
+    else page.size = currentPage?.size;
+  } catch {
+    html = '<p class="process-hint">读取过程失败。<button class="btn small" data-process-page="retry">重试</button></p>';
+  }
+  if (processPages.get(ref) !== page) return;
+  page.html = html;
+  page.request = false;
+  const visible = $('#messages').querySelector(`[data-process-ref="${ref}"] .process-content`);
+  if (visible && visible.innerHTML !== html) visible.innerHTML = html;
+  if (liveTurn || !page.done && page.status) {
+    if (processTimer == null) processTimer = setTimeout(() => {
+      processTimer = null;
+      if (document.hidden) return;
+      $('#messages').querySelectorAll('details[data-process-ref][open]').forEach((item) => loadChatProcess(item));
+    }, 2500);
+  }
+}
+document.addEventListener('click', (ev) => {
+  const button = ev.target.closest('[data-process-page]');
+  if (!button) return;
+  const fold = button.closest('[data-process-ref]');
+  const page = processPages.get(fold.dataset.processRef);
+  if (!page) return;
+  const action = button.dataset.processPage;
+  const offset = action === 'prev' ? Math.max(0, page.offset - page.size) : action === 'next' ? page.next : page.offset;
+  loadChatProcess(fold, offset);
+});
+
 // ---------- 思考过程与会话诊断共用会话详情，展开后才取 ----------
 let detailOn = load('mashu.detail', '0') === '1';
 let detailData = null, detailFor = null, detailTimer = null, detailRequest = null;
-document.addEventListener('visibilitychange', () => { if (!document.hidden) pollDetail(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  pollDetail();
+  $('#messages')?.querySelectorAll('details[data-process-ref][open]').forEach((fold) => loadChatProcess(fold));
+});
 async function pollDetail() {
   clearTimeout(detailTimer);
   const cam = camOfChannel(current);
@@ -5995,8 +6193,26 @@ async function mdViewer(p) {
     <div class="md-viewer-body" data-md-dir="${esc(dir)}">${md(text)}</div></div>`);
   $('#modalBox').classList.remove('wide');
 }
-document.addEventListener('error', (ev) => {        // 图片打不开（文件不在 / 不让看）：换成文字
-  if (ev.target.classList?.contains('md-img')) ev.target.closest('.img-wrap')?.classList.add('broken');
+document.addEventListener('error', (ev) => {
+  const img = ev.target;
+  if (!img.classList?.contains('md-img')) return;
+  const wrap = img.closest('.img-wrap');
+  if (!wrap) return;
+  const raw = wrap.dataset.img;
+  // 旧版把文件 URL 只去前缀就存进缩略图列表。原路径读取失败后，按 URL 路径解码一次。
+  if (wrap.closest('.img-strip') && !img.dataset.pathRetried && /%[\da-f]{2}/i.test(raw)) {
+    let path = raw;
+    try { path = decodeURI(raw); } catch { /* 非法转义沿用原错误提示 */ }
+    if (path !== raw) {
+      img.dataset.pathRetried = '1';
+      wrap.dataset.img = path;
+      wrap.title = path;
+      if (wrap.dataset.name === baseName(raw)) wrap.dataset.name = img.alt = baseName(path);
+      img.src = blobUrl(path);
+      return;
+    }
+  }
+  wrap.classList.add('broken');
 }, true);
 
 document.addEventListener('click', async (ev) => {
@@ -6036,8 +6252,19 @@ document.addEventListener('click', async (ev) => {
   }
   const ol = ev.target.closest('[data-open-lib]');
   if (ol) return openLib(ol.dataset.openLib, ol.dataset.path);
-  const t = ev.target.closest('[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn');
+  const t = ev.target.closest('[data-device-avatar],[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn');
   if (!t) { if (ev.target.id === 'modal') closeModal(); return; }
+  if ('deviceAvatar' in t.dataset) {
+    openModal(`<h2>设备头像</h2><div class="form" id="deviceAvatarForm">
+      ${mashuAv()}
+      <label>选择图片<input type="file" accept="image/jpeg,image/png,image/webp,image/gif"></label>
+      <div class="api-actions"><button type="button" class="btn" id="deviceAvatarReset">恢复默认</button></div>
+    </div>`);
+    const form = $('#deviceAvatarForm');
+    form.querySelector('input').onchange = (e) => { if (e.target.files[0]) saveDeviceAvatar(form, e.target.files[0]); };
+    $('#deviceAvatarReset').onclick = () => saveDeviceAvatar(form);
+    return;
+  }
   if (t.dataset.bkApprove) return batchApproveKickoff(t.dataset.bkApprove, t);
   if (t.dataset.toggle) {
     ev.stopPropagation();
@@ -6803,9 +7030,8 @@ document.addEventListener('fullscreenchange', () => {
 
 // 顶部 Tab 栏与停靠栏点击委托
 document.addEventListener('click', (ev) => {
-  if (suppressTabClick) return;
   const tabBtn = ev.target.closest('#tabsBar button[data-view]');
-  if (tabBtn) return setView(tabBtn.dataset.view);
+  if (tabBtn) { if (!suppressTabClick) setView(tabBtn.dataset.view); return; }
   if (ev.target.closest('[data-drawer-open]')) return toggleDrawer();
   if (ev.target.closest('[data-drawer-close]')) return closeDrawer();
   const drawerView = ev.target.closest('button[data-drawer-view]');
@@ -6814,7 +7040,11 @@ document.addEventListener('click', (ev) => {
   if (displayBtn) return toggleChatDisplay(displayBtn.dataset.chatDisplay);
   const headMore = ev.target.closest('[data-head-more]');
   if (headMore) {
-    headMore.setAttribute('aria-expanded', $('#chatHead').classList.toggle('more-open'));
+    const expanded = $('#chatHead').classList.toggle('more-open');
+    headMore.setAttribute('aria-expanded', expanded);
+    const label = expanded ? '收起会话设置' : '展开会话设置';
+    headMore.setAttribute('aria-label', label);
+    headMore.title = label;
     return;
   }
   const undockBtn = ev.target.closest('[data-undock]');
@@ -7066,7 +7296,8 @@ function markDoneSeen() {
 // 有要用户审批 / 处理 / 回复的事时，浏览器标签页图标右上角加红点
 function setFaviconDot(on) {
   const st = setFaviconDot;
-  if (st.on === on) return;
+  if (st.on === on && st.avatar === AVATAR) return;
+  if (st.avatar !== AVATAR) { st.avatar = AVATAR; st.img = null; }
   st.on = on;
   const link = document.querySelector('link[rel="icon"]');
   if (!link) return;
@@ -7169,17 +7400,40 @@ function syncFailed(part, error) {
     syncStatus(part, messages.length || stateLoaded ? '连接不稳定，正在更新…' : '正在重连麻薯…');
   }
 }
+let stateRefreshTimer = null;
+let stateRefreshPending = false;
 function refreshState(force) {
-  if (stateRequest) return force ? stateRequest.then(() => refreshState(true)) : stateRequest;
-  if (!force && Date.now() - lastStateStart < 5000) return;
+  if (stateRequest) {
+    if (force) return stateRequest.then(() => refreshState(true));
+    stateRefreshPending = true;
+    return stateRequest;
+  }
+  // 五秒内的连续推送合成一次尾部刷新，最后一次状态变更不能被丢掉。
+  const wait = 5000 - (Date.now() - lastStateStart);
+  if (!force && wait > 0) {
+    if (stateRefreshTimer === null) stateRefreshTimer = setTimeout(() => {
+      stateRefreshTimer = null;
+      refreshState(false);
+    }, wait);
+    return;
+  }
+  clearTimeout(stateRefreshTimer);
+  stateRefreshTimer = null;
   lastStateStart = Date.now();
-  const slow = setTimeout(() => syncStatus('state', '项目状态更新较慢…'), 2500);
-  stateRequest = api('/api/state', undefined, 25000).then((s) => {
+  const slow = setTimeout(() => { if (!stateLoaded) syncStatus('state', '正在同步项目状态…'); }, 2500);
+  stateRequest = api('/api/state', undefined, 12000).then((s) => {
+    const snapshotAge = s.server?.snapshot_age;
+    if (snapshotAge != null) {
+      stateRefreshPending = true;
+      syncStatus('state', !stateLoaded || snapshotAge >= 10 ? '正在同步项目状态…' : '');
+      if (stateLoaded) return;
+    } else {
+      syncStatus('state', '');
+    }
     stateLoaded = true;
     state = s;
     // SSE 已提供更新的实时内容，较慢的状态响应只补项目数据。
     if (!livePushed) { live = s.live || {}; trackLive(); }
-    syncStatus('state', s.server?.snapshot_age != null ? '项目状态正在更新，暂时显示上次结果…' : '');
     if (isViewVisible('wall') && renderWall() && $('#wallTerminals').open) refreshScreens();
     if (isViewVisible('accounts')) {
       const ap = $('#view-accounts'), h = acctPageHtml();
@@ -7191,6 +7445,10 @@ function refreshState(force) {
   }).catch((error) => syncFailed('state', error)).finally(() => {
     clearTimeout(slow);
     stateRequest = null;
+    if (stateRefreshPending) {
+      stateRefreshPending = false;
+      refreshState(false);
+    }
   });
   return stateRequest;
 }
@@ -7293,7 +7551,10 @@ function poll() {
 function reconnectEvents() {
   if (eventStream && eventStream.readyState === EventSource.CLOSED) startEvents();
 }
-setInterval(() => refresh(false), 15000);   // SSE 未推送的状态变化
+// 断线期间由五秒轮询负责，连通后补取 SSE 未推送的状态变化。
+setInterval(() => {
+  if (pollTimer === null) refresh(false);
+}, 15000);
 window.addEventListener('online', () => {
   reconnectEvents();
   refresh();

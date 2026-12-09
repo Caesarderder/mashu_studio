@@ -192,7 +192,7 @@ class WebMobileAdaptTests(unittest.TestCase):
         for must in ('id="mMenu"', 'data-drawer-open', 'id="drawerMask"', 'data-drawer-close'):
             self.assertIn(must, self.html)
         # 桌面默认隐藏，手机才出现
-        self.assertIn('.tabs .m-menu, .drawer-head, .drawer-mask, .head-more { display: none; }', self.css)
+        self.assertIn('.tabs .m-menu, .drawer-head, .drawer-mask { display: none; }', self.css)
         self.assertIn('body.drawer-open .side', self.mobile)
         for must in ('function openDrawer', 'function closeDrawer', 'data-drawer-view'):
             self.assertIn(must, self.js)
@@ -211,8 +211,37 @@ class WebMobileAdaptTests(unittest.TestCase):
 
     def test_chat_head_collapses_details(self):
         self.assertIn('data-head-more', self.js)
-        self.assertIn('.chat-head .proj-mode, .chat-head .head-acts { display: none; }', self.mobile)
+        session_controls = self.js.split('function sessCtl(', 1)[1].split('function headStatus(', 1)[0]
+        model_settings = session_controls.split('<details class="sess-prefs"', 1)[1].split('</details>', 1)[0]
+        self.assertIn('模型设置</summary>', model_settings)
+        self.assertIn('data-pref="provider"', model_settings)
+        self.assertIn('.chat-head .proj-mode { display: none; }', self.mobile)
+        self.assertIn('.chat-head .head-acts { display: none; }', self.css)
         self.assertIn('.chat-head.more-open .head-acts', self.mobile)
+
+    @unittest.skipUnless(shutil.which('node'), '需要 Node.js 验证页头折叠')
+    def test_model_settings_remember_click_before_native_toggle(self):
+        start = self.js.index('const openDetails = new Set();')
+        end = self.js.index('function goLink(', start)
+        script = '''
+const assert = require('node:assert/strict');
+const events = {};
+const document = { addEventListener: (name, fn) => { events[name] = fn; } };
+''' + self.js[start:end] + '''
+const key = 'sess-prefs:assistant';
+const fold = { open: false, dataset: { dkey: key }, matches: () => false };
+const target = { closest: (selector) => selector.includes('.sess-prefs > summary')
+    ? { parentElement: fold } : null };
+
+// 下一次重画可能发生在浏览器通知 toggle 之前，必须已经记住这次点击。
+events.click({ target });
+assert.equal(detailsOpen(key), 'open');
+fold.open = true;
+events.click({ target });
+assert.equal(detailsOpen(key), '');
+'''
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_composer_safe_area_and_bubbles(self):
         self.assertIn('env(safe-area-inset-bottom)', self.mobile)
@@ -239,7 +268,7 @@ class WebMobileAdaptTests(unittest.TestCase):
           return nodes.get(key);
         };
         const esc = String;
-        const icon = () => '', sdot = icon, mashuAv = icon, ctxChip = icon, segBar = icon;
+        const icon = () => '', sdot = icon, deviceAvatar = icon, ctxChip = icon, segBar = icon;
         const applyTheme = () => {}, detailsOpen = icon, liveKey = () => 'busy';
         const pill = (key) => ST[key];
         const liveBusy = () => false, detailTone = icon, unreadBadge = icon, unreadList = () => [];

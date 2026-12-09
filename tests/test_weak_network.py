@@ -106,6 +106,10 @@ class TestWeakNetworkReconnect(unittest.TestCase):
         eventStream.onerror();
         eventStream.onerror();
         assert.deepEqual(calls, [false]);
+        // 断线期间仍会触发常规定时器，但只能由兜底轮询请求。
+        const regularPoll = [...intervals.values()].find(item => item.delay === 15000);
+        regularPoll.fn();
+        assert.deepEqual(calls, [false]);
         const fastPoll = [...intervals.values()].filter(item => item.delay === 5000);
         assert.equal(fastPoll.length, 1);
         navigator.onLine = false;
@@ -116,6 +120,8 @@ class TestWeakNetworkReconnect(unittest.TestCase):
         eventStream.onopen();
         assert.deepEqual(calls, [false, false, true]);
         assert.deepEqual([...intervals.values()].map(item => item.delay), [15000]);
+        regularPoll.fn();
+        assert.deepEqual(calls, [false, false, true, false]);
         let closedStream = eventStream;
         closedStream.readyState = EventSource.CLOSED;
         closedStream.onerror();
