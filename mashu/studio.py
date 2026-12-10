@@ -7544,24 +7544,58 @@ def _claim_rank(rel, pats):
     return best
 
 
-def _check_path_owner(f, key, rel, mine_pats, own_files, others):
+def _claim_spec(rel, pats):
+    """一组声明范围对路径 rel 的声明具体程度：(2, 长度) 字面路径命中；(1, 前缀长度) 带通配且有前缀的范围命中；(0, 0) 没命中。
+    比 _claim_rank 多一个前缀长度：src/v2/jianghu/** 比 src/v2/** 更具体（#43 12-10 #69 误判）。"""
+    best = (0, 0)
+    for pat in pats:
+        p = (pat or '').strip()
+        if not p or not claim_match(rel, p):
+            continue
+        if not any(ch in p for ch in '*?['):
+            best = max(best, (2, len(p.rstrip('/'))))
+        else:
+            pre = glob_prefix(p).strip('/')
+            if pre:
+                best = max(best, (1, len(pre)))
+    return best
+
+
+def _check_path_owner(f, key, rel, mine_pats, own_files, others, recorded=False):
     """判定一条出错路径归谁：
     ('own', []) 本功能 / ('other', [功能 key…]) 别的功能 / ('unowned', []) 无主半成品 / ('unknown', [])。
-    - 声明范围或本功能提交/未提交改动 → 本功能；
-    - 别人真声明了这条路径 → 别的功能（只收声明强度最高的：字面路径优先；只有通配时必须唯一，多人并列说明归属不清，不通报任何人）；
-    - 有提交标签 → 按标签找（标签是别的功能 → 别的功能；是本功能 → 本功能；认不出 → unknown）；
-    - 没声明、没标签，但未提交（写到一半的文件）→ 无主半成品，由调用方判断是否属于本会话；
-    - 其余（已提交但没标签、不在 git 里）→ unknown，照旧拦。
-    others = [(功能 key, 其声明范围)]，调用方预先取一次（sequences() 已排除归档功能）。"""
-    if rel in own_files or any(claim_match(rel, p) for p in mine_pats):
-        return 'own', []
-    ranks = {k: _claim_rank(rel, pats) for k, pats in others}
-    top = max(ranks.values(), default=0)
-    if top:
-        owners = [k for k, r in ranks.items() if r == top]
-        if top == 2 or len(owners) == 1:
-            return 'other', owners
+    own_files = 本功能提交过的文件（不含未提交改动）；recorded = 本功能的会话写过这个文件（Edit/Write 记录）。
+    未提交改动（工作区里写到一半的文件）的归属只看「谁声明得更具体」和「谁的会话写过」，不看别人的提交标签，也不因为
+    本功能声明了宽范围（src/**、tests/**）就算本功能的：宽范围覆盖到的别人半成品，会把别的功能拖下水（#43 12-10 #69、#78）。
+    - 已提交：本功能提交过 → 本功能；别人声明得比本功能具体 → 别的功能；本功能声明了 → 本功能；
+      别人真声明了（字面优先，通配必须唯一）→ 别的功能；有提交标签 → 按标签；其余 → unknown（照旧拦）；
+    - 未提交：本会话/本功能写过 → 本功能；别人声明得更具体 → 别的功能（并列且通配 → unknown）；
+      本功能字面声明了 → 本功能；提交标签是别的功能 → 别的功能；其余 → unowned（无主半成品，由调用方判时间与记录）。
+    others = [(功能 key, 其声明范围)]，调用方预先取一次（进行中或有活跃会话的功能）。"""
     tag, dirty = _check_git_state(Path(f['path']).resolve(), rel)
+    mine = _claim_spec(rel, mine_pats)
+    ranks = {k: _claim_spec(rel, pats) for k, pats in others}
+    top = max(ranks.values(), default=(0, 0))
+    owners = [k for k, r in ranks.items() if r == top] if top[0] else []
+    unique = bool(owners) and (top[0] == 2 or len(owners) == 1)
+    if dirty:
+        if recorded:
+            return 'own', []
+        if owners and top > mine:
+            return ('other', owners) if unique else ('unknown', [])
+        if mine[0] == 2:
+            return 'own', []
+        if not owners:
+            for k, _ in others:
+                if tag and tag == f'{f["id"]}#{seq_num(k)}':
+                    return 'other', [k]
+        return 'unowned', []
+    if rel in own_files:
+        return 'own', []
+    if owners and unique and top > mine:
+        return 'other', owners
+    if any(claim_match(rel, p) for p in mine_pats):
+        return 'own', []
     if tag:
         for k, _ in others:
             if tag == f'{f["id"]}#{seq_num(k)}':
@@ -7569,9 +7603,38 @@ def _check_path_owner(f, key, rel, mine_pats, own_files, others):
         if tag == f'{f["id"]}#{seq_num(key)}':
             return 'own', []
         return 'unknown', []
-    if dirty:
-        return 'unowned', []
     return 'unknown', []
+
+
+def feature_edit_records(conn, f, key, cam=None):
+    """#43：本功能所有会话（交接前后的各个会话都算）写过的文件（绝对路径集合）；一条记录都没有时返回 None。
+    只看当前会话，交接后换了会话就丢了；按功能合并才是「本功能写过」。"""
+    ids = {r['id'] for r in rows(conn, 'SELECT id FROM cameras WHERE film_id=? AND seq_key=?', f['id'], key)}
+    if cam and cam.get('id'):
+        ids.add(cam['id'])
+    out, found = set(), False
+    for cid in ids:
+        recs = session_edit_records(conn, {'id': cid})
+        if recs is not None:
+            found = True
+            out |= recs
+    return out if found else None
+
+
+def _recorded_here(rel, bases, records):
+    """rel 是否在本功能的写入记录里（records 为 None 表示拿不到记录）。"""
+    if not records:
+        return False
+    return any(str((b / rel).resolve()) in records for b in bases)
+
+
+def seq_live_owner(conn, f, key):
+    """#43 12-10：能当收尾检查失败归属方的功能：进行中（seq_in_progress），或「已完成 · 收尾后追加中」但还有活着的会话。
+    后者仍在改自己的文件（#79 收尾后补的 jianghu/ui.ts 没提交就被 #69 的检查拦下），不能当成已结束的功能忽略。"""
+    if seq_in_progress(conn, f, key):
+        return True
+    return bool(rows(conn, 'SELECT id FROM cameras WHERE film_id=? AND seq_key=? AND role="crew" AND state IN ("running","idle") LIMIT 1',
+                     f['id'], key))
 
 
 EDIT_LOG_MAX = 500
@@ -7649,10 +7712,11 @@ def _check_failure_attribution(conn, f, key, data, res, own_files=None, cam=None
         return verdict
     # #43 主脑 #2112：归属只算进行中的功能（未完成、未跳过/关闭、未归档）；其余不当作声明方
     others = [(s['key'], claims_of(f, s['key'])) for s in sequences(conn, f)
-              if s['key'] != key and seq_in_progress(conn, f, s['key'])]
-    records = session_edit_records(conn, cam) if cam else None
+              if s['key'] != key and seq_live_owner(conn, f, s['key'])]
+    records = feature_edit_records(conn, f, key, cam)     # #43 12-10：本功能各会话合并的写入记录，交接后换会话不丢
     for rel in paths:
-        kind, owners = _check_path_owner(f, key, rel, mine_pats, own_files or set(), others)
+        recorded = _recorded_here(rel, bases, records)
+        kind, owners = _check_path_owner(f, key, rel, mine_pats, own_files or set(), others, recorded=recorded)
         if kind == 'unowned':
             sess = _unowned_by_session(rel, bases, cam, records)
             if sess == 'own':
@@ -7805,7 +7869,8 @@ def finish_checks(conn, c):
         if msg:
             warns.append(msg)
     git_repos = feature_git_repos(f, key)
-    own_files = set()      # #43：本功能改过的文件（未提交 + 本阶段提交），归因检查失败时用
+    own_files = set()      # #43：本功能改过的文件（未提交 + 本阶段提交），给检查脚本的 MASHU_FEATURE_PATHS 用
+    committed_own = set()  # #43 12-10：本功能提交过的文件（归因只认这些，未提交改动靠声明得更具体与写入记录判）
     if d.get('writes', True) and git_repos:
         dirty = own_dirty(f, key)
         own_files.update(dirty)
@@ -7833,6 +7898,7 @@ def finish_checks(conn, c):
                     continue
                 full_rel = str(rel_base / p_raw) if str(rel_base) != '.' else p_raw
                 own_files.add(full_rel)
+                committed_own.add(full_rel)
                 w_others, b_others = _stage_commit_shared_check(conn, f, full_rel, key)
                 if w_others:
                     shared.append(full_rel)
@@ -7872,7 +7938,7 @@ def finish_checks(conn, c):
                 notes.append('项目还没配置 .mashu/check.sh')
                 notice(conn, f['id'], f'{seq_label(f, key)} 阶段 {n} 跳过项目脚本：.mashu/check.sh 还没配置')
             if not res['ok']:
-                verdict = _check_failure_attribution(conn, f, key, data, res, own_files, cam=c)     # docs 失败与其他失败同样归因
+                verdict = _check_failure_attribution(conn, f, key, data, res, committed_own, cam=c)     # docs 失败与其他失败同样归因
                 if verdict['attributed']:
                     _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict)
                     notes.append(f'自动检查失败只落在别的功能或无主文件上（{_owners_text(f, verdict)}），判为非本功能失败，放行结单，已通报')

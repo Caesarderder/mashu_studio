@@ -337,13 +337,16 @@ class FinishCheckAttributionTest(unittest.TestCase):
         self.assertEqual(self._review_cards(), [])
 
     def test_replay_npm_tsc_error_on_own_scope_still_blocks(self):
-        # 本功能声明了 xianxia_caveman/tests/**：子工程相对路径拼上前缀后命中自己的范围 → 照旧拦
+        # 本功能声明了 xianxia_caveman/tests/**，并且本功能的会话写过这个未提交文件：子工程相对路径拼上前缀后命中自己的范围 → 照旧拦
+        # （#43 12-10：只有宽范围、没有写入记录的未提交文件不再算本功能的，见 test_broad_claim_untracked_file_nobody_wrote_is_unowned）
         st = studio.seq_state(self.f, self.key)
         st.setdefault('claims', {})['touches'] = ['xianxia_caveman/tests/**']
         studio.save_state(self.f, self.key, st)
         self.f = studio.film(self.conn, self.film['id'])
         (self.repo / 'xianxia_caveman/tests').mkdir(parents=True)
-        (self.repo / 'xianxia_caveman/tests/v2-free-edges.test.ts').write_text('x\n')
+        wrote = self.repo / 'xianxia_caveman/tests/v2-free-edges.test.ts'
+        wrote.write_text('x\n')
+        studio.record_edit(self.conn, studio.camera(self.conn, self.cam['id']), str(wrote))
         ok, msg = self._replay(self._npm_replay_out(), docs_failed=False)
         self.assertTrue(ok, msg)
         self.assertEqual(len(self._review_cards()), 1)
@@ -351,6 +354,85 @@ class FinishCheckAttributionTest(unittest.TestCase):
         self.assertEqual(len(own), 1)
         self.assertIn('own-file', own[0]['detail'])
         self.assertEqual(self._events('check-attributed'), [])
+
+    # ---- 7b. #43 12-10 误判修复：未提交改动的归属看「谁声明得更具体」和「谁的会话写过」 ----
+
+    def _set_touches(self, key, touches):
+        st = studio.seq_state(self.f, key)
+        st.setdefault('claims', {})['touches'] = touches
+        studio.save_state(self.f, key, st)
+        self.f = studio.film(self.conn, self.film['id'])
+
+    def test_dirty_file_claimed_more_narrowly_by_live_other_is_attributed(self):
+        # 回放 #69（12-10 03:56）：我声明 src/**，#79 声明 src/hub/**（更具体），#79 已完成但会话还活着，
+        # 它未提交的 src/hub/ui.ts 被检查抓到 → 归 #79：放行、通报它的活着的会话，不拦我
+        self._set_touches(self.key, ['src/**'])
+        f2, k2, c2 = studio.pitch(self.conn, 'demo', 'hub', '江湖', touches=['src/hub/**'])
+        st2 = studio.seq_state(f2, k2)
+        st2['stages'][0]['status'] = '已完成'
+        st2['handoff']['docs'] = '无需回写：单测'
+        studio.save_state(f2, k2, st2)
+        self.conn.execute('UPDATE cameras SET state="running", pane="%8" WHERE id=?', (c2['id'],))
+        self.conn.commit()
+        (self.repo / 'src/hub').mkdir(parents=True, exist_ok=True)
+        (self.repo / 'src/hub/ui.py').write_text('why = 1\nwhy = 2\n')      # 未提交：#79 写到一半
+        self._write_check('echo "  File \\"src/hub/ui.py\\", line 2"\nexit 1\n')
+        ok, msg = self._finish()
+        self.assertTrue(ok, msg)
+        self.assertIn('判为非本功能失败', msg)
+        self.assertEqual(self._review_cards(), [])
+        ev = self._events('check-attributed')
+        self.assertEqual(len(ev), 1)
+        self.assertIn(k2, ev[0]['detail'])
+        self.assertEqual(self._events('check-own-fail'), [])
+        inbox = studio.rows(self.conn, 'SELECT * FROM peer_inbox WHERE camera_id=?', c2['id'])
+        self.assertEqual(len(inbox), 1)
+
+    def test_dirty_file_under_broad_claim_nobody_wrote_is_unowned(self):
+        # 回放 #78（12-10 17:45）：我声明 tests/**（宽），工作区 tests/ 里一个未提交的临时文件没人声明、
+        # 也不是本功能的会话写的 → 无主半成品：放行，通报子脑确认归属，不拦我
+        self._set_touches(self.key, ['tests/**'])
+        (self.repo / 'tests').mkdir(parents=True, exist_ok=True)
+        (self.repo / 'tests/zz-probe.test.py').write_text('x = 1\n')
+        self._write_check('echo "  File \\"tests/zz-probe.test.py\\", line 2"\nexit 1\n')
+        ok, msg = self._finish()
+        self.assertTrue(ok, msg)
+        self.assertIn('判为非本功能失败', msg)
+        self.assertEqual(self._review_cards(), [])
+        self.assertIn('"unowned": ["tests/zz-probe.test.py"]', self._events('check-attributed')[0]['detail'])
+
+    def test_dirty_file_under_broad_claim_recorded_by_feature_is_own(self):
+        # 同样的宽范围，但本功能交接前的会话写过它（写入记录按功能合并，换了会话也认）→ 本功能的，照旧拦
+        self._set_touches(self.key, ['tests/**'])
+        (self.repo / 'tests').mkdir(parents=True, exist_ok=True)
+        p = self.repo / 'tests/zz-mine.test.py'
+        p.write_text('x = 1\n')
+        cur = self.conn.execute('INSERT INTO cameras(role, film_id, seq_key, name, state) VALUES("crew", ?, ?, "交接前", "ended")',
+                                (self.f['id'], self.key))
+        self.conn.commit()
+        studio.record_edit(self.conn, studio.camera(self.conn, cur.lastrowid), str(p))
+        self._write_check('echo "  File \\"tests/zz-mine.test.py\\", line 2"\nexit 1\n')
+        ok, msg = self._finish()
+        self.assertTrue(ok, msg)
+        self.assertEqual(len(self._review_cards()), 1)
+        self.assertIn('own-file', self._events('check-own-fail')[0]['detail'])
+
+    def test_feature_edit_records_merge_every_session_of_the_feature(self):
+        p = self.repo / 'src/mine/handoff.py'
+        p.write_text('h = 1\n')
+        studio.record_edit(self.conn, studio.camera(self.conn, self.cam['id']), str(p))
+        recs = studio.feature_edit_records(self.conn, self.f, self.key)
+        self.assertIn(str(p.resolve()), recs)
+        self.assertIsNone(studio.feature_edit_records(self.conn, self.f, self.other))   # 别的功能没有任何写入记录
+        self.assertTrue(studio._recorded_here('src/mine/handoff.py', [self.repo.resolve()], recs))
+        self.assertFalse(studio._recorded_here('src/mine/other.py', [self.repo.resolve()], recs))
+
+    def test_claim_spec_prefers_literal_then_longer_prefix(self):
+        rel = 'x/src/v2/jianghu/ui.ts'
+        self.assertGreater(studio._claim_spec(rel, ['x/src/v2/jianghu/**']), studio._claim_spec(rel, ['x/src/v2/**']))
+        self.assertGreater(studio._claim_spec(rel, ['x/src/v2/jianghu/ui.ts']), studio._claim_spec(rel, ['x/src/v2/jianghu/**']))
+        self.assertEqual(studio._claim_spec(rel, ['**']), (0, 0))
+        self.assertEqual(studio._claim_spec(rel, ['x/other/**']), (0, 0))
 
     # ---- 6. 注入 MASHU_FEATURE_PATHS ----
 
