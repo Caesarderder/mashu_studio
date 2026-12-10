@@ -5851,7 +5851,7 @@ def resolve_address(conn, cam, raw_addr):
             s = find_seq(conn, f, addr[1:])
         except ValueError as exc:
             fail('not_found', str(exc), fix=f'mashu status {f["id"]}', exit_code=EXIT_NOT_FOUND)
-        route = 'peer' if role == 'crew' else 'note'
+        route = 'peer' if role == 'crew' and s['key'] != cam.get('seq_key') else 'note'
         return dict(route=route, addr=f'#{s["num"]}', film_id=f['id'], seq_key=s['key'], film=f, seq=s)
     if '#' in addr or '/' in addr:
         sep = '#' if '#' in addr else '/'
@@ -5867,6 +5867,10 @@ def resolve_address(conn, cam, raw_addr):
             if f['id'] != cur_film:
                 fail('route_denied', f'执行者不能跨项目联系 {addr}，请发给上级（up）由子脑协调',
                      fix='mashu send up "你的内容"', exit_code=EXIT_RULE)
+            if s['key'] == cam.get('seq_key'):
+                # 给自己的功能留话 = 自我唤醒：后台 nohup 任务结尾 `mashu note <本功能> "…跑完了"`，空闲时投递叫醒自己。
+                # 以前按点对点处理会报「请指定另一功能」，脱离终端的任务把报错丢进 /dev/null，执行者空等 10 小时（12-09 caesar #69，#2187）
+                return dict(route='note', addr=f'{f["id"]}#{s["num"]}', film_id=f['id'], seq_key=s['key'], film=f, seq=s)
             return dict(route='peer', addr=f'#{s["num"]}', film_id=f['id'], seq_key=s['key'], film=f, seq=s)
         if role == 'producer' and f['id'] != cur_film:
             fail('route_denied', f'子脑不能直接给其他项目的功能 {addr} 发消息，跨项目请发给主脑（boss）',
