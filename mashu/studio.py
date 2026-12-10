@@ -9339,7 +9339,8 @@ def bg_pending_list(entries):
                     raw_desc = str(inp.get('description') or inp.get('command') or inp.get('prompt') or name or '').strip()
                     desc = raw_desc.splitlines()[0].strip()[:50] if raw_desc else name
                     kind = 'agent' if name in ('Agent', 'Task', 'Workflow') else 'shell'
-                    launched[b.get('id')] = dict(kind=kind, tool=name, desc=desc, start=ts)
+                    if b.get('id') not in launched:     # api-request-blob 会重复带上旧 tool_use（没有时间戳），不覆盖
+                        launched[b.get('id')] = dict(kind=kind, tool=name, desc=desc, start=ts)
             elif b.get('type') == 'tool_result' and b.get('tool_use_id') in launched:
                 r = b.get('content')
                 r = r if isinstance(r, str) else json.dumps(r, ensure_ascii=False)
@@ -9356,7 +9357,10 @@ def bg_pending(entries):
 _BG_CACHE = {}
 
 
-def bg_task_list(conn, cam, tail=1_000_000):
+BG_BIG_LINE = 200_000      # 超过这么长的 transcript 行（多是截图）不做 JSON 解析
+
+
+def bg_task_list(conn, cam, tail=64_000_000):
     """会话 transcript 末尾里还没结束的后台任务列表 [{kind, tool, desc, start}]；文件没变就用缓存。"""
     if not cam:
         return []
@@ -9389,9 +9393,16 @@ def bg_task_list(conn, cam, tail=1_000_000):
         if st.st_size > tail:
             fh.seek(st.st_size - tail)
             fh.readline()
-        raw = fh.read().decode(errors='ignore')
+        raw = fh.read()
     entries = []
-    for line in raw.splitlines():
+    for line in raw.split(b'\n'):
+        # 截图、试玩录像的工具结果一行就上 MB：不解析，只抽完成通知。以前只读末尾 1 MB，
+        # 几张截图就把「起后台代理」那行挤出窗口，判成没有后台任务把会话收场（12-10 caesar #76/#75/#63，#2377）
+        if len(line) > BG_BIG_LINE:
+            if b'<task-notification>' in line:
+                notes = re.findall(rb'<task-notification>.*?</task-notification>', line, re.S)
+                entries.append({'notes': [n.decode(errors='ignore') for n in notes]})
+            continue
         try:
             entries.append(json.loads(line))
         except ValueError:
@@ -9401,7 +9412,7 @@ def bg_task_list(conn, cam, tail=1_000_000):
     return list(items)
 
 
-def bg_tasks_of(conn, cam, tail=1_000_000, detail=False):
+def bg_tasks_of(conn, cam, tail=64_000_000, detail=False):
     """会话 transcript 末尾里还没结束的后台任务；默认返回数量（兼容旧接口），detail=True 返回列表。"""
     items = bg_task_list(conn, cam, tail=tail)
     return items if detail else len(items)
