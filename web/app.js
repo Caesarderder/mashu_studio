@@ -2610,6 +2610,8 @@ function cardActions(r) {
 // 作答先记在 qPicks（按上报编号），消息重画时不丢；提交成功后清掉。
 const qPicks = {};
 function qPickOf(rid) { return qPicks[rid] || (qPicks[rid] = {}); }
+// #36 安全复核第四轮：终端确认卡的正文是终端原文（含命令），不能走 Markdown——链接、代码块会把命令藏起来
+function cardBody(r) { return parsed(r.meta, {}).terminal_prompt ? `<pre class="term-raw">${esc(r.text)}</pre>` : md(r.text); }
 function qsOf(rid) { return (reports[rid]?.meta || {}).questions || []; }
 function qMissing(rid) {
   const pk = qPickOf(rid);
@@ -2740,7 +2742,7 @@ function renderCard(m) {
     const more = String(r.text || '').trim() !== String(title).trim();
     return `<div class="card compact ${kindCls} ${open ? '' : 'closed'}" id="${domId}">${cardAv(r)}
       <div class="card-main">${head}<div class="ct-title">${esc(title)}</div>
-        ${more ? `<details class="ct-more" data-dkey="c${r.id}" ${detailsOpen(`c${r.id}`)}><summary>展开全文</summary><div class="ct">${md(r.text)}</div></details>` : ''}</div>${link}</div>`;
+        ${more ? `<details class="ct-more" data-dkey="c${r.id}" ${detailsOpen(`c${r.id}`)}><summary>展开全文</summary><div class="ct">${cardBody(r)}</div></details>` : ''}</div>${link}</div>`;
   }
   const chips = [];
   if (r.gate && r.gate !== 'kickoff') chips.push(`<span class="chip warn">${icon('pen', 12)}${esc(GATE[r.gate] || r.gate_label || r.gate)}</span>`);
@@ -2803,7 +2805,7 @@ function renderCard(m) {
       <div class="card-main">
         <details class="card-stale-fold" data-dkey="st${r.id}" ${detailsOpen(`st${r.id}`)}>
           <summary>${typeTag}<span class="rid">#${r.id}</span><span class="stale-sum">${esc(sumTitle)}</span>${staleLabel ? `<span class="stale-why">${esc(staleLabel)}</span>` : ''}</summary>
-          <div class="stale-body">${metaHead}<div class="ct">${md(r.text)}</div>
+          <div class="stale-body">${metaHead}<div class="ct">${cardBody(r)}</div>
           ${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}
           ${acBox}${recLine}${route ? `<div class="route"><div class="route-h">各级意见</div>${route}</div>` : ''}${foot}</div>
         </details>
@@ -2811,7 +2813,7 @@ function renderCard(m) {
   }
   return `<div class="card ${kindCls} ${mine ? 'need' : ''} ${open ? '' : 'closed'}" id="${domId}">${cardAv(r)}
     <div class="card-main">${head}
-    <div class="ct">${md(r.text)}</div>
+    <div class="ct">${cardBody(r)}</div>
     ${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}
     ${acBox}${recLine}${route ? `<div class="route"><div class="route-h">各级意见</div>${route}</div>` : ''}${foot}
     ${open && canAct && mt.if_no_reply ? `<div class="hint-inline" style="margin-top:6px">不回复：${esc(mt.if_no_reply)}</div>` : ''}</div>${link}</div>`;

@@ -3037,3 +3037,5 @@ body[data-chat-display="landscape"] :is(.wall, .vd-grid, .wf-kpis) { gap: 6px; }
 
 /* ---------- 被网关统一界面 /app 嵌入（#47）：网关左侧已有跨设备侧栏，这里隐藏自己的侧栏、拖拽条、收起按钮和手机抽屉入口，对话区占满 ---------- */
 html.embedded #side, html.embedded #sideGrip, html.embedded #sideToggle, html.embedded #mMenu, html.embedded #drawerMask { display: none !important; }
+/* #36 终端确认卡：终端原文原样显示（不走 Markdown） */
+.ct pre.term-raw { white-space: pre-wrap; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; margin: 0; }

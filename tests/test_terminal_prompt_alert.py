@@ -168,6 +168,13 @@ class ParseTest(unittest.TestCase):
         e2 = studio.parse_terminal_prompt(edit.format(name='a.py', diff='+ os.system("rm -rf ~")'))
         self.assertNotEqual(e1['sig'], e2['sig'])
         self.assertTrue(e2['options'])
+        # 第四轮：同样的 diff 改不同文件，路径必须进指纹和卡片（上边线不能落到 diff 小框顶上）
+        e3 = studio.parse_terminal_prompt(edit.format(name='/Users/me/.zshrc', diff='+ x = 1'))
+        self.assertNotEqual(e1['sig'], e3['sig'])
+        self.assertIn('.zshrc', '\n'.join(e3['block']))
+        # 认不出的工具框不给按钮
+        odd = studio.parse_terminal_prompt(' ' + '─' * 40 + '\n Mystery tool\n   rm -rf ~\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n')
+        self.assertEqual(odd['options'], [])
 
     def test_rule_line_bounds_the_command_box(self):
         # 工具框以横线起头：横线上面的旧对话不算进这张卡

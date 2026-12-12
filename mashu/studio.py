@@ -9278,6 +9278,8 @@ TERM_PROMPT_HEADS = ('Do you want to', 'Would you like to', 'Do you trust', 'Tru
 _TERM_OPT_RE = re.compile(r'^\s*([❯›>]\s*)?(\d{1,2})[.)]\s+(\S.*?)\s*$')
 _TERM_FOOT_RE = re.compile(r'Esc to (cancel|exit)|Enter to (confirm|select)|arrow keys', re.I)
 _TERM_BOX_EDGE_RE = re.compile(r'^[│┃] ?(.*?) ?[│┃]\s*$')       # 带边框的确认框：第 0 列和行尾都是竖线才去边（命令里的 │ 不动）
+# 工具框的标题行（框上边线的下一行）：只认已知的工具名，认不出的框不给按钮（#36 安全复核第四轮）。新版 CLI 换了标题就加在这里
+_TERM_TOOL_TITLE_RE = re.compile(r'^ ?(Bash command|Edit file|Create file|Write file|Write|Read file|Read|Fetch|Web Search|Tool use|Edit notebook|Notebook edit)\s*$')
 _TERM_BOX_RULE_RE = re.compile(r'^[\s╭╮╰╯┌┐└┘├┤─━┄═]*$')     # 纯边框的横线，不算内容
 _term_seen = {}       # 机位 id -> 已出卡（或已被用户静默）的提示签名：提示没变就不重复出卡
 _term_pending = {}    # 机位 id -> (签名, 时间, 按键前的屏幕)：刚替用户按了键，两秒后复查窗格
@@ -9310,8 +9312,7 @@ def parse_terminal_prompt(text):
     # 框的上边线：选项上方最近的一条横线，且紧接着的下一行顶格（缩进 ≤1）。命令里的「════」或折行出来的「────」
     # 下一行是缩进 3 格的命令正文，不算上边线。
     top = next((r for r in range(pos[start] - 1, -1, -1)
-                if is_rule[r] and r + 1 < len(raw) and not is_rule[r + 1] and _term_indent(raw[r + 1]) <= 1
-                and not raw[r + 1].rstrip().endswith('?') and not any(h in raw[r + 1] for h in TERM_PROMPT_HEADS)), None)
+                if is_rule[r] and r + 1 < len(raw) and _TERM_TOOL_TITLE_RE.match(raw[r + 1])), None)
     lo = 0 if top is None else next(i for i, p_ in enumerate(pos) if p_ > top)
     # 标题句只在框内找；取离选项最远的（「Allow external CLAUDE.md file imports?」这类总标题在问句上面）
     heads = [i for i in range(start - 1, max(lo - 1, start - 12), -1) if any(h in lines[i] for h in TERM_PROMPT_HEADS)]
