@@ -162,6 +162,10 @@ KIND_LABEL = {'ask': '请示', 'confirm': '申请进入下一阶段', 'gate': '�
               'stage-done': '阶段完成', 'sequence-done': '功能完成'}
 MUST_PASS = ('stage-done', 'sequence-done')       # 只能往上交，不能就地结案
 NOTIFY_KINDS = ('tell', 'report', 'stage-done', 'sequence-done')
+DUP_CARD_SECONDS = 1800          # #51：发给用户的同内容卡 30 分钟内只算一张
+CARD_MERGE_SECONDS = 600         # #51：同项目 10 分钟内还没回的用户卡，新来的非必须卡并入它，不再单独推送
+USER_ACTIVE_SECONDS = 600        # #51：用户 10 分钟内在该项目 / 主对话说过话，卡照样进待处理，只是不弹桌面通知；
+                                 # 用户不在时 10 分钟内（不分项目）也只弹一次（CARD_MERGE_SECONDS）
 
 API_VERSION = 1
 EXIT_OK = 0
@@ -5285,14 +5289,16 @@ def triage_reports(conn, notify_remind=True, now=None):
 
 
 def user_ask_nudge(conn, now=None):
-    """发给用户的 ask / approve 挂满 2 小时：主对话发一句（微信 ClawBot 会转发）「还有 N 张卡在等你」。
+    """发给用户的阻塞卡（开工 / 闸门 / 阶段确认 / 外部 / --human）挂满 2 小时：主对话发一句（微信 ClawBot 会转发）「还有 N 张卡在等你」。
+    其余等用户的卡只在简报第 1 项列出（#51）。
     同一批卡每 6 小时最多推一次，有新卡挂满 2 小时算新一批；北京时间 23:00–08:00 不推（自迭代 #156）。"""
     now = now or time.time()
     if not 8 <= datetime.datetime.fromtimestamp(now, datetime.timezone(datetime.timedelta(hours=8))).hour < 23:
         return None
     wait = (cfg('user_ask_remind_minutes') or 120) * 60
     due = [r for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" ORDER BY id')
-           if infer_msg_type(r) in ('ask', 'approve') and now - (r['holder_since'] or r['created_at'] or now) >= wait]
+           if infer_msg_type(r) in ('ask', 'approve') and is_blocking_user_card(r)
+           and now - (r['holder_since'] or r['created_at'] or now) >= wait]       # #51：非阻塞的等用户卡只进简报，不单独催
     if not due:
         return None
     try:
@@ -5385,6 +5391,62 @@ def report_text_for(conn, r, level):
     return '\n'.join(lines)
 
 
+_ACCEPT_RX = re.compile(r'验收|截图|录屏|看效果|试玩|试听|还要改')
+_RELEASE_RX = re.compile(r'上线|发布|release|合入\s*main|合回\s*main|部署')
+
+
+def is_notify_card(r):
+    """纯通报（tell/report/stage-done/sequence-done 且类型是 fyi/done，外部卡除外）：给用户只记入简报。"""
+    return r.get('kind') in NOTIFY_KINDS and infer_msg_type(r) in ('fyi', 'done') and not report_meta(r).get('external')
+
+
+def is_must_user_card(r):
+    """#51 必须单独到用户手上的卡（不并入别的卡）：开工 / 各类闸门 / 阶段确认 / 外部 / --human / 验收 / 上线。"""
+    m = report_meta(r)
+    if r.get('gate') or r.get('kind') == 'confirm' or m.get('external') or m.get('human') or m.get('web_only'):
+        return True
+    text = (r.get('summary') or '') + '\n' + ' '.join(report_options(r))
+    return bool(_ACCEPT_RX.search(text) or _RELEASE_RX.search(r.get('summary') or ''))
+
+
+def merge_head_for(conn, r):
+    """同一项目 10 分钟内已经有一张还没回、本身没被合并的用户卡：返回它作为头卡；r 是必须卡时不合并。"""
+    if is_must_user_card(r):
+        return None
+    since = time.time() - CARD_MERGE_SECONDS     # 按「现在」算窗口：转交来的旧卡 created_at 可能是几小时前，不能并进早就挂着的头卡
+    for h in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" AND id<? AND IFNULL(film_id,"")=? '
+                        'AND holder_since>=? ORDER BY id', r['id'], r.get('film_id') or '', since):
+        if h['kind'] in NOTIFY_KINDS or report_meta(h).get('merged_into'):
+            continue
+        return h
+    return None
+
+
+def user_in_dialog(conn, film_id, now=None):
+    """用户 10 分钟内在这个项目（含功能子频道）或主对话说过话，或在网页上操作过这个项目（答卡、开工等，见 audit）：
+    正坐在对话前，卡不必再弹通知。"""
+    now = time.time() if now is None else now
+    for a in rows(conn, 'SELECT ts, film_id FROM audit WHERE actor="executive" ORDER BY id DESC LIMIT 20'):
+        t = _iso_ts(a['ts'])
+        if t is None:
+            continue
+        if now - t > USER_ACTIVE_SECONDS:
+            break
+        if not a['film_id'] or a['film_id'] == film_id:
+            return True
+    chans = [film_id, 'assistant'] if film_id else ['assistant']
+    for m in rows(conn, 'SELECT ts, channel FROM messages WHERE sender="executive" ORDER BY id DESC LIMIT 50'):
+        t = _iso_ts(m['ts'])
+        if t is None:
+            continue
+        if now - t > USER_ACTIVE_SECONDS:
+            break
+        ch = m['channel'] or ''
+        if any(ch == c or ch.startswith(c + '/') for c in chans):
+            return True
+    return False
+
+
 def deliver_report(conn, rid):
     r = report(conn, rid)
     if r['holder'] == 'digest':      # 例行通报：不唤醒任何 agent，等简报时间由麻薯汇总
@@ -5393,10 +5455,34 @@ def deliver_report(conn, rid):
         return
     if r['holder'] == 'executive':
         where, who = report_origin(conn, r)
-        post(conn, 'assistant', r['film_id'] or 'assistant', 'card', r['text'], report_id=rid)
+        channel = r['film_id'] or 'assistant'
         if r['kind'] in NOTIFY_KINDS:
+            post(conn, 'assistant', channel, 'card', r['text'], report_id=rid)
             close_report(conn, rid, '', 'executive', status='closed')
+            return
+        head = merge_head_for(conn, r)
+        if head:
+            # #51 同轮合并：卡照样在用户待处理里（holder 不变），只是不再单独出卡片、不弹通知
+            m = dict(report_meta(r), merged_into=head['id'])
+            conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(m, ensure_ascii=False), rid))
+            hm = dict(report_meta(head))
+            hm['merged'] = sorted(set((hm.get('merged') or []) + [rid]))
+            conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(hm, ensure_ascii=False), head['id']))
+            conn.commit()
+            add_route(conn, rid, action='merge', who='调度器', level='system', note=f'已并入 #{head["id"]}', by_id=head['id'])
+            post(conn, 'assistant', channel, 'notice',
+                 f'#{rid} 已并入 #{head["id"]}（同一轮，在待处理里一起答）：{r["summary"] or ""}', report_id=rid)
+            log_event(conn, 'card-merged', film=r['film_id'], seq=r['seq_key'], report=rid, head=head['id'])
+            return
+        post(conn, 'assistant', channel, 'card', r['text'], report_id=rid)
+        push_key = 'card_push_at'        # 通知是给人的，不分项目：10 分钟内只弹一次
+        if user_in_dialog(conn, r['film_id']):
+            log_event(conn, 'card-quiet', film=r['film_id'], seq=r['seq_key'], report=rid, why='user-in-dialog')
+        elif time.time() - float(meta_get(conn, push_key) or 0) <= CARD_MERGE_SECONDS:
+            # 10 分钟内已经弹过一次（任何项目）：卡照样单独在对话和待处理里，只是合并成一次通知
+            log_event(conn, 'card-quiet', film=r['film_id'], seq=r['seq_key'], report=rid, why='pushed-recently')
         else:
+            meta_set(conn, push_key, time.time())
             mac_notify('麻薯电脑秘书 · 需要您', f'{where}：{r["summary"] or r["text"]}')
         return
     target = 'assistant' if r['holder'] == 'assistant' else f'producer:{r["film_id"]}'
@@ -5452,6 +5538,21 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
     mt = msg_type if msg_type in MSG_TYPES else infer_msg_type(dict(kind=kind, gate=gate, confirm_stage=confirm_stage))
     summary = summary or text.strip().splitlines()[0][:80]
     text = keep_temp_images(text)
+    if holder == 'executive' and not supersedes and not meta.get('external'):
+        # #51：发给用户的卡（外部卡按 ref 去重，不在这里），同一功能、同一来源、内容完全相同、30 分钟内还开着的，直接返回那张，不再多推一张
+        dup = one(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" AND IFNULL(film_id,"")=? '
+                        'AND IFNULL(seq_key,"")=? AND IFNULL(source_role,"")=? AND kind=? AND summary=? AND text=? AND created_at>? '
+                        'AND IFNULL(options,"")=? AND IFNULL(gate,"")=? AND IFNULL(confirm_stage,"")=? AND IFNULL(msg_type,"")=? '
+                        'ORDER BY id DESC LIMIT 1',
+                  film_id or '', key or '', source_role, kind, summary, text, time.time() - DUP_CARD_SECONDS,
+                  json.dumps(options, ensure_ascii=False) if options else '', gate or '', confirm_stage or '', mt or '')
+        if dup and bool(report_meta(dup).get('human')) != bool(meta.get('human')):
+            dup = None          # 同文改成 --human 重发是在纠正上一张，不能吞
+        if dup:
+            dup['_deduped'] = True
+            return dup
+    if holder == 'executive' and mt in ('fyi', 'done') and kind in NOTIFY_KINDS and not meta.get('external'):
+        holder = 'digest'       # #51：通报不占用户的待处理、不在对话里出卡片，记入简报
     cur = conn.execute(
         'INSERT INTO reports(kind, film_id, seq_key, source_camera, source_role, source_name, text, summary, options, gate, '
         'confirm_stage, need, holder, holder_since, route, created_at, meta, msg_type, to_addr, supersedes, re_id, dedupe_key) '
@@ -5469,13 +5570,13 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
             superseded_ids.append(int(supersedes))
     if auto_supersede and film_id and key and mt in ('ask', 'approve'):
         # #99：自动取代仅在同类来源/类别内生效——系统预算卡只能取代同功能的旧预算卡，绝不能顶掉执行者的请示或界面确认卡
-        new_grp = _report_supersede_group(source_role, dedupe_key)
+        new_grp = _report_supersede_group(source_role, dedupe_key, meta)
         same_open = rows(conn, 'SELECT * FROM reports WHERE status="open" AND id!=? AND film_id=? AND seq_key=? ORDER BY id',
                          rid, film_id, key)
         for old in same_open:
             if infer_msg_type(old) != mt:
                 continue
-            old_grp = _report_supersede_group(old.get('source_role') or 'system', old.get('dedupe_key'))
+            old_grp = _report_supersede_group(old.get('source_role') or 'system', old.get('dedupe_key'), report_meta(old))
             if old_grp != new_grp:
                 continue
             if mt == 'approve' and ((old.get('gate') or '') != (gate or '') or old.get('confirm_stage') != confirm_stage):
@@ -5535,6 +5636,8 @@ def pass_report(conn, rid, cam, note, auto=False, recommend=None, why=None, to_h
     if r['holder'] == 'executive':
         fail('already_at_user', '已经在用户手上了', fix='mashu inbox', exit_code=EXIT_CONFLICT)
     up = to_holder or next_level(r['holder'])
+    if up == 'executive' and is_notify_card(r):
+        up = 'digest'       # #51：通报转给用户 = 记入简报，不在对话里出卡片
     if up == r['holder']:
         fail('same_holder', f'#{rid} 已经在{LEVEL_LABEL[up]}手上', fix='mashu inbox', exit_code=EXIT_CONFLICT)
     add_route(conn, rid, action='pass', who=who, level=r['holder'], note=note, auto=auto)
@@ -5544,7 +5647,7 @@ def pass_report(conn, rid, cam, note, auto=False, recommend=None, why=None, to_h
     conn.commit()
     _sync_park_kind(conn, r, up)
     if r['film_id']:
-        if up != 'executive':
+        if up not in ('executive', 'digest'):
             notice(conn, r['film_id'], f'#{rid} 由{who}上交给{LEVEL_LABEL[up]}' + (f'：{note}' if note else ''))
     deliver_report(conn, rid)
     return report(conn, rid)
@@ -6463,8 +6566,13 @@ def me_data(conn, cam):
     )
 
 
-def _report_supersede_group(source_role, dedupe_key):
-    """卡片自动取代分组（#99）：系统预算卡与执行者请示/确认卡互不取代，各自并存答复。"""
+def _report_supersede_group(source_role, dedupe_key, meta=None):
+    """卡片自动取代分组（#99）：系统预算卡与执行者请示/确认卡互不取代，各自并存答复。
+    #51：外部卡片按 ref 各自成组——同一功能下两张不同 ref 的外部卡互相取代，下一轮适配器同步又重建被取代的那张，
+    会来回刷卡（12-02 cysj #1277 一天 245 张）。外部卡只由外部那边结案，同 ref 才算同一张。"""
+    m = meta if isinstance(meta, dict) else {}
+    if m.get('external'):
+        return f'external:{m.get("ref") or ""}'
     sr = (source_role or 'system').strip()
     dk = (dedupe_key or '').strip()
     if sr == 'system':
@@ -8119,7 +8227,9 @@ def digest_text(conn, since):
                + (f'其中 {len(old)} 件已等超过 6 小时（标 ⚠），在简报开头单独提醒用户先处理这几件' if old else ''))
     for r in ex:
         w = hours(r['holder_since'] or r['created_at'])
-        out.append(f'   - {"⚠ " if w > 6 else ""}#{r["id"]} {r["summary"]}（{" · ".join(report_origin(conn, r))}，已等 {w:.1f} 小时）')
+        mg = report_meta(r).get('merged_into')
+        out.append(f'   - {"⚠ " if w > 6 else ""}#{r["id"]} {r["summary"]}（{" · ".join(report_origin(conn, r))}，已等 {w:.1f} 小时'
+                   + (f'，已并入 #{mg}' if mg else '') + '）')
     ds = rows(conn, 'SELECT * FROM decisions WHERE status="待追认" ORDER BY id DESC LIMIT 10')
     n_ds = one(conn, 'SELECT COUNT(*) n FROM decisions WHERE status="待追认"')['n']
     out.append(f'2. 要用户追认的决定（{n_ds}）：' + ('无' if not ds else ''))
