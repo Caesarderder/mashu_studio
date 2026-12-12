@@ -16,8 +16,8 @@
 | #48 网关侧栏两段式（麻薯置顶 + Bots + 工作区） | worktree | `gateway/portal.py`（`APP_*`）、`gateway/app.py` 只改 `summarize_state`、`tests/test_gateway_sidebar.py` | `.mashu/plans/gateway-sidebar-bots.md` |
 | #49 完成即核对合回（执行者「我怀念的」） | worktree | `mashu/studio.py`：所有写「已完成」的路径、`land_feature_worktree` 调用点、`worktree_tick`、`auto_archive_tick`；`mashu/prompts/crew.md`；`tests/test_done_land_guard.py` | `.mashu/plans/done-land-guard.md` |
 | #50 第 1 期底座：网关邮箱 + 设备身份 + 跨设备通信（已批开工） | worktree | `gateway/store.py`、`gateway/tunnel.py`、`gateway/security.py`、`gateway/app.py`（只加邮箱、验签、审计相关）、`bin/mashu-remote`；`mashu/studio.py` 只改 `resolve_address`、`cmd_send`/`cmd_reply` 的跨设备分支、新增 `cmd_devices` 和收件落地；`docs/references/commands.md`；`tests/test_gateway_mailbox.py` | `.mashu/plans/agent-team-phase1-mailbox.md` |
-| #51 卡片减量（待批开工） | worktree | `mashu/studio.py`：`create_report`、`triage_reports`、简报函数、各处发给用户的系统卡；`mashu/prompts/producer.md`、`assistant.md`；`tests/test_user_card_reduction.py`。先交分析报告，子脑认可后再改代码 | `.mashu/plans/user-card-reduction.md` |
-| #52 上下文预算（待批开工） | worktree | `mashu/studio.py` 只新增 `cmd_context` 和估算函数（改 `project_codex` 前先找子脑）；`mashu/selfiter.py` 周报；`.mashu/check.sh`；`docs/references/commands.md`；`tests/test_context_budget.py` | `.mashu/plans/context-budget.md` |
+| #51 卡片减量（已开工） | worktree | `mashu/studio.py`：`create_report`、`triage_reports`、简报函数、各处发给用户的系统卡；`mashu/prompts/producer.md`、`assistant.md`；`tests/test_user_card_reduction.py`。先交分析报告，子脑认可后再改代码 | `.mashu/plans/user-card-reduction.md` |
+| #52 上下文预算（已开工） | worktree | `mashu/studio.py` 只新增 `cmd_context` 和估算函数（改 `project_codex` 前先找子脑）；`mashu/selfiter.py` 周报；`.mashu/check.sh`；`docs/references/commands.md`；`tests/test_context_budget.py` | `.mashu/plans/context-budget.md` |
 
 **交叉点**
 - `gateway/app.py`：#48 只改 `summarize_state`，#50 不碰它；#50 新增的路由和帧处理 #48 不碰。
