@@ -1817,6 +1817,11 @@ def api_data(conn, day=''):
                 incidents=incidents, pending=pending_count(conn), **loop_view(conn))
 
 
+def _next_weekly(L):
+    slot = L.weekly_slot()
+    return (slot if slot > datetime.datetime.now() else slot + datetime.timedelta(days=7)).strftime('%m-%d %H:%M')
+
+
 def loop_view(conn):
     """#55 闭环看板：所有待定 + 近 30 天的条目按阶段分栏（阶段现算，验效结论用最近一次日报存下的）、周卡、规则台账、回归场景。"""
     L = _loop()
@@ -1842,7 +1847,7 @@ def loop_view(conn):
     try:
         card = one(conn, 'SELECT id, status, created_at, summary FROM reports WHERE dedupe_key LIKE "selfiter-weekly-%" ORDER BY id DESC LIMIT 1')
         out['weekly'] = dict(week=studio.meta_get(conn, 'selfiter_weekly_week') or '', card=card,
-                             next=L.weekly_slot().strftime('%m-%d %H:%M') if cfg('self_iterate_weekly_enabled') else '')
+                             next=_next_weekly(L) if cfg('self_iterate_weekly_enabled') else '')
     except Exception:
         out['weekly'] = {}
     try:
@@ -2301,7 +2306,7 @@ def decide(conn, args):
         status = STATUS_OF[args.action]
         note = args.note if args.note is not None else ('' if args.action == 'reset' else x['note'])
         if args.replaces and args.action == 'adopt':
-            note = (note + f'；替换规则 {args.replaces}').strip('；')
+            note = ((note or '') + f'；替换规则 {args.replaces}').strip('；')
         new_sup = (sup_id if sup_id else None) if sup_raw is not None else (None if args.action == 'reset' else x.get('superseded_by'))
         conn.execute('UPDATE self_iterate_items SET status=?, note=?, decided_by=?, decided_at=?, signal=?, superseded_by=? WHERE id=?',
                      (status, note, '' if args.action == 'reset' else who,

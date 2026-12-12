@@ -96,6 +96,11 @@ def parse_feature(text):
         return None
     if t.isdigit():
         return ('mashu', int(t))
+    m0 = re.fullmatch(r'([A-Za-z0-9_-]+)\s*#(\d+)', t)                  # 存储格式「项目编号#N」，项目编号可以是任意登记过的项目
+    if m0:
+        name = m0.group(1).lower()
+        return (si()._FEAT_FILM.get(name.replace('_', '-').split('-')[0], m0.group(1)) if name in ('mashu', 'cysj', 'caesar', 'caesar-games')
+                or name.split('-')[0] in si()._FEAT_FILM else m0.group(1), int(m0.group(2)))
     m = _FEAT_ANY.search(t)
     if not m:
         return None
@@ -247,7 +252,7 @@ def guard_path(x):
 def gate_applies(conn, x):
     """守护门槛只管闭环上线之后才采纳的条目；之前采纳、后来才被回填挂号的老条目不套。"""
     d = si().ts_of(x.get('decided_at'))
-    return d is None or d >= loop_since(conn)
+    return d is None or d >= loop_since(conn) - 2          # 决定时间只到秒，留 2 秒余量
 
 
 def guard_ok(x):
@@ -477,16 +482,18 @@ def chain_root(conn, item, cache=None):
             return cur
         m = _RECUR_REF.search(title)
         if not m:
-            return None
+            return cur                         # 标题带「复发」但没写引用：它就是能追到的最早一条
         cur = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', int(m.group(1)))
     return None
 
 
 def migrate_recurrence(conn, apply=False):
     """把已有的「复发：#N …」链并回最早那一条。apply=False 只预览。返回 dict(groups, members, orphans, lines)。"""
-    items = rows(conn, 'SELECT * FROM self_iterate_items WHERE title LIKE "复发%" AND (superseded_by IS NULL) ORDER BY id')
+    items = rows(conn, 'SELECT * FROM self_iterate_items WHERE title LIKE "复发%" ORDER BY id')
     groups, orphans = {}, []
     for m in items:
+        if re.match(r'^\s*复发\s*×\s*\d+', m['title'] or '') or '复发归并' in (m.get('note') or ''):
+            continue                                       # 已经归并过的原条目 / 并入的条目：重跑不再动
         root = chain_root(conn, m)
         if not root or root['id'] == m['id']:
             orphans.append(m['id'])
@@ -499,7 +506,8 @@ def migrate_recurrence(conn, apply=False):
                      + '、'.join(f'#{m["id"]}' for m in members))
         if not apply:
             continue
-        latest = members[-1]
+        live = [m for m in members if not m.get('superseded_by')]
+        latest = (live or members)[-1]                   # 链上还没被接替的最新一条代表「最近一次的处理」
         ev = [(root.get('evidence') or '').rstrip()]
         for m in members:
             ev.append(f'[复发 #{m["id"]} {m.get("day") or ""}] {si().short(m.get("evidence"), 400)}')
@@ -515,7 +523,7 @@ def migrate_recurrence(conn, apply=False):
         conn.execute(f'UPDATE self_iterate_items SET {sets} WHERE id=?', (*fields.values(), rid))
         for m in members:
             conn.execute('UPDATE self_iterate_items SET status="过时", superseded_by=?, note=? WHERE id=?',
-                         (rid, f'并入 #{rid}（复发归并，#55）', m['id']))
+                         (rid, f'并入 #{rid}（复发归并，#55；原状态 {m["status"]}）', m['id']))
         conn.commit()
         studio.log_event(conn, 'selfiter-migrate', root=rid, members=[m['id'] for m in members])
     return dict(groups=len(groups), members=sum(len(v) for v in groups.values()), orphans=orphans, lines=lines)
@@ -667,7 +675,7 @@ def handled_by_brain(conn, since_ts):
     """近一周主脑（不是用户）决定的条目：周卡末尾列给用户看，可推翻。"""
     out = []
     for x in rows(conn, 'SELECT * FROM self_iterate_items WHERE status IN ("采纳","不采纳","已覆盖","过时") AND decided_by!="" '
-                        'AND decided_by NOT LIKE "用户%" ORDER BY id'):
+                        'AND decided_by NOT LIKE "用户%" AND superseded_by IS NULL ORDER BY id'):     # 并入别的条目的不算「主脑处理」
         t = si().ts_of(x.get('decided_at'))
         if t and t >= since_ts:
             out.append(x)

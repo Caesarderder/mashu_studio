@@ -5529,6 +5529,50 @@ async function renderBudget() {
 
 // ---------- 自迭代 ----------
 let siDay = '';
+let siStage = '';    // #55 闭环看板：按阶段 / 范围筛选
+let siScope = '';
+const SI_STAGES = ['待定', '待挂号', '待落实', '待守护', '已落实', '验效中', '生效', '复发', '未见效', '看不出', '已关闭'];
+const SI_STAGE_HINT = { 待定: '等主脑或用户决定', 待挂号: '采纳了但没挂功能号 / 提交号', 待落实: '功能没做完 / 没合回 / 没上线', 待守护: '上线了但没有守护（测试 / hook / 检查脚本）',
+  已落实: '上线且有守护，等验效', 验效中: '验效在算', 生效: '问题下降了', 复发: '问题回来了，已并回原条目', 未见效: '没降下来', 看不出: '样本不足', 已关闭: '不采纳 / 过时' };
+// 闭环看板：所有待定 + 近 30 天的条目按阶段分栏，可按范围筛选；主脑一周内决定的条目带「推翻」
+function siBoardHtml(d) {
+  const board = d.board || [];
+  if (!board.length) return '';
+  const counts = d.stage_counts || {};
+  const weekAgo = Date.now() - 7 * 86400 * 1000;
+  const scopes = d.scopes || [];
+  const shown = board.filter((x) => (!siScope || (x.scope || '麻薯') === siScope) && (siStage ? x.stage === siStage : x.stage !== '已关闭'));
+  const cols = SI_STAGES.filter((st) => shown.some((x) => x.stage === st));
+  const card = (x) => {
+    const brainMade = ['采纳', '不采纳', '已覆盖', '过时'].includes(x.status) && x.decided_by && !String(x.decided_by).startsWith('用户') && Date.parse(x.decided_at || '') > weekAgo;
+    const link = x.feature || (x.commit_sha ? x.commit_sha.slice(0, 8) : '');
+    return `<div class="si-card"><div class="dh"><b>#${x.id}</b>${x.recur_count ? `<span class="tag gold">复发 ×${x.recur_count}</span>` : ''}
+        <span class="tag">${esc(x.scope || '麻薯')}</span>${x.route ? `<span class="tag ${x.route === '用户' ? 'gold' : ''}">${esc(x.route)}</span>` : ''}${x.priority ? `<span class="tag">${esc(x.priority)}</span>` : ''}</div>
+      <div class="dt">${esc((x.title || '').replace(/^复发 ×\d+ /, ''))}</div>
+      ${link || x.guard || x.guard_note ? `<div class="hint" style="margin:2px 0">${link ? `挂号 ${esc(link)}` : ''}${x.guard ? ` · 守护 ${esc(x.guard)}${x.guard_state ? `（${esc(x.guard_state)}）` : ''}` : (x.guard_note ? ' · 人工确认' : '')}</div>` : ''}
+      ${x.review ? `<div class="hint" style="margin:2px 0">复核：${esc(x.review)}</div>` : ''}
+      ${x.decided_by ? `<div class="hint" style="margin:2px 0">${esc(x.decided_by)}：${esc(x.status)}${x.note ? ` · ${esc(x.note).slice(0, 60)}` : ''}</div>` : ''}
+      ${brainMade ? `<button class="btn" data-overturn="${x.id}">推翻</button>` : ''}</div>`;
+  };
+  const wk = d.weekly || {};
+  const wkLine = wk.card ? `上一张周卡 #${wk.card.id}（${wk.card.status === 'open' ? '等你回答' : '已回答'}）· ` : '';
+  const led = d.ledger || {};
+  const rg = d.regress || {};
+  const lastRg = (rg.last && rg.last.results) || [];
+  return `<h3>闭环看板<span class="fold-count">${board.filter((x) => x.stage !== '已关闭').length}</span></h3>
+    <div class="si-chips" role="group" aria-label="按阶段筛选">${['', ...SI_STAGES].map((st) => `<button class="chip ${siStage === st ? 'active' : ''}" data-sistage="${esc(st)}" title="${esc(SI_STAGE_HINT[st] || '除「已关闭」外全部')}">${st || '全部'}${st && counts[st] ? ` ${counts[st]}` : ''}</button>`).join('')}</div>
+    ${scopes.length > 1 ? `<div class="si-chips" role="group" aria-label="按范围筛选">${['', ...scopes].map((sc) => `<button class="chip ${siScope === sc ? 'active' : ''}" data-siscope="${esc(sc)}">${sc || '全部范围'}</button>`).join('')}</div>` : ''}
+    <div class="hint">${wkLine}${wk.next ? `下一张周卡 ${esc(wk.next)}（每周一张多题卡，主脑处理的列在末尾）` : ''}</div>
+    ${cols.length ? `<div class="si-board">${cols.map((st) => `<div class="si-col"><div class="si-col-h"><b>${st}</b><span class="k">${shown.filter((x) => x.stage === st).length}</span></div>
+        <div class="hint">${esc(SI_STAGE_HINT[st] || '')}</div>${shown.filter((x) => x.stage === st).slice(0, 30).map(card).join('')}</div>`).join('')}</div>` : '<div class="hint">这个筛选下没有条目</div>'}
+    <details class="chat-fold page-fold" data-dkey="si-ledger" ${detailsOpen('si-ledger')}>
+      <summary>${icon('chev-r', 13)}规则台账与回归场景</summary>
+      <div class="hint">规则 ${led.total || 0} 条：${(led.by_category || []).map((c) => `${esc(c.category)} ${c.n}（可测 ${c.m || 0}，有守护 ${c.g || 0}）`).join(' · ') || '无'}
+        ${led.caps && led.caps.rules_items ? ` · 守则上限 ${led.caps.rules_items.count}/${led.caps.rules_items.limit}${led.caps.rules_items.over ? '（超了：新规则要先删一条）' : ''}` : ''}</div>
+      ${(led.stale || []).length ? `<div class="si-row"><span>久没触发</span><div>${(led.stale || []).slice(0, 8).map((r) => `<div>${esc(r.file)}：${esc((r.text || '').slice(0, 80))}</div>`).join('')}</div></div>` : ''}
+      <div class="hint">回归场景 ${((rg.scenes) || []).length} 个（每个连跑 3 次都要通过）：${(rg.scenes || []).map((sc) => { const r = lastRg.find((y) => y.id === sc.id); return `${esc(sc.id)} ${r ? (r.ok ? '通过' : '<b>失败</b>') : '未跑'}`; }).join(' · ') || '无'}</div>
+    </details>`;
+}
 // ---------- #23 定时任务（借鉴 Orca automations）----------
 let schDelArm = '';
 function schTargets() {
@@ -5637,6 +5681,7 @@ async function renderSelfIter() {
   const sessions = rep.sessions || [];
   const followups = rep.followups || [];
   el.innerHTML = `<div class="page-title"><h2>自迭代</h2></div>
+    ${siBoardHtml(d)}
     ${d.days.length ? `<div class="seg si-days" role="group" aria-label="报告日期">${d.days.map((x) => `<button class="${x.day === d.day ? 'active' : ''}" aria-pressed="${x.day === d.day}" data-siday="${esc(x.day)}">${esc(x.day.slice(5))}</button>`).join('')}</div>` : ''}
     ${d.run_id ? `<h3>总结</h3><div class="dec"><div class="dt">${md(rep.summary || '（无）')}</div></div>
       <h3>改进建议（${sugg.length}）</h3>${sugg.map(item).join('') || '<div class="hint">没有建议</div>'}
@@ -5663,10 +5708,18 @@ async function renderSelfIter() {
     </details>` : ''}
     <details class="chat-fold page-fold" data-dkey="si-help" ${detailsOpen('si-help')}>
       <summary>${icon('chev-r', 13)}报告与批复说明</summary>
-      <p class="hint">每天凌晨复盘最近 24 小时。主脑通过 <code>mashu self-iterate adopt / reject / cover / outdated &lt;编号&gt;</code> 更新状态，采纳和已覆盖需提供 <code>--signal</code> 自动验效。网页供查看。</p>
+      <p class="hint">每天凌晨复盘最近 24 小时。低风险的建议（route=主脑）由主脑通过 <code>mashu self-iterate adopt / reject / cover / outdated &lt;编号&gt;</code> 处理，采纳必须挂功能号或提交号（<code>--feature "#N"</code> / <code>--commit</code>）并给 <code>--signal</code>；方向类（route=用户）每周一张多题卡给你定。上线并有守护后才开始验效，复发并回原条目。主脑一周内处理的条目带「推翻」按钮。</p>
     </details>`;
 
   el.querySelectorAll('[data-siday]').forEach((b) => { b.onclick = () => { siDay = b.dataset.siday; renderSelfIter(); }; });
+  el.querySelectorAll('[data-sistage]').forEach((b) => { b.onclick = () => { siStage = b.dataset.sistage; renderSelfIter(); }; });
+  el.querySelectorAll('[data-siscope]').forEach((b) => { b.onclick = () => { siScope = b.dataset.siscope; renderSelfIter(); }; });
+  el.querySelectorAll('[data-overturn]').forEach((b) => {
+    b.onclick = async () => {
+      b.disabled = true;
+      try { await api('/api/self-iterate/overturn', { ids: [Number(b.dataset.overturn)] }); toast(`#${b.dataset.overturn} 已推翻，回到待定，进下一张周卡`); renderSelfIter(); } catch (e) { toast(e.message); b.disabled = false; }
+    };
+  });
 }
 
 // ---------- 弹窗 ----------

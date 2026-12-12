@@ -83,7 +83,7 @@ related:
 | `mashu preset list [--json]` | 只读列出模型池预设（id、名字、CLI、模型、思考、账号、备选、哪些角色默认在用）；增删改在网页「模型池」页做 |
 | `mashu config export --out <文件> [--with-secrets]` / `import <文件> [--dry-run] [--yes]` / `migrate` | 主配置文件（`state/studio.json`）导出、差异预览导入与迁移；`--with-secrets` 交互输口令加密，默认省略密钥。详见 [平台说明](platforms.md) |
 | `mashu playbook list / show / check / commit / apply / restore` | 工作流管理；目标写 `film:<项目>`（项目默认工作流）、`template:<项目>/<id>`（项目专用模板，在 `<工程>/.mashu/playbooks/`）或 `template:<id>`（麻薯通用模板）。见 [项目资料制作规范](../workflows/project-assets.md) |
-| `mashu retro [项目]` / `mashu digest` / `mashu self-iterate …` | 复盘数据 / 简报数据 / 每日自迭代（`effects` 看采纳后的效果，`adopt/cover --signal` 写生效信号，SQL 信号支持 `{{default_session_budget}}` 动态阈值，`supersede <旧编号…> --by <新编号>` 关联被接替条目从接替条目落实时间起算） |
+| `mashu retro [项目]` / `mashu digest` / `mashu self-iterate …` | 复盘数据 / 简报数据 / 每日自迭代（`effects` 看采纳后的效果，`adopt/cover --signal` 写生效信号，SQL 信号支持 `{{default_session_budget}}` 动态阈值，`supersede <旧编号…> --by <新编号>` 关联被接替条目从接替条目落实时间起算）；**闭环（#55）**：`adopt` 必须带 `--feature "#N"` 或 `--commit <sha>`（调度器 / 规则类落实时还要 `--guard <守护文件>`，`guard-check <编号> [--red-at <修复提交>]` 验证守护在修复前会失败）；`link <编号> --feature/--commit/--guard/--guard-note/--scope/--route` 补挂号；`route <编号> --route 主脑\|用户` 改分流；`sync` 判落实；`weekly [--dry-run]` 周卡；`overturn <编号>` 推翻主脑的决定；`migrate-recur [--apply]` 把「复发：」链并回原条目；`ledger` 规则台账；`regress [场景] [--times 3]` 回归场景 pass^3；`rule add\|edit\|archive --file 守则.md …` 只能一行一行改规则；`list --scope/--stage/--route` 筛选） |
 
 ## 子脑
 
