@@ -80,6 +80,8 @@ DEFAULTS = dict(
     max_stages_per_film=0,        # 已废弃：项目与各账号均不限并发；留着兼容旧配置
     hotspot_lease_minutes=15,
     peer_wait_minutes=30,         # 点对点等待超时分钟数：超时先提示已超时，再过一拍自动清除
+    overlap_legacy_alerts=False,  # #57：True = 回到旧的「按 --touches 通配符重叠就提醒」（默认关：只在 git 真冲突时提醒）
+    overlap_check_minutes=15,     # #57：真冲突预演（git merge-tree）的间隔分钟数，按两个分支的 HEAD 对缓存
     scan_roots=['~/workspace'],   # 扫描未登记项目的根目录
     producer_idle_minutes=30,
     report_timeout_minutes=10,    # 上报在某一级停留超时后自动上交
@@ -7286,10 +7288,12 @@ def notify_post_done_activity(conn, f, key, *, reason='', actor='', cam=None, wa
         return False
     if seq_close_pending(data):
         return False
-    overlaps = _overlapping_active_crews(conn, f, key)
+    legacy = bool(cfg('overlap_legacy_alerts'))
+    overlaps = _overlapping_active_crews(conn, f, key) if legacy else []      # #57：默认不再附范围重叠，真冲突另有 overlap_conflict_tick
     ov_list = sorted(k for k, _, _ in overlaps)
     cam_id = int(cam['id']) if cam and cam.get('id') else 0
     now = time.time()
+    today = datetime.date.today().isoformat()
     mk = f'post_done_notified:{f["id"]}/{key}'
     raw_prev = meta_get(conn, mk) or ''
     prev = {}
@@ -7298,7 +7302,12 @@ def notify_post_done_activity(conn, f, key, *, reason='', actor='', cam=None, wa
             prev = json.loads(raw_prev)
         except ValueError:
             prev = {}
-    if prev:
+    if prev and not legacy and prev.get('day') == today:         # #57：同一功能一天最多一条
+        if cam_id > 0 and not int(prev.get('cam_id') or 0):
+            prev['cam_id'] = cam_id
+            meta_set(conn, mk, json.dumps(prev, ensure_ascii=False))
+        return False
+    if prev and legacy:
         prev_ov = set(prev.get('overlaps') or [])
         has_new_ov = bool(set(ov_list) - prev_ov)
         prev_cam = int(prev.get('cam_id') or 0)
@@ -7310,10 +7319,15 @@ def notify_post_done_activity(conn, f, key, *, reason='', actor='', cam=None, wa
                 prev['cam_id'] = cam_id
                 meta_set(conn, mk, json.dumps(prev, ensure_ascii=False))
             return False
-    meta_set(conn, mk, json.dumps(dict(ts=round(now, 2), cam_id=cam_id, overlaps=ov_list), ensure_ascii=False))
+    meta_set(conn, mk, json.dumps(dict(ts=round(now, 2), cam_id=cam_id, overlaps=ov_list, day=today), ensure_ascii=False))
     lbl = seq_label(f, key)
     num = seq_num(key)
     why_txt = f'被唤起（{reason[:120]}）' if reason else '仍有活跃会话'
+    if not legacy:
+        board_post(f, '调度器', f'{lbl} 已完成/归档后进入「收尾后追加中」（{why_txt}）。')
+        log_event(conn, 'post-done-followup', level='warn', film=f['id'], seq=key,
+                  camera=cam['id'] if cam else None, reason=reason[:200], actor=actor, overlaps=[])
+        return True
     ov_desc = '、'.join(f'#{seq_num(ok)}（{ow}）' for ok, ow, _ in overlaps)
     p_msg = (f'[收尾后追加中] {lbl} 原已完成/归档，现{why_txt}，状态已标为「收尾后追加中」。'
              + (f'与在跑功能 {ov_desc} 范围重叠，已同步提醒对方，请核对 .mashu/codex.md 分工避免撞车。' if overlaps else ''))
@@ -8750,6 +8764,10 @@ def digest_text(conn, since):
             f = film(conn, c['film_id'])
             stuck.append(f'{seq_label(f, c["seq_key"]) if f else c["seq_key"]} 的执行者「{c["name"]}」已跑 {mins:.0f} 分钟、'
                          f'{tok / 1e6:.1f}M token（中位约 22 分钟、9M）：让子脑核对阶段进度，是否该拆小或换方向')
+    n_ov = one(conn, 'SELECT COUNT(*) n FROM events WHERE kind="overlap-conflict" AND ts>?',
+               time.mktime(datetime.date.today().timetuple()))['n']
+    if n_ov:
+        stuck.append(f'今天有 {n_ov} 处合并预演发现的真冲突，已点对点交给涉及的执行者和子脑处理（不用用户动手）')
     out.append('5. 风险与停滞：' + ('无' if not stuck else ''))
     out += [f'   - {x}' for x in stuck[:15]]
     closed = rows(conn, 'SELECT * FROM reports WHERE answered_by="executive" AND closed_at>? AND kind NOT IN '
@@ -9692,11 +9710,165 @@ def launch_queue(conn):
                 meta_set(conn, f'qreason:{c["id"]}', f'只读名额已满 {r}/{r_max}')
             continue
         # 项目与各 CLI 账号均不设并行上限（用户 2026-11-30）：不再因单号上限排队，只统计在跑数量
-        for other, why in scope_conflicts(conn, f, c['seq_key']):
-            text = f'#{seq_num(c["seq_key"])} 与 #{seq_num(other)} 并行，{why}。请子脑更新 .mashu/codex.md 的分工。'
-            board_post(f, '调度器', text)
-            post(conn, 'system', f['id'], 'notice', text, target=f'producer:{f["id"]}')
+        confs = scope_conflicts(conn, f, c['seq_key'])
+        if confs and cfg('overlap_legacy_alerts'):
+            for other, why in confs:
+                text = f'#{seq_num(c["seq_key"])} 与 #{seq_num(other)} 并行，{why}。请子脑更新 .mashu/codex.md 的分工。'
+                board_post(f, '调度器', text)
+                post(conn, 'system', f['id'], 'notice', text, target=f'producer:{f["id"]}')
+        elif confs:
+            board_post(f, '调度器', _kickoff_overlap_line(f, c['seq_key'], confs))     # #57：只写协作板一行，不发频道、不发子脑
         launch(conn, c['id'])
+
+
+def _overlap_participants(conn, f):
+    """#57：同项目在写代码的执行者按功能分组：worktree 功能 → (key, 分支)；主目录功能合并成一个「主目录未提交改动」。"""
+    wts, main_keys, seen = [], [], set()
+    for c in rows(conn, 'SELECT * FROM cameras WHERE role="crew" AND film_id=? AND state IN ("running","idle") ORDER BY id', f['id']):
+        key = c.get('seq_key')
+        if not key or key in seen or not stage_writes(f, key, c['stage_no']):
+            continue
+        seen.add(key)
+        data = seq_state(f, key) or {}
+        wt = feature_worktree(data)
+        if wt and Path(wt['path']).is_dir():
+            wts.append((key, wt['branch']))
+        elif not wt and not data.get('workdir'):
+            main_keys.append(key)
+    return wts, main_keys
+
+
+def _overlap_pair_text(f, a_lbl, b_lbl, a_ref, b_ref, confs):
+    lines = [f'[真冲突预警] {a_lbl} 与 {b_lbl} 的改动合并预演（git merge-tree）有文本冲突，合回时会撞上：']
+    for c in confs[:6]:
+        spans = '、'.join(f'{a}-{b}' for a, b in c['lines']) or '行号未取到'
+        who = '，'.join(x for x in (f'{a_lbl} 最后改于 {c["a_commit"]}' if c.get('a_commit') else '',
+                                 f'{b_lbl} 最后改于 {c["b_commit"]}' if c.get('b_commit') else '') if x)
+        lines.append(f'- {c["file"]} 第 {spans} 行' + (f'（{who}）' if who else ''))
+    if len(confs) > 6:
+        lines.append(f'- …另有 {len(confs) - 6} 个文件')
+    lines.append(f'检查对象：{a_ref} ↔ {b_ref}。请两边用 `mashu send #N "…"` 对齐谁先合回，后合回的一方先合入最新代码并解冲突。')
+    return '\n'.join(lines)
+
+
+def _overlap_notify(conn, f, pair_key, involved, text, files):
+    """真冲突提醒：点对点发给当事执行者（peer_inbox）和子脑收件箱，不进项目频道、不弹给用户。"""
+    for key in involved:
+        cam = active_crew(conn, f['id'], key)
+        if cam:
+            conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (cam['id'], text))
+    conn.commit()
+    prod = active_producer(conn, f['id'])
+    if prod:
+        conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (prod['id'], text))
+        conn.commit()
+    else:      # 子脑不在线：攒着，下一拍有子脑时补上
+        bk = f'overlap_backlog:{f["id"]}'
+        try:
+            back = json.loads(meta_get(conn, bk) or '[]')
+        except ValueError:
+            back = []
+        back.append(text)
+        meta_set(conn, bk, json.dumps(back[-10:], ensure_ascii=False))
+    log_event(conn, 'overlap-conflict', level='warn', film=f['id'], pair=pair_key, involved=[str(k) for k in involved], files=files[:10])
+
+
+def overlap_conflict_tick(conn, force=False):
+    """#57：每 overlap_check_minutes 分钟（默认 15）用 git merge-tree 预演在跑功能之间、功能与 main 之间的合并，
+    只有出现文本冲突才提醒；按两个分支的 HEAD 对缓存，HEAD 不变不重算；同一对分支同一组冲突文件只提醒一次。
+    不进 /api/state 调用链。返回本拍新发出的提醒数。"""
+    if cfg('overlap_legacy_alerts'):
+        return 0
+    interval = max(0.0, float(cfg('overlap_check_minutes') or 15)) * 60
+    sent = 0
+    for f in films(conn):
+        ck = f'overlap_check_at:{f["id"]}'
+        now = time.time()
+        if not force and now - float(meta_get(conn, ck) or 0) < interval:
+            continue
+        meta_set(conn, ck, now)
+        bk = f'overlap_backlog:{f["id"]}'
+        prod = active_producer(conn, f['id'])
+        if prod:
+            try:
+                back = json.loads(meta_get(conn, bk) or '[]')
+            except ValueError:
+                back = []
+            if back:
+                for t in back:
+                    conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (prod['id'], t))
+                conn.commit()
+                meta_set(conn, bk, '[]')
+        root = f['path']
+        try:
+            base = wtree.repo_branch(root)
+            wts, main_keys = _overlap_participants(conn, f)
+        except Exception:
+            continue
+        if not base or (not wts):
+            continue
+        # 每个 (标签, 引用, 缓存签名, 涉及的功能) 先算一次 HEAD / 未提交快照
+        nodes = []
+        for key, br in wts:
+            rc, head, _ = wtree._git(root, 'rev-parse', br)
+            if rc or not wtree.ahead_count(root, br, base):
+                continue        # 还没有提交的功能不提醒
+            nodes.append(dict(lbl=f'#{seq_num(key)}', ref=br, sig=head, keys=[key]))
+        pairs = []
+        rc, base_head, _ = wtree._git(root, 'rev-parse', base)
+        if rc:
+            continue
+        base_node = dict(lbl=f'main（{base}）', ref=base, sig=base_head, keys=[])
+        for n in nodes:
+            pairs.append((n, base_node))
+        for i, n in enumerate(nodes):
+            for m in nodes[i + 1:]:
+                pairs.append((n, m))
+        if main_keys and nodes:
+            snap, tree = wtree.dirty_snapshot(root)
+            if snap:
+                mnode = dict(lbl='主目录未提交改动（' + '、'.join(f'#{seq_num(k)}' for k in main_keys) + '）', ref=snap,
+                             sig='dirty:' + tree, keys=list(main_keys))
+                for n in nodes:
+                    pairs.append((mnode, n))
+        for a, b in pairs:
+            pk = f'overlap_pair:{f["id"]}:{a["ref"] if not a["sig"].startswith("dirty:") else "main-dirty"}|{b["ref"]}'
+            sig = f'{a["sig"]}:{b["sig"]}'
+            try:
+                prev = json.loads(meta_get(conn, pk) or '{}')
+            except ValueError:
+                prev = {}
+            if prev.get('sig') == sig:
+                continue
+            confs = wtree.merge_conflicts(root, a['ref'], b['ref'])
+            if confs is None:
+                continue
+            files = sorted(c['file'] for c in confs)
+            csig = '|'.join(files)
+            rec = dict(sig=sig, files=files, notified=prev.get('notified', ''))
+            if confs and csig != prev.get('notified', ''):
+                text = _overlap_pair_text(f, a['lbl'], b['lbl'], a['ref'][:12], b['ref'][:12], confs)
+                _overlap_notify(conn, f, pk, a['keys'] + b['keys'], text, files)
+                rec['notified'] = csig
+                sent += 1
+            elif not confs:
+                rec['notified'] = ''
+            meta_set(conn, pk, json.dumps(rec, ensure_ascii=False))
+    return sent
+
+
+def _kickoff_overlap_line(f, key, confs):
+    """#57：开工时合成一行协作板消息：和哪些功能都在改哪些文件（范围声明相交只是「可能」，真冲突由 overlap_conflict_tick 判）。"""
+    peers, files = [], []
+    for other, why in confs:
+        peers.append(f'#{seq_num(other)}')
+        tail = why.split('：', 1)[1] if '：' in why else ''
+        for part in tail.split(' ↔ '):
+            part = part.strip()
+            if part and part not in files:
+                files.append(part)
+    what = '、'.join(files[:3]) if files else '各自声明的范围'
+    return f'#{seq_num(key)} 开工，和 {" ".join(dict.fromkeys(peers))} 都在改 {what}，分工见法典（有真冲突会另行提醒）。'
 
 
 def _check_lock_busy(lock_path='/tmp/mashu-check.lock'):
@@ -9818,6 +9990,7 @@ def _tick(conn, steps=None):
         steps['handle_wrap'] = time.time() - s_wrap
     _run('crew_linger_guard', crew_linger_guard, conn)
     _run('post_done_guard', post_done_activity_guard, conn, alive)
+    _run('overlap_conflicts', overlap_conflict_tick, conn)      # #57：真冲突预演，每 15 分钟一次
     _run('bg_done_wake', bg_done_wake, conn, alive)
     _run('idle_nudge_tick', idle_nudge_tick, conn, alive)
     _run('adapters_tick', adapters_tick, conn, threaded=ADAPTER_THREADED)
@@ -13447,8 +13620,10 @@ def edit_guard(conn, c, f, fp):
         if denied:
             return denied
     owner = path_owner(conn, f, rel, key)
-    if owner and _should_remind_edit(conn, f['id'], key, rel, owner):
-        owner_wt = bool(feature_worktree(seq_state(f, owner)))
+    owner_wt = bool(feature_worktree(seq_state(f, owner))) if owner else False
+    # #57：只有两边在同一个检出目录（主目录）里改同一个文件才算真共享工作区；不同 worktree 之间各改各的，真冲突由 overlap_conflict_tick 判
+    shared_checkout = not in_worktree and not owner_wt
+    if owner and (shared_checkout or cfg('overlap_legacy_alerts')) and _should_remind_edit(conn, f['id'], key, rel, owner):
         if in_worktree or owner_wt:
             me_lbl = f'#{seq_num(key)}（worktree）' if in_worktree else f'#{seq_num(key)}'
             ow_lbl = f'#{seq_num(owner)}（worktree）' if owner_wt else f'#{seq_num(owner)}'

@@ -836,7 +836,10 @@ class TestStudio(Base):
         self.tick()
         self.assertEqual(self.cam(a['id'])['state'], 'running')
         self.assertEqual(self.cam(b['id'])['state'], 'running')
-        self.assertEqual(len(studio.rows(self.conn, 'SELECT id FROM messages WHERE target="producer:builda" AND text LIKE "%改动范围重叠%"')), 1)
+        # #57：开工只在协作板写一行，不发子脑 / 项目频道消息
+        self.assertEqual(len(studio.rows(self.conn, 'SELECT id FROM messages WHERE target="producer:builda" AND text LIKE "%范围重叠%"')), 0)
+        board, _ = studio.board_page(self.film, None, 20)
+        self.assertEqual(len([e for e in board if e['author'] == '调度器' and '开工' in e['text']]), 1)
         for cam in (a, b):
             context = self.hook('hook-prompt', cam, {})
             for expected in ('mashu/studio.py', '#' + str(studio.seq_num(ka)), '#' + str(studio.seq_num(kb))):
@@ -848,7 +851,10 @@ class TestStudio(Base):
         self.assertLess(message.count('甲'), 321)
         self.assertNotIn('接口约定', self.hook('hook-prompt', b, {}))
         self.tick(2)
-        prod = studio.active_producer(self.conn, 'builda')
+        # #57：开工不再发子脑消息，子脑不会被拉起；这里显式给子脑一条消息把它叫起来，再看它能读到协作板
+        studio.post(self.conn, 'executive', 'builda', 'chat', '看一下协作板', target='producer:builda')
+        self.tick(2)
+        prod = wait_for(lambda: studio.active_producer(self.conn, 'builda'))
         self.assertIn('协作板', self.hook('hook-prompt', prod, {}))
         self.cli(a, 'peer', kb, '请复核签名')
         self.assertIn('请复核签名', self.hook('hook-prompt', b, {}))

@@ -247,8 +247,9 @@ class TestPostDoneFollowupDedupe(SelfIter1201Base):
 
         evs = studio.rows(self.conn, 'SELECT * FROM events WHERE kind="post-done-followup" AND seq_key=?', k1)
         self.assertEqual(len(evs), 1)
+        # #57：收尾后追加中只写协作板和事件，不再发子脑 / 项目频道消息
         p_msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target="producer:demo" AND text LIKE "%收尾后追加中%"')
-        self.assertEqual(len(p_msgs), 1)
+        self.assertEqual(len(p_msgs), 0)
 
 
 if __name__ == '__main__':

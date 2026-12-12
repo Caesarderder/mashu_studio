@@ -176,27 +176,18 @@ class TestWorktreeEditGuardAndCooldown(ParallelWorktreeCollabBase):
         extra_b = studio.seq_state(f, kb)['claims'].get('extra') or []
         self.assertIn('src/shared.py', extra_b)
 
-        # 且在协作板写入一条带跨 worktree 对齐建议的提醒
+        # #57：不同检出目录（worktree ↔ 主目录）之间不再发写入提醒，真冲突由 overlap_conflict_tick 用 git merge-tree 判
         entries, _ = studio.board_page(f, None, 20)
-        reminds = [e for e in entries if e['author'] == '写入提醒']
-        self.assertEqual(len(reminds), 1)
-        self.assertIn(f'#{studio.seq_num(kb)}（worktree）正在编辑 src/shared.py', reminds[0]['text'])
-        self.assertIn(f'mashu send #{studio.seq_num(ka)}', reminds[0]['text'])
-        self.assertIn('避免合回冲突', reminds[0]['text'])
+        self.assertEqual([e for e in entries if e['author'] == '写入提醒'], [])
 
         # 3) B 在 worktree 内编辑非重叠声明外文件 README.md：补记 claims.extra，不发冗余写入提醒
         self.assertIsNone(studio.edit_guard(self.conn, cb, f, wt_b / 'README.md'))
         self.assertIn('README.md', studio.seq_state(f, kb)['claims'].get('extra') or [])
-        entries_after, _ = studio.board_page(f, None, 20)
-        self.assertEqual(len([e for e in entries_after if e['author'] == '写入提醒']), 1)
 
-        # 4) 反向：主目录 A 编辑与 worktree B 声明范围重叠的文件 src/feat_b.py → 提醒标注对方为（worktree）
+        # 4) 反向：主目录 A 编辑与 worktree B 声明范围重叠的文件 src/feat_b.py → 同样不提醒
         self.assertIsNone(studio.edit_guard(self.conn, ca, f, self.repo / 'src/feat_b.py'))
         entries_rev, _ = studio.board_page(f, None, 20)
-        reminds_rev = [e for e in entries_rev if e['author'] == '写入提醒']
-        self.assertEqual(len(reminds_rev), 2)
-        self.assertIn(f'#{studio.seq_num(kb)}（worktree）', reminds_rev[-1]['text'])
-        self.assertIn(f'mashu send #{studio.seq_num(kb)}', reminds_rev[-1]['text'])
+        self.assertEqual([e for e in entries_rev if e['author'] == '写入提醒'], [])
 
         # 5) worktree 内和主目录里的受保护文件（.mashu/codex.md、state.json、acceptance.json）均照常被拦截
         (wt_b / '.mashu').mkdir(parents=True, exist_ok=True)

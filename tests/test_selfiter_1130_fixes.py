@@ -510,17 +510,16 @@ class TestPostDoneFollowupAndExitBeforeArchive(SelfIter1130Base):
             self.assertEqual(studio.auto_archive_tick(self.conn), [])
             self.assertIn('没有可归档', studio.archive_all_done(self.conn, 'demo'))
 
-        # 用户给已完成功能 k1 发消息 → 通知子脑和范围重叠的执行者 c2（peer_inbox + 频道 + 协作板）
+        # 用户给已完成功能 k1 发消息 → #57：只写事件和协作板，不附范围重叠，不发子脑 / 频道消息，也不打扰声明范围重叠的执行者 c2
         studio.user_chat(self.conn, f'demo/{k1}', '顺便改成横屏', f'crew:demo/{k1}')
         p_msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target="producer:demo" AND text LIKE "%收尾后追加中%"')
-        self.assertEqual(len(p_msgs), 1)
-        self.assertIn(f'#{studio.seq_num(k2)}', p_msgs[0]['text'])
-        peer_in = studio.rows(self.conn, 'SELECT * FROM peer_inbox WHERE camera_id=?', c2['id'])
-        self.assertEqual(len(peer_in), 1)
-        self.assertIn('收尾后追加提醒', peer_in[0]['text'])
+        self.assertEqual(len(p_msgs), 0)
+        self.assertEqual(studio.rows(self.conn, 'SELECT * FROM peer_inbox WHERE camera_id=?', c2['id']), [])
         ev_f = studio.one(self.conn, 'SELECT * FROM events WHERE kind="post-done-followup" AND seq_key=?', k1)
         self.assertIsNotNone(ev_f)
-        self.assertEqual(json.loads(ev_f['detail'])['overlaps'], [k2])
+        self.assertEqual(json.loads(ev_f['detail'])['overlaps'], [])
+        board, _ = studio.board_page(f, None, 20)
+        self.assertTrue(any('收尾后追加中' in e['text'] for e in board))
 
         # 手动归档 k1 前确认会话已退出（c1 状态变为 ended 后才归档）
         studio.web_seq_action(self.conn, f, k1, 'archive', {})

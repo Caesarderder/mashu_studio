@@ -224,7 +224,7 @@ related:
   - **防漏判与网页直开兜底**：子脑执行 `mashu new-feature` 未传 `--worktree` 但存在范围重叠、命中热点或任一方未声明范围时，CLI 文本与 `--json`（`worktree_advice`）会输出建议并在开工审批卡写明工作区模式，不硬性拦截；用户从网页直开功能且项目已有在跑会话时，系统自动通知子脑核对 `.mashu/codex.md` 分工与后续隔离策略。
 - **跨 worktree 协同与防合回冲突（最佳实践）**：
   - **通信全程互通**：主目录与 worktree 共享同一份工程法典（`.mashu/codex.md`）、协作板（`.mashu/board.jsonl`，`mashu sync` / `mashu send @crew`）和点对点 CLI（`mashu send #N`）。`parallel_roster` 会标注每个活跃会话的模式（`[主目录]` 或 `[worktree: mashu/<key>]`），方便团队感知隔离状态。
-  - **实时范围追踪与对齐提醒**：`edit_guard` 对 worktree 内写入同样生效——受保护文件（`.mashu/codex.md`、`state.json`、`acceptance.json`）照常拦截；修改声明外文件自动补记进本功能 `claims.extra`；不给隔离 worktree 误加主目录 `take_hotspot` 硬锁，但在与其他活跃会话范围重叠时往协作板写带「跨 worktree 对齐接口」提示的提醒（按 `(功能, 文件, 对方)` 15 分钟冷却去重防刷屏）。
+  - **实时范围追踪与对齐提醒**：`edit_guard` 对 worktree 内写入同样生效——受保护文件（`.mashu/codex.md`、`state.json`、`acceptance.json`）照常拦截；修改声明外文件自动补记进本功能 `claims.extra`；不给隔离 worktree 误加主目录 `take_hotspot` 硬锁，写入提醒只在两边都在主目录（同一检出）改同一文件时往协作板写（按 `(功能, 文件, 对方)` 15 分钟冷却去重）；不同 worktree 之间不发。**真冲突提醒（#57）**：tick 里每 `overlap_check_minutes`（默认 15）分钟用 `git merge-tree` 预演在跑功能之间、功能与 main 之间、主目录未提交改动与 worktree 分支之间的合并，按两个分支的 HEAD 对缓存；只有出现文本冲突才点对点发给当事执行者（peer_inbox）和子脑收件箱（写清文件、行号、最后改动提交号），同一对分支同一组冲突只发一次，不进项目频道，简报里只有一行计数。开工时不再逐对提醒，只往协作板写一行「#N 开工，和 #A #B 都在改某文件」。配置 `overlap_legacy_alerts=true` 可回到旧的「声明范围通配符重叠就提醒」。
   - **合回前防冲突**：改共享接口、数据结构或公共契约时主动发 `mashu send @crew`，收到重叠提醒先 `mashu send #N` 点对点对齐再继续改，把冲突消灭在 `finish` rebase 之前。
 - **怎么定**：
   - 开功能时 `mashu new-feature … --worktree`；
