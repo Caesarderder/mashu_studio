@@ -127,6 +127,7 @@ DEFAULTS = dict(
     release_load_poll_seconds=60,  # 等待期间每隔多久看一次 load
     release_flaky_max_failures=2,  # 单测失败用例 ≤ 这个数时，逐个单独连跑 release_flaky_runs 次分清「稳定失败 / 偶发」
     release_flaky_runs=3,
+    release_check_reuse_hours=12,  # #53 #242 同一个 sha 上次 check.sh 全量通过、只因测速失败重发时，这么久内沿用通过结果只重跑测速（0 = 不沿用）
     disk_check_minutes=10,         # #53 调度器每隔多久查一次麻薯工作区所在分区余量
     disk_warn_gb=15,               # 低于它：给主脑发一条通报（每档每天一次），列出可清理目录
     disk_critical_gb=5,            # 低于它：暂停拉起新会话、提醒在跑的执行者别写大文件、清理白名单目录
@@ -8084,6 +8085,13 @@ def feature_commit_entries(f, key, since=None, deep=True):
         args = ['log', '--format=%H\t%s', '-F', f'--grep={tag}']
         if since:
             args.append(f'--since={since}')
+        by_tag = None if since else repo_commit_index(repo)       # #241：按仓库 HEAD 增量维护的索引，不再逐功能 git log
+        if by_tag is not None:
+            for sha, subj in by_tag.get(tag_inner, ()):
+                if sha not in seen_sha:
+                    seen_sha.add(sha)
+                    entries.append((repo, sha, subj))
+            continue
         for line in git(repo, *args, check=False).splitlines():
             if not line.strip() or '\t' not in line:
                 continue
@@ -8264,6 +8272,151 @@ def _repo_head_sig(repo):
 def _commits_sig(repos):
     sig = tuple((str(r), _repo_head_sig(r)) for r in repos)
     return None if any(h is None for _, h in sig) else sig
+
+
+# ---------- #53 事故 #39 #241：带功能标签的提交按仓库 HEAD 增量维护 ----------
+# 旧做法：每个功能每次 HEAD 变了都对每个仓库跑一遍 `git log --grep=<标签>`（要扫全部历史），main 前进一个提交，
+# 几十个功能就是几十次全历史扫描，发布后第一次请求 5 秒以上（12-12 73ce6c5 两次被拦）。
+# 现在：每个仓库只维护一份「标签 → 提交」索引，落盘；HEAD 前进时只 `git log 旧HEAD..新HEAD` 取新增的，
+# 各功能按标签在内存里筛，git 调用次数与功能数无关。旧 HEAD 不是新 HEAD 的祖先（改写历史）才全量重建。
+_COMMIT_INDEX = {}           # str(repo) -> dict(head, entries=[(sha, subj)…] 新的在前, by_tag={标签: [(sha, subj)…]})
+_COMMIT_INDEX_LOCK = threading.RLock()
+_COMMIT_INDEX_TICK = {'at': 0.0}
+_COMMIT_INDEX_TICK_SECONDS = 5
+
+
+def _commit_index_file(repo):
+    return HOME / 'cache' / 'commit-index' / (hashlib.sha1(str(repo).encode()).hexdigest()[:16] + '.json')
+
+
+def _index_by_tag(entries):
+    by_tag = {}
+    for sha, subj in entries:
+        for tag in dict.fromkeys(docs.TAG.findall(subj)):
+            by_tag.setdefault(tag, []).append((sha, subj))
+    return by_tag
+
+
+def _tagged_log_lines(out):
+    res = []
+    for line in (out or '').splitlines():
+        if '\t' not in line:
+            continue
+        sha, subj = line.split('\t', 1)
+        if docs.TAG.search(subj):
+            res.append((sha, subj))
+    return res
+
+
+def _commit_index_load(repo):
+    k = str(repo)
+    if k in _COMMIT_INDEX:
+        return _COMMIT_INDEX[k]
+    try:
+        d = json.loads(_commit_index_file(repo).read_text())
+        if d.get('repo') == k and d.get('head'):
+            entries = [(a, b) for a, b in d['entries']]
+            _COMMIT_INDEX[k] = dict(head=d['head'], entries=entries, by_tag=_index_by_tag(entries))
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return _COMMIT_INDEX.get(k)
+
+
+def _commit_index_save(repo, ent):
+    try:
+        f = _commit_index_file(repo)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_name(f'.{f.name}.{os.getpid()}.{threading.get_ident()}.tmp')
+        tmp.write_text(json.dumps(dict(repo=str(repo), head=ent['head'], entries=ent['entries']), ensure_ascii=False))
+        os.replace(tmp, f)
+    except Exception:
+        pass
+
+
+def repo_commit_index(repo):
+    """返回仓库当前 HEAD 下 {标签: [(sha, subj)…]}（新的在前）；HEAD 没变不起 git，前进了只取新增，读不出 HEAD / git 出错返回 None（调用方退回逐功能 git log）。"""
+    repo = Path(repo)
+    head = _repo_head_sig(repo)
+    if head is None:
+        rc, out, _ = _git_output(repo, 'rev-parse', 'HEAD')
+        head = out if rc == 0 and out else None
+    if head is None:
+        return None
+    with _COMMIT_INDEX_LOCK:
+        ent = _commit_index_load(repo)
+        if ent is not None and ent['head'] == head:
+            _trace_cache('commit_index', True)
+            return ent['by_tag']
+        t0 = time.time()
+        entries = None
+        if ent is not None:
+            rc, _, _ = _git_output(repo, 'merge-base', '--is-ancestor', ent['head'], head)
+            if rc == 0:
+                rc, out, _ = _git_output(repo, 'log', '--format=%H\t%s', f'{ent["head"]}..{head}', timeout=60)
+                if rc == 0:
+                    entries = _tagged_log_lines(out) + ent['entries']
+        if entries is None:
+            rc, out, _ = _git_output(repo, 'log', '--format=%H\t%s', head, timeout=120)
+            if rc != 0:
+                return None
+            entries = _tagged_log_lines(out)
+        ent = dict(head=head, entries=entries, by_tag=_index_by_tag(entries))
+        _COMMIT_INDEX[str(repo)] = ent
+        _commit_index_save(repo, ent)
+        _trace_cache('commit_index', False, time.time() - t0)
+        return ent['by_tag']
+
+
+def commit_index_tick(force=False):
+    """调度器每拍调用：已建过索引的仓库 HEAD 动了（合并、提交）就立刻增量更新，请求线程来时已是最新。只读 .git 里的几个小文件，HEAD 没动不起 git。"""
+    now = time.time()
+    if not force and now - _COMMIT_INDEX_TICK['at'] < _COMMIT_INDEX_TICK_SECONDS:
+        return 0
+    _COMMIT_INDEX_TICK['at'] = now
+    done = 0
+    with _COMMIT_INDEX_LOCK:
+        for k in list(_COMMIT_INDEX):
+            repo = Path(k)
+            if not repo.is_dir():
+                _COMMIT_INDEX.pop(k, None)
+                continue
+            head = _repo_head_sig(repo)
+            if head is not None and head != _COMMIT_INDEX[k]['head'] and repo_commit_index(repo) is not None:
+                done += 1
+    return done
+
+
+def commit_index_safe():
+    try:
+        return commit_index_tick()
+    except Exception:
+        return 0
+
+
+def prewarm_feature_commits(conn):
+    """发布切换后（和服务启动时）预热：先把各仓库提交索引追到最新 HEAD，再把每个功能的提交列表重新算好（不看旧缓存新不新）并落盘，
+    用户发布后第一次打开网页直接命中缓存。出错只是少预热。返回预热的功能数。"""
+    n = 0
+    try:
+        commit_index_tick(force=True)
+        _git_disk_load()
+        for f in films(conn):
+            for s in sequences(conn, f):
+                key = s['key']
+                data = seq_state(f, key) or {}
+                if any(st.get('commits') for st in data.get('stages', [])):
+                    continue                                            # 阶段里已记提交的功能不走 git
+                ck = (f['id'], key, False)
+                sig = _commits_sig(feature_git_repos(f, key, deep=False))
+                val = [x[0] for x in feature_commits(f, key, deep=False)]
+                _FEATURE_COMMITS_CACHE[ck] = (time.time(), val)
+                if sig is not None:
+                    _FEATURE_COMMITS_SIG[ck] = sig
+                n += 1
+        _git_disk_save()
+    except Exception:
+        pass
+    return n
 
 
 def _commits_unchanged_since(ck, f, key):
@@ -10782,6 +10935,7 @@ def _tick(conn, steps=None):
     _run('release_intent', release_intent_safe, conn)          # #110：麻薯功能合入 main 后替主脑请发布（每个 HEAD 一次）
     _run('release_deferred', release_deferred_safe, conn)      # #53：负载高推迟的发布，降下来后自动重试一次
     _run('disk_guard', disk_guard_safe, conn)                  # #53：磁盘余量两档预警
+    _run('commit_index', commit_index_safe)                    # #53 #241：main / worktree HEAD 动了就增量更新提交索引
     _run('triage_reports', triage_reports, conn)
     _run('done_notice_close', auto_close_done_notices, conn)   # #114：完成通报满 2 小时无未结请求、无活动会话则自动结案
     _run('stale_blocking_tick', stale_blocking_tick, conn)
@@ -16145,13 +16299,20 @@ for _name in ('alive_panes', 'live_replies', 'seq_state', 'all_feature_commits',
                         phases[_n] = round(phases.get(_n, 0.0) + _dt, 3)
             return _w
         setattr(studio, _name, _make(_name, _orig))
+_tr = studio._StateTrace() if hasattr(studio, '_StateTrace') else None      # 线上旧版本没有插桩：缓存命中数留空
+if _tr is not None:
+    studio._STATE_TRACE.cur = _tr
 t = time.time()
 studio.status_data(conn)
 st_s = round(time.time() - t, 3)
+if _tr is not None:
+    studio._STATE_TRACE.cur = None
 inner = sum(v for k, v in phases.items() if k not in ('import', 'db'))
 phases['other'] = round(max(0.0, st_s - inner), 3)
 print('MASHU_STATUS_SECONDS=' + json.dumps(st_s))
 print('MASHU_STATUS_PHASES=' + json.dumps(phases, ensure_ascii=False))
+if _tr is not None:
+    print('MASHU_STATUS_CACHE=' + json.dumps(_tr.cache, ensure_ascii=False))
 '''
 
 _PROBE_ENV_DROP = ('MASHU_SESSION', 'MASHU_ROLE', 'MASHU_NAME', 'MASHU_FILM', 'MASHU_SEQ', 'MASHU_SEQ_DIR',
@@ -16195,13 +16356,13 @@ def _run_probe_once(code_dir, ph, limit):
     except subprocess.TimeoutExpired:
         l1, l5, l15, ncpu = _system_load()
         return dict(status='slow', seconds=None, error=f'超过 {cap}s 没返回',
-                    load=[l1, l5, l15] if l1 is not None else None, load1=l1, ncpu=ncpu, phases={})
+                    load=[l1, l5, l15] if l1 is not None else None, load1=l1, ncpu=ncpu, phases={}, cache={})
     l1, l5, l15, ncpu = _system_load()
     load = [l1, l5, l15] if l1 is not None else None
     m = re.search(r'MASHU_STATUS_SECONDS=([0-9.]+)', proc.stdout or '')
     if proc.returncode != 0 or not m:
         tail = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-1200:]
-        return dict(status='error', seconds=None, error=acct.redact(tail), load=load, load1=l1, ncpu=ncpu, phases={})
+        return dict(status='error', seconds=None, error=acct.redact(tail), load=load, load1=l1, ncpu=ncpu, phases={}, cache={})
     secs = float(m.group(1))
     phases = {}
     pm = re.search(r'MASHU_STATUS_PHASES=(\{[^\n]*\})', proc.stdout or '')
@@ -16212,8 +16373,17 @@ def _run_probe_once(code_dir, ph, limit):
                 phases = got
         except ValueError:
             pass
+    cache = {}
+    cm = re.search(r'MASHU_STATUS_CACHE=(\{[^\n]*\})', proc.stdout or '')
+    if cm:
+        try:
+            got = json.loads(cm.group(1))
+            if isinstance(got, dict):
+                cache = got
+        except ValueError:
+            pass
     return dict(status='pass' if secs <= limit else 'slow', seconds=secs, error='',
-                load=load, load1=l1, ncpu=ncpu, phases=phases)
+                load=load, load1=l1, ncpu=ncpu, phases=phases, cache=cache)
 
 
 def _record_state_probe(home, sha, run, limit, *, verdict=None, baseline=None, retest=None):
@@ -16255,7 +16425,7 @@ def _record_state_probe(home, sha, run, limit, *, verdict=None, baseline=None, r
                         and hist_baseline is not None and hist_baseline > 0 and secs > hist_baseline * 2.0)
             detail = {k: v for k, v in dict(
                 sha=(sha or '')[:12], status=run['status'], seconds=secs, limit=limit,
-                load=run.get('load'), load1=l1, ncpu=ncpu, phases=run.get('phases') or None,
+                load=run.get('load'), load1=l1, ncpu=ncpu, phases=run.get('phases') or None, cache=run.get('cache') or None,
                 baseline_seconds=hist_baseline, warn=warn,
                 verdict=verdict or None, baseline=baseline, retest=retest,
             ).items() if v is not None}
@@ -16290,7 +16460,7 @@ def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None
     limit = float(cfg('release_status_max_seconds') if limit is None else limit)
     target_sha = sha or git_head(code_dir) or ''
     res = dict(status='off', seconds=None, limit=limit, error='', code=str(code_dir), sha=target_sha[:12],
-               load=None, load1=None, ncpu=os.cpu_count() or 1, phases={},
+               load=None, load1=None, ncpu=os.cpu_count() or 1, phases={}, cache={},
                verdict='', baseline=None, retest=None, baseline_seconds=None, warn=False)
     if limit <= 0:
         return res
@@ -16325,6 +16495,10 @@ def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None
         if cache_src.is_file():
             (ph / 'cache').mkdir(exist_ok=True)
             shutil.copy2(cache_src, ph / 'cache' / 'feature-git.json')
+        idx_src = home / 'cache' / 'commit-index'              # #241：按仓库 HEAD 增量的提交索引也带上（线上一直是热的）
+        if idx_src.is_dir():
+            (ph / 'cache').mkdir(exist_ok=True)
+            shutil.copytree(idx_src, ph / 'cache' / 'commit-index')
         copy_s = round(time.time() - t_copy, 3)
 
         r1 = None
@@ -16336,7 +16510,7 @@ def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None
             r1 = _run_probe_once(code_dir, ph, limit)
         r1['phases']['copy'] = copy_s
         res.update(status=r1['status'], seconds=r1['seconds'], error=r1['error'],
-                   load=r1['load'], load1=r1['load1'], ncpu=r1['ncpu'], phases=r1['phases'])
+                   load=r1['load'], load1=r1['load1'], ncpu=r1['ncpu'], phases=r1['phases'], cache=r1.get('cache') or {})
 
         # #74：测速超限时，用同一份只读数据副本测线上版本作基线，再复测目标版本一次；5s 线不放宽
         if r1['status'] == 'slow':
@@ -16352,9 +16526,9 @@ def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None
                 b1 = _run_probe_once(b_code, ph, limit)
                 r2 = _run_probe_once(code_dir, ph, limit)
                 res['baseline'] = dict(sha=b_sha[:12], status=b1['status'], seconds=b1['seconds'],
-                                       load=b1['load'], phases=b1['phases'], error=b1['error'])
+                                       load=b1['load'], phases=b1['phases'], cache=b1.get('cache') or {}, error=b1['error'])
                 res['retest'] = dict(status=r2['status'], seconds=r2['seconds'],
-                                     load=r2['load'], phases=r2['phases'], error=r2['error'])
+                                     load=r2['load'], phases=r2['phases'], cache=r2.get('cache') or {}, error=r2['error'])
                 if b1['status'] == 'slow':
                     res['verdict'] = '新旧都慢'
                 elif b1['status'] == 'pass' and r2['status'] == 'slow':
@@ -16495,6 +16669,7 @@ def _probe_gate(code_dir, target_sha, cur_sha=None):
                                         'status_seconds': r['seconds'], 'limit': r['limit'],
                                         'check_output': r['error'], 'verdict': r.get('verdict'),
                                         'load': r.get('load'), 'ncpu': r.get('ncpu'), 'phases': r.get('phases'),
+                                        'cache': r.get('cache'),
                                         'baseline': r.get('baseline'), 'retest': r.get('retest'),
                                         'auto_retest': auto_retest})
     return r
@@ -16635,6 +16810,50 @@ def _temp_worktree(repo, target_sha):
         _git_output(repo, 'worktree', 'prune')
 
 
+# ---------- #53 事故 #39 #242：同一个 sha 只因测速失败重发，不重跑全量单测 ----------
+# check.sh 全量要十几分钟，发布又常因测速失败重发（12-12 73ce6c5 两次）。同一个提交号的代码就是同一份代码：
+# 上次 check.sh 退出码 0 就记下来，重发时在有效期内沿用，只重跑测速。上次单测失败、sha 变了、过期了，都照旧重跑全量。
+def _check_pass_file():
+    return HOME / 'release-check-pass.json'
+
+
+def _check_pass_read():
+    try:
+        d = json.loads(_check_pass_file().read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def release_check_reusable(target_sha):
+    """目标 sha 上次 check.sh 全量通过且没过期：返回 dict(at, secs, age)，否则 None。"""
+    hours = float(cfg('release_check_reuse_hours') or 0)
+    if hours <= 0 or not target_sha:
+        return None
+    rec = _check_pass_read().get(target_sha)
+    if not isinstance(rec, dict) or rec.get('rc') != 0:
+        return None
+    age = time.time() - float(rec.get('ts') or 0)
+    if age < 0 or age > hours * 3600:
+        return None
+    return dict(at=rec.get('at'), secs=rec.get('secs'), age=int(age))
+
+
+def release_check_remember(target_sha, secs):
+    """check.sh 全量通过后记一笔（只存通过的；最多留 20 个 sha）。写不了只是下次不沿用。"""
+    try:
+        d = _check_pass_read()
+        d[target_sha] = dict(rc=0, ts=time.time(), at=now_iso(), secs=round(secs, 1))
+        for k in sorted(d, key=lambda x: float((d[x] or {}).get('ts') or 0))[:-20]:
+            d.pop(k, None)
+        HOME.mkdir(parents=True, exist_ok=True)
+        tmp = _check_pass_file().with_name(f'.release-check-pass.{os.getpid()}.tmp')
+        tmp.write_text(json.dumps(d, ensure_ascii=False))
+        os.replace(tmp, _check_pass_file())
+    except OSError:
+        pass
+
+
 CHECK_QUEUE_MAX_SECONDS = 3600     # 排队等全机测试锁最多等这么久，再久就当「检查没排上」报失败（不算检查超时）
 
 
@@ -16701,15 +16920,20 @@ def _run_release_check(repo, target_sha, cur_sha=None):
     """完整检查（mashu release）：目标提交的 .mashu/check.sh（单测 + 知识地图）+ 状态接口测速。"""
     with _temp_worktree(repo, target_sha) as wt:
         check_sh = wt / '.mashu' / 'check.sh'
-        combined, skipped = '', True
+        combined, skipped, reused = '', True, None
         if check_sh.is_file():
             skipped = False
+            reused = release_check_reusable(target_sha)
+        if check_sh.is_file() and reused:
+            combined = f'沿用 {reused["age"] // 60} 分钟前同一提交（{target_sha[:7]}）check.sh 全量通过的结果，未重跑单测'
+        elif check_sh.is_file():
             env = {k: v for k, v in os.environ.items()
                    if k not in _PROBE_ENV_DROP + ('MASHU_TMUX', 'MASHU_TMUX_SOCKET')}
             env['MASHU_STATE_PROBE'] = 'skip'   # 测速由下面的门禁用真实数据跑，check.sh 里不重复
             env['MASHU_AGY_HOOKS'] = str(wt.parent / 'agy-hooks.json')
             env['MASHU_GEMINI_HOME'] = str(wt.parent / 'gemini-cli')
             timeout_s = max(60, int(cfg('check_timeout_minutes') * 60))
+            t_check = time.time()
             try:
                 rc, c_out, c_err = run_check_script(check_sh, wt, env, timeout_s, started_file=wt.parent / 'check-started')
             except CheckScriptTimeout as exc:
@@ -16730,9 +16954,10 @@ def _run_release_check(repo, target_sha, cur_sha=None):
                 fail('check_failed', msg, fix='修复失败项并提交后再运行 mashu release', exit_code=EXIT_RULE,
                      data={'sha': target_sha, 'check_output': tail, 'failures': fails, 'log_path': log,
                            'returncode': proc.returncode, 'flaky': flaky})
+            release_check_remember(target_sha, time.time() - t_check)     # 通过才记；后面测速失败重发时沿用
         probe = _probe_gate(wt, target_sha, cur_sha=cur_sha)
         return dict(checked=not skipped, skipped=skipped, output=combined[-2000:], probe=probe,
-                    status_seconds=probe['seconds'])
+                    status_seconds=probe['seconds'], check_reused=reused)
 
 
 INVARIANTS_FILE = '.mashu/invariants.json'
@@ -16811,7 +17036,9 @@ def release_gate(repo, target_sha, cur_sha, *, full, wait_load=True):
             ran.append(f'等负载降下来 {int(w["waited"])}s')
     if full:
         chk = _run_release_check(repo, target_sha, cur_sha=cur_sha)
-        (skipped if chk['skipped'] else ran).append('check.sh（单测、知识地图）')
+        (skipped if chk['skipped'] else ran).append(
+            'check.sh（单测、知识地图）' if not chk.get('check_reused')
+            else f'check.sh（沿用 {chk["check_reused"]["age"] // 60} 分钟前同一提交的通过结果，只重跑了测速）')
         probe = chk['probe']
     else:
         _assert_compiles(repo, target_sha)
@@ -17293,6 +17520,7 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
             prov = release_provenance(repo, cur_sha, target_sha)
             before = _state_counts(conn)
             _checkout_runtime(repo, rdir, target_sha)
+            prewarm_feature_commits(conn)        # #53 #241：发布切换后预热提交缓存（落盘），新服务起来第一次请求直接命中
             ts = now_iso()
             now_ts = time.time()
             unchanged = bool(cur_sha) and cur_sha == target_sha
@@ -17453,7 +17681,7 @@ def record_release_failure(conn, *, sha='', rollback_sha='', source='probe', cod
                            step='', actor=None, entry=None, rollback=None,
                            cold=None, cached=None, attempts=None,
                            status_seconds=None, limit=None, cold_limit=None,
-                           load=None, ncpu=None, phases=None, baseline=None, retest=None, verdict=None,
+                           load=None, ncpu=None, phases=None, cache=None, baseline=None, retest=None, verdict=None,
                            lock_wait=None, lock_holder=None, first_tick=None,
                            failures=None, log_path=None, diag_path=None, flaky=None, auto_retest=None):
     """#97 统一失败处理入口：发布前测速（state_probe / release_gate）与上线后自检（release_health）的所有失败与超时分支共用。
@@ -17479,6 +17707,10 @@ def record_release_failure(conn, *, sha='', rollback_sha='', source='probe', cod
         cold_secs = [cold]
     if cached is not None and not cached_secs:
         cached_secs = [cached]
+    cache_hit = cache_miss = None
+    if isinstance(cache, dict) and cache:
+        cache_hit = sum(int(v.get('hit') or 0) for v in cache.values() if isinstance(v, dict))
+        cache_miss = sum(int(v.get('miss') or 0) for v in cache.values() if isinstance(v, dict))
     payload = dict(
         source=source, code=code, err=str(err or '')[:500], step=step or None,
         actor=actor, entry=entry,
@@ -17488,6 +17720,7 @@ def record_release_failure(conn, *, sha='', rollback_sha='', source='probe', cod
         status_seconds=status_seconds if status_seconds is not None else cold,
         limit=limit, cold_limit=cold_limit,
         load=load, ncpu=ncpu, phases=phases or None,
+        cache=cache or None, cache_hit=cache_hit, cache_miss=cache_miss,       # #243：各缓存命中/未命中（commits、repos、commit_index）及合计
         baseline=baseline, retest=retest, verdict=verdict or None,
         lock_wait=lock_wait, lock_holder=lock_holder, first_tick=first_tick,
         failures=failures or None, log=log_path or None, flaky=flaky or None, auto_retest=auto_retest or None,
@@ -17659,7 +17892,7 @@ def release_logged(conn, **kw):
                 sha=target or kw.get('sha') or '', rollback_sha=rb_sha,
                 rollback=bool(kw.get('rollback')) or None,
                 status_seconds=d.get('status_seconds'), limit=d.get('limit'),
-                load=d.get('load'), ncpu=d.get('ncpu'), phases=d.get('phases'),
+                load=d.get('load'), ncpu=d.get('ncpu'), phases=d.get('phases'), cache=d.get('cache'),
                 baseline=d.get('baseline'), retest=d.get('retest'), verdict=d.get('verdict'),
                 failures=d.get('failures'), log_path=d.get('log_path'),
                 flaky=d.get('flaky'), auto_retest=d.get('auto_retest'),
