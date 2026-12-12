@@ -8680,7 +8680,7 @@ def _feature_git_repos(root, work, touches, deep):
     # 2. 按 touches 前缀提示的目录，优先收入对应的嵌套仓库
     for pat in touches:
         clean = pat.strip().lstrip('./')
-        prefix = re.split(r'[*?\[\{]', clean, 1)[0].rstrip('/')
+        prefix = re.split(r'[*?\[\{]', clean, maxsplit=1)[0].rstrip('/')
         if prefix:
             cand = (root / prefix).resolve()
             if root in cand.parents or cand == root:

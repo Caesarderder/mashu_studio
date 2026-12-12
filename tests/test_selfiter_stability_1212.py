@@ -974,7 +974,9 @@ class CheckScriptTimeoutTest(unittest.TestCase):
         from unittest import mock as _m
         for kind, needle in (('run', '拿到测试锁后超过'), ('queue', '没排上')):
             exc = studio.CheckScriptTimeout(kind, 77, 'out', '')
-            with _m.patch.object(studio, 'run_check_script', side_effect=exc):
+            # 不沿用真实发布记录：HEAD 刚发布过时，会直接复用上次通过的结果、根本不跑 check.sh
+            with _m.patch.object(studio, 'run_check_script', side_effect=exc), \
+                    _m.patch.object(studio, 'release_check_reusable', return_value=None):
                 with self.assertRaises(studio.MashuError) as ctx:
                     studio._run_release_check(ROOT, studio.git_head(ROOT))
             self.assertIn(needle, str(ctx.exception))
