@@ -1249,6 +1249,35 @@ def sec_incidents(conn, since):
     return '\n'.join(out)
 
 
+def sec_context_budget(conn):
+    """#52 上下文预算：各项目各角色常驻系统提示的估算 token、最大的几段、hook 注入、超标项。只报告，不自动删改。"""
+    rep = studio.context_report(conn, days=7)
+    lim = rep['limits']
+    out = [f'## 上下文预算（常驻 ≤{lim["resident_tokens"]} token · soul ≤{lim["soul_lines"]} 行 · 记忆 ≤{lim["memory_items"]} 条 · '
+           f'法典 ≤{lim["codex_lines"]} 行 · 守则 ≤{lim["rules_items"]} 条；超标 {len(rep["over"])} 项，只报告不自动删改）']
+    for e in rep['entries']:
+        who = f'{e["project"] or "全局"} · {studio.CONTEXT_ROLE_LABEL[e["role"]]}'
+        if not e['camera']:
+            continue
+        top = sorted(e['parts'], key=lambda p: -p['tokens'])[:3]
+        h = e.get('hooks') or {}
+        out.append(f'- {"⚠ " if e["over"] else ""}{who}：{e["chars"]} 字 ≈ {e["tokens"]} token；最大：'
+                   + '、'.join(f'{p["label"]} {p["tokens"]}' for p in top)
+                   + (f'；hook 每轮平均 {h["turn"]["avg"]} 字、最大 {h["turn"]["max"]} 字' if h.get('sessions') else ''))
+    for x in rep['checks']:
+        if x['over']:
+            out.append(f'- ⚠ {(x["project"] + " · ") if x["project"] else ""}{x["reason"]}')
+    return '\n'.join(out)
+
+
+def context_section(conn):
+    """报告里的上下文预算一节；出错不影响自迭代本身。"""
+    try:
+        return sec_context_budget(conn)
+    except Exception as exc:
+        return f'## 上下文预算\n- 没算出来：{type(exc).__name__}: {exc}'
+
+
 def assemble(parts, limit):
     """parts = [(优先级, 文字, 单节上限)]：先按单节上限截，再按优先级（数小的先）分总预算，超出的截断或省略，并写明省略了什么。
     输出保持 parts 的顺序。"""
@@ -1274,7 +1303,7 @@ def assemble(parts, limit):
     return text
 
 
-def collect_material(conn, hours=None, governance=None, incident=None):
+def collect_material(conn, hours=None, governance=None, incident=None, context=None):
     """最近 N 小时的素材 → (文字, 是否有活动)。incident：只复盘这一件事故的小素材。"""
     ensure_tables(conn)
     if incident:
@@ -1304,6 +1333,7 @@ def collect_material(conn, hours=None, governance=None, incident=None):
              (2, sec_incidents(conn, since), 3000), (2, sec_effects(conn), 8000), (2, sec_runtime(conn, since), 4000),
              (3, sec_usage_anomaly(conn, since), 4000), (3, governance if governance is not None else docs_sections(conn, since), 5000),
              (4, sec_past(conn), 5000), (4, sec_rules(conn), 18000), (4, sec_changes(conn, since), 4000),
+             (4, context if context is not None else context_section(conn), 3000),
              (5, s1, 20000), (5, s2, 8000), (5, sec_features(conn, since), 8000), (5, sec_decisions(conn, since_iso), 3000),
              (5, sec_usage(conn, since), 2000), (5, sec_system(conn, since_iso), 3000),
              (6, '## 8 复盘数据（近 7 天）\n' + studio.retro_text(conn, days=7), 5000), (6, sec_files(conn), 4000)]
@@ -1459,6 +1489,8 @@ def report_md(run, rep, items):
             for s in rep['sessions']]
     if rep.get('docs_governance'):
         out += ['', rep['docs_governance']]
+    if rep.get('context_budget'):
+        out += ['', rep['context_budget']]
     return '\n'.join(out) + '\n'
 
 
@@ -1478,6 +1510,7 @@ def store_report(conn, rid, rep, incident=None):
     conn.execute('UPDATE self_iterate_runs SET status="ok", ended_at=?, report=? WHERE id=?',
                  (time.time(), json.dumps(dict(summary=rep['summary'], sessions=rep['sessions'], followups=rep.get('followups') or [],
                                                docs_governance=rep.get('docs_governance', ''), effects=effs,
+                                               context_budget=rep.get('context_budget', ''),
                                                incident=dict(incident) if incident else None),
                                           ensure_ascii=False), rid))
     if incident:
@@ -1516,12 +1549,13 @@ def execute(rid, incident_id=None):
         incident = one(conn, 'SELECT * FROM self_iterate_incidents WHERE id=?', incident_id) if incident_id else None
         try:
             if incident:
-                governance, effs = '', []
+                governance, effs, ctx = '', [], ''
                 text, active = collect_material(conn, incident=incident)
             else:
                 governance = docs_sections(conn, time.time() - float(cfg('self_iterate_hours')) * 3600)
                 effs = effects(conn)
-                text, active = collect_material(conn, governance=governance)
+                ctx = context_section(conn)
+                text, active = collect_material(conn, governance=governance, context=ctx)
             (d / 'input.md').write_text(text)
             conn.execute('UPDATE self_iterate_runs SET input_chars=?, archive=? WHERE id=?', (len(text), str(d), rid))
             conn.commit()
@@ -1547,6 +1581,7 @@ def execute(rid, incident_id=None):
             except ValueError as exc:
                 return fail(conn, rid, f'报告不是合法 JSON：{exc}')
             rep['docs_governance'] = governance
+            rep['context_budget'] = ctx
             rep['effects'] = effs
             store_report(conn, rid, rep, incident)
         except Exception as exc:
@@ -1671,6 +1706,8 @@ def show_text(conn, day=''):
         out += [f'  {s["session"]} {s["role"]} {s["effect"]}：{s["comment"]}' for s in rep.get('sessions') or []]
         if rep.get('docs_governance'):
             out += ['', rep['docs_governance']]
+        if rep.get('context_budget'):
+            out += ['', rep['context_budget']]
     for inc in data['incidents']:
         out += ['', f'事故小复盘 #{inc["run_id"]}：{inc["incident"].get("title", "")}', '  ' + (inc['summary'] or '（无总结）')]
         out += [item_line(x) for x in inc['items']]
