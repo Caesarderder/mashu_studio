@@ -58,6 +58,8 @@ related:
 
 `finish` 会自动跑 check.sh、核对验收标准、看有没有未提交的改动；没通过不会打回，问题交给子脑判断。本会话改过代码却没跑过 `bash .mashu/check.sh`（或 caesar-docs validate）时，`finish` 会提醒一次，不拦。
 
+跑单测用 `bin/mashu-dev test`（全机只跑一份全量，排队时打印前面是谁在跑）；直接敲 `python3 -m unittest discover -s tests` 也会自己排队，只跑单个模块（`-p test_xxx.py`）不排队。
+
 上下文到 75%：见 [上下文交接](../../workflows/context-handoff.md)。
 
 ## 相关节点

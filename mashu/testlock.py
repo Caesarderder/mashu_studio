@@ -1,0 +1,137 @@
+"""全机只跑一份全量单测的锁（#53）。
+
+12-12 实测：各个 worktree 里同时有六七份全量单测在跑，load 50–90，互相拖慢、还造成超时误报。
+f2b6d29 的锁只在 .mashu/check.sh 里，执行者直接敲 python3 -m unittest discover -s tests 就绕过了。
+
+- 锁文件：MASHU_CHECK_LOCK，默认 /tmp/mashu-check.lock（flock，进程退出自动释放；不会被子进程继承）。
+- 拿到锁后在 <锁>.holder 写下持有者（pid、目录、命令、开始时间）；排队的人读它，打印「前面是谁在跑」。
+- 拿到锁的进程设 MASHU_CHECK_LOCKED=1，子进程（check.sh 里的分模块 discover 等）不再重复排队。
+
+入口：
+  bin/mashu-dev test [unittest 参数]      带锁 + nice 10 跑单测（不带参数 = discover -s tests）
+  python3 mashu/testlock.py -- <命令…>     给任意命令加这把锁（check.sh 用）
+  tests/test_00_lock.py                    全量 discover 时在导入阶段自己排队拿锁，直接敲 unittest 也绕不过；只跑单个模块（-p / 指定模块）不排队
+
+只用标准库。
+"""
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+DEFAULT_LOCK = '/tmp/mashu-check.lock'
+_HELD = []          # 拿到锁的 fd 留在进程里直到退出
+
+
+def lock_path():
+    return os.environ.get('MASHU_CHECK_LOCK') or DEFAULT_LOCK
+
+
+def holder_path(lock=None):
+    return (lock or lock_path()) + '.holder'
+
+
+def read_holder(lock=None):
+    """当前持有者信息；文件不在、坏了、持有进程已经不在都返回 None。"""
+    try:
+        with open(holder_path(lock)) as fh:
+            info = json.load(fh)
+        os.kill(int(info['pid']), 0)
+        return info
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def describe(info):
+    if not info:
+        return '另一份检查'
+    mins = max(0, int((time.time() - float(info.get('since') or time.time())) / 60))
+    return f'pid {info.get("pid")}（已跑 {mins} 分钟）在 {info.get("cwd")} 跑：{str(info.get("cmd"))[:120]}'
+
+
+def _say(text):
+    print(text, flush=True)
+
+
+def acquire(label='', say=_say, lock=None, poll=0.5):
+    """拿全机锁，拿不到就排队（打印前面是谁在跑）。已经持有（MASHU_CHECK_LOCKED=1）就直接返回 None。
+    返回 fd；调用方一直持有到进程结束。"""
+    if os.environ.get('MASHU_CHECK_LOCKED') == '1':
+        return None
+    lock = lock or lock_path()
+    fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o666)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        info = None
+        for _ in range(20):                  # 持有者刚拿到锁、还没来得及写 holder 文件：等它一会儿再读
+            info = read_holder(lock)
+            if info:
+                break
+            time.sleep(0.1)
+        say(f'另一份检查在跑，排队中。前面：{describe(info)}')
+        t0, last = time.time(), time.time()
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(poll)
+                if time.time() - last >= 60:
+                    last = time.time()
+                    say(f'仍在排队（已等 {int((time.time() - t0) / 60)} 分钟）。前面：{describe(read_holder(lock))}')
+        say(f'排到了（等了 {int(time.time() - t0)} 秒）')
+    try:
+        with open(holder_path(lock), 'w') as fh:
+            json.dump(dict(pid=os.getpid(), cwd=os.getcwd(), cmd=label or ' '.join(sys.argv), since=time.time()), fh)
+    except OSError:
+        pass
+    _HELD.append(fd)
+    os.environ['MASHU_CHECK_LOCKED'] = '1'
+    return fd
+
+
+def is_full_discover(argv):
+    """argv 是不是「跑全部测试」：python -m unittest 不带模块，或 discover 且没有 -p / --pattern。"""
+    args = [a for a in argv[1:]]
+    if '-p' in args or any(a.startswith('--pattern') for a in args) or any(a.startswith('-p') and len(a) > 2 and not a.startswith('--') for a in args):
+        return False
+    pos = []
+    skip = False
+    for a in args:
+        if skip:
+            skip = False
+            continue
+        if a in ('-s', '--start-directory', '-t', '--top-level-directory', '-k'):
+            skip = True
+            continue
+        if a.startswith('-'):
+            continue
+        pos.append(a)
+    return not pos or pos[0] == 'discover'
+
+
+def run(cmd, nice=10):
+    """持锁跑命令（nice 降优先级），转发 SIGINT / SIGTERM，返回退出码。"""
+    acquire(' '.join(cmd))
+    proc = subprocess.Popen(['nice', '-n', str(nice), *cmd], env=dict(os.environ, MASHU_CHECK_LOCKED='1'))
+
+    def fwd(signum, _frame):
+        if proc.poll() is None:
+            proc.send_signal(signum)
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(sig, fwd)
+    return proc.wait()
+
+
+if __name__ == '__main__':
+    argv = sys.argv[1:]
+    if argv[:1] == ['--']:
+        argv = argv[1:]
+    if not argv:
+        print('用法：python3 mashu/testlock.py -- <命令…>', file=sys.stderr)
+        sys.exit(2)
+    sys.exit(run(argv))
