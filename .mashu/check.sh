@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -eu
+[ -x /opt/homebrew/bin/python3 ] && export PATH="/opt/homebrew/bin:$PATH"  # 需要 hashlib.scrypt（远程网关）
 # 全机只跑一份全量检查：用 state 外的锁文件 flock 排队（不继承锁 fd 给子进程，防 tmux 等后台进程占锁）。
 LOCK_FILE="${MASHU_CHECK_LOCK:-/tmp/mashu-check.lock}"
 if [[ "${MASHU_CHECK_LOCKED:-}" != 1 ]]; then
@@ -54,7 +55,7 @@ else:
     jobs = default_jobs
 
 mods = sorted(
-    (os.path.basename(p) for p in glob.glob('tests/test_*.py')),
+    (os.path.basename(p) for p in glob.glob('tests/test_*.py') if not p.endswith('_harness.py')),  # *_harness.py 是被其他测试 import 的辅助模块，没有用例
     key=lambda m: (-os.path.getsize(os.path.join('tests', m)), m),
 )
 if not mods:
@@ -124,6 +125,13 @@ if [[ "${MASHU_STATE_PROBE:-}" != skip ]]; then
   else
     echo '状态接口测速：未改 studio.py / server.py，跳过'
   fi
+fi
+# 上下文预算（#52）：改到提示词模板、麻薯记忆 / 守则、法典、项目规则、子脑人格与记忆时跑一次，超标只警告、不拦。
+# 明细（按会话拆分、hook 注入）跑 mashu context。
+ctx_base="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("sha",""))' "${MASHU_HOME:-state}/runtime.json" 2>/dev/null || true)"
+ctx_changed="$( { [[ -n "$ctx_base" ]] && git diff --name-only "$ctx_base" HEAD 2>/dev/null; git diff --name-only HEAD 2>/dev/null; } | sort -u || true)"
+if [[ -z "$ctx_base" ]] || grep -qE '^(mashu/prompts/|docs/memory/|docs/brain/|\.mashu/(codex|rules)\.md$|mashu/context_budget\.py$)' <<<"$ctx_changed"; then
+  python3 mashu/context_budget.py --root . --memory "${MASHU_MEMORY:-docs/memory}" || true
 fi
 if [[ "${MASHU_DOCS_MANAGED:-}" != 1 ]]; then
   python3 skills/caesar-docs/scripts/caesar_docs.py validate

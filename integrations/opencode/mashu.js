@@ -107,6 +107,7 @@ export const MashuPlugin = async () => {
   const role = new Map()          // 消息 → user / assistant
   const texts = new Map()         // 这一轮助手消息的文字：part id → { msg, text }
   const tools = new Map()         // 这一轮全部工具调用：callID → { id, name, detail, state, start, end }
+  const processParts = new Map()  // 按首次出现的顺序保留公开文字和工具引用
   const agents = new Map()        // 子代理（task 工具或子会话）：key → { id, kind, tool, type, desc, model, state, start, end, bg, childSid }
   const childToAgent = new Map()  // 子会话 ID → agents key
   const msgOut = new Map()        // 这一轮助手消息输出 token：msg id → number
@@ -115,6 +116,7 @@ export const MashuPlugin = async () => {
   let root = ""                   // 主会话（第一条 chat.message 的会话）
   let first = true                // 本进程第一轮 / 压缩之后：要带上下文恢复
   let turnStart = 0
+  let turnEnd = null
   let model = "", variant = ""
   let total = null, cost = null   // 主会话累计用量（session.updated 给）
   let writeTimer = null
@@ -142,13 +144,14 @@ export const MashuPlugin = async () => {
     return last
   }
 
-  const flushLive = () => {
+  const flushLive = (saveTurn = false) => {
     if (!LIVE) return
     if (writeTimer) { clearTimeout(writeTimer); writeTimer = null }
     try {
       mkdirSync(join(HOME, "live"), { recursive: true })
       const tmp = LIVE + ".tmp"
       const allTools = [...tools.values()]
+      const lastTextMessage = [...texts.values()].at(-1)?.msg
       const agentList = [...agents.values()].map(({ childSid, ...rest }) => rest).slice(-12)
       const payload = {
         sid: root,
@@ -162,12 +165,24 @@ export const MashuPlugin = async () => {
         agents: agentList,
         shells: [],
         turn_start: turnStart || null,
+        turn_end: turnEnd,
+        process: [...processParts.values()].map(({ kind, id }) => kind === "tool"
+          ? { kind, tool: tools.get(id) }
+          : { kind, text: texts.get(id).text, final: turnEnd !== null && texts.get(id).msg === lastTextMessage }),
         turn_out: turnOut(),
         model: model || undefined,
         at: Date.now() / 1000,
       }
-      writeFileSync(tmp, JSON.stringify(payload))
+      const raw = JSON.stringify(payload)
+      writeFileSync(tmp, raw)
       renameSync(tmp, LIVE)
+      if (saveTurn) {
+        // Stop 异步运行。下一轮可以覆盖实时文件，所以给这一轮单独留一份快照。
+        const completed = join(HOME, "live", `${CID}-${Math.round(turnStart * 1000)}.turn.json`)
+        writeFileSync(`${completed}.tmp`, raw)
+        renameSync(`${completed}.tmp`, completed)
+        return completed
+      }
     } catch (e) {}
   }
 
@@ -193,8 +208,10 @@ export const MashuPlugin = async () => {
       if (sid !== root) return
       role.set(output.message && output.message.id, "user")
       texts.clear(); tools.clear(); msgOut.clear()
+      processParts.clear()
       thinking = ""
       turnStart = Date.now() / 1000
+      turnEnd = null
       // 保留还在跑的后台子代理，清理很久之前已结束的
       const now = turnStart
       for (const [k, a] of agents.entries()) {
@@ -289,6 +306,7 @@ export const MashuPlugin = async () => {
           if (!isRoot(part.sessionID) || role.get(part.messageID) === "user") break
           if (part.type === "text" && !part.synthetic) {
             texts.set(part.id, { msg: part.messageID, text: part.text || "" })
+            processParts.set(`text:${part.id}`, { kind: "progress", id: part.id })
             writeLive()
           } else if (part.type === "reasoning") {
             const rt = String(part.text || "").trim()
@@ -309,6 +327,7 @@ export const MashuPlugin = async () => {
             const start = toSec(s.time && s.time.start) || (prev && prev.start) || nowSec
             const end = st === "doing" ? null : (toSec(s.time && s.time.end) || (prev && prev.end) || nowSec)
             tools.set(callID, { id: callID, name: tm.name, detail: tm.detail, state: st, start, end })
+            processParts.set(`tool:${callID}`, { kind: "tool", id: callID })
 
             const rawTool = String(part.tool || "").toLowerCase()
             const inp = s.input || {}
@@ -355,12 +374,15 @@ export const MashuPlugin = async () => {
             break
           }
           if (isRoot(sid)) {
+            if (turnEnd !== null) break
             const nowSec = Date.now() / 1000
             for (const t of tools.values()) {
               if (t.state === "doing") { t.state = "done"; t.end = t.end || nowSec }
             }
-            writeLive(true)
-            fire("hook-stop", { session_id: sid, text: lastReply(), model, variant, total, cost })
+            turnEnd = nowSec
+            const text = lastReply()
+            const processPath = flushLive(!!turnStart && !["", "（无）", "(无)"].includes(text))
+            fire("hook-stop", { session_id: sid, text, process_path: processPath, model, variant, total, cost })
           }
           break
         }

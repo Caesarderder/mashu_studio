@@ -64,6 +64,14 @@ mashu peer 12 "请确认导出接口"                   # 默认记为等待对�
 - token 用量只记账（12-02 用户定：不让子脑和执行者考虑预算，高效开发即可）：`feature_total_tokens` 累计功能用量（含缓存读写）供网页展示与自迭代用量异常统计；没有 `budget_guard` 巡检，不发 80% 通报、不发超预算卡，`budget_hold` 挂起已删除；开功能、开工、拉起会话、交接都不校验预算。`state.budget` 仍可由 `mashu feature budget` 或方案「token 上限」行写入，只作展示。`.mashu/rules.md` 的 `token 上限` 行同样只作展示用途。没写合计时建功能按类型补默认（开发类 5000 万、调研/文档类 2000 万，rules.md 的上限优先），同样只作展示。
 - 执行者的请示（`send up --type ask`）挂满 30 分钟（`crew_ask_park_minutes`）没回复：调度器给功能标阻塞「等请示 #N 回复：…」并让执行者写 handoff 后 `finish --reason "等请示 #N 回复"` 收工（空闲还不收工，再过 `handoff_grace_minutes` 由调度器代写交接停掉）；卡被回复或结案后自动解除阻塞并拉起新会话从 handoff 续做。
 - 阻塞功能的用户卡（开工、`prod`/`irreversible`、外部发布批准、`--human`）超 2 小时合并发桌面通知，并逐张记结构化 `card-stale-notify` 事件（带卡号、功能、卡类型及是否停掉空闲执行者）；只能真人处理的未过时卡不再唤起子脑，若执行者空闲且无后台任务则自动 `feature block` 并停掉执行者，用户答复后自动解除并拉起。
+- 到用户手上的卡减量（#51）：
+  - 外部卡按 ref 分组，不同 ref 之间不再互相取代。
+  - 发给用户的卡，同来源、同内容、还开着的，30 分钟内只建一张。
+  - 发给用户的 fyi/done 通报记入简报，不出卡片。
+  - 同项目 10 分钟内有未答的用户卡时，新来的非必须卡并入它：meta 记 `merged_into`，route 记 `merge`，卡仍留在待处理里。开工、闸门、阶段确认、外部、`--human`、验收、上线卡不并入。
+  - 用户 10 分钟内在该项目或主对话说过话、或在网页上操作过该项目时，不弹桌面通知；用户不在时，10 分钟内只弹一次。
+  - 「还有 N 张卡在等你」只催阻塞卡。
+  - 回放：`python3 tests/card_replay.py <studio.db 只读副本>`。
 - 已完成（含子脑已放行的自动检查失败）、完成通报已结、无未结卡、无阻塞、不在等结单审核、会话已退出且 24 小时内无新用户消息的功能自动归档；归档审计区分来源 `auto|bulk|single` 与批次号（一键归档按 1 次用户操作统计）；归档前确认会话已退出；归档后被消息唤起自动取消归档并记 `archive-wake` 原因，已完成/归档功能仍有活会话或被唤起时标「收尾后追加中」并通知子脑及声明范围重叠的执行者。wf 结单待审或刚被打回时保持「等结单审核」、不自动归档，打回后通知子脑决定是否叫回执行者。
 - 自迭代 12-01 调度器闭环（#29）：① 用量补记——`refresh_running_usage` 每 60 秒按 transcript `(mtime_ns, size)` 补记用量（单会话预算与中途拦截已于 12-02 取消，不再有 `budget_sess_stop` 与 PreToolUse 预算拦截）；`mashu feature budget` 第 2 次起追加必须带 `--reason` 与 `--remaining`。② 执行者 / 子脑回复剥掉代码块、行内代码、URL、路径后超 40 字符且中文占比 <20%：记 `reply-non-chinese/warn` 并注入一次中文重发指令（重发后那条不再触发）。③ `mashu feature block --until-done '#N,#M'` 写 `wait_for`，`feature_wait_tick` 在依赖全部完成 / 归档或有新提交时自动解阻塞并唤醒；执行者 `sleep` >300 秒、`watch`、cron 类排程被拦并记 `poll-detected/warn`。④ 阻塞型用户卡等满 6 小时记 `card-stale-blocking` 事件（用户离线间隔 >1 小时不计入，仅阻塞功能且活跃累计 >6 小时才是 warn），`/api/state` 返回 `stale_blocking_banner`，网页顶部给可收起的聚合提示；人工卡被转回 / 催办给子脑记 `human-card-reassigned/warn`。⑤ 用户手动 / 批量归档写 `user_archived`，被唤起后会话退出且无阻塞 / 未结卡时 `auto_archive_tick` 立即归档回去（审计与事件 `auto-rearchive`），所有归档审计带 `state_cat`。⑥ 功能未完成、无未结卡 / 阻塞 / 后台任务、回复末尾没写「需要你：<动作>」的执行者空闲 ≥10 分钟，注入一次 `idle-nudge`（同一停顿一次，同一执行者 1 小时内不再催）。
 

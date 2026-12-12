@@ -1,0 +1,39 @@
+[Unit]
+Description=Mashu remote gateway
+Documentation=file:///opt/mashu-gateway/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=mashu-gw
+Group=mashu-gw
+WorkingDirectory=/opt/mashu-gateway
+ExecStart=/usr/bin/python3 -m gateway --config /etc/mashu-gateway/gateway.json serve
+Restart=always
+RestartSec=2
+# 收到 SIGTERM 后网关自己会在 5 秒内退出；这里只是兜底（默认 90 秒太长）
+TimeoutStopSec=15
+Environment=PYTHONUNBUFFERED=1
+
+# 加固：只读系统、只可写数据目录、不允许提权
+StateDirectory=mashu-gateway
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/mashu-gateway
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

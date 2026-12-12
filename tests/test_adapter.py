@@ -169,7 +169,7 @@ class TestWorkdirAndLaunch(AdapterBase):
         log = self.launched(key)
         self.assertIn(f'PWD={self.repo.resolve()}', log)
         self.assertIn('ENV WF_TICKET= ', log)
-        self.assertIn('这是一个**直接做**的任务', studio.system_prompt(self.conn, self.cam(cam['id'])))
+        self.assertIn('这是**直接做**的任务', studio.system_prompt(self.conn, self.cam(cam['id'])))   # #43 压缩版提示词（#2114 A）
         with self.assertRaises(ValueError):
             studio.pitch(self.conn, 'ws', 'x', 'x', workdir='nope/dir')
         with self.assertRaises(ValueError):

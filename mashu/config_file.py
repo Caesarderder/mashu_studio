@@ -157,6 +157,7 @@ def normalize_preset(raw):
         'cli': cli,
         'model': model,
         'effort': effort,
+        'speed': raw.get('speed') if raw.get('speed') in ('standard', 'fast') else '',
         'account': account,
         'code_mode': code_mode,
         'fallback': fallback,

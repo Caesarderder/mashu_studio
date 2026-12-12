@@ -26,6 +26,16 @@ while IFS= read -r line; do printf 'IN[%s]:%s\\n' "$MASHU_NAME" "$line" >> "$log
 """
 
 
+def _drop_test_socket(name):
+    """测试结束后删掉 tmux socket 文件（/tmp/tmux-UID/<name>）。否则每跑一次就多一个，12-03 堆了两万多个。"""
+    for base in ('/tmp', '/private/tmp', os.environ.get('TMPDIR', '')):
+        if base:
+            try:
+                os.unlink(os.path.join(base, f'tmux-{os.getuid()}', name))
+            except OSError:
+                pass
+
+
 def wait_for(fn, timeout=10.0):
     end = time.time() + timeout
     while time.time() < end:
@@ -76,6 +86,7 @@ class Base(unittest.TestCase):
         studio.CONFIG_OVERRIDES.update(tmux_socket=self.socket, tmux_session='t', claude=str(fake), notify=False, stages=2,
                                        producer_desks=2)
         self.addCleanup(studio.CONFIG_OVERRIDES.clear)
+        self.addCleanup(_drop_test_socket, self.socket)
         self.addCleanup(lambda: subprocess.run(['tmux', '-L', self.socket, 'kill-server'], capture_output=True))
         os.environ['MASHU_TEST_LOG'] = str(self.log)
         prev_no_bg = os.environ.get('MASHU_NO_BG_REFRESH')
@@ -365,25 +376,20 @@ class TestStudio(Base):
         studio.user_chat(self.conn, ch, '批准', f'crew:builda/{key}')
         self.assertEqual(studio.report(self.conn, g['id'])['status'], 'answered')
 
-    def test_user_chat_blocks_otp_after_2fa_prompt(self):
-        """对话里刚提过 2FA / 验证码时，用户发来的 6 位数字不转给会话；没提过时照常发（可能是数量、编号）。"""
+    def test_user_chat_never_blocks_numeric_input_after_2fa_prompt(self):
+        """用户 12-03 要求：不拦截输入。对话里刚提过 2FA / 验证码时，用户发来的 6 位数字照常转给会话，也能回复卡片。"""
         key, crew = self.pitch('chat-code')
         self.tick()
         ch = f'builda/{key}'
         n = lambda: studio.one(self.conn, "SELECT COUNT(*) n FROM messages WHERE channel=? AND sender='executive'", ch)['n']
-        studio.user_chat(self.conn, ch, '123456', f'crew:builda/{key}')
-        self.assertEqual(n(), 1)
         studio.post(self.conn, 'system', ch, 'notice', '请在工单网页 2FA 栏输入验证码')
-        with self.assertRaises(studio.MashuError):
-            studio.user_chat(self.conn, ch, ' 654321 ', f'crew:builda/{key}')
+        studio.user_chat(self.conn, ch, ' 654321 ', f'crew:builda/{key}')
         self.assertEqual(n(), 1)
-        with self.assertRaises(studio.MashuError):
-            studio.user_chat(self.conn, ch, '验证码是 654321', f'crew:builda/{key}')
-        studio.user_chat(self.conn, ch, '把 Builda 那单 1173 的说明和之前 123456 那版对一下再提交，顺便核对改动范围', f'crew:builda/{key}')
+        studio.user_chat(self.conn, ch, '验证码是 654321', f'crew:builda/{key}')
         self.assertEqual(n(), 2)
         studio.post(self.conn, 'assistant', 'assistant', 'chat', '请到发布器页面输入 2FA 验证码')
-        with self.assertRaises(studio.MashuError):                   # 主对话同样拦
-            studio.otp_guard(self.conn, 'assistant', '987654')
+        self.assertFalse(hasattr(studio, 'otp_guard'))            # 主对话的拦截函数已删除
+        self.assertTrue(studio.post(self.conn, 'executive', 'assistant', 'chat', '987654', target='assistant'))
 
     def test_report_chain_up_to_executive_and_answer_back(self):
         key, crew = self.pitch('export-csv')
@@ -652,9 +658,13 @@ class TestStudio(Base):
         self.conn.commit()
         live = studio.live_replies(self.conn)['assistant']
         self.assertEqual((live['waiting'], live['text']), (False, ''))
+        progress = '正在逐项核对界面上的预设名称、角色、模型、思考程度、操作位置和账号，' * 2 + '并检查窄屏下的换行。'
         with tp.open('a') as fh:
             fh.write(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': '在的'}]}}) + '\n')
-        self.assertEqual(studio.live_replies(self.conn)['assistant']['text'], '在的')
+            fh.write(json.dumps({'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': progress + '这句话留在详情里。'}]}}) + '\n')
+        live = studio.live_replies(self.conn)['assistant']
+        self.assertEqual(live['text'], '在的\n\n' + progress + '这句话留在详情里。')
+        self.assertEqual(live['progress_text'], progress)
         self.conn.execute('UPDATE cameras SET last_stop=? WHERE id=?', (time.time() + 1, a['id']))
         self.conn.commit()
         self.assertNotIn('assistant', studio.live_replies(self.conn))

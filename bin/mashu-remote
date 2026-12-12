@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""把这台 Mac 上的麻薯接到远程网关：register / install / uninstall / status / run。详见 connector/cli.py。"""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+from connector.cli import main  # noqa: E402
+
+if __name__ == '__main__':
+    sys.exit(main())

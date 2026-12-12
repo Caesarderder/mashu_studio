@@ -22,7 +22,8 @@ import release_health
 
 def _slow_status(repo, seconds):
     src = (repo / 'mashu' / 'studio.py').read_text()
-    src = src.replace('def status_data(conn):\n', f'def status_data(conn):\n    time.sleep({seconds})\n', 1)
+    src = src.replace('def status_data(conn, *, background=False):\n',
+                      f'def status_data(conn, *, background=False):\n    time.sleep({seconds})\n', 1)
     (repo / 'mashu' / 'studio.py').write_text(src)
 
 

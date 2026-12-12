@@ -199,6 +199,29 @@ class StatusDetailTests(Base):
         self.assertEqual(self.cam(cr2['id'])['state'], 'running')
         self.assertIsNone(studio.meta_get(self.conn, f'qreason:{cr2["id"]}'))
 
+    def test_bg_tasks_survive_huge_screenshot_lines(self):
+        """起后台代理之后又有好几行上 MB 的截图结果：仍认得出代理没结束；大行里的完成通知照样算数（12-10 caesar #2377）。"""
+        key, cam = self._pitch_live('bgbig', '后台大行')
+        cwd = studio.camera_cwd(self.conn, cam)
+        proj_dir = studio.CLAUDE_PROJECTS / re.sub(r'[^A-Za-z0-9]', '-', str(cwd))
+        proj_dir.mkdir(parents=True, exist_ok=True)
+        tfile = proj_dir / f'{cam["claude_sid"]}.jsonl'
+        self.addCleanup(lambda: tfile.unlink(missing_ok=True))
+        studio._BG_CACHE.clear()
+        ts = '2026-11-27T12:00:00Z'
+        launch = lambda tid, desc: {'timestamp': ts, 'type': 'assistant', 'message': {'content': [
+            {'type': 'tool_use', 'id': tid, 'name': 'Agent', 'input': {'description': desc, 'run_in_background': True}}]}}
+        ok = lambda tid: {'timestamp': ts, 'type': 'user', 'message': {'content': [
+            {'type': 'tool_result', 'tool_use_id': tid, 'content': 'Async agent launched successfully.'}]}}
+        shot = {'timestamp': ts, 'type': 'user', 'message': {'content': [
+            {'type': 'tool_result', 'tool_use_id': 'x', 'content': 'A' * 1_200_000}]}}
+        done_big = {'timestamp': ts, 'type': 'user', 'message': {'content': [
+            {'type': 'text', 'text': 'B' * 300_000 + '<task-notification><tool-use-id>ag_1</tool-use-id><status>completed</status></task-notification>'}]}}
+        lines = [launch('ag_1', '试玩一'), ok('ag_1'), launch('ag_2', '试玩二'), ok('ag_2')] + [shot] * 3 + [done_big]
+        tfile.write_text('\n'.join(json.dumps(x) for x in lines) + '\n')
+        items = studio.bg_tasks_of(self.conn, cam, detail=True)
+        self.assertEqual([x['desc'] for x in items], ['试玩二'])
+
     def test_bg_tasks_list_and_detail(self):
         key, cam = self._pitch_live('bgit', '后台功能')
         sid = cam['claude_sid']

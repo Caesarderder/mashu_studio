@@ -119,32 +119,8 @@ class TestSessionBudget(Base):
         for tool, ti in (('Bash', {'command': 'ls -la'}), ('Edit', {'file_path': 'a.py'}), ('Read', {'file_path': 'a.py'})):
             self.assertEqual(self.pretool(cam, tool, ti), '', (tool, ti))
         self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM reports WHERE instr(summary, "预算 80%") > 0')['n'], 0)
-        # 旧的会话预算参数仍可传入但被忽略（兼容旧命令）
-        f = studio.film(self.conn, 'demo')
-        studio.set_feature_budget(self.conn, f, key, budget='1.2亿')
-        self.assertEqual(studio.seq_state(f, key)['budget']['total'], 120_000_000)
-        self.assertNotIn('session', studio.seq_state(f, key)['budget'])
-
-    def test_second_append_requires_reason_and_remaining(self):
-        f, key, _ = self.feature('append', budget=50_000_000)
-        studio.set_feature_budget(self.conn, f, key, budget='6000万')               # 第 1 次追加：不要理由
-        with self.assertRaises(ValueError) as cm:
-            studio.set_feature_budget(self.conn, f, key, budget='7000万')
-        self.assertIn('--reason', str(cm.exception))
-        with self.assertRaises(ValueError):
-            studio.set_feature_budget(self.conn, f, key, budget='7000万', reason='做得比预期多')
-        with self.assertRaises(ValueError):
-            studio.set_feature_budget(self.conn, f, key, confirm_over=True, remaining='还剩两个页面')
-        b = studio.set_feature_budget(self.conn, f, key, budget='7000万', reason='多了两个页面', remaining='还剩测试')
-        self.assertEqual(b['total'], 70_000_000)
-        self.assertEqual(len(b['appends']), 2)
-        # CLI 返回结构化错误
-        args = argparse.Namespace(action='budget', ref=f'demo/{studio.seq_num(key)}', budget='8000万',
-                                  confirm_over=False, reason=None, remaining=None, json=True)
-        os.environ.pop('MASHU_SESSION', None)
-        with mock.patch.object(studio, 'db', return_value=self.conn), self.assertRaises(studio.MashuError) as cm:
-            studio.cmd_seq(args)
-        self.assertEqual(cm.exception.code, 'reason_required')
+        # 12-03：功能预算也取消了，旧的 feature budget 命令只给说明、不写状态
+        self.assertFalse(hasattr(studio, 'set_feature_budget'))
 
     def test_producer_prompt_has_no_token_budget_nudge(self):
         # 12-02 用户定：子脑派执行者不再考虑 token 预算
@@ -168,23 +144,22 @@ class TestReplyLanguage(Base):
         # 英文正文 + 夹带代码块：剥掉代码后仍判英文
         self.assertIsNotNone(studio.reply_non_chinese(self.EN + '\n```\nls\n```'))
 
-    def test_inject_once_and_no_loop(self):
+    def test_annotates_instead_of_resend(self):
+        # #54：英文回复不再唤起会话重发，系统在频道里标注（短句）/ 代译（见 test_selfiter_less_interrupt_1212）
         _, key, crew = self.feature('lang')
         cam = self.set_cam(crew['id'], state='idle')
         studio._post_camera_reply(self.conn, cam, self.EN)
-        resend = lambda: studio.one(self.conn, 'SELECT COUNT(*) n FROM messages WHERE kind="notice" AND text LIKE "%请用中文重发%"')['n']  # noqa: E731
-        self.assertEqual(resend(), 1)
+        resend = lambda: studio.one(self.conn, 'SELECT COUNT(*) n FROM messages WHERE text LIKE "%请用中文重发%"')['n']  # noqa: E731
+        self.assertEqual(resend(), 0)
         ev = studio.rows(self.conn, 'SELECT * FROM events WHERE kind="reply-non-chinese"')
         self.assertEqual([e['level'] for e in ev], ['warn'])
-        studio._post_camera_reply(self.conn, cam, self.EN)       # 重发后仍是英文：不再提醒（防死循环），只记事件
-        self.assertEqual(resend(), 1)
         studio._post_camera_reply(self.conn, cam, '做完了，测试通过，请你验收一下这次的改动结果。' * 2)
         studio._post_camera_reply(self.conn, cam, '（无）')
-        self.assertEqual(resend(), 1)
+        self.assertEqual(len(studio.rows(self.conn, 'SELECT * FROM events WHERE kind="reply-non-chinese"')), 1)
         # 主脑不管
         asst = dict(cam, role='assistant')
         studio.guard_reply_language(self.conn, asst, self.EN)
-        self.assertEqual(resend(), 1)
+        self.assertEqual(len(studio.rows(self.conn, 'SELECT * FROM events WHERE kind="reply-non-chinese"')), 1)
 
 
 class TestPollGuardAndWait(Base):

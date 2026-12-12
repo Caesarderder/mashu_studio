@@ -6,6 +6,8 @@
 #   ./start.sh autostart on|off   开机（登录后）自动启动，并每分钟检查一次，网页服务挂了自动拉起
 #   ./start.sh auto     给 launchd 用：手动 stop 过就不拉起；网页服务没响应就重启它
 set -euo pipefail
+# 服务用的 python3：优先 Homebrew 的（系统 CLT 的 3.9 没有 hashlib.scrypt，远程网关需要）；不动 PATH，免得遮住前面的命令
+PY3="$(command -v /opt/homebrew/bin/python3 || command -v python3)"
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 if [[ "$(basename "$ROOT")" == "runtime" ]] && [[ "$(basename "$(dirname "$ROOT")")" == "state" ]] && [[ -e "$(dirname "$(dirname "$ROOT")")/.git" ]]; then
   ROOT="$(cd "$ROOT/../.." && pwd)"
@@ -33,7 +35,7 @@ if [[ "$MODE" == "restart" ]] && [[ "${MASHU_DEV:-}" != "1" ]] && [[ -d "$HOME_D
   if ! grep -q 'MASHU_CONTENT' "$RUNTIME_STUDIO" 2>/dev/null || ! grep -q 'release_runtime' "$RUNTIME_SERVER" 2>/dev/null; then
     echo "检测到旧版运行快照（不支持 MASHU_CONTENT 或 release），先从工作区 HEAD 自动发布升级…"
     MASHU_DEV=1 MASHU_HOME="$HOME_DIR" MASHU_CONTENT="$ROOT" MASHU_MEMORY="${MASHU_MEMORY:-$ROOT/docs/memory}" \
-      python3 "$ROOT/mashu/studio.py" release --no-restart --reason "start.sh restart 自动升级旧快照"
+      "$PY3" "$ROOT/mashu/studio.py" release --no-restart --reason "start.sh restart 自动升级旧快照"
   fi
 fi
 SERVER_SCRIPT="$ROOT/mashu/server.py"
@@ -44,7 +46,7 @@ if [[ "${MASHU_DEV:-}" != "1" ]] && [[ -f "$RUNTIME_SERVER" ]] && [[ -f "$RUNTIM
   SERVER_SCRIPT="$RUNTIME_SERVER"
   SERVER_CWD="$HOME_DIR/runtime"
 fi
-SERVER_CMD="cd '$SERVER_CWD' && MASHU_HOME='$HOME_DIR' MASHU_CONTENT='$ROOT' MASHU_MEMORY='${MASHU_MEMORY:-$ROOT/docs/memory}' python3 '$SERVER_SCRIPT' --port $PORT; echo '服务已退出，按回车关闭窗口'; read -r _"
+SERVER_CMD="cd '$SERVER_CWD' && MASHU_HOME='$HOME_DIR' MASHU_CONTENT='$ROOT' MASHU_MEMORY='${MASHU_MEMORY:-$ROOT/docs/memory}' '$PY3' '$SERVER_SCRIPT' --port $PORT; echo '服务已退出，按回车关闭窗口'; read -r _"
 
 case "$MODE" in
   stop)

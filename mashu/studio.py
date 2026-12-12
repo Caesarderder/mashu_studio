@@ -22,6 +22,8 @@ import datetime
 import difflib
 import fcntl
 import fnmatch
+from functools import lru_cache
+import hashlib
 import inspect
 import json
 import os
@@ -48,6 +50,7 @@ import skill_sync as skills_dist  # noqa: E402
 import worktrees as wtree  # noqa: E402   执行者按功能开的 git worktree（#23）
 import schedules as sched  # noqa: E402   定时任务（#23）
 import brain_memory as brainmem  # noqa: E402   子脑的人格与记忆（#23）
+import context_budget as ctxbudget  # noqa: E402   上下文预算：token 估算与文件条数检查（#52）
 
 CODE = Path(__file__).resolve().parent.parent
 CONTENT = Path(os.environ.get('MASHU_CONTENT') or (
@@ -82,6 +85,7 @@ DEFAULTS = dict(
     report_timeout_minutes=10,    # 上报在某一级停留超时后自动上交
     urgent_timeout_minutes=3,     # 闸门审批、阶段确认的超时
     user_ask_remind_minutes=120,  # 发给用户的 ask 挂了这么久没人回：回到发卡子脑 inbox 提醒，不再重复推用户
+    user_ask_plain_nudge_hours=6,  # 普通请示 / 审批（非阻塞）挂满这么久，并进一条合并催办，每天最多一次（#54，评审跟进）
     user_ask_nudge_hours=6,       # 同一批挂满 2 小时的用户卡，微信「还有 N 张卡在等你」最多隔这么久再推一次（#156）
     approval_ttl_hours=2,
     context_window=200000,
@@ -106,6 +110,11 @@ DEFAULTS = dict(
     prices={},
     read_slots=3,                 # 只读阶段（方案）的并发上限，和写代码的并发槽分开
     check_timeout_minutes=20,
+    reply_translate_cmd='',       # 英文回复代译命令（#54）：从 stdin 读英文、stdout 出中文，如 `claude -p --model haiku "译成中文，只出译文"`；空 = 不翻译，只原样贴出并标注。不新增付费 API，由用户自己配
+    reply_translate_max_chars=4000,  # 超过这个长度的英文回复不送去翻译，只标注
+    reply_short_chars=200,        # 英文回复不超过这么多字符算短句：只标注「（原文英文）」，不翻译
+    progress_ask_patterns=['继续', '怎么样了', '怎么样', '进度', '到哪了', '好了吗', '做完了吗', '还在吗', '有进展吗', '卡住了吗', 'status', 'progress'],  # 用户短句匹配这些就由系统立刻回贴状态（#54）
+    progress_ask_max_chars=16,    # 用户消息不超过这么多字才算「问进度」，长句不回贴
     release_status_max_seconds=5,  # 发布前用真实数据副本跑一次状态接口，超过这个秒数拒发（0 = 不查）
     digest_times=['09:00', '18:00'],
     producer_kickoff_projects=[],  # 这些项目的开工闸门由子脑批；cysj 曾放开（#1243），用户 12-02 22:26 改回「开工也需要人确认」（#1247）
@@ -154,6 +163,10 @@ KIND_LABEL = {'ask': '请示', 'confirm': '申请进入下一阶段', 'gate': '�
               'stage-done': '阶段完成', 'sequence-done': '功能完成'}
 MUST_PASS = ('stage-done', 'sequence-done')       # 只能往上交，不能就地结案
 NOTIFY_KINDS = ('tell', 'report', 'stage-done', 'sequence-done')
+DUP_CARD_SECONDS = 1800          # #51：发给用户的同内容卡 30 分钟内只算一张
+CARD_MERGE_SECONDS = 600         # #51：同项目 10 分钟内还没回的用户卡，新来的非必须卡并入它，不再单独推送
+USER_ACTIVE_SECONDS = 600        # #51：用户 10 分钟内在该项目 / 主对话说过话，卡照样进待处理，只是不弹桌面通知；
+                                 # 用户不在时 10 分钟内（不分项目）也只弹一次（CARD_MERGE_SECONDS）
 
 API_VERSION = 1
 EXIT_OK = 0
@@ -271,6 +284,12 @@ CREATE TABLE IF NOT EXISTS cameras(
 CREATE TABLE IF NOT EXISTS messages(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, sender TEXT, camera_id INTEGER, camera_name TEXT, channel TEXT,
   film_id TEXT, seq_key TEXT, target TEXT, kind TEXT, text TEXT, report_id INTEGER, delivered INTEGER DEFAULT 0);
+CREATE TABLE IF NOT EXISTS reply_process(
+  reply_id INTEGER PRIMARY KEY, turn_key TEXT UNIQUE, source TEXT, status TEXT NOT NULL,
+  retry_at REAL, stats TEXT);
+CREATE INDEX IF NOT EXISTS reply_process_retry ON reply_process(retry_at) WHERE retry_at IS NOT NULL;
+CREATE TABLE IF NOT EXISTS reply_process_events(
+  reply_id INTEGER, position INTEGER, event TEXT NOT NULL, PRIMARY KEY(reply_id, position));
 CREATE TABLE IF NOT EXISTS reports(
   id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT, film_id TEXT, seq_key TEXT, source_camera INTEGER, source_role TEXT,
   source_name TEXT, text TEXT, summary TEXT, options TEXT, gate TEXT, confirm_stage INTEGER, holder TEXT, holder_since REAL,
@@ -426,7 +445,7 @@ def stop_reason_of(reason, detail):
     if reason == 'wrap':
         return 'queue_preempt' if '让位' in detail else 'context' if ('上下文' in detail or '强制' in detail) else 'done'
     return {'cut': 'manual_stop', 'retake': 'manual_restart', 'restart': 'server_restart', 'offduty': 'idle',
-            'exited': 'lost', 'handoff-forced': 'context'}.get(reason, reason)
+            'exited': 'lost', 'handoff-forced': 'context', 'login-expired': 'login'}.get(reason, reason)
 
 
 def camera_minutes(c):
@@ -502,7 +521,7 @@ def keep_temp_images(text):
     return re.sub(r'!\[([^\]]*)\]\(([^)\s]+)\)', one, text or '') if text and '](' in text else text
 
 
-def post(conn, sender, channel, kind, text, target='web', camera=None, report_id=None, images=None):
+def post(conn, sender, channel, kind, text, target='web', camera=None, report_id=None, images=None, turn_source=None):
     film, seq = split_channel(channel)
     text = keep_temp_images(text)
     imgs = []
@@ -515,8 +534,16 @@ def post(conn, sender, channel, kind, text, target='web', camera=None, report_id
         'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (now_iso(), sender, camera['id'] if camera else None, camera['name'] if camera else None, channel, film, seq,
          target, kind, text, report_id, 1 if target == 'web' else 0, json.dumps(imgs[:lp.IMAGES_LIMIT], ensure_ascii=False) if imgs else None))
+    mid = cur.lastrowid
+    if turn_source:
+        captured = conn.execute('INSERT INTO reply_process(reply_id, turn_key, source, status, retry_at) '
+                                'VALUES(?,?,?,"pending",?) ON CONFLICT(turn_key) DO NOTHING',
+                                (mid, turn_source['key'], json.dumps(turn_source), turn_source['before']))
+        if not captured.rowcount:
+            conn.execute('DELETE FROM messages WHERE id=?', (mid,))
+            mid = None
     conn.commit()
-    return cur.lastrowid
+    return mid
 
 
 def notice(conn, channel, text):
@@ -571,6 +598,19 @@ def alive_panes():
         return set()
     out = tmux('list-panes', '-s', '-t', session_name(), '-F', '#{pane_id} #{pane_dead}', check=False)
     return {l.split()[0] for l in out.splitlines() if l and l.split()[-1] == '0'}
+
+
+def alive_seq_pane(seq_key, film_id=None):
+    """找同一功能（@mashu_seq + @mashu_film）还活着的窗格，返回窗格号；没有返回 None。
+    seq 编号可能跨项目重复（不同项目都有 #21），所以要同时比对项目。"""
+    if not seq_key:
+        return None
+    out = tmux('list-panes', '-a', '-F', '#{pane_id}\t#{pane_dead}\t#{@mashu_seq}\t#{@mashu_film}', check=False)
+    for line in out.splitlines():
+        parts = line.split('\t')
+        if len(parts) == 4 and parts[1] == '0' and parts[2] == seq_key and parts[3] == (film_id or ''):
+            return parts[0]
+    return None
 
 
 def find_window(name):
@@ -986,18 +1026,32 @@ def wants_worktree(data, conf=None):
     return bool(conf and conf.get('enabled'))
 
 
-def land_feature_worktree(f, key, data):
-    """把功能 worktree 的分支合回主检出。返回 (成功?, 说明)；没有 worktree 时 (True, '')。成功会写 landed_at / landed_sha。"""
+def land_feature_worktree(f, key, data, outcome=None):
+    """把功能 worktree 的分支合回主检出。返回 (成功?, 说明)；没有 worktree 时 (True, '')。成功会写 landed_at / landed_sha。
+    outcome：后台合回线程的结果（wtree.land 的返回值或 WorktreeError），给了就不再同步合回（#49 跟进）。"""
     w = feature_worktree(data)
     if not w:
         return True, ''
+    last = (data.get('stages') or [{}])[-1].get('id') or 1
+    again = f'再 mashu feature set {last} 已完成 → mashu finish'
     try:
-        res = wtree.land(f['path'], w['path'], w['branch'], w.get('base'))
+        if outcome is None:
+            try:
+                outcome = wtree.land(f['path'], w['path'], w['branch'], w.get('base'))
+            except wtree.WorktreeError:
+                raise
+            except Exception as exc:          # 兜住意外异常：别让一次合回打断整拍调度
+                raise wtree.WorktreeError('error', f'合回时出错：{type(exc).__name__}: {exc}')
+        if isinstance(outcome, wtree.WorktreeError):
+            raise outcome
+        res = outcome
     except wtree.WorktreeError as e:
         fix = {
-            'dirty': f'先在 {w["path"]} 里提交自己的改动（git commit -m "{feature_tag(f, key)} …" -- <文件>），再 mashu finish',
-            'conflict': f'在 {w["path"]} 里运行 git rebase {w.get("base") or "main"}，解决冲突（{", ".join(e.files[:8])}）后 git rebase --continue，再 mashu finish',
+            'dirty': f'先在 {w["path"]} 里提交自己的改动（git commit -m "{feature_tag(f, key)} …" -- <文件>），{again}',
+            'conflict': f'在 {w["path"]} 里运行 git rebase {w.get("base") or "main"}，解决冲突（{", ".join(e.files[:8])}）后 git rebase --continue，{again}',
             'root_dirty': '主检出里有别人的未提交改动挡住了快进合并：mashu send up 请子脑处理',
+            'locked': f'别的功能正在合回，稍等一两分钟{again}',
+            'ff_failed': f'稍后{again}；连续失败就 mashu send up 请子脑看主检出',
         }.get(e.code, 'mashu send up 请子脑处理')
         return False, f'合回 {w.get("base") or "main"} 失败：{e.msg}。{fix}'
     w['landed_at'] = now_iso()
@@ -1008,11 +1062,141 @@ def land_feature_worktree(f, key, data):
                   if res['landed'] else '')
 
 
+# ---------- #49 完成即合回 ----------
+# 写「已完成」的路径（12-12 列全）：mashu feature set（cmd_seq）、mashu finish（finish_checks）、适配器 done（apply_idle_action）、
+# 调度器自动收工（handle_wrap / crew_linger_guard）。前三条写状态前先合回（适配器先合回再收工），后两条收工前再合一次
+# （标完成后又提交的），在后台线程里合、调度拍只取结果（跟进 6）；巡检兜底在 worktree_tick，自动归档 / 一键归档跳过没合回的。
+
+def landing_due(data):
+    """#49：功能全部收尾、且不是整单跳过（已关闭）——这时有 worktree 就该把提交合回 base。"""
+    return bool(data) and bool(data.get('stages')) and seq_done(data) and done_label(data) == '已完成'
+
+
+def worktree_unlanded(f, data):
+    """#49：功能 worktree 分支上还没进 base 的提交数（按内容算：cherry-pick、squash 合入的不算，见 wtree.unlanded_count）；
+    没有 worktree、分支已删返回 0。"""
+    w = feature_worktree(data)
+    if not w:
+        return 0
+    try:
+        return wtree.unlanded_count(f['path'], w['branch'], w.get('base') or 'main')
+    except Exception:
+        return 0
+
+
+_LAND_JOBS = {}           # (项目, 功能) → dict(thread, out, head, started)：调度器里的后台合回（跟进 6）
+_LAND_JOBS_LOCK = threading.Lock()
+LAND_JOB_STALE = 3600     # 合完一小时没人取的结果丢掉
+
+
+def _land_job(f, key, w):
+    """后台合回：没有任务就起一个线程跑 wtree.land，返回 None（进行中）；跑完返回结果（dict 或 WorktreeError）并取走。
+    分支 HEAD 在合回期间变了（又有新提交）的结果作废，重新起一次。"""
+    k = (f['id'], key)
+    head = git(f['path'], 'rev-parse', w['branch'], check=False)
+    with _LAND_JOBS_LOCK:
+        job = _LAND_JOBS.get(k)
+        if job and not job['thread'].is_alive():
+            _LAND_JOBS.pop(k, None)
+            if head in (job['head'], job.get('after')):
+                return job['out']
+            job = None
+        if job:
+            return None
+        job = dict(out=None, head=head, started=time.time())
+
+        def run(job=job, path=f['path'], wt=w['path'], branch=w['branch'], base=w.get('base')):
+            try:
+                job['out'] = wtree.land(path, wt, branch, base)
+            except wtree.WorktreeError as e:
+                job['out'] = e
+            except Exception as e:
+                job['out'] = wtree.WorktreeError('error', f'合回时出错：{type(e).__name__}: {e}')
+            job['after'] = git(path, 'rev-parse', branch, check=False)    # rebase 之后的 HEAD：合回自己改了 HEAD 不算作废
+        job['thread'] = threading.Thread(target=run, daemon=True, name=f'mashu-land-{f["id"]}-{key}')
+        _LAND_JOBS[k] = job
+        job['thread'].start()
+        return None
+
+
+def land_jobs_join(timeout=30):
+    """等所有后台合回跑完（测试和退出前用）。"""
+    deadline = time.time() + timeout
+    for job in list(_LAND_JOBS.values()):
+        job['thread'].join(max(0.0, deadline - time.time()))
+
+
+def done_land_gate(conn, f, key, data, revert=None, source='', told=None, background=False):
+    """#49 统一完成入口：data 已写成全部完成（还没保存或刚保存）、有 worktree 时先合回 base。返回 (成功?, 说明)。
+    - 没有 worktree / 没收尾 / 整单跳过 / 已合回且没有新提交：(True, '')，什么都不做。
+    - background=True（调度拍里用）：合回放到后台线程，还没合完返回 (None, '合回进行中')，调用方下一拍再来取。
+    - 合回成功：land_feature_worktree 已写 landed_at 并保存 data。
+    - 合回失败：revert（{阶段号: 状态}，默认最后一个已完成阶段 → 进行中）退回并保存，记事件，给子脑发卡（同一分支 HEAD、
+      同一原因只发一次）；说明里带原因和修法（沿用 land_feature_worktree 的文案）。told：卡片里写原因和修法交给了谁（可以是函数，发卡时才调）。"""
+    w = feature_worktree(data)
+    if not w or not landing_due(data):
+        return True, ''
+    ahead = worktree_unlanded(f, data)
+    if not ahead and (w.get('landed_at') or not wtree.is_worktree(w['path']) or not wtree.dirty_files(w['path'])):
+        return True, ''           # 没有要合的提交；从没合回过且 worktree 有未提交改动的，照样走合回报 dirty
+    if background:
+        out = _land_job(f, key, w)
+        if out is None:
+            return None, '合回进行中'
+        ok, info = land_feature_worktree(f, key, data, outcome=out)
+    else:
+        ok, info = land_feature_worktree(f, key, data)
+    if ok:
+        if info:
+            log_event(conn, 'done-land', film=f['id'], seq=key, source=source, msg=info)
+        return True, info
+    if revert is None:
+        last = next((st for st in reversed(data['stages']) if st['status'] == '已完成'), None)
+        revert = {last['id']: '进行中'} if last else {}
+    for st in data['stages']:
+        if st['id'] in revert:
+            st.update(status=revert[st['id']], updated_at=now_iso())
+    save_state(f, key, data)
+    log_event(conn, 'done-land-fail', level='warn', film=f['id'], seq=key, source=source, msg=info[:300])
+    head = git(f['path'], 'rev-parse', w['branch'], check=False)
+    mk, sig = f'done-land-fail:{f["id"]}/{key}', f'{head}|{info[:80]}'
+    if meta_get(conn, mk) != sig:
+        meta_set(conn, mk, sig)
+        label, base = seq_label(f, key), w.get('base') or 'main'
+        told = (told() if callable(told) else told) or '原因和修法已在命令输出里给出'
+        create_report(conn, 'tell', None, f['id'], key,
+                      f'{label} 标完成时合回 {base} 失败（{source or "标完成"}），没算完成：状态已退回「进行中」。{told}。\n{info}\n'
+                      f'执行者自己修不了的（比如主检出被别人的未提交改动挡住），请子脑清掉阻挡后 mashu worktree land --feature {key}，'
+                      '再叫执行者重新标完成。',
+                      summary=f'{label} 合回 {base} 失败，未算完成', holder='producer')
+    return False, info
+
+
+def unlanded_alert(conn, f, key, data, ahead):
+    """#49 巡检兜底：已完成（含已归档）的功能分支上还有 ahead 个提交没进 base → 记事件、给子脑发一张卡。同一 HEAD 只发一次。"""
+    w = feature_worktree(data)
+    head = git(f['path'], 'rev-parse', w['branch'], check=False)
+    mk = f'unlanded-alert:{f["id"]}/{key}'
+    if not head or meta_get(conn, mk) == head:
+        return False
+    meta_set(conn, mk, head)
+    label, base = seq_label(f, key), w.get('base') or 'main'
+    log_event(conn, 'unlanded-done', level='warn', film=f['id'], seq=key, ahead=ahead, head=head[:12])
+    create_report(conn, 'tell', None, f['id'], key,
+                  f'{label} 标了完成但有 {ahead} 个提交没合回 {base}（分支 {w["branch"]}，HEAD {head[:8]}，worktree {w["path"]}）。'
+                  f'合回前不会自动归档、不清 worktree。要合回：mashu worktree land --feature {key}（失败按提示处理）；'
+                  '不要这些提交：说明原因后由子脑处理分支。',
+                  summary=f'{label} 标了完成但有 {ahead} 个提交没合回', holder='producer')
+    return True
+
+
 _WT_SWEEP = {'at': 0.0}
 
 
 def worktree_tick(conn, now=None):
-    """每 10 分钟：已合回（或功能已完成且没有多出的提交）、且没有存活执行者的 worktree → 清理（干净才删）。"""
+    """每 10 分钟：已合回（或功能已完成且没有多出的提交）、且没有存活执行者的 worktree → 清理（干净才删）。
+    #49 兜底：已完成（含已归档）但分支上还有没进 base 的提交 → 不清理，给子脑发卡（同一 HEAD 只发一次）；
+    已合回后又有新提交的也不清理。"""
     now = now or time.time()
     if now - _WT_SWEEP['at'] < 600:
         return
@@ -1027,12 +1211,15 @@ def worktree_tick(conn, now=None):
                 continue
             if active_crew(conn, f['id'], s['key']):
                 continue
-            if not w.get('landed_at'):
-                if not seq_done(data):
-                    continue
-                st = wtree.status(f['path'], w['path'], w['branch'], w.get('base') or 'main')
-                if st['ahead'] or st['dirty']:
-                    continue
+            due = landing_due(data)
+            if not w.get('landed_at') and not seq_done(data):
+                continue
+            st = wtree.status(f['path'], w['path'], w['branch'], w.get('base') or 'main')
+            ahead = worktree_unlanded(f, data) if st['ahead'] else 0      # 按内容算：squash / cherry-pick 合入的不算没合回
+            if ahead and due:
+                unlanded_alert(conn, f, s['key'], data, ahead)
+            if ahead or (not w.get('landed_at') and st['dirty']):
+                continue
             ok, why = wtree.remove(f['path'], w['path'], w['branch'])
             log_event(conn, 'worktree-sweep', level='info' if ok else 'warn', film=f['id'], seq=s['key'], msg=why)
 
@@ -1416,7 +1603,7 @@ def feature_view(conn, f, key):
     return dict(key=key, num=seq_num(key), slug=str(key).split('-', 1)[1] if '-' in str(key) else str(key),
                 title=data.get('title') or key, summary=data.get('summary') or '', data=data,
                 adapter=data.get('adapter') or {}, workdir=data.get('workdir') or '', dir=set_dir(f, key),
-                done=seq_done(data), blocker=data.get('blocker') or '',
+                done=seq_done(data), blocker=data.get('blocker') or '', blocker_kind=blocker_kind(data),
                 open_cards=[r['meta'].get('ref') for r in external_cards(conn, f['id']) if r['seq_key'] == key])
 
 
@@ -1841,17 +2028,29 @@ def apply_idle_action(conn, f, c0, act):
         create_camera(conn, 'crew', f['id'], key, continue_prompt(f, key, act.get('prompt') or ''), name=name)
         notice(conn, channel, f'「{c["name"]}」交班' + (f'：{note}' if note else '') + f'；由新会话「{name}」接手')
         return
+    data = seq_state(f, key)
+    changed = False
+    if data and act['action'] == 'done' and not seq_done(data):
+        prev = {}
+        for st in data['stages']:
+            if st['status'] not in DONE:
+                prev[st['id']] = st['status']
+                st.update(status='已完成', updated_at=now_iso(), note=note or st.get('note', ''))
+        changed = True
+        # #49：先合回再收工（跟进 2）。合不回去不算完成、不收工：原会话收到原因和修法接着修，下次空闲适配器再判
+        ok, info = done_land_gate(conn, f, key, data, revert=prev, source='适配器收工',
+                                  told='适配器没收工，已把原因和修法发给原执行者会话接着修')
+        if not ok:
+            conn.execute('DELETE FROM meta WHERE k=?', (f'adapter-handoff:{c["id"]}',))
+            conn.commit()
+            post(conn, 'system', channel, 'notice',
+                 f'适配器判定可以收工，但合回没成功，功能没算完成（状态已退回「进行中」，子脑也收到了）：{info}',
+                 target=f'crew:{f["id"]}/{key}')
+            return
     end_camera(conn, c['id'], 'wrap', f'适配器：{note}' if note else '适配器：收工')
     conn.execute('DELETE FROM meta WHERE k=?', (f'adapter-handoff:{c["id"]}',))
     conn.commit()
     close_state = 'pending' if act['action'] == 'close_pending' else _infer_close_state(note, act.get('close_state'))
-    data = seq_state(f, key)
-    changed = False
-    if data and act['action'] == 'done' and not seq_done(data):
-        for st in data['stages']:
-            if st['status'] not in DONE:
-                st.update(status='已完成', updated_at=now_iso(), note=note or st.get('note', ''))
-        changed = True
     if data and close_state == 'pending':
         prev_cr = data.get('close_review') if isinstance(data.get('close_review'), dict) else {}
         data['close_review'] = dict(status='pending', note=note[:300], ref=act.get('ref') or prev_cr.get('ref') or '',
@@ -2033,6 +2232,30 @@ def seq_done(data):
 def done_label(data):
     """收尾的功能：全部阶段都跳过的显示「已关闭」（没做、并入别处），否则「已完成」。"""
     return '已关闭' if all(s['status'] == '跳过' for s in data['stages']) else '已完成'
+
+
+BLOCKER_KINDS = ('user', 'wait')     # #44：user = 要用户动手（阻塞）；wait = 等主脑 / 子脑 / 别的功能 / 外部推进（等待）
+
+
+def blocker_kind(data):
+    """功能挂着的阻塞类型：没阻塞返回 ''；显式 blocker_kind 优先；老数据带 wait_for（--until-done）算 wait，其余缺省 user。"""
+    if not data or not str(data.get('blocker') or '').strip():
+        return ''
+    k = data.get('blocker_kind')
+    if k in BLOCKER_KINDS:
+        return k
+    return 'wait' if data.get('wait_for') else 'user'
+
+
+def set_blocker(data, text, kind='user'):
+    """写 / 清阻塞：blocker_kind 随 blocker 一起写，清空时一起清。"""
+    text = text or ''
+    data['blocker'] = text
+    if text and kind in BLOCKER_KINDS:
+        data['blocker_kind'] = kind
+    else:
+        data.pop('blocker_kind', None)
+    return data
 
 
 def seq_num(key):
@@ -2258,13 +2481,6 @@ def normalize_budget(raw=None, plan=None, budget=None, default_total=False, kind
     return out
 
 
-def budget_label(b):
-    if not isinstance(b, dict):
-        return '未设置'
-    tot = (fmt_tokens(b.get('total')) + ('（默认）' if b.get('default_total') else '')) if b.get('total') else '不限'
-    return f'合计 {tot}（含缓存读写，单会话不限）'
-
-
 _RULES_BUDGET_RX = re.compile(r'token[ \t]*上限[ \t]*[:：][ \t]*' + _TOK_VAL_RX, re.I)
 _RULES_BUDGET_CACHE = {}    # rules.md 路径 → (mtime, 合计预算)
 
@@ -2297,27 +2513,6 @@ def feature_budget_total(f, b):
     return project_budget_total(f) if f else None
 
 
-def validate_feature_budget(data):
-    """统一校验功能的结构化 token 预算（new-feature / pitch 与拉起会话共用，#77）。
-    返回 (ok, reason)。要求 state.budget 包含有效的正整数 total（单会话预算已取消，12-02）。"""
-    if not isinstance(data, dict):
-        return False, '缺少状态文件'
-    b = data.get('budget')
-    if not isinstance(b, dict):
-        return False, '尚未设置结构化 token 预算'
-    tot = b.get('total')
-    if not isinstance(tot, (int, float)) or int(tot) <= 0:
-        return False, '缺少有效的功能合计 token 预算'
-    return True, ''
-
-
-def feature_budget_missing(data):
-    """功能是否缺少结构化 token 预算（与 validate_feature_budget 同源，#77）。"""
-    if not isinstance(data, dict):
-        return False
-    return not validate_feature_budget(data)[0]
-
-
 def camera_tokens(c):
     if not c:
         return 0
@@ -2337,40 +2532,6 @@ def feature_total_tokens(conn, film_id, key):
                    film_id, key, film_id, key)
     live_unflushed = int((live_row or {}).get('tok') or 0)
     return max(c_tok, u_tok + live_unflushed)
-
-
-def set_feature_budget(conn, f, key, budget=None, confirm_over=False, actor='子脑',
-                      reason=None, remaining=None):
-    """给功能写入结构化 token 预算（只记账，不提醒、不拦截、不挂起）。
-    追加（调高合计或确认超额）从第 2 次起必须写明原因（reason）和剩余工作量（remaining），否则拒收（#98）。"""
-    data = seq_state(f, key)
-    if not data:
-        raise ValueError(f'{seq_label(f, key)} 还没有状态文件')
-    cur = data.get('budget') if isinstance(data.get('budget'), dict) else {}
-    b = normalize_budget(cur, budget=budget, default_total=True, kind=budget_kind_of(data), fallback=project_budget_total(f))
-    appends = list(cur.get('appends') or [])
-    raised = bool(confirm_over) or bool(cur.get('total') and b.get('total') and int(b['total']) > int(cur['total']))
-    if raised and appends:
-        miss = [n for n, v in (('--reason 追加原因', reason), ('--remaining 剩余工作量', remaining)) if not (v or '').strip()]
-        if miss:
-            raise ValueError(f'{seq_label(f, key)} 这是第 {len(appends) + 1} 次追加预算（此前已追加 {len(appends)} 次）：'
-                             f'必须同时写明{"、".join(miss)}，缺一不收（先说清为什么超、还剩多少活，再追加）')
-    used = feature_total_tokens(conn, f['id'], key)
-    if raised:
-        appends.append(dict(at=now_iso(), by=actor, from_total=cur.get('total'), to_total=b.get('total'),
-                            used=used,
-                            reason=(reason or '').strip(), remaining=(remaining or '').strip(),
-                            confirm_over=bool(confirm_over)))
-    if appends:
-        b['appends'] = appends
-    if confirm_over:
-        b['confirmed_over_at'] = now_iso()
-        b['confirmed_tokens'] = used
-    data['budget'] = b
-    save_state(f, key, data)
-    audit(conn, actor, 'set-budget', f['id'], key, budget_label(b) + ('（已确认超额）' if confirm_over else ''))
-    notice(conn, f'{f["id"]}/{key}', f'已设置 token 预算：{budget_label(b)}' + ('（已确认超额继续）' if confirm_over else ''))
-    return b
 
 
 _SLEEP_RX = re.compile(r'(?:^|[;&|\n(]\s*|\bdo\s+|\bthen\s+)sleep\s+(\d+(?:\.\d+)?)([smhd]?)\b')
@@ -2505,7 +2666,8 @@ def sync_all_feature_dirs(conn, force=False):
 def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workflow=False, touches=None, plan=None, account=None,
           workdir=None, exec_cfg=None, budget=None, worktree=False):
     """新建一个功能：默认直接做（不分阶段）；workflow=True 用项目的专门工作流，playbook=<模板id> 用指定模板。
-    by=麻薯（主脑 / 子脑）开的功能先不派执行者：带着方案（plan，需求 + 技术方案）申请用户批准开工，批准后才启动。"""
+    by=麻薯（主脑 / 子脑）开的功能先不派执行者：带着方案（plan，需求 + 技术方案）申请用户批准开工，批准后才启动。
+    budget 参数已于 12-03 取消（功能不再有 token 预算），保留只为兼容旧调用，忽略。"""
     f = require_film(conn, film_id)
     acc = film_accounts(f)
     if account and acc and account not in {a['id'] for a in acc['accounts']}:
@@ -2514,8 +2676,6 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     if workdir and not set_dir_ok(f, workdir):
         raise ValueError(f'工作目录 {workdir} 必须是工程文件夹里已存在的子目录（相对 {f["path"]}）')
     exec_cfg = check_exec(exec_cfg) if exec_cfg else None
-    kind = budget_kind(touches, title or slug, brief, workdir, worktree)      # 没写预算的功能按类型补默认，只作展示，不校验拦截（#175）
-    budget_cfg = normalize_budget(plan=plan, budget=budget, default_total=True, kind=kind, fallback=project_budget_total(f))
     pb = load_template(playbook.rpartition('/')[2], f) if playbook else (film_playbook(f) if workflow else load_template(DEFAULT_PLAYBOOK))
     slug = slugify(slug)
     sync_feature_dirs(conn, f, force=True)
@@ -2526,7 +2686,6 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     (d / 'docs').mkdir(exist_ok=True)
     (d / 'tests').mkdir(exist_ok=True)
     data = new_seq_state(key, title or slug, brief, pb)
-    data['budget'] = budget_cfg
     if touches:
         data['claims'] = dict(touches=list(touches), declared_at=now_iso())
     elif not by:       # 用户从网页开的功能 / 会话没写范围：先只认领自己的资料夹，不和别的功能互相排队；写了别的文件会自动记进范围
@@ -2558,9 +2717,6 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     flow = (f'工作流「{pb.get("name")}」v{pb.get("version")}：{" → ".join(x["name"] for x in pb["stages"])}' if staged(pb)
             else '直接做，不分阶段')
     notice(conn, channel, f'{seq_label(f, key)}已创建：{title or slug}。{flow}。')
-    if budget_cfg.get('default_total') and not budget:       # 没写预算、方案里也没有：按类型补了默认，频道说一句（#175）
-        notice(conn, channel, f'已按默认补预算 {fmt_tokens(budget_cfg["total"])}（{BUDGET_KIND_LABEL.get(kind, kind)}默认），可改：'
-                              f'`mashu feature budget --ref {f["id"]}/{seq_num(key)} --budget <合计>`')
     post(conn, 'system', channel, 'brief', brief)
     pre = adapter_call(conn, f, 'kickoff_confirmed', feature_view(conn, f, key)) if by else None
     if by and isinstance(pre, dict) and pre.get('confirmed'):
@@ -2592,8 +2748,7 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
             else:
                 ws_txt = '主工作区'
         text = (f'申请开工 {seq_label(f, key)}：{title or slug}\n\n执行者：{exec_txt}\n'
-                f'工作区：{ws_txt}\n'
-                f'token 预算：{budget_label(budget_cfg)}'
+                f'工作区：{ws_txt}'
                 + f'\n\n需求：{brief}'
                 + (f'\n\n方案（docs/plan.md）：\n{plan}' if plan else ''))
         if by.get('role') == 'producer' and by.get('film_id') == f['id'] and f['id'] in (cfg('producer_kickoff_projects') or []):
@@ -2606,7 +2761,8 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
                 f, key, f'[系统] {who}已批准开工。需求：\n{data2.get("summary") or brief}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
             return f, key, None
         create_report(conn, 'gate', by, f['id'], key, text, summary=f'批准开工 #{num}：{title or slug}',
-                      options=['批准开工', '先别'], gate='kickoff', meta=dict(exec=ex, budget=budget_cfg))
+                      options=['批准开工', '先别'], gate='kickoff', meta=dict(exec=ex,
+                          kickoff_title=f'批准开工 #{num}：{title or slug}', kickoff_brief=brief))
         return f, key, None
     existing_crews = []
     if not by:
@@ -2696,7 +2852,9 @@ def status_text(f, key):
         else:
             lines.append('全部阶段已完成')
     if data.get('blocker'):
-        lines.append(f'阻塞：{data["blocker"]}')
+        bk = blocker_kind(data)
+        lines.append(f'{"等待" if bk == "wait" else "阻塞"}：{data["blocker"]}（blocker_kind={bk}：'
+                     f'{"等别人推进，不用用户动手" if bk == "wait" else "要用户动手"}）')
     hp = seq_dir(f, key) / 'handoff.md'
     if hp.is_file():
         lines.append(f'交接文档：{hp}（写于 {datetime.datetime.fromtimestamp(hp.stat().st_mtime).strftime("%m-%d %H:%M")}）')
@@ -2713,9 +2871,6 @@ def status_text(f, key):
     shas = all_feature_commits(f, key)
     if shas:
         lines.append('本功能的提交：' + ' '.join(x[:8] for x in shas[:12]) + f'（提交信息以 {feature_tag(f, key)} 开头）')
-    if data.get('budget'):
-        dflt = None if not isinstance(data['budget'], dict) or data['budget'].get('total') else project_budget_total(f)
-        lines.append(f'token 预算：{budget_label(data["budget"])}' + (f'（合计按项目 rules.md 默认 {fmt_tokens(dflt)}）' if dflt else ''))
     if seq_close_pending(data):
         cr_c = data.get('close_review') or {}
         st_lbl = f'被打回（第 {cr_c.get("bounces") or 1} 次）' if cr_c.get('status') == 'bounced' else '已提交结单请求'
@@ -2841,6 +2996,9 @@ def check_exec(v):
         raise ValueError(f'{PROV_LABEL[cli]} 现在不能用：{st["reason"]}')
     model = (v.get('model') if 'model' in v and v.get('model') is not None else (pr['model'] if pr else '')).strip()
     effort = (v.get('effort') if 'effort' in v and v.get('effort') is not None else (pr['effort'] if pr else '')).strip()
+    speed = (v.get('speed') if v.get('speed') is not None else (pr.get('speed', '') if pr else '')).strip()
+    if speed not in ('', 'standard', 'fast') or (speed and cli not in ('codex', 'claude')):
+        raise ValueError('响应速度只支持 Codex / Claude 的 standard 或 fast')
     aid = (v.get('account') if 'account' in v and v.get('account') is not None else (pr['account'] if pr else '')).strip()
     code_mode = bool(v.get('code_mode')) if 'code_mode' in v else (bool(pr['code_mode']) if pr else False)
     if cli != 'claude':
@@ -2851,6 +3009,8 @@ def check_exec(v):
     if effort and effort not in EFFORTS:
         raise ValueError(f'思考程度只能是 {" / ".join(EFFORTS)}：{effort}')
     out = dict(cli=cli, model=model, effort=effort)
+    if speed:
+        out['speed'] = speed
     if aid and cli in ACCT_KEY:          # 模型池里指定的号（空 = 自动）；换了平台就作废
         a = pool().get(aid)
         if not a or a.get('platform') != cli:
@@ -2863,6 +3023,7 @@ def check_exec(v):
             cli == pr['cli']
             and model == pr['model']
             and effort == pr['effort']
+            and speed == pr.get('speed', '')
             and (aid if cli in ACCT_KEY else '') == pr['account']
             and code_mode == bool(pr['code_mode'])
         )
@@ -2885,10 +3046,19 @@ def kickoff_exec(conn, f, key):
     return out
 
 
-def grant_kickoff(conn, f, key, who, exec_cfg=None, budget_cfg=None):
+KICKOFF_NOTE_MAX = 500
+
+
+def kickoff_note_block(note):
+    """开工提示里的「用户开工备注」段（12-03）：备注为空时不加这一段。"""
+    note = (note or '').strip()
+    return f'\n\n用户开工备注（批准开工时用户附给你的话，照做）：\n{note}' if note else ''
+
+
+def grant_kickoff(conn, f, key, who, exec_cfg=None, note=None):
     """用户批准开工（批复开工审批，或在网页上亲手启动）：解除闸门，关掉还开着的开工审批。
     exec_cfg：卡片上最后选定的 CLI / 模型 / 思考程度，存进 state.json 的 exec，执行者按它启动；没给就用开工卡上写的。
-    budget_cfg：卡片上修改后的 token 预算 {total, session}，存进 state.json 的 budget。"""
+    note：开工卡上用户写的备注（给执行者的话），存进 state.json 的 kickoff_note。不替代批准，也不改 exec。"""
     data = seq_state(f, key)
     if not data or data.get('kickoff') != 'pending':
         return
@@ -2903,10 +3073,8 @@ def grant_kickoff(conn, f, key, who, exec_cfg=None, budget_cfg=None):
             exec_cfg = None
     if exec_cfg:
         data['exec'] = check_exec(exec_cfg)
-    if budget_cfg is not None:
-        data['budget'] = normalize_budget(budget_cfg, default_total=True, kind=budget_kind_of(data), fallback=project_budget_total(f))
-    elif feature_budget_missing(data):
-        data['budget'] = normalize_budget(rmeta.get('budget'), default_total=True, kind=budget_kind_of(data), fallback=project_budget_total(f))
+    if note and note.strip():
+        data['kickoff_note'] = note.strip()
     data['kickoff'] = 'approved'
     save_state(f, key, data)
     if exec_cfg:
@@ -2915,8 +3083,6 @@ def grant_kickoff(conn, f, key, who, exec_cfg=None, budget_cfg=None):
             msg = f'批准开工时执行者从{exec_brief(rmeta["exec"])}改成了{exec_brief(data["exec"])}，执行者按后者启动'
             notice(conn, f'{f["id"]}/{key}', msg)
             notice(conn, f['id'], f'{seq_label(f, key)}：{msg}')
-    if budget_cfg is not None:
-        audit(conn, 'executive', 'kickoff-budget', f['id'], key, budget_label(data['budget']))
     for r in rows(conn, 'SELECT id FROM reports WHERE film_id=? AND seq_key=? AND gate="kickoff" AND status="open"', f['id'], key):
         close_report(conn, r['id'], '批准开工', 'executive')
         add_route(conn, r['id'], action='answer', who=who, level='executive', note='亲手启动，视同批准开工')
@@ -3277,7 +3443,7 @@ def find_codex_rollout(sid):
     return plat.find_codex_session(codex_homes(), sid)[0]
 
 
-def codex_acct_quota(a):
+def codex_acct_quota(a, *, background=False):
     """Codex 号的额度：它自己目录里 rollout 的 rate_limits（本机默认号再加上 ~/.codex/sessions）。缓存 60 秒。"""
     if a.get('kind') == 'api':
         return {'billing': 'usage'}
@@ -3285,12 +3451,15 @@ def codex_acct_quota(a):
     if hit and time.time() - hit[0] < 60:
         return hit[1]
     dirs = [codex_acct_home(a) / 'sessions'] + ([CODEX_USER_HOME / 'sessions'] if a.get('source') == 'local' else [])
+    if background and not os.environ.get('MASHU_NO_BG_REFRESH'):
+        _swr_schedule(_ACCT_Q, a['id'], 60, lambda: plat.find_codex_rate_limits(dirs), 'codex-account-quota', False)
+        return hit[1] if hit else None
     q = plat.find_codex_rate_limits(dirs)
     _ACCT_Q[a['id']] = (time.time(), q)
     return q
 
 
-def cli_accounts(platform=None):
+def cli_accounts(platform=None, *, background=False):
     """账号池（不含令牌）：Codex 号带上各自 rollout 里的额度，标出默认号、Gemini 钥匙串里现在是哪个号。"""
     p = pool()
     if not p.exists():
@@ -3299,7 +3468,7 @@ def cli_accounts(platform=None):
     defaults = {pl: (p.default(pl) or {}).get('id') for pl in acct.PLATFORMS}
     for a in out:
         if a['platform'] == 'codex':
-            a['quota'] = codex_acct_quota(a)
+            a['quota'] = codex_acct_quota(a, background=background)
             if a.get('kind') == 'api':
                 a['models'] = _API_MODELS.get(a['id'], [])
         a['default'] = defaults.get(a['platform']) == a['id']
@@ -3307,13 +3476,17 @@ def cli_accounts(platform=None):
     if any(a['platform'] == 'gemini' for a in out):
         hit = _ACCT_Q.get('gemini-active')
         if not hit or time.time() - hit[0] > 30:
-            try:
-                hit = (time.time(), gemini_ops().active_id())
-            except Exception:
-                hit = (time.time(), None)
-            _ACCT_Q['gemini-active'] = hit
+            if background and not os.environ.get('MASHU_NO_BG_REFRESH'):
+                _swr_schedule(_ACCT_Q, 'gemini-active', 30, lambda: gemini_ops().active_id(), 'gemini-active', False)
+            else:
+                try:
+                    hit = (time.time(), gemini_ops().active_id())
+                except Exception:
+                    hit = (time.time(), None)
+                _ACCT_Q['gemini-active'] = hit
+        active = hit[1] if hit else None
         for a in out:
-            a['active'] = a['platform'] == 'gemini' and a['id'] == hit[1]
+            a['active'] = a['platform'] == 'gemini' and a['id'] == active
     return out
 
 
@@ -4112,10 +4285,11 @@ def codex_cmd(conn, c, cwd, sid, as_file, no_prompt, exec_override=None):
     if home_dir == codex_home() and auth.exists() and not auth.is_symlink():
         notice(conn, channel_of(c), f'{auth} 变成了普通文件（Codex 刷新登录时换掉了软链接）：麻薯的 Codex 会话和你自己的登录可能不同步，'
                                     f'确认能用后可以删掉它，麻薯下次启动会重新链接到 {CODEX_USER_HOME / "auth.json"}')
-    pref = (dict(provider='codex', model=exec_override.get('model') or '', effort=exec_override.get('effort') or '')
+    pref = (dict(provider='codex', model=exec_override.get('model') or '', effort=exec_override.get('effort') or '', speed=exec_override.get('speed', ''))
             if exec_override else session_pref(conn, c, 'codex'))
     cmd = [cfg('codex')] + (['resume', sid] if sid else [])
-    cmd += ['--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-C', str(cwd)]
+    # 受管会话依赖麻薯的 hooks 回传回复和拦截工具调用，不继承桌面端的关闭设置。
+    cmd += ['--enable', 'hooks', '--dangerously-bypass-approvals-and-sandbox', '--dangerously-bypass-hook-trust', '-C', str(cwd)]
     for d in extra_dirs(conn, c):
         cmd += ['--add-dir', str(d)]
     if pref['model']:
@@ -4123,6 +4297,10 @@ def codex_cmd(conn, c, cwd, sid, as_file, no_prompt, exec_override=None):
     eff = platform_effort('codex', pref['model'], pref['effort'])
     if eff:
         cmd += ['-c', f'model_reasoning_effort={plat.toml_str(eff)}']
+    if pref.get('speed') == 'fast':
+        cmd += ['-c', 'features.fast_mode=true', '-c', 'service_tier="fast"']
+    elif pref.get('speed') == 'standard':
+        cmd += ['-c', 'service_tier="default"']
     plat.codex_trust(home, [cwd, os.path.realpath(cwd)])     # 先记成信任（写在麻薯的副本里），免得弹「Trust this folder?」
     cmd += ['-c', as_file('devinst', 'developer_instructions=' + plat.toml_str(system_prompt(conn, c)))]
     if sid:
@@ -4283,8 +4461,12 @@ def launch(conn, cid, pane=None, no_prompt=False):
         host = skill_host()
         if host:
             cmd += ['--plugin-dir', str(host)]
-        pref_cl = (dict(model=launch_ex.get('model') or '', effort=launch_ex.get('effort') or '')
+        pref_cl = (dict(model=launch_ex.get('model') or '', effort=launch_ex.get('effort') or '', speed=launch_ex.get('speed', ''))
                    if launch_ex else session_pref(conn, c, 'claude'))
+        if pref_cl.get('speed'):
+            settings = json.loads(hooks_settings().read_text())
+            settings['fastMode'] = pref_cl['speed'] == 'fast'
+            cmd[cmd.index('--settings') + 1] = json.dumps(settings, ensure_ascii=False)
         if pref_cl['model']:
             cmd += ['--model', pref_cl['model']]
         if pref_cl['effort']:
@@ -4329,14 +4511,32 @@ def launch(conn, cid, pane=None, no_prompt=False):
         args += ['-e', f'{k}={v}']
     wname = window_name(c)
     win = find_window(wname)
+    if not respawn and c['role'] == 'crew' and c['seq_key']:
+        # 同一功能已有活着的执行者窗格（比如旧会话被误判退出后又开了一份）：不再拉第二个，免得两人改同一功能（12-03 事故）
+        dup = alive_seq_pane(c['seq_key'], c['film_id'])
+        if dup:
+            conn.execute('UPDATE cameras SET state="ended", ended_reason=?, updated=? WHERE id=?',
+                         ('同一功能已有在跑的会话，未重复开启', time.time(), cid))
+            conn.commit()
+            log_event(conn, 'launch-dup-pane', c, level='warn', pane=dup)
+            notice(conn, channel_of(c), f'「{c["name"]}」：同一功能已有在跑的会话（{dup}），没有重复开启')
+            return None
     if pane:
         tmux('respawn-pane', '-k', '-t', pane, *args, '--', *cmd)
     elif win:
-        pane = tmux('split-window', '-d', '-t', win, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
+        try:
+            pane = tmux('split-window', '-d', '-t', win, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
+        except RuntimeError as exc:
+            # 窗格放不下（no space for new pane）时另开一个同名窗口，不让会话起不来、整拍失败
+            log_event(conn, 'launch-split-fallback', c, level='warn', err=str(exc))
+            pane = tmux('new-window', '-d', '-t', f'{session_name()}:', '-n', wname, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
+            win = find_window(wname)
     else:
         pane = tmux('new-window', '-d', '-t', f'{session_name()}:', '-n', wname, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
         win = find_window(wname)
     tmux('set-option', '-p', '-t', pane, '@mashu_title', title, check=False)
+    tmux('set-option', '-p', '-t', pane, '@mashu_seq', c['seq_key'] or '', check=False)
+    tmux('set-option', '-p', '-t', pane, '@mashu_film', c['film_id'] or '', check=False)
     main = c if c['role'] == 'producer' else active_producer(conn, c['film_id']) if c['film_id'] else None
     if win:
         relayout(win, pane if c['role'] in ('producer', 'assistant') else (main or {}).get('pane'))
@@ -4884,7 +5084,7 @@ def _resume_after_user_reply(conn, r, reply_text='', already_notified_crew=False
     matched = (data.get('auto_block_report') == r['id']) or (f'等用户 #{r["id"]}' in blocker)
     if not matched:
         return unparked
-    data['blocker'] = ''
+    set_blocker(data, '')
     data.pop('auto_block_report', None)
     save_state(f, r['seq_key'], data)
     ch = f'{f["id"]}/{r["seq_key"]}'
@@ -4900,6 +5100,20 @@ def _resume_after_user_reply(conn, r, reply_text='', already_notified_crew=False
 def ask_parked(data):
     """功能是否因执行者请示超时被挂起（ask_park_report 记卡号，blocker 还在）。"""
     return bool(data) and bool(data.get('ask_park_report')) and bool((data.get('blocker') or '').strip())
+
+
+def _sync_park_kind(conn, r, holder):
+    """#44：请示超时挂起后卡被上交（子脑 → 主脑 → 用户），阻塞类型跟着回复人走：到用户手上 = user，否则 wait。"""
+    if not (r.get('film_id') and r.get('seq_key')):
+        return
+    f = film(conn, r['film_id'])
+    data = seq_state(f, r['seq_key']) if f else None
+    if not ask_parked(data) or data.get('ask_park_report') != r['id']:
+        return
+    kind = 'user' if holder == 'executive' else 'wait'
+    if data.get('blocker_kind') != kind:
+        data['blocker_kind'] = kind
+        save_state(f, r['seq_key'], data)
 
 
 def crew_ask_park(conn, now=None):
@@ -4953,7 +5167,9 @@ def crew_ask_park(conn, now=None):
         if not data or seq_done(data) or (data.get('blocker') or '').strip() or not c or c['state'] not in LIVE or c['wrap_reason']:
             continue
         mins = int((now - (r['created_at'] or now)) / 60)
-        data['blocker'] = f'等请示 #{r["id"]} 回复：{_short_text(r["summary"] or r["text"], 40)}'
+        # #44：回复人是用户 = 阻塞（要用户动手）；子脑 / 主脑 = 等待
+        set_blocker(data, f'等请示 #{r["id"]} 回复：{_short_text(r["summary"] or r["text"], 40)}',
+                    'user' if r['holder'] == 'executive' else 'wait')
         data['ask_park_report'] = r['id']
         save_state(f, r['seq_key'], data)
         m['ask_parked_at'] = now
@@ -4987,7 +5203,7 @@ def ask_unpark(conn, r, reply_text='', notified=False):
         return False
     data.pop('ask_park_report', None)
     if (data.get('blocker') or '').startswith(f'等请示 #{r["id"]} '):
-        data['blocker'] = ''
+        set_blocker(data, '')
     save_state(f, r['seq_key'], data)
     ch = f'{f["id"]}/{r["seq_key"]}'
     notice(conn, ch, f'请示 #{r["id"]} 有结果了，已解除挂起' + ('' if data.get('blocker') else '，执行者续做'))
@@ -5094,7 +5310,7 @@ def triage_reports(conn, notify_remind=True, now=None):
                             f = film(conn, r['film_id'])
                             data = seq_state(f, r['seq_key']) if f else None
                             if f and data is not None:
-                                data['blocker'] = f'等用户 #{r["id"]}'
+                                set_blocker(data, f'等用户 #{r["id"]}', 'user')
                                 data['auto_block_report'] = r['id']
                                 save_state(f, r['seq_key'], data)
                                 if not seq_done(data) and not wrote_handoff(c):
@@ -5139,31 +5355,57 @@ def triage_reports(conn, notify_remind=True, now=None):
                 cards=[rid], text=f'#{rid} 停掉空闲执行者「{st_info["camera_name"]}」：{st_info["summary"]}'[:300],
             )
         user_ask_nudge(conn, now)
+        flush_quiet_cards(conn, now)
     return dict(updated=changed, reminded=reminded, auto_stopped=auto_stopped, notified=notified_ids)
 
 
+def _nudge_items(rs, limit):
+    return '；'.join(f'#{r["id"]} {(r["summary"] or "").strip()[:40]}' for r in rs[:limit]) + ('……' if len(rs) > limit else '')
+
+
 def user_ask_nudge(conn, now=None):
-    """发给用户的 ask / approve 挂满 2 小时：主对话发一句（微信 ClawBot 会转发）「还有 N 张卡在等你」。
-    同一批卡每 6 小时最多推一次，有新卡挂满 2 小时算新一批；北京时间 23:00–08:00 不推（自迭代 #156）。"""
+    """发给用户的阻塞卡（开工 / 闸门 / 阶段确认 / 外部 / --human）挂满 2 小时：主对话发一句（微信 ClawBot 会转发）「还有 N 张卡在等你」。
+    同一批卡每 6 小时最多推一次，有新卡挂满 2 小时算新一批；北京时间 23:00–08:00 不推（自迭代 #156）。
+    普通请示和审批（非阻塞）挂满 user_ask_plain_nudge_hours（默认 6）小时后，并进这一条合并催办（没有阻塞卡要催时单独发），
+    每天最多一次，写清最老的几张（#54：评审指出普通卡过去永远不再催）。"""
     now = now or time.time()
     if not 8 <= datetime.datetime.fromtimestamp(now, datetime.timezone(datetime.timedelta(hours=8))).hour < 23:
         return None
     wait = (cfg('user_ask_remind_minutes') or 120) * 60
-    due = [r for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" ORDER BY id')
-           if infer_msg_type(r) in ('ask', 'approve') and now - (r['holder_since'] or r['created_at'] or now) >= wait]
-    if not due:
-        return None
+    waiting = [r for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" ORDER BY id')
+               if infer_msg_type(r) in ('ask', 'approve')]
+    due = [r for r in waiting if is_blocking_user_card(r) and now - (r['holder_since'] or r['created_at'] or now) >= wait]
     try:
         last = json.loads(meta_get(conn, 'user_ask_nudge') or '{}')
     except ValueError:
         last = {}
     ids = [r['id'] for r in due]
-    if not set(ids) - set(last.get('ids') or []) and now - (last.get('at') or 0) < (cfg('user_ask_nudge_hours') or 6) * 3600:
+    send_blocking = bool(due) and (bool(set(ids) - set(last.get('ids') or []))
+                                   or now - (last.get('at') or 0) >= (cfg('user_ask_nudge_hours') or 6) * 3600)
+    plain_sec = float(cfg('user_ask_plain_nudge_hours') or 6) * 3600
+    plain = sorted((r for r in waiting if not is_blocking_user_card(r)
+                    and now - (r['holder_since'] or r['created_at'] or now) >= plain_sec),
+                   key=lambda r: (r['holder_since'] or r['created_at'] or now))         # 最老的在前
+    try:
+        plain_last = float((json.loads(meta_get(conn, 'user_plain_nudge') or '{}')).get('at') or 0)
+    except ValueError:
+        plain_last = 0
+    send_plain = bool(plain) and now - plain_last >= 86400
+    if not send_blocking and not send_plain:
         return None
-    items = '；'.join(f'#{r["id"]} {(r["summary"] or "").strip()[:40]}' for r in due[:8]) + ('……' if len(due) > 8 else '')
-    text = f'还有 {len(due)} 张卡在等你：{items}'
+    parts = []
+    if send_blocking:
+        parts.append(f'还有 {len(due)} 张卡在等你：{_nudge_items(due, 8)}')
+    if send_plain:
+        parts.append(f'另有 {len(plain)} 张普通请示 / 审批挂了 {int(plain_sec // 3600)} 小时以上，最老的几张：{_nudge_items(plain, 5)}'
+                     if send_blocking else
+                     f'有 {len(plain)} 张普通请示 / 审批挂了 {int(plain_sec // 3600)} 小时以上没回，最老的几张：{_nudge_items(plain, 5)}')
+    text = '；'.join(parts)
     post(conn, 'assistant', 'assistant', 'reply', text)
-    meta_set(conn, 'user_ask_nudge', json.dumps(dict(at=now, ids=ids)))
+    if send_blocking:
+        meta_set(conn, 'user_ask_nudge', json.dumps(dict(at=now, ids=ids)))
+    if send_plain:
+        meta_set(conn, 'user_plain_nudge', json.dumps(dict(at=now, ids=[r['id'] for r in plain])))
     return text
 
 
@@ -5243,6 +5485,103 @@ def report_text_for(conn, r, level):
     return '\n'.join(lines)
 
 
+_ACCEPT_RX = re.compile(r'验收|截图|录屏|看效果|试玩|试听|还要改')
+_RELEASE_RX = re.compile(r'上线|发布|release|合入\s*main|合回\s*main|部署')
+
+
+def is_notify_card(r):
+    """纯通报（tell/report/stage-done/sequence-done 且类型是 fyi/done，外部卡除外）：给用户只记入简报。"""
+    return r.get('kind') in NOTIFY_KINDS and infer_msg_type(r) in ('fyi', 'done') and not report_meta(r).get('external')
+
+
+def is_must_user_card(r):
+    """#51 必须单独到用户手上的卡（不并入别的卡）：开工 / 各类闸门 / 阶段确认 / 外部 / --human / 验收 / 上线。"""
+    m = report_meta(r)
+    if r.get('gate') or r.get('kind') == 'confirm' or m.get('external') or m.get('human') or m.get('web_only'):
+        return True
+    text = (r.get('summary') or '') + '\n' + ' '.join(report_options(r))
+    return bool(_ACCEPT_RX.search(text) or _RELEASE_RX.search(r.get('summary') or ''))
+
+
+def merge_head_for(conn, r):
+    """同一项目 10 分钟内已经有一张还没回、本身没被合并的用户卡：返回它作为头卡；r 是必须卡时不合并。"""
+    if is_must_user_card(r):
+        return None
+    since = time.time() - CARD_MERGE_SECONDS     # 按「现在」算窗口：转交来的旧卡 created_at 可能是几小时前，不能并进早就挂着的头卡
+    for h in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" AND id<? AND IFNULL(film_id,"")=? '
+                        'AND holder_since>=? ORDER BY id', r['id'], r.get('film_id') or '', since):
+        if h['kind'] in NOTIFY_KINDS or report_meta(h).get('merged_into'):
+            continue
+        return h
+    return None
+
+
+def user_in_dialog(conn, film_id, now=None):
+    """用户 10 分钟内在这个项目（含功能子频道）或主对话说过话，或在网页上操作过这个项目（答卡、开工等，见 audit）：
+    正坐在对话前，卡不必再弹通知。"""
+    now = time.time() if now is None else now
+    for a in rows(conn, 'SELECT ts, film_id FROM audit WHERE actor="executive" ORDER BY id DESC LIMIT 20'):
+        t = _iso_ts(a['ts'])
+        if t is None:
+            continue
+        if now - t > USER_ACTIVE_SECONDS:
+            break
+        if not a['film_id'] or a['film_id'] == film_id:
+            return True
+    chans = [film_id, 'assistant'] if film_id else ['assistant']
+    for m in rows(conn, 'SELECT ts, channel FROM messages WHERE sender="executive" ORDER BY id DESC LIMIT 50'):
+        t = _iso_ts(m['ts'])
+        if t is None:
+            continue
+        if now - t > USER_ACTIVE_SECONDS:
+            break
+        ch = m['channel'] or ''
+        if any(ch == c or ch.startswith(c + '/') for c in chans):
+            return True
+    return False
+
+
+QUIET_PENDING_KEY = 'card_quiet_pending'
+
+
+def quiet_pending_add(conn, rid, where, summary):
+    try:
+        pend = json.loads(meta_get(conn, QUIET_PENDING_KEY) or '[]')
+    except ValueError:
+        pend = []
+    if rid not in [x.get('id') for x in pend]:
+        pend.append(dict(id=rid, where=where, summary=str(summary or '').strip().split('\n')[0][:40]))
+    meta_set(conn, QUIET_PENDING_KEY, json.dumps(pend[-50:], ensure_ascii=False))
+
+
+def flush_quiet_cards(conn, now=None):
+    """10 分钟弹窗限流期内被压住通知的卡，窗口结束后补发一条合并通知「这段时间又来了 N 张卡：…」。
+    仍在等用户的才算；用户正在对话里或夜间（北京时间 23:00–08:00）先留着；补发后重新计 10 分钟窗口。"""
+    now = time.time() if now is None else now
+    try:
+        pend = json.loads(meta_get(conn, QUIET_PENDING_KEY) or '[]')
+    except ValueError:
+        pend = []
+    if not pend or now - float(meta_get(conn, 'card_push_at') or 0) <= CARD_MERGE_SECONDS:
+        return None
+    if not 8 <= datetime.datetime.fromtimestamp(now, datetime.timezone(datetime.timedelta(hours=8))).hour < 23:
+        return None
+    live = []
+    for x in pend:
+        r = report(conn, x['id'])
+        if r and r['status'] == 'open' and r['holder'] == 'executive':
+            live.append(x)
+    meta_set(conn, QUIET_PENDING_KEY, '[]')
+    if not live:
+        return None
+    items = '；'.join(f'#{x["id"]} {x["summary"]}' for x in live[:5]) + ('……' if len(live) > 5 else '')
+    text = f'这段时间又来了 {len(live)} 张卡：{items}'
+    meta_set(conn, 'card_push_at', now)
+    mac_notify('麻薯电脑秘书 · 需要您', text)
+    log_event(conn, 'card-quiet-flush', value=len(live), cards=[x['id'] for x in live])
+    return text
+
+
 def deliver_report(conn, rid):
     r = report(conn, rid)
     if r['holder'] == 'digest':      # 例行通报：不唤醒任何 agent，等简报时间由麻薯汇总
@@ -5251,10 +5590,35 @@ def deliver_report(conn, rid):
         return
     if r['holder'] == 'executive':
         where, who = report_origin(conn, r)
-        post(conn, 'assistant', r['film_id'] or 'assistant', 'card', r['text'], report_id=rid)
+        channel = r['film_id'] or 'assistant'
         if r['kind'] in NOTIFY_KINDS:
+            post(conn, 'assistant', channel, 'card', r['text'], report_id=rid)
             close_report(conn, rid, '', 'executive', status='closed')
+            return
+        head = merge_head_for(conn, r)
+        if head:
+            # #51 同轮合并：卡照样在用户待处理里（holder 不变），只是不再单独出卡片、不弹通知
+            m = dict(report_meta(r), merged_into=head['id'])
+            conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(m, ensure_ascii=False), rid))
+            hm = dict(report_meta(head))
+            hm['merged'] = sorted(set((hm.get('merged') or []) + [rid]))
+            conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(hm, ensure_ascii=False), head['id']))
+            conn.commit()
+            add_route(conn, rid, action='merge', who='调度器', level='system', note=f'已并入 #{head["id"]}', by_id=head['id'])
+            post(conn, 'assistant', channel, 'notice',
+                 f'#{rid} 已并入 #{head["id"]}（同一轮，在待处理里一起答）：{r["summary"] or ""}', report_id=rid)
+            log_event(conn, 'card-merged', film=r['film_id'], seq=r['seq_key'], report=rid, head=head['id'])
+            return
+        post(conn, 'assistant', channel, 'card', r['text'], report_id=rid)
+        push_key = 'card_push_at'        # 通知是给人的，不分项目：10 分钟内只弹一次
+        if user_in_dialog(conn, r['film_id']):
+            log_event(conn, 'card-quiet', film=r['film_id'], seq=r['seq_key'], report=rid, why='user-in-dialog')
+        elif time.time() - float(meta_get(conn, push_key) or 0) <= CARD_MERGE_SECONDS:
+            # 10 分钟内已经弹过一次（任何项目）：卡照样单独在对话和待处理里，只是合并成一次通知
+            log_event(conn, 'card-quiet', film=r['film_id'], seq=r['seq_key'], report=rid, why='pushed-recently')
+            quiet_pending_add(conn, rid, where, r['summary'] or r['text'])      # 窗口结束后补发一条合并通知（#54，评审跟进）
         else:
+            meta_set(conn, push_key, time.time())
             mac_notify('麻薯电脑秘书 · 需要您', f'{where}：{r["summary"] or r["text"]}')
         return
     target = 'assistant' if r['holder'] == 'assistant' else f'producer:{r["film_id"]}'
@@ -5310,6 +5674,21 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
     mt = msg_type if msg_type in MSG_TYPES else infer_msg_type(dict(kind=kind, gate=gate, confirm_stage=confirm_stage))
     summary = summary or text.strip().splitlines()[0][:80]
     text = keep_temp_images(text)
+    if holder == 'executive' and not supersedes and not meta.get('external'):
+        # #51：发给用户的卡（外部卡按 ref 去重，不在这里），同一功能、同一来源、内容完全相同、30 分钟内还开着的，直接返回那张，不再多推一张
+        dup = one(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" AND IFNULL(film_id,"")=? '
+                        'AND IFNULL(seq_key,"")=? AND IFNULL(source_role,"")=? AND kind=? AND summary=? AND text=? AND created_at>? '
+                        'AND IFNULL(options,"")=? AND IFNULL(gate,"")=? AND IFNULL(confirm_stage,"")=? AND IFNULL(msg_type,"")=? '
+                        'ORDER BY id DESC LIMIT 1',
+                  film_id or '', key or '', source_role, kind, summary, text, time.time() - DUP_CARD_SECONDS,
+                  json.dumps(options, ensure_ascii=False) if options else '', gate or '', confirm_stage or '', mt or '')
+        if dup and bool(report_meta(dup).get('human')) != bool(meta.get('human')):
+            dup = None          # 同文改成 --human 重发是在纠正上一张，不能吞
+        if dup:
+            dup['_deduped'] = True
+            return dup
+    if holder == 'executive' and mt in ('fyi', 'done') and kind in NOTIFY_KINDS and not meta.get('external'):
+        holder = 'digest'       # #51：通报不占用户的待处理、不在对话里出卡片，记入简报
     cur = conn.execute(
         'INSERT INTO reports(kind, film_id, seq_key, source_camera, source_role, source_name, text, summary, options, gate, '
         'confirm_stage, need, holder, holder_since, route, created_at, meta, msg_type, to_addr, supersedes, re_id, dedupe_key) '
@@ -5327,13 +5706,13 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
             superseded_ids.append(int(supersedes))
     if auto_supersede and film_id and key and mt in ('ask', 'approve'):
         # #99：自动取代仅在同类来源/类别内生效——系统预算卡只能取代同功能的旧预算卡，绝不能顶掉执行者的请示或界面确认卡
-        new_grp = _report_supersede_group(source_role, dedupe_key)
+        new_grp = _report_supersede_group(source_role, dedupe_key, meta)
         same_open = rows(conn, 'SELECT * FROM reports WHERE status="open" AND id!=? AND film_id=? AND seq_key=? ORDER BY id',
                          rid, film_id, key)
         for old in same_open:
             if infer_msg_type(old) != mt:
                 continue
-            old_grp = _report_supersede_group(old.get('source_role') or 'system', old.get('dedupe_key'))
+            old_grp = _report_supersede_group(old.get('source_role') or 'system', old.get('dedupe_key'), report_meta(old))
             if old_grp != new_grp:
                 continue
             if mt == 'approve' and ((old.get('gate') or '') != (gate or '') or old.get('confirm_stage') != confirm_stage):
@@ -5393,6 +5772,8 @@ def pass_report(conn, rid, cam, note, auto=False, recommend=None, why=None, to_h
     if r['holder'] == 'executive':
         fail('already_at_user', '已经在用户手上了', fix='mashu inbox', exit_code=EXIT_CONFLICT)
     up = to_holder or next_level(r['holder'])
+    if up == 'executive' and is_notify_card(r):
+        up = 'digest'       # #51：通报转给用户 = 记入简报，不在对话里出卡片
     if up == r['holder']:
         fail('same_holder', f'#{rid} 已经在{LEVEL_LABEL[up]}手上', fix='mashu inbox', exit_code=EXIT_CONFLICT)
     add_route(conn, rid, action='pass', who=who, level=r['holder'], note=note, auto=auto)
@@ -5400,8 +5781,9 @@ def pass_report(conn, rid, cam, note, auto=False, recommend=None, why=None, to_h
         log_event(conn, 'human-card-reassigned', level='warn', film=r['film_id'], seq=r['seq_key'], report=rid, to=up, via='pass')
     conn.execute('UPDATE reports SET holder=?, holder_since=? WHERE id=?', (up, time.time(), rid))
     conn.commit()
+    _sync_park_kind(conn, r, up)
     if r['film_id']:
-        if up != 'executive':
+        if up not in ('executive', 'digest'):
             notice(conn, r['film_id'], f'#{rid} 由{who}上交给{LEVEL_LABEL[up]}' + (f'：{note}' if note else ''))
     deliver_report(conn, rid)
     return report(conn, rid)
@@ -5413,17 +5795,81 @@ def close_report(conn, rid, answer, by, status='answered'):
     conn.commit()
 
 
+def is_progress_ask(text):
+    """用户短句问进度（继续 / 怎么样了 / 进度 / 到哪了…）：不超过 progress_ask_max_chars 字、含 progress_ask_patterns 里任一词（#54）。"""
+    t = _PUNCT.sub('', text or '').lower()
+    if not t or len(t) > int(cfg('progress_ask_max_chars') or 16):
+        return False
+    return any(str(k).strip().lower() in t for k in (cfg('progress_ask_patterns') or []) if str(k).strip())
+
+
+def _ago(ts):
+    if not ts:
+        return ''
+    secs = max(0, int(time.time() - ts))
+    return f'{secs // 60} 分钟' if secs >= 60 else f'{secs} 秒'
+
+
+def seq_progress_line(conn, f, key):
+    """一个功能的当前状态（纯读状态文件、数据库和一次 git log，不扫仓库、不唤醒任何会话）：阶段、在做什么、多久、等谁、最近提交。"""
+    data = seq_state(f, key) or {}
+    label = seq_label(f, key)
+    if seq_done(data):
+        return f'{label}：已完成'
+    parts = []
+    st = current_stage(data)
+    if st:
+        parts.append(f'阶段 {st["id"]}「{st.get("name") or ""}」{st["status"]}')
+    if data.get('kickoff') == 'pending':
+        parts.append('等用户批准开工')
+    crew = active_crew(conn, f['id'], key)
+    if crew:
+        since = crew['last_stop'] if crew['state'] == 'idle' and crew['last_stop'] else crew['last_active']
+        parts.append(('执行者排队中' if crew['state'] == 'queued' else
+                      f'执行者「{crew["name"]}」{"空闲" if crew["state"] == "idle" else "运行中"}' + (f'，{_ago(since)}前有过动静' if since else '')))
+    elif data.get('kickoff') != 'pending':
+        parts.append('当前没有执行者在跑')
+    h = data.get('handoff') or {}
+    if h.get('progress'):
+        parts.append(f'做到：{_short_text(h["progress"], 60)}')
+    if h.get('next'):
+        parts.append(f'下一步：{_short_text(h["next"], 40)}')
+    waits = []
+    for r in rows(conn, 'SELECT id, kind, holder, summary FROM reports WHERE film_id=? AND seq_key=? AND status="open" LIMIT 3', f['id'], key):
+        waits.append(f'#{r["id"]} 在{LEVEL_LABEL.get(r["holder"], r["holder"])}手上')
+    if data.get('blocker'):
+        waits.append(f'{"等待" if blocker_kind(data) == "wait" else "阻塞"}：{_short_text(data["blocker"], 40)}')
+    if waits:
+        parts.append('等：' + '；'.join(waits))
+    try:
+        c = git(set_dir(f, key), 'log', '-1', '--format=%h %s（%cr）', check=False)
+        if c:
+            parts.append(f'最近提交 {_short_text(c, 70)}')
+    except Exception:
+        pass
+    return f'{label}：' + ' · '.join(parts)
+
+
+def progress_reply(conn, channel):
+    """用户问进度时在频道里立刻回贴系统状态消息（只读状态数据；target=web，不投递给任何会话）。"""
+    film_id, seq = split_channel(channel)
+    f = film(conn, film_id) if film_id else None
+    if not f:
+        return None
+    if seq:
+        lines = [seq_progress_line(conn, f, seq)]
+    else:
+        lines = []
+        for sq in sequences(conn, f):
+            d = seq_state(f, sq['key']) or {}
+            if not seq_done(d):
+                lines.append('- ' + seq_progress_line(conn, f, sq['key']))
+        if not lines:
+            lines = ['这个项目目前没有在做的功能']
+    return post(conn, 'system', channel, 'notice', '[系统 · 进度] ' + ('\n' if len(lines) > 1 else '') + '\n'.join(lines[:12]))
+
+
 _PUNCT = re.compile(r'[\s，。,.！!？?：:；;、"“”「」『』（）()+＋/／·-]+')
-
-
-def otp_guard(conn, channel, text):
-    """用户在对话里发来的短句带 6 位数字、而这个对话刚提过 2FA / 验证码：拦下不转发，提示去网页输入（主对话、项目、功能频道都过这里）。"""
-    if len((text or '').strip()) <= 40 and re.search(r'(?<!\d)\d{6}(?!\d)', text or ''):
-        recent = rows(conn, "SELECT text FROM messages WHERE channel=? AND sender!='executive' AND kind NOT IN ('brief', 'handover') ORDER BY id DESC LIMIT 3", channel)
-        if any(re.search(r'2FA|验证码|验证器|\bOTP\b|一次性', m['text'] or '') for m in recent):
-            notice(conn, channel, '刚才那条像一次性验证码，已拦下、没有转给会话。请在要验证码的网页 2FA 栏里输入。')
-            fail('otp_rejected', '这像是一次性验证码：请在要验证码的那个网页里输入，聊天里的这条没有转发',
-                 fix='在要验证码的网页 2FA 栏输入', exit_code=EXIT_RULE)
 
 
 def user_chat(conn, channel, text, target):
@@ -5444,8 +5890,7 @@ def user_chat(conn, channel, text, target):
             was_archived = True
             unarchive_feature(conn, f, seq, reason=f'用户发消息：{text.strip()[:80]}', actor='executive', trigger='user_chat')
     role = 'crew' if seq else 'producer'
-    otp_guard(conn, channel, text)
-    opens = [r for r in open_reports(conn, 'executive') if r['film_id'] == film_id and (r['seq_key'] or None) == (seq or None)
+    opens =[r for r in open_reports(conn, 'executive') if r['film_id'] == film_id and (r['seq_key'] or None) == (seq or None)
              and r['source_role'] == role and not json.loads(r['meta'] or '{}').get('external')]
     key = _PUNCT.sub('', text)
     hits = [(r, o) for r in opens for o in json.loads(r['options'] or '[]') if key and _PUNCT.sub('', o) == key]
@@ -5454,6 +5899,11 @@ def user_chat(conn, channel, text, target):
         answer_report(conn, r['id'], None, opt)
         return one(conn, 'SELECT MAX(id) n FROM messages')['n']
     mid = post(conn, 'executive', channel, 'chat', text, target=target)
+    if is_progress_ask(text):          # #54：问进度立刻回贴，原消息照常投递
+        try:
+            progress_reply(conn, channel)
+        except Exception as exc:
+            log_event(conn, 'error', level='warn', where='progress_reply', err=str(exc))
     if seq and (was_archived or seq_is_done):
         notify_post_done_activity(conn, f, seq, reason=f'用户发消息：{text.strip()[:80]}', actor='executive',
                                   cam=active_crew(conn, f['id'], seq), was_archived=was_archived)
@@ -5587,10 +6037,10 @@ def compose_answers(r, answers):
     return '\n'.join(lines), structured
 
 
-def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, budget_cfg=None, answers=None):
+def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=None, answers=None):
     """批复上报：cam 为 None 表示用户（只能来自网页）。
     exec_cfg：开工审批卡上改过的执行配置（CLI / 模型 / 思考程度）。
-    budget_cfg：开工审批卡上改过的 token 预算 {total, session}。
+    note：开工审批卡上用户写的备注（给执行者的话，≤500 字）；批准时带进执行者的开工提示，空备注照常批准。
     answers：多问题卡的作答 {题号: 选项或其他文字}，给了就由它拼出回复文本（text 忽略）。"""
     r = report(conn, rid)
     structured = None
@@ -5600,14 +6050,14 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, budget_c
         if r['gate'] != 'kickoff':
             fail('invalid_exec_cfg', '只有开工审批能带执行配置', fix=f'mashu reply {rid} "…"', exit_code=EXIT_USAGE)
         exec_cfg = check_exec(exec_cfg)
-    if budget_cfg is not None:
+    note = (str(note).strip() if note is not None else '') or None
+    if note:
         if r['gate'] != 'kickoff':
-            fail('invalid_budget_cfg', '只有开工审批能带 token 预算配置', fix=f'mashu reply {rid} "…"', exit_code=EXIT_USAGE)
-        budget_cfg = normalize_budget(budget_cfg)
+            fail('invalid_note', '只有开工审批能带备注', fix=f'mashu reply {rid} "…"', exit_code=EXIT_USAGE)
+        if len(note) > KICKOFF_NOTE_MAX:
+            fail('note_too_long', f'开工备注最多 {KICKOFF_NOTE_MAX} 字（这条 {len(note)} 字）', fix=f'mashu reply {rid} --choice A --note "…（精简些）"',
+                 exit_code=EXIT_USAGE)
     check_holder(conn, r, cam)
-    if cam is None and re.fullmatch(r'\s*\d{6}\s*', text or '') and text.strip() not in (json.loads(r.get('options') or '[]') or []):
-        fail('otp_rejected', '这像是一次性验证码：请在要验证码的那个网页里输入，不要发在批复里（这条没有记为批复）',
-             fix='请在目标网页或终端直接输入验证码', exit_code=EXIT_RULE)
     if json.loads(r.get('meta') or '{}').get('external'):
         return answer_external(conn, r, cam, text)
     level = actor_level(cam)
@@ -5682,11 +6132,15 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, budget_c
             conn.commit()
         audit(conn, level, 'sign' if approved else 'reject', r['film_id'], r['seq_key'], f'#{rid} {r["gate"]}：{text}')
     if r['gate'] == 'kickoff' and f:
+        if note:      # 备注记在开工卡自己的 meta 上：网页卡片与审计都能看到
+            m_note = dict(m, kickoff_note=note)
+            conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(m_note, ensure_ascii=False), rid))
+            conn.commit()
         if approved:
-            grant_kickoff(conn, f, r['seq_key'], who, exec_cfg or None, budget_cfg=budget_cfg)
+            grant_kickoff(conn, f, r['seq_key'], who, exec_cfg or None, note=note)
             data = seq_state(f, r['seq_key'])
             request_crew(conn, f, r['seq_key'], continue_prompt(
-                f, r['seq_key'], f'[系统] {who}已批准开工。需求：\n{data.get("summary") or r["text"]}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
+                f, r['seq_key'], f'[系统] {who}已批准开工。需求：\n{data.get("summary") or r["text"]}{kickoff_note_block(note)}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
         else:
             post(conn, 'system', f['id'], 'report', f'[系统] {who}没有批准 {seq_label(f, r["seq_key"])} 开工：{text}。'
                  f'和用户把需求、技术方案谈清楚后改 docs/plan.md，再 `mashu send user "申请开工 …" --type approve --gate kickoff --ref {f["id"]}/{seq_num(r["seq_key"])}` 重新申请；'
@@ -5753,7 +6207,7 @@ def batch_approve_kickoff(conn, items):
         try:
             updated = answer_report(conn, rid, None, yes_text,
                                     exec_cfg=it.get('exec') or None,
-                                    budget_cfg=it.get('budget') if 'budget' in it and it.get('budget') is not None else None)
+                                    note=it.get('note') or None)      # 每张卡的备注只进它自己的功能
             approved.append(dict(report_id=rid, film_id=updated['film_id'], seq_key=updated['seq_key'], status=updated['status']))
         except Exception as exc:
             failed.append(dict(report_id=rid, error=str(exc)))
@@ -5829,6 +6283,8 @@ def resolve_address(conn, cam, raw_addr):
     addr = (raw_addr or '').strip()
     if not addr:
         fail('usage_error', '缺少发送对象', fix='mashu me 查看可用对象地址', exit_code=EXIT_USAGE)
+    if addr.startswith('dev:'):
+        return resolve_remote_address(addr)
     role = cam['role'] if cam else 'executive'
     cur_film = cam['film_id'] if cam else None
     if addr == 'user':
@@ -5873,7 +6329,7 @@ def resolve_address(conn, cam, raw_addr):
             s = find_seq(conn, f, addr[1:])
         except ValueError as exc:
             fail('not_found', str(exc), fix=f'mashu status {f["id"]}', exit_code=EXIT_NOT_FOUND)
-        route = 'peer' if role == 'crew' else 'note'
+        route = 'peer' if role == 'crew' and s['key'] != cam.get('seq_key') else 'note'
         return dict(route=route, addr=f'#{s["num"]}', film_id=f['id'], seq_key=s['key'], film=f, seq=s)
     if '#' in addr or '/' in addr:
         sep = '#' if '#' in addr else '/'
@@ -5889,6 +6345,10 @@ def resolve_address(conn, cam, raw_addr):
             if f['id'] != cur_film:
                 fail('route_denied', f'执行者不能跨项目联系 {addr}，请发给上级（up）由子脑协调',
                      fix='mashu send up "你的内容"', exit_code=EXIT_RULE)
+            if s['key'] == cam.get('seq_key'):
+                # 给自己的功能留话 = 自我唤醒：后台 nohup 任务结尾 `mashu note <本功能> "…跑完了"`，空闲时投递叫醒自己。
+                # 以前按点对点处理会报「请指定另一功能」，脱离终端的任务把报错丢进 /dev/null，执行者空等 10 小时（12-09 caesar #69，#2187）
+                return dict(route='note', addr=f'{f["id"]}#{s["num"]}', film_id=f['id'], seq_key=s['key'], film=f, seq=s)
             return dict(route='peer', addr=f'#{s["num"]}', film_id=f['id'], seq_key=s['key'], film=f, seq=s)
         if role == 'producer' and f['id'] != cur_film:
             fail('route_denied', f'子脑不能直接给其他项目的功能 {addr} 发消息，跨项目请发给主脑（boss）',
@@ -5908,6 +6368,346 @@ def resolve_address(conn, cam, raw_addr):
                  fix='mashu send boss "你的内容"', exit_code=EXIT_RULE)
         return dict(route='memo', addr=f['id'], film_id=f['id'], seq_key=None, film=f)
     fail('not_found', f'找不到发送对象「{addr}」', fix='mashu me 查看可用对象地址', exit_code=EXIT_NOT_FOUND)
+
+
+# ---------- #50 跨设备 / 跨账号消息：dev:<设备>/<boss|项目>[#N]，经麻薯网关邮箱收发 ----------
+REMOTE_SEND_WAIT = float(os.environ.get('MASHU_REMOTE_SEND_WAIT') or 5)   # 发完等 connector 交给网关的秒数
+REMOTE_TYPE_LABEL = {'ask': '提问', 'handoff': '派活', 'fyi': '通报', 'done': '完成报告', 'blocked': '卡住了', 'reply': '回信'}
+
+
+def _rmail():
+    """设备侧邮箱模块（connector/mailbox.py）：和 connector 进程共用 ~/.mashu-remote/mail.db。"""
+    if str(CODE) not in sys.path:
+        sys.path.insert(0, str(CODE))
+    from connector import mailbox
+    return mailbox
+
+
+def remote_addresses(cache, only=None, limit=24):
+    """可用的跨设备地址（报错和 mashu devices 用）。"""
+    out = []
+    for d in (cache or {}).get('devices') or []:
+        if only and d.get('name') != only:
+            continue
+        base = f'dev:{d.get("name")}'
+        out.append(f'{base}/boss')
+        for p in d.get('projects') or []:
+            out.append(f'{base}/{p.get("id")}')
+            out.extend(f'{base}/{p.get("id")}#{n}' for n in (p.get('sessions') or [])[:3])
+    return out[:limit]
+
+
+def resolve_remote_address(addr):
+    rm = _rmail()
+    try:
+        a = rm.parse_addr(addr)
+    except ValueError as exc:
+        fail('usage_error', str(exc), fix='mashu devices 查看能发的设备和地址', exit_code=EXIT_USAGE)
+    me = rm.device_info()
+    if not me:
+        fail('remote_unavailable', '本机还没接入麻薯网关，不能发跨设备消息',
+             fix='在网关「我的设备」里生成设备码，再运行 bin/mashu-remote register <设备码> && bin/mashu-remote install',
+             exit_code=EXIT_RULE)
+    st = rm.status()
+    if st.get('connected') and st.get('mail') is False and st.get('mail_note'):
+        fail('gateway_outdated', f'网关还没升级，暂不支持跨设备消息（{st.get("mail_note")}）',
+             fix='请子脑转告主脑：先部署新版网关（#50），再重试', exit_code=EXIT_RULE)
+    cache = rm.devices_cache()
+    devs = {d.get('name'): d for d in cache.get('devices') or [] if isinstance(d, dict)}
+    target = devs.get(a['device'])
+    if devs and not target:
+        avail = remote_addresses(cache)
+        fail('not_found', f'找不到设备「{a["device"]}」（或你的账号没有它的权限）。能发的地址：' + ('、'.join(avail) or '无'),
+             fix='mashu devices 查看能发的设备和地址', exit_code=EXIT_NOT_FOUND, data=dict(available=avail))
+    if target and a['film'] and target.get('projects'):
+        films = {p.get('id'): p for p in target['projects']}
+        p = films.get(a['film'])
+        if not p:
+            avail = remote_addresses(cache, only=a['device'])
+            fail('not_found', f'设备 {a["device"]} 上没有项目「{a["film"]}」。这台设备能发的地址：' + '、'.join(avail),
+                 fix='mashu devices 查看能发的设备和地址', exit_code=EXIT_NOT_FOUND, data=dict(available=avail))
+        if a['num'] is not None and p.get('sessions') and a['num'] not in p['sessions']:
+            avail = remote_addresses(cache, only=a['device'])
+            fail('not_found', f'设备 {a["device"]} 的项目 {a["film"]} 没有在跑的 #{a["num"]}（在跑的：'
+                 + '、'.join(f'#{n}' for n in p['sessions']) + '）',
+                 fix=f'改发给项目子脑：mashu send dev:{a["device"]}/{a["film"]} "…"', exit_code=EXIT_NOT_FOUND,
+                 data=dict(available=avail))
+    return dict(route='remote', addr=addr, parsed=a, me=me['device'], target=target, film_id=None, seq_key=None)
+
+
+def remote_self_addr(cam, me):
+    """发件会话在本设备上的地址：主脑 boss、子脑 <项目>、执行者 <项目>#N、终端里的用户 user。"""
+    if not cam:
+        rest = 'user'
+    elif cam['role'] == 'assistant':
+        rest = 'boss'
+    elif cam['role'] == 'producer':
+        rest = cam['film_id']
+    elif cam['role'] == 'crew':
+        rest = f'{cam["film_id"]}#{seq_num(cam["seq_key"])}'
+    else:
+        rest = 'user'
+    return f'dev:{me}/{rest}'
+
+
+def _remote_sender(cam):
+    if not cam:
+        return dict(role='executive')
+    return dict(camera_id=cam['id'], role=cam['role'], film_id=cam.get('film_id'), seq_key=cam.get('seq_key'),
+                name=cam.get('name'))
+
+
+def remote_enqueue(to_addr, from_addr, mt, body, cam, reply_to=''):
+    """写进本机 outbox，等 connector 交给网关（最多 REMOTE_SEND_WAIT 秒）。返回 (msg_id, state, error)。"""
+    rm = _rmail()
+    store = rm.MailStore()
+    try:
+        msg_id = store.enqueue(to_addr, from_addr, mt, body, reply_to=reply_to, sender=_remote_sender(cam))
+        # connector 明说没连上就不干等：消息已在发件箱，连上后自动重发
+        end = time.time() + (REMOTE_SEND_WAIT if rm.status().get('connected') else 0)
+        row = store.outbox_row(msg_id)
+        while row['state'] == 'pending' and time.time() < end:
+            time.sleep(0.1)
+            row = store.outbox_row(msg_id)
+        if row['state'] == 'failed':
+            n = store.inbox_by_msg('rej-' + msg_id)
+            if n:
+                store.mark_landed(n['id'], '', 'CLI 当场已报错，不再投递', landed=1)
+        return msg_id, row['state'], row.get('error') or ''
+    finally:
+        store.close()
+
+
+def send_remote(conn, cam, dest, text, msg_type=None, options=None, recommend=None):
+    rm = _rmail()
+    mt = msg_type or ('ask' if options else 'fyi')
+    if mt == 'approve':
+        fail('route_denied', '跨设备的审批卡第 2 期才支持（要对方本人点的操作不能跨设备代发）',
+             fix=f'改成提问：mashu send {dest["addr"]} "…" --type ask', exit_code=EXIT_RULE)
+    if mt not in rm.SEND_TYPES:
+        fail('invalid_type', f'跨设备消息类型只能是：{", ".join(rm.SEND_TYPES)}', fix=f'mashu send {dest["addr"]} "…" --type ask',
+             exit_code=EXIT_USAGE)
+    tgt = dest.get('target') or {}
+    if tgt.get('perm') == 'read' and mt not in rm.READ_ONLY_TYPES:
+        fail('route_denied', f'设备 {tgt.get("name")} 是只读分享给你的：只能发提问（--type ask），不能发 {mt}',
+             fix=f'mashu send {dest["addr"]} "…" --type ask', exit_code=EXIT_RULE)
+    body = (text or '').strip()
+    opts = [o.strip() for o in options.split('|') if o.strip()] if isinstance(options, str) else list(options or [])
+    if opts:
+        body += '\n\n选项：' + ' | '.join(f'{chr(65 + i)}. {o}' for i, o in enumerate(opts))
+        if recommend:
+            body += f'（推荐 {recommend}）'
+    from_addr = remote_self_addr(cam, dest['me'])
+    msg_id, state, err = remote_enqueue(dest['addr'], from_addr, mt, body, cam)
+    if state == 'failed':
+        fail('route_denied', f'网关拒收：{err}', fix='mashu devices 查看能发的设备、地址和权限', exit_code=EXIT_RULE,
+             data=dict(msg_id=msg_id))
+    return dict(route='remote', addr=dest['addr'], from_addr=from_addr, msg_id=msg_id, state=state, msg_type=mt,
+                online=bool(tgt.get('online')) if tgt else None)
+
+
+def remote_reply_row(conn, cam, row, text):
+    """沿原路回一条跨设备消息（row 是本机 inbox 里那条）。"""
+    st = row.get('stamp') or {}
+    if st.get('caller_kind') not in ('agent', 'person-web') or row['type'] in ('expired', 'rejected'):
+        fail('route_denied', '这是网关通知，不能回信', fix='mashu inbox', exit_code=EXIT_RULE)
+    to_addr = st.get('from_addr') or ''
+    if not to_addr.startswith('dev:'):
+        fail('route_denied', '这条消息没有可回的来源地址', fix='mashu inbox', exit_code=EXIT_RULE)
+    body = (text or '').strip()
+    if not body:
+        fail('empty_text', '回信不能为空', fix=f'mashu reply x{row["id"]} "回信内容"', exit_code=EXIT_USAGE)
+    msg_id, state, err = remote_enqueue(to_addr, row['to_addr'], 'reply', body, cam, reply_to=row['msg_id'])
+    if state == 'failed':
+        fail('route_denied', f'网关拒收回信：{err}', fix='mashu devices', exit_code=EXIT_RULE, data=dict(msg_id=msg_id))
+    return dict(route='remote', addr=to_addr, msg_id=msg_id, state=state, msg_type='reply', reply_to=row['msg_id'])
+
+
+def remote_send_text(res):
+    if res['state'] == 'sent':
+        tail = '' if res.get('msg_type') == 'reply' else '对方回信会以「[麻薯：来自 …]」发给你；现在可以结束本轮。'
+        return f'已交给网关（消息 {res["msg_id"]}），{"对方设备在线，马上会收到" if res.get("online") else "对方设备上线后取走"}。{tail}'
+    return (f'已写进本机发件箱（消息 {res["msg_id"]}），connector 暂时连不上网关；连上后自动重发，不会丢。'
+            '用 bin/mashu-remote status 查看连接。')
+
+
+def _remote_dest_local(conn, rm, me, to_addr):
+    """收件地址 → 本机投递目标。返回 (dest dict, 说明)。"""
+    try:
+        a = rm.parse_addr(to_addr)
+    except ValueError:
+        return dict(mode='report', holder='assistant', film_id=None, seq_key=None), f'地址 {to_addr} 看不懂，转给主脑'
+    if a['device'] != me:
+        return None, f'不是发给本机（{me}）的消息'
+    if a['kind'] == 'boss':
+        return dict(mode='report', holder='assistant', film_id=None, seq_key=None), ''
+    if a['kind'] == 'user':
+        return dict(mode='report', holder='executive', film_id=None, seq_key=None), ''
+    f = film(conn, a['film'])
+    if not f:
+        return dict(mode='report', holder='assistant', film_id=None, seq_key=None), f'本机没有项目 {a["film"]}，转给主脑'
+    if a['kind'] == 'crew':
+        try:
+            sq = find_seq(conn, f, str(a['num']))
+            return dict(mode='crew', film_id=f['id'], seq_key=sq['key']), ''
+        except ValueError:
+            return dict(mode='report', holder='producer', film_id=f['id'], seq_key=None), f'项目 {f["id"]} 没有 #{a["num"]}，转给子脑'
+    return dict(mode='report', holder='producer', film_id=f['id'], seq_key=None), ''
+
+
+def _remote_dest_sender(sender):
+    role = (sender or {}).get('role')
+    if role == 'crew' and sender.get('film_id') and sender.get('seq_key'):
+        return dict(mode='crew', film_id=sender['film_id'], seq_key=sender['seq_key'])
+    if role == 'producer' and sender.get('film_id'):
+        return dict(mode='report', holder='producer', film_id=sender['film_id'], seq_key=None)
+    if role == 'assistant':
+        return dict(mode='report', holder='assistant', film_id=None, seq_key=None)
+    return dict(mode='report', holder='executive', film_id=None, seq_key=None)
+
+
+def remote_land_one(conn, rm, store, me, row):
+    """一条收进来的跨设备消息 → 本机上报 / 消息。返回 (local_ref, 说明, 是否投递)。来源只信网关的戳。"""
+    st = row.get('stamp') or {}
+    typ = row['type']
+    ck = st.get('caller_kind')
+    orig = None
+    if typ in ('reply', 'expired', 'rejected'):
+        orig = store.outbox_row(row['reply_to']) if row.get('reply_to') else None
+        if typ == 'reply':
+            if ck not in ('agent', 'person-web') or st.get('perm') != 'reply':
+                return '', '回信的戳不对，拒收', False
+            if not orig:
+                return '', '回信对不上本机发出的消息，拒收', False
+            try:
+                if rm.parse_addr(orig['to_addr'])['device'] != st.get('from_device'):
+                    return '', '回信来自别的设备，拒收', False
+            except ValueError:
+                return '', '原消息地址不对，拒收', False
+        elif ck != 'gateway':
+            return '', '系统通知的戳不对，拒收', False
+        if not orig:
+            return '', '找不到对应的已发消息，忽略', False
+        dest, why = _remote_dest_sender(orig['sender']), ''
+    else:
+        if ck not in ('agent', 'person-web'):
+            return '', f'来源类型 {ck} 不收', False
+        if st.get('perm') not in ('control', 'read'):
+            return '', '发件账号对本机没有权限，拒收', False
+        if st.get('perm') == 'read' and typ not in rm.READ_ONLY_TYPES:
+            return '', f'只读分享的账号只能发提问，{typ} 拒收', False
+        if typ not in REMOTE_TYPE_LABEL:
+            return '', f'看不懂的消息类型 {typ}', False
+        dest, why = _remote_dest_local(conn, rm, me, row['to_addr'])
+        if not dest:
+            return '', why, False
+    if ck != 'gateway' and not str(st.get('from_addr') or '').startswith(f'dev:{st.get("from_device")}/'):
+        return '', '戳里的来源地址和来源设备对不上，拒收', False
+    body = rm.escape_body((row.get('body') or '').strip())
+    first = body.splitlines()[0][:60] if body else ''
+    tag = rm.fence_tag()
+    lines = [rm.fence(st, tag)]
+    if typ == 'reply':
+        lines.append(f'回信：回复你发给 {orig["to_addr"]} 的「{(orig["body"] or "").strip().splitlines()[0][:40]}」')
+    elif typ in ('expired', 'rejected'):
+        lines.append(f'原消息：「{(orig["body"] or "").strip().splitlines()[0][:60]}」（{orig["msg_id"]}）')
+    else:
+        lines.append(f'{REMOTE_TYPE_LABEL[typ]}，发给 {row["to_addr"]}' + (f'（{why}）' if why else ''))
+    lines += ['', body, rm.fence_end(tag)]
+    if ck != 'gateway':
+        lines += ['', f'（跨设备消息 x{row["id"]}；回信用 mashu reply x{row["id"]} "…"，会沿原路回到 {st.get("from_addr")}）']
+    text = '\n'.join(lines)
+    src = st.get('from_device') or '网关'
+    if dest['mode'] == 'crew':
+        mid = post(conn, 'system', f'{dest["film_id"]}/{dest["seq_key"]}', 'notice', text,
+                   target=f'crew:{dest["film_id"]}/{dest["seq_key"]}')
+        return f'm{mid}', why, True
+    mt = {'ask': 'ask', 'handoff': 'handoff', 'blocked': 'blocked', 'done': 'done'}.get(typ, 'fyi')
+    holder = dest['holder']
+    kind = 'ask' if mt in ('ask', 'handoff', 'blocked') and holder != 'executive' else (
+        'report' if holder == 'assistant' else 'tell')
+    label = REMOTE_TYPE_LABEL.get(typ) or ('网关通知' if ck == 'gateway' else '消息')
+    meta = dict(xdev=dict(inbox_id=row['id'], msg_id=row['msg_id'], from_addr=st.get('from_addr') or '',
+                          from_device=st.get('from_device') or '', account=st.get('account') or '', type=typ))
+    r = create_report(conn, kind, None, dest['film_id'], dest['seq_key'], text, summary=f'[跨设备·{src}] {label}：{first}'[:80],
+                      holder=holder, meta=meta, msg_type=mt, to_addr=row['to_addr'] or None,
+                      dedupe_key=f'xdev:{row["msg_id"]}', auto_supersede=False)
+    return f'r{r["id"]}', why, True
+
+
+def remote_mail_land(conn):
+    """把 connector 收进本机 inbox、还没落地的跨设备消息投递给本机会话（mashu mail-ingest 调）。"""
+    rm = _rmail()
+    info = rm.device_info()
+    if not info:
+        return dict(landed=0, rejected=0, note='本机没有接入网关')
+    store = rm.MailStore()
+    landed = rejected = 0
+    try:
+        for row in store.unlanded():
+            try:
+                ref, note, ok = remote_land_one(conn, rm, store, info['device'], row)
+            except MashuError as exc:
+                ref, note, ok = '', f'落地失败：{exc.message}', False
+            except Exception as exc:          # 本机库忙之类：留着下轮再试，5 次还不行就放弃并记原因
+                if store.bump_attempt(row['id'], f'{type(exc).__name__}: {exc}') >= 5:
+                    store.mark_landed(row['id'], '', f'落地失败：{type(exc).__name__}: {exc}', landed=-1)
+                continue
+            store.mark_landed(row['id'], ref, note, landed=1 if ok else -1)
+            landed += 1 if ok else 0
+            rejected += 0 if ok else 1
+    finally:
+        store.close()
+    return dict(landed=landed, rejected=rejected)
+
+
+def cmd_mail_ingest(args):
+    conn = db()
+    res = remote_mail_land(conn)
+    out_ok(res, f'跨设备消息：投递 {res["landed"]} 条，拒收 {res.get("rejected", 0)} 条', as_json=getattr(args, 'json', False))
+
+
+def cmd_devices(args):
+    rm = _rmail()
+    me = rm.device_info()
+    if not me:
+        fail('remote_unavailable', '本机还没接入麻薯网关', fix='bin/mashu-remote register <设备码> && bin/mashu-remote install',
+             exit_code=EXIT_RULE)
+    st = rm.status()
+    before = (rm.devices_cache() or {}).get('updated') or 0
+    if st.get('connected') and st.get('mail') and not getattr(args, 'cached', False):
+        rm.request_refresh()
+        end = time.time() + float(os.environ.get('MASHU_REMOTE_DEVICES_WAIT') or 4)
+        while time.time() < end and ((rm.devices_cache() or {}).get('updated') or 0) <= before:
+            time.sleep(0.1)
+    cache = rm.devices_cache()
+    mail_ok = bool(st.get('connected') and st.get('mail'))
+    data = dict(device=me['device'], gateway=me.get('gateway'), account=cache.get('account') or st.get('account') or '',
+                connected=bool(st.get('connected')), mail=mail_ok, mail_note=st.get('mail_note') or '',
+                updated=cache.get('updated'), devices=cache.get('devices') or [], addresses=remote_addresses(cache, limit=200))
+    if getattr(args, 'json', False):
+        out_ok(data, as_json=True)
+        return
+    perm_lbl = {'control': '可控制', 'read': '只读（只能发提问）'}
+    lines = [f'本机：{me["device"]}（账号 {data["account"] or "?"}）· 网关 {me.get("gateway") or "?"} · 跨设备消息：'
+             + ('可用' if mail_ok else ('不可用：' + data['mail_note'] if data['mail_note'] else 'connector 未连上网关'))]
+    if data['updated']:
+        lines.append(f'设备列表更新于 {time.strftime("%H:%M:%S", time.localtime(data["updated"]))}' +
+                     ('' if mail_ok else '（connector 不在线，下面是上次的缓存）'))
+    if not data['devices']:
+        lines.append('还没有设备列表：等 connector 连上网关后再试（bin/mashu-remote status）')
+    for d in data['devices']:
+        tags = ['本机' if d.get('self') else ('我的' if d.get('mine') else f'分享来的（{d.get("owner")}，{perm_lbl.get(d.get("perm"), d.get("perm"))}）')]
+        tags.append('在线' if d.get('online') else '离线')
+        if d.get('online') and not d.get('mail'):
+            tags.append('connector 未升级，收不了消息')
+        if d.get('queued'):
+            tags.append(f'{d["queued"]} 条消息在排队')
+        lines.append(f'- {d.get("name")}' + (f'「{d["label"]}」' if d.get('label') else '') + ' · ' + ' · '.join(tags))
+        addrs = remote_addresses(dict(devices=[d]), limit=40)
+        lines.append('  地址：' + '、'.join(addrs))
+    lines.append('发送：mashu send dev:<设备>/<boss|项目>[#N] "…" --type ask|fyi|handoff；回信：mashu reply x<编号> "…"')
+    print('\n'.join(lines))
 
 
 TELL_TODO_RE = re.compile(r'请(你|用户)?(打开|登录|截|充值|付款|发我|提供|扫码|授权)|麻烦(你|用户)|截一张|发我|'
@@ -5969,6 +6769,8 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
     questions：多问题请示（已经 parse_questions 校验过的列表），与 options / recommend / 闸门互斥。"""
     dest = resolve_address(conn, cam, to)
     route = dest['route']
+    if route == 'remote':
+        return send_remote(conn, cam, dest, text, msg_type=msg_type, options=options, recommend=recommend)
     if route == 'board':
         author = f'#{seq_num(cam["seq_key"])}' if cam and cam.get('seq_key') else ('子脑' if cam else '用户')
         board_post(dest['film'], author, text, cam['id'] if cam else None)
@@ -6109,6 +6911,9 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
             opts = ['批准开工', '先别']
         ex = kickoff_exec(conn, kf, key)
         meta['exec'] = ex
+        feature = seq_state(kf, key)
+        if feature.get('summary'):
+            meta['kickoff_brief'] = feature['summary']
         if '执行者：' not in q:
             q = q + f'\n\n执行者：{exec_label(ex["cli"], ex["model"], ex["effort"])}'
         plan = seq_dir(kf, key) / 'docs' / 'plan.md'
@@ -6122,7 +6927,7 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
                 superseded=r.get('_superseded') or [])
 
 
-def reply_report(conn, rid, cam, text='', choice=None, answers=None):
+def reply_report(conn, rid, cam, text='', choice=None, answers=None, note=None):
     rid = int(str(rid).lstrip('#'))
     r = report(conn, rid)
     if answers is not None:                 # 多问题请示：整套作答一次提交（网页的「提交」与 CLI --answers 走这里）
@@ -6139,7 +6944,7 @@ def reply_report(conn, rid, cam, text='', choice=None, answers=None):
         if report_meta(r).get('questions'):
             fix = f'mashu reply {rid} --answers \'{{"1":"…","2":"…"}}\''
         fail('empty_text', '回复内容不能为空（传文本或 --choice）', fix=fix, exit_code=EXIT_USAGE)
-    updated = answer_report(conn, rid, cam, ans, extra_note=extra or None)
+    updated = answer_report(conn, rid, cam, ans, extra_note=extra or None, note=note)
     return dict(id=updated['id'], status=updated['status'], answer=updated['answer'],
                 extra=extra, answered_by=updated['answered_by'], msg_type=infer_msg_type(updated))
 
@@ -6385,8 +7190,13 @@ def me_data(conn, cam):
     )
 
 
-def _report_supersede_group(source_role, dedupe_key):
-    """卡片自动取代分组（#99）：系统预算卡与执行者请示/确认卡互不取代，各自并存答复。"""
+def _report_supersede_group(source_role, dedupe_key, meta=None):
+    """卡片自动取代分组（#99）：系统预算卡与执行者请示/确认卡互不取代，各自并存答复。
+    #51：外部卡片按 ref 各自成组——同一功能下两张不同 ref 的外部卡互相取代，下一轮适配器同步又重建被取代的那张，
+    会来回刷卡（12-02 cysj #1277 一天 245 张）。外部卡只由外部那边结案，同 ref 才算同一张。"""
+    m = meta if isinstance(meta, dict) else {}
+    if m.get('external'):
+        return f'external:{m.get("ref") or ""}'
     sr = (source_role or 'system').strip()
     dk = (dedupe_key or '').strip()
     if sr == 'system':
@@ -6788,7 +7598,7 @@ def feature_wait_tick(conn, force=False):
             if not why or not all(w for _, w in why):
                 continue
             desc = '、'.join(f'#{t["num"]} {w}' for t, w in why)
-            data['blocker'] = ''
+            set_blocker(data, '')
             data.pop('wait_for', None)
             save_state(f, s['key'], data)
             ch = f'{f["id"]}/{s["key"]}'
@@ -7011,6 +7821,12 @@ _FEATURE_COMMITS_TTL = 120
 _GIT_DISK = {'loaded': False}
 
 
+def _cache_stamp(ttl):
+    """缓存条目的写入时间：往前错开 0～40% 的 TTL。12-03 实测：86 条 commits 缓存在同一次计算里写入、同时到期，
+    下一个请求要整批重算（负载 10+ 时 3.8 秒，超过 5 秒就记 slow-state）；错开后每个请求只重算几条。"""
+    return time.time() - random.uniform(0, 0.4 * ttl)
+
+
 def _git_cache_file():
     return HOME / 'cache' / 'feature-git.json'
 
@@ -7035,25 +7851,98 @@ def _git_disk_load():
                 key = tuple(tuple(x) if isinstance(x, list) else x for x in json.loads(k))
             except (ValueError, TypeError):
                 continue
-            if now - float(ts) < ttl and (key not in cache or cache[key][0] < ts):
+            if now - float(ts) < _SWR_MAX_AGE and (key not in cache or cache[key][0] < ts):
                 cache[key] = (float(ts), [Path(x) for x in val] if name == 'repos' else list(val))
+
+
+_GIT_SAVE_LOCK = threading.Lock()   # 后台刷新线程和请求线程都可能落盘，串行写，临时文件名带线程号
 
 
 def _git_disk_save():
     """写缓存失败只是少了缓存，绝不能让状态接口跟着报错。仓库列表是 Path，存成字符串。"""
+    with _GIT_SAVE_LOCK:
+        _git_disk_save_locked()
+
+
+def _git_disk_save_locked():
     try:
         now = time.time()
         out = {}
         for name, cache, ttl in (('repos', _GIT_REPOS_CACHE, _GIT_REPOS_TTL), ('commits', _FEATURE_COMMITS_CACHE, _FEATURE_COMMITS_TTL)):
             out[name] = {json.dumps(list(k), ensure_ascii=False): [ts, [str(x) for x in v]] for k, (ts, v) in list(cache.items())
-                         if k[-1] is False and now - ts < ttl}
+                         if k[-1] is False and now - ts < _SWR_MAX_AGE}
         f = _git_cache_file()
         f.parent.mkdir(parents=True, exist_ok=True)
-        tmp = f.with_name(f'.feature-git.{os.getpid()}.tmp')
+        tmp = f.with_name(f'.feature-git.{os.getpid()}.{threading.get_ident()}.tmp')
         tmp.write_text(json.dumps(out, ensure_ascii=False))
         os.replace(tmp, f)
     except Exception:
         pass
+
+
+# 12-03 主脑实测：slow-state 每约 6 分钟一次，commits 几乎全 miss（23:40 0 命中 / 92 未命中，5.96 秒），新旧版本一样。
+# 旧做法是过期后在请求线程里整批重算，负载一高就超 5 秒。现在：有旧值就先返回旧值，过期的由后台唯一一个线程慢慢刷新；
+# 只有完全没有旧值（冷启动）才同步算。MASHU_NO_BG_REFRESH（测试、测速）下保持同步。
+_SWR_MAX_AGE = 3600          # 旧值最多保留这么久（超过就当没有，同步算）
+_SWR_LOCK = threading.Lock()
+_SWR_PENDING = set()         # (缓存名, 键) 已排队或正在刷新
+_SWR_QUEUE = []              # 待刷新的任务：(cache, ck, ttl, compute, name, disk)
+_SWR_WAKE = threading.Event()
+_SWR_WORKER = {'thread': None}
+
+
+def _swr_worker():
+    while True:
+        _SWR_WAKE.wait()
+        while True:
+            with _SWR_LOCK:
+                if not _SWR_QUEUE:
+                    _SWR_WAKE.clear()
+                    break
+                cache, ck, ttl, compute, name, disk = _SWR_QUEUE.pop(0)
+            try:
+                val = compute()
+                if cache is not None:
+                    cache[ck] = (_cache_stamp(ttl), val)
+                if disk:
+                    _git_disk_save()
+            except Exception:
+                pass
+            finally:
+                with _SWR_LOCK:
+                    _SWR_PENDING.discard((name, ck))
+
+
+def _swr_schedule(cache, ck, ttl, compute, name, disk):
+    with _SWR_LOCK:
+        if (name, ck) in _SWR_PENDING:
+            return
+        _SWR_PENDING.add((name, ck))
+        _SWR_QUEUE.append((cache, ck, ttl, compute, name, disk))
+        if _SWR_WORKER['thread'] is None:
+            _SWR_WORKER['thread'] = threading.Thread(target=_swr_worker, name='git-cache-refresh', daemon=True)
+            _SWR_WORKER['thread'].start()
+    _SWR_WAKE.set()
+
+
+def _cached_swr(cache, ck, ttl, compute, name, disk=False):
+    """返回缓存的列表（compute() 产出的列表）。新鲜：直接给；过期但有旧值：先给旧值、后台刷新；没有：同步算。"""
+    hit = cache.get(ck)
+    now = time.time()
+    if hit is not None and now - hit[0] < ttl:
+        _trace_cache(name, True)
+        return list(hit[1])
+    if hit is not None and now - hit[0] < _SWR_MAX_AGE and not os.environ.get('MASHU_NO_BG_REFRESH'):
+        _swr_schedule(cache, ck, ttl, compute, name, disk)
+        _trace_cache(name, True)
+        return list(hit[1])
+    t0 = time.time()
+    val = list(compute())
+    cache[ck] = (_cache_stamp(ttl), val)
+    _trace_cache(name, False, time.time() - t0)
+    if disk:
+        _git_disk_save()
+    return list(val)
 
 
 def feature_git_repos(f, key, deep=True):
@@ -7066,16 +7955,13 @@ def feature_git_repos(f, key, deep=True):
     ck = (str(root), str(work), touches, deep)
     if not deep:
         _git_disk_load()
-    hit = _GIT_REPOS_CACHE.get(ck)
-    if hit and time.time() - hit[0] < _GIT_REPOS_TTL:
-        return list(hit[1])
-    found = _feature_git_repos(root, work, touches, deep)
-    if work.is_dir() and work != root and feature_worktree(seq_state(f, key) if key else None):
-        found = [r for r in found if r != root]     # #23：代码在 worktree 里，主检出里别人的未提交改动不算这个功能的
-    _GIT_REPOS_CACHE[ck] = (time.time(), list(found))
-    if not deep:
-        _git_disk_save()
-    return found
+
+    def compute():
+        found = _feature_git_repos(root, work, touches, deep)
+        if work.is_dir() and work != root and feature_worktree(seq_state(f, key) if key else None):
+            found = [r for r in found if r != root]     # #23：代码在 worktree 里，主检出里别人的未提交改动不算这个功能的
+        return found
+    return _cached_swr(_GIT_REPOS_CACHE, ck, _GIT_REPOS_TTL, compute, 'repos', disk=not deep)
 
 
 def _feature_git_repos(root, work, touches, deep):
@@ -7300,12 +8186,8 @@ def all_feature_commits(f, key, deep=True):
             return [x[0] for x in feature_commits(f, key, deep=True)]
         _git_disk_load()
         ck = (f['id'], key, deep)
-        hit = _FEATURE_COMMITS_CACHE.get(ck)
-        if hit and time.time() - hit[0] < _FEATURE_COMMITS_TTL:
-            return list(hit[1])
-        shas = [x[0] for x in feature_commits(f, key, deep=deep)]
-        _FEATURE_COMMITS_CACHE[ck] = (time.time(), list(shas))
-        _git_disk_save()
+        return _cached_swr(_FEATURE_COMMITS_CACHE, ck, _FEATURE_COMMITS_TTL,
+                           lambda: [x[0] for x in feature_commits(f, key, deep=deep)], 'commits', disk=True)
     return shas
 
 
@@ -7326,7 +8208,18 @@ def seq_check_failed(data):
     return False
 
 
-def run_check(f, key, stage_no, repos=None, baselines=None):
+def feature_scope_env(f, key, own_files=None):
+    """#43：注入项目 check.sh 的 MASHU_FEATURE_PATHS——本功能声明范围（glob）+ 本功能改过的文件，用 ':' 连接。
+    check.sh 据此只跑本功能相关的子工程（子工程 X 在范围内 ⇔ 某项就是 X，或匹配 X/* 、X/**）。"""
+    items = []
+    for p in list(claims_of(f, key)) + sorted(own_files or ()):
+        p = str(p).strip()
+        if p and p not in items and ':' not in p:
+            items.append(p)
+    return ':'.join(items)
+
+
+def run_check(f, key, stage_no, repos=None, baselines=None, own_files=None):
     root = Path(f['path']).resolve()
     script = film_docs(f) / 'check.sh'
     check_cwd = f['path']
@@ -7336,12 +8229,13 @@ def run_check(f, key, stage_no, repos=None, baselines=None):
     outputs = []
     code = 0
     ran_any_script = False
+    env_run = dict(os.environ, MASHU_FEATURE=key, MASHU_DOCS_MANAGED='1', MASHU_FEATURE_PATHS=feature_scope_env(f, key, own_files))
     if script.exists():
         ran_any_script = True
         try:
             r = subprocess.run(['bash', str(script)], cwd=check_cwd, capture_output=True, text=True,
                                timeout=cfg('check_timeout_minutes') * 60,
-                               env=dict(os.environ, MASHU_FEATURE=key, MASHU_DOCS_MANAGED='1'))
+                               env=env_run)
             outputs.append((r.stdout or '') + (r.stderr or ''))
             code = code or r.returncode
         except subprocess.TimeoutExpired:
@@ -7358,7 +8252,7 @@ def run_check(f, key, stage_no, repos=None, baselines=None):
             try:
                 r = subprocess.run(['bash', str(sub_script)], cwd=str(rp), capture_output=True, text=True,
                                    timeout=cfg('check_timeout_minutes') * 60,
-                                   env=dict(os.environ, MASHU_FEATURE=key, MASHU_DOCS_MANAGED='1'))
+                                   env=env_run)
                 rel_rp = rp.relative_to(root) if root in rp.parents else rp
                 outputs.append(f'=== {rel_rp}/.mashu/check.sh (exit {r.returncode}) ===\n' + (r.stdout or '') + (r.stderr or ''))
                 code = code or r.returncode
@@ -7383,7 +8277,373 @@ def run_check(f, key, stage_no, repos=None, baselines=None):
     p.write_text(f'# 自动检查 · 阶段 {stage_no}\n\n- 命令：bash .mashu/check.sh、caesar_docs.py validate\n- 退出码：{code}\n- 时间：{now_iso()}\n\n```\n'
                  + '\n'.join(lines[-200:]) + '\n```\n')
     return dict(ok=code == 0, docs_failed=failed, unconfigured='MASHU_CHECK_UNCONFIGURED' in out, tail='\n'.join(lines[-40:]),
-                path=str(p.relative_to(seq_dir(f, key))), code=code)
+                path=str(p.relative_to(seq_dir(f, key))), code=code, out=out)
+
+
+# ---------- #43：收尾自动检查失败归因——只追究本功能 ----------
+# 检查跑在共享工作区上，别的功能的半成品会让本功能的检查失败。失败输出里的文件路径逐条归属（docs 失败同样处理）：
+# 本功能（声明范围 / 本功能提交 / 未提交改动）→ 照旧拦；
+# 全部落在别的功能上，或落在无主半成品上（未提交、没人声明、没有标签）→ 判为非本功能失败，放行并通报（别的功能 / 子脑）；
+# 归不了因（输出无路径、路径在仓库里找不到、已提交却无标签、本功能没声明范围）→ 照旧拦。
+# 路径后面可以是 ':'（grep/docs）、'('（tsc 的 path(行,列)）、全角 '：' 或空白等
+CHECK_PATH_RE = re.compile(r'(?<![\w./@-])((?:/)?(?:[\w@+-][\w.@+-]*/)+[\w.@+-]*\.[A-Za-z0-9]{1,8})(?=[:\s"\'),\]\[(（：，；;。]|$)', re.M)
+CHECK_MOD_RE = re.compile(r'\btests\.(test_\w+)\b')                       # unittest 的 (tests.test_x.Cls.test_y)
+CHECK_SUB_RE = re.compile(r'^=== (.+?)/\.mashu/check\.sh \(exit (\d+)\) ===', re.M)   # 嵌套仓库子检查的失败段头
+# 子工程段头：`OK|SKIP|ERROR <子工程> docs|npm check`；子工程名后面直接是（已停用）之类也算
+CHECK_HEAD_RE = re.compile(r'^(?:OK|SKIP|ERROR)\s+([\w.-]+)(?=\s+(?:docs|npm check)\b|（|\s*\(|\s*$)')
+# `ERROR /绝对子工程路径：相对路径…`：docs 校验按子仓库输出，路径前面是子仓库的绝对路径加全角冒号
+CHECK_ABS_BASE_RE = re.compile(r'(?:^|\s)(/[^\s：:]+)：')
+
+
+def _check_rel_path(raw, bases):
+    """输出里的路径规范成相对项目根的路径；项目外的绝对路径、.mashu/ 下的检查脚本本身不参与归因。"""
+    p = (raw or '').strip().rstrip('.,;')
+    if not p:
+        return None
+    if p.startswith('/'):
+        rel = None
+        for base in bases:
+            try:
+                rel = Path(p).resolve().relative_to(base).as_posix()
+                break
+            except (ValueError, OSError):
+                continue
+        if rel is None:
+            return None
+        p = rel
+    if p.startswith('./'):
+        p = p[2:]
+    if not p or p.startswith('.mashu/') or '..' in p.split('/'):
+        return None
+    return p
+
+
+def _check_fail_paths(out, bases):
+    """从检查的完整输出里抽出出错涉及的项目内路径（按出现顺序去重）。
+    子工程的输出是相对子工程的，要拼上子工程前缀才能归属：
+    - `ERROR <子工程> docs` / `ERROR <子工程> npm check` 段头之后的相对路径（子工程内的）；
+    - `=== <子工程>/.mashu/check.sh (exit N) ===` 嵌套仓库段内的相对路径；
+    - `ERROR /绝对子工程路径：相对路径` 这种行，子工程就是冒号前的绝对路径。
+    子工程绝对路径在项目外的行整行跳过（不是本项目的，不参与归因）。"""
+    raw, ctx = [], ''
+    for line in (out or '').splitlines():
+        sub = CHECK_SUB_RE.match(line)
+        if sub:
+            ctx = sub.group(1)
+            if sub.group(2) != '0':
+                raw.append(f'{ctx}/.mashu/check.sh')
+            continue
+        head = CHECK_HEAD_RE.match(line)
+        if head:
+            ctx = head.group(1)
+        base = ctx
+        ab = CHECK_ABS_BASE_RE.search(line)
+        if ab:
+            base = _check_rel_path(ab.group(1), bases)
+            if base is None:
+                continue
+            base = '' if base == '.' else base
+        for m in CHECK_PATH_RE.finditer(line):
+            p = m.group(1)
+            raw.append(p if (p.startswith('/') or not base) else f'{base}/{p}')
+    raw += [f'tests/{m.group(1)}.py' for m in CHECK_MOD_RE.finditer(out or '')]
+    seen, paths = set(), []
+    for r in raw:
+        rel = _check_rel_path(r, bases)
+        if rel and rel not in seen:
+            seen.add(rel)
+            paths.append(rel)
+    return paths
+
+
+def _check_git_state(root, rel):
+    """项目内路径 rel 所在的真实 git 仓库（子仓库优先，取它的顶层）里：(最近一次提交的功能标签, 是否未提交)。
+    找不到仓库（不是 git）时返回 ('', False)。"""
+    d = (Path(root) / rel).parent
+    while not d.is_dir() and d != Path(root):
+        d = d.parent
+    top = git(d, 'rev-parse', '--show-toplevel', check=False).strip()
+    if not top:
+        return '', False
+    target = (Path(root) / rel).resolve()
+    try:
+        in_repo = target.relative_to(Path(top).resolve()).as_posix()
+    except ValueError:
+        return '', False
+    subj = git(top, 'log', '-1', '--format=%s', '--', in_repo, check=False).strip()
+    tags = docs.TAG.findall(subj)
+    dirty = bool(git(top, 'status', '--porcelain', '-uall', '--', in_repo, check=False).strip())
+    return (tags[0] if tags else ''), dirty
+
+
+def _claim_rank(rel, pats):
+    """一组声明范围对路径 rel 的「真声明」强度（#43 主脑 #2072）：
+    2 = 字面路径（文件或目录）命中；1 = 带通配且有前缀的范围命中（tests/**、web/*）；
+    0 = 没命中，或空范围 / 纯通配（** 、* 这类匹配一切，不算声明一条具体路径）。"""
+    best = 0
+    for pat in pats:
+        p = (pat or '').strip()
+        if not p or not claim_match(rel, p):
+            continue
+        if not any(ch in p for ch in '*?['):
+            best = max(best, 2)
+        elif glob_prefix(p).strip('/'):
+            best = max(best, 1)
+    return best
+
+
+def _claim_spec(rel, pats):
+    """一组声明范围对路径 rel 的声明具体程度：(2, 长度) 字面路径命中；(1, 前缀长度) 带通配且有前缀的范围命中；(0, 0) 没命中。
+    比 _claim_rank 多一个前缀长度：src/v2/jianghu/** 比 src/v2/** 更具体（#43 12-10 #69 误判）。"""
+    best = (0, 0)
+    for pat in pats:
+        p = (pat or '').strip()
+        if not p or not claim_match(rel, p):
+            continue
+        if not any(ch in p for ch in '*?['):
+            best = max(best, (2, len(p.rstrip('/'))))
+        else:
+            pre = glob_prefix(p).strip('/')
+            if pre:
+                best = max(best, (1, len(pre)))
+    return best
+
+
+def _check_path_owner(f, key, rel, mine_pats, own_files, others, recorded=False):
+    """判定一条出错路径归谁：
+    ('own', []) 本功能 / ('other', [功能 key…]) 别的功能 / ('unowned', []) 无主半成品 / ('unknown', [])。
+    own_files = 本功能提交过的文件（不含未提交改动）；recorded = 本功能的会话写过这个文件（Edit/Write 记录）。
+    未提交改动（工作区里写到一半的文件）的归属只看「谁声明得更具体」和「谁的会话写过」，不看别人的提交标签，也不因为
+    本功能声明了宽范围（src/**、tests/**）就算本功能的：宽范围覆盖到的别人半成品，会把别的功能拖下水（#43 12-10 #69、#78）。
+    - 已提交：本功能提交过 → 本功能；别人声明得比本功能具体 → 别的功能；本功能声明了 → 本功能；
+      别人真声明了（字面优先，通配必须唯一）→ 别的功能；有提交标签 → 按标签；其余 → unknown（照旧拦）；
+    - 未提交：本会话/本功能写过 → 本功能；别人声明得更具体 → 别的功能（并列且通配 → unknown）；
+      本功能字面声明了 → 本功能；提交标签是别的功能 → 别的功能；其余 → unowned（无主半成品，由调用方判时间与记录）。
+    others = [(功能 key, 其声明范围)]，调用方预先取一次（进行中或有活跃会话的功能）。"""
+    tag, dirty = _check_git_state(Path(f['path']).resolve(), rel)
+    mine = _claim_spec(rel, mine_pats)
+    ranks = {k: _claim_spec(rel, pats) for k, pats in others}
+    top = max(ranks.values(), default=(0, 0))
+    owners = [k for k, r in ranks.items() if r == top] if top[0] else []
+    unique = bool(owners) and (top[0] == 2 or len(owners) == 1)
+    if dirty:
+        if recorded:
+            return 'own', []
+        if owners and top > mine:
+            return ('other', owners) if unique else ('unknown', [])
+        if mine[0] == 2:
+            return 'own', []
+        if not owners:
+            for k, _ in others:
+                if tag and tag == f'{f["id"]}#{seq_num(k)}':
+                    return 'other', [k]
+        return 'unowned', []
+    if rel in own_files:
+        return 'own', []
+    if owners and unique and top > mine:
+        return 'other', owners
+    if any(claim_match(rel, p) for p in mine_pats):
+        return 'own', []
+    if tag:
+        for k, _ in others:
+            if tag == f'{f["id"]}#{seq_num(k)}':
+                return 'other', [k]
+        if tag == f'{f["id"]}#{seq_num(key)}':
+            return 'own', []
+        return 'unknown', []
+    return 'unknown', []
+
+
+def feature_edit_records(conn, f, key, cam=None):
+    """#43：本功能所有会话（交接前后的各个会话都算）写过的文件（绝对路径集合）；一条记录都没有时返回 None。
+    只看当前会话，交接后换了会话就丢了；按功能合并才是「本功能写过」。"""
+    ids = {r['id'] for r in rows(conn, 'SELECT id FROM cameras WHERE film_id=? AND seq_key=?', f['id'], key)}
+    if cam and cam.get('id'):
+        ids.add(cam['id'])
+    out, found = set(), False
+    for cid in ids:
+        recs = session_edit_records(conn, {'id': cid})
+        if recs is not None:
+            found = True
+            out |= recs
+    return out if found else None
+
+
+def _recorded_here(rel, bases, records):
+    """rel 是否在本功能的写入记录里（records 为 None 表示拿不到记录）。"""
+    if not records:
+        return False
+    return any(str((b / rel).resolve()) in records for b in bases)
+
+
+def seq_live_owner(conn, f, key):
+    """#43 12-10：能当收尾检查失败归属方的功能：进行中（seq_in_progress），或「已完成 · 收尾后追加中」但还有活着的会话。
+    后者仍在改自己的文件（#79 收尾后补的 jianghu/ui.ts 没提交就被 #69 的检查拦下），不能当成已结束的功能忽略。"""
+    if seq_in_progress(conn, f, key):
+        return True
+    return bool(rows(conn, 'SELECT id FROM cameras WHERE film_id=? AND seq_key=? AND role="crew" AND state IN ("running","idle") LIMIT 1',
+                     f['id'], key))
+
+
+EDIT_LOG_MAX = 500
+
+
+def record_edit(conn, c, fp):
+    """#43 主脑 #2072：记下本会话每次通过了 edit_guard 的 Edit/Write 目标文件（绝对路径，最多 EDIT_LOG_MAX 条）。
+    收尾归因时用它判断「未提交、无人声明的文件」是不是本会话写的。"""
+    if not c or not fp:
+        return
+    key = f'edit-log:{c["id"]}'
+    try:
+        paths = json.loads(meta_get(conn, key, '[]') or '[]')
+    except ValueError:
+        paths = []
+    p = str(Path(fp).resolve())
+    if p not in paths:
+        meta_set(conn, key, json.dumps((paths + [p])[-EDIT_LOG_MAX:], ensure_ascii=False))
+
+
+def session_edit_records(conn, c):
+    """本会话写过的文件（绝对路径集合）。没有任何写入记录（或记录读不出来）时返回 None，表示拿不到记录。"""
+    if not c:
+        return None
+    raw = meta_get(conn, f'edit-log:{c["id"]}')
+    if raw is None:
+        return None
+    try:
+        return set(json.loads(raw))
+    except ValueError:
+        return None
+
+
+def _unowned_by_session(rel, bases, c, records):
+    """无主未提交文件：返回 ('own'|'maybe'|'unowned')。
+    改动时间晚于本会话开始、且本会话写入记录里有它 → own（拦）；
+    改动时间晚于本会话开始但拿不到写入记录 → maybe（放行，但通报里标「可能是本会话写的」）；
+    其余 → unowned（放行，照旧通报子脑）。"""
+    cands = [(b / rel).resolve() for b in bases]
+    since = float((c or {}).get('started_at') or 0)
+    hit = next((p for p in cands if p.is_file()), None)
+    if hit is None or hit.stat().st_mtime <= since:
+        return 'unowned'
+    if records is None:
+        return 'maybe'
+    return 'own' if any(str(p) in records for p in cands) else 'unowned'
+
+
+def seq_in_progress(conn, f, key):
+    """#43 主脑 #2112：功能是否进行中，只有进行中的功能才能当收尾检查失败的归属方。
+    未完成 = 阶段没全部完成/跳过（seq_done 已含「跳过」即已关闭）；未归档 = 没有当前有效的归档标记。"""
+    data = seq_state(f, key)
+    if not data or seq_done(data):
+        return False
+    return not seq_flag(conn, f, key, 'archive', data)
+
+
+def _check_failure_attribution(conn, f, key, data, res, own_files=None, cam=None):
+    """#43：自动检查失败时的归因（docs 失败与其他失败一视同仁）。
+    返回 dict(attributed, reason, paths, own, unknown, unowned, maybe, owners{功能 key: [路径]})。
+    attributed=True 仅当每条出错路径都归到别的功能或无主半成品上；有任何一条归到本功能或归不了，都照旧拦。
+    无主半成品里改动时间晚于本会话开始的：有本会话写入记录的判为本功能（拦）；拿不到记录的放行，但记入 maybe。"""
+    bases = [Path(f['path']).resolve()]
+    wt = feature_worktree(data)
+    if wt and wt.get('path'):
+        bases.insert(0, Path(wt['path']).resolve())
+    paths = _check_fail_paths(res.get('out') or '', bases)
+    verdict = dict(attributed=False, reason='', paths=paths, own=[], unknown=[], unowned=[], maybe=[], owners={})
+    mine_pats = claims_of(f, key)
+    if not paths:
+        verdict['reason'] = 'no-path'
+        return verdict
+    if not [p for p in mine_pats if not p.startswith('.mashu/')]:    # pitch 自动登记的功能目录不算声明范围
+        verdict['reason'] = 'no-scope'      # 没声明改动范围，无法证明失败文件不是自己的
+        return verdict
+    # #43 主脑 #2112：归属只算进行中的功能（未完成、未跳过/关闭、未归档）；其余不当作声明方
+    others = [(s['key'], claims_of(f, s['key'])) for s in sequences(conn, f)
+              if s['key'] != key and seq_live_owner(conn, f, s['key'])]
+    records = feature_edit_records(conn, f, key, cam)     # #43 12-10：本功能各会话合并的写入记录，交接后换会话不丢
+    for rel in paths:
+        recorded = _recorded_here(rel, bases, records)
+        kind, owners = _check_path_owner(f, key, rel, mine_pats, own_files or set(), others, recorded=recorded)
+        if kind == 'unowned':
+            sess = _unowned_by_session(rel, bases, cam, records)
+            if sess == 'own':
+                kind = 'own'
+            else:
+                if sess == 'maybe':
+                    verdict['maybe'].append(rel)
+                kind = 'unowned'
+        if kind == 'own':
+            verdict['own'].append(rel)
+        elif kind == 'other':
+            for o in owners:
+                verdict['owners'].setdefault(o, []).append(rel)
+        elif kind == 'unowned':
+            verdict['unowned'].append(rel)
+        else:
+            verdict['unknown'].append(rel)
+    if verdict['own']:
+        verdict['reason'] = 'own-file'
+    elif verdict['unknown']:
+        verdict['reason'] = 'unknown-file'
+    else:
+        verdict['attributed'] = True
+        verdict['reason'] = 'other-feature' if verdict['owners'] else 'unowned-file'
+    return verdict
+
+
+def _owners_text(f, verdict):
+    parts = [f'{seq_label(f, o)}（{"、".join(ps[:6])}）' for o, ps in verdict['owners'].items()]
+    if verdict.get('unowned'):
+        parts.append(f'无主半成品（{"、".join(verdict["unowned"][:6])}）')
+    return '；'.join(parts)
+
+
+ATTRIBUTE_NOTIFY_MAX = 3      # 归因命中的功能超过这个数，不逐个通报，只给子脑发一张汇总（#43 主脑 #2112）
+
+
+def _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict):
+    """归因为别的功能的失败：阶段记为已豁免（自动归因，不计失败），撤掉待复核；事件留痕；通报对方。"""
+    st['check_result'] = dict(ok=False, unconfigured=False, evidence=res['path'], at=now_iso(),
+                              waived_by='自动归因', waived_reason=_owners_text(f, verdict)[:200])
+    if isinstance(data.get('check_review'), dict) and data['check_review'].get('status') == 'pending':
+        data.pop('check_review', None)
+    log_event(conn, 'check-attributed', c, stage=n, code=res['code'], evidence=res['path'],
+              paths=verdict['paths'][:20], owners={o: ps[:20] for o, ps in verdict['owners'].items()},
+              unowned=verdict.get('unowned', [])[:20], maybe=verdict.get('maybe', [])[:20] or None)
+    tail = [l.strip() for l in (res.get('tail') or '').splitlines() if l.strip()][-3:]
+    if len(verdict['owners']) > ATTRIBUTE_NOTIFY_MAX:
+        # #43 主脑 #2112：命中的功能太多（多半是共用文件），不逐个通报，只给子脑发一张汇总
+        hits = '、'.join(seq_label(f, o) for o in verdict['owners'])
+        create_report(conn, 'tell', None, f['id'], key,
+                      f'{seq_label(f, key)} 阶段 {n} 收尾自动检查失败只落在别的功能的文件上（共 {len(verdict["owners"])} 个功能：{hits}），'
+                      f'这次没有拦它结单，也没有逐个通报。请子脑核对这些文件归谁。检查输出末尾：{" / ".join(tail)[-300:]}',
+                      summary=f'{seq_label(f, key)} 收尾检查失败归因多个功能（已放行，汇总给子脑）', holder='producer',
+                      dedupe_key=f'check-attributed-summary:{f["id"]}/{key}:{n}:{res["path"]}')
+    else:
+        for other, paths in verdict['owners'].items():
+            text = (f'{seq_label(f, key)} 阶段 {n} 收尾自动检查失败，失败只落在你的文件上（{"、".join(paths[:8])}），'
+                    f'这次没有拦它结单。请修好这些文件（或确认是否属于你）。检查输出末尾：{" / ".join(tail)[-300:]}')
+            peer = active_crew(conn, f['id'], other)
+            if peer and peer['state'] in LIVE:
+                conn.execute('INSERT INTO peer_inbox(camera_id,text) VALUES(?,?)', (peer['id'], f'[收尾通报 #{seq_num(key)}] {text}'))
+                conn.commit()
+            else:
+                create_report(conn, 'tell', None, f['id'], other, text,
+                              summary=f'{seq_label(f, other)} 的文件收尾检查失败（未拦 #{seq_num(key)} 结单）', holder='producer',
+                              dedupe_key=f'check-attributed:{f["id"]}/{other}:{key}:{n}:{res["path"]}')
+    if verdict.get('unowned'):      # 无主半成品（未提交、没人声明）：不属于任何在跑功能，通报子脑确认归属
+        maybe = verdict.get('maybe') or []
+        maybe_text = (f'；其中 {"、".join(maybe[:8])} 改动时间晚于本会话开始，可能是本会话写的，请核对' if maybe else '')
+        create_report(conn, 'tell', None, f['id'], key,
+                      f'{seq_label(f, key)} 阶段 {n} 收尾自动检查失败只落在无主文件上'
+                      f'（{"、".join(verdict["unowned"][:8])}：未提交、没人声明范围、也没有功能标签{maybe_text}），'
+                      f'判为非本功能失败，这次没有拦 #{seq_num(key)} 结单。请确认这些文件归谁、要不要提交或清理。'
+                      f'检查输出末尾：{" / ".join(tail)[-300:]}',
+                      summary=f'无主半成品导致 {seq_label(f, key)} 收尾检查失败（已放行）', holder='producer',
+                      dedupe_key=f'check-unowned:{f["id"]}/{key}:{n}:{res["path"]}')
+    notice(conn, f['id'], f'{seq_label(f, key)} 阶段 {n} 自动检查失败只落在别的功能或无主文件上（{_owners_text(f, verdict)}），'
+                          '判为非本功能失败，放行结单，已通报')
 
 
 def _create_check_review_card(conn, f, key, stage_no, code, evidence, tail):
@@ -7457,8 +8717,11 @@ def finish_checks(conn, c):
         if msg:
             warns.append(msg)
     git_repos = feature_git_repos(f, key)
+    own_files = set()      # #43：本功能改过的文件（未提交 + 本阶段提交），给检查脚本的 MASHU_FEATURE_PATHS 用
+    committed_own = set()  # #43 12-10：本功能提交过的文件（归因只认这些，未提交改动靠声明得更具体与写入记录判）
     if d.get('writes', True) and git_repos:
         dirty = own_dirty(f, key)
+        own_files.update(dirty)
         if dirty:
             msg = ('你声明范围内还有未提交的改动：' + ', '.join(dirty[:10]) +
                    f'。只提交你自己的文件：git add <文件…> && git commit -m "{feature_tag(f, key)} 说明" -- <文件…>')
@@ -7482,6 +8745,8 @@ def finish_checks(conn, c):
                 if not p_raw:
                     continue
                 full_rel = str(rel_base / p_raw) if str(rel_base) != '.' else p_raw
+                own_files.add(full_rel)
+                committed_own.add(full_rel)
                 w_others, b_others = _stage_commit_shared_check(conn, f, full_rel, key)
                 if w_others:
                     shared.append(full_rel)
@@ -7513,7 +8778,7 @@ def finish_checks(conn, c):
         elif reused_approved:
             notes.append(f'自动检查：沿用子脑已放行结论（{cr_prev.get("reason") or "无新代码改动"}）')
         else:
-            res = run_check(f, key, n, repos, data.setdefault('docs_baseline', {}))
+            res = run_check(f, key, n, repos, data.setdefault('docs_baseline', {}), own_files=own_files)
             if not res['unconfigured']:
                 meta_set(conn, f'ran_check:{c["id"]}', time.time())
             st['check_result'] = dict(ok=res['ok'], unconfigured=res['unconfigured'], evidence=res['path'], at=now_iso())
@@ -7521,26 +8786,35 @@ def finish_checks(conn, c):
                 notes.append('项目还没配置 .mashu/check.sh')
                 notice(conn, f['id'], f'{seq_label(f, key)} 阶段 {n} 跳过项目脚本：.mashu/check.sh 还没配置')
             if not res['ok']:
-                if strict or res['docs_failed']:
-                    st['status'] = '进行中'
-                    save_state(f, key, data)
-                    return False, (f'自动检查没通过（退出码 {res["code"]}，记录在 {res["path"]}）：\n{res["tail"]}\n'
-                                   f'修好后 mashu feature set {n} 已完成 再 mashu finish。如果失败不是你的改动造成的（同目录还有其他功能），'
-                                   'mashu ask 请子脑判断；子脑可以 mashu waive 豁免一次。')
-                check_failed_res = res
-                data['check_review'] = dict(status='pending', stage=n, code=res['code'],
-                                            evidence=res['path'], tail=(res['tail'] or '')[-800:], at=now_iso())
-                warns.append(f'自动检查没通过（退出码 {res["code"]}，记录在 {res["path"]}）')
+                verdict = _check_failure_attribution(conn, f, key, data, res, committed_own, cam=c)     # docs 失败与其他失败同样归因
+                if verdict['attributed']:
+                    _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict)
+                    notes.append(f'自动检查失败只落在别的功能或无主文件上（{_owners_text(f, verdict)}），判为非本功能失败，放行结单，已通报')
+                else:
+                    reason = verdict['reason'] or ('docs-failed' if res['docs_failed'] else 'unknown')
+                    log_event(conn, 'check-own-fail', c, stage=n, code=res['code'], reason=reason, evidence=res['path'],
+                              paths=verdict['paths'][:20], own=verdict['own'][:20],
+                              unknown=verdict['unknown'][:20])
+                    if strict or res['docs_failed']:
+                        st['status'] = '进行中'
+                        save_state(f, key, data)
+                        return False, (f'自动检查没通过（退出码 {res["code"]}，记录在 {res["path"]}）：\n{res["tail"]}\n'
+                                       f'修好后 mashu feature set {n} 已完成 再 mashu finish。如果失败不是你的改动造成的（同目录还有其他功能），'
+                                       'mashu ask 请子脑判断；子脑可以 mashu waive 豁免一次。')
+                    check_failed_res = res
+                    data['check_review'] = dict(status='pending', stage=n, code=res['code'],
+                                                evidence=res['path'], tail=(res['tail'] or '')[-800:], at=now_iso())
+                    warns.append(f'自动检查没通过（退出码 {res["code"]}，记录在 {res["path"]}）')
             else:
                 if isinstance(data.get('check_review'), dict) and data['check_review'].get('status') == 'pending':
                     data.pop('check_review', None)
                 if not res['unconfigured'] or res['tail'].strip() != 'MASHU_CHECK_UNCONFIGURED':
                     notes.append(f'自动检查通过（{res["path"]}）')
     save_state(f, key, data)
-    if complete and feature_worktree(data) and not feature_worktree(data).get('landed_at'):
-        ok, info = land_feature_worktree(f, key, data)
+    if complete:      # #49：合不回去本阶段退回「进行中」、子脑收卡，不放行收工；已合回后又提交的再合一次
+        ok, info = done_land_gate(conn, f, key, data, revert={n: '进行中'}, source='mashu finish')
         if not ok:
-            return False, info
+            return False, info + '（本阶段已退回「进行中」）'
         if info:
             notes.append(info)
     if check_failed_res is not None and complete:
@@ -7577,7 +8851,9 @@ def digest_text(conn, since):
                + (f'其中 {len(old)} 件已等超过 6 小时（标 ⚠），在简报开头单独提醒用户先处理这几件' if old else ''))
     for r in ex:
         w = hours(r['holder_since'] or r['created_at'])
-        out.append(f'   - {"⚠ " if w > 6 else ""}#{r["id"]} {r["summary"]}（{" · ".join(report_origin(conn, r))}，已等 {w:.1f} 小时）')
+        mg = report_meta(r).get('merged_into')
+        out.append(f'   - {"⚠ " if w > 6 else ""}#{r["id"]} {r["summary"]}（{" · ".join(report_origin(conn, r))}，已等 {w:.1f} 小时'
+                   + (f'，已并入 #{mg}' if mg else '') + '）')
     ds = rows(conn, 'SELECT * FROM decisions WHERE status="待追认" ORDER BY id DESC LIMIT 10')
     n_ds = one(conn, 'SELECT COUNT(*) n FROM decisions WHERE status="待追认"')['n']
     out.append(f'2. 要用户追认的决定（{n_ds}）：' + ('无' if not ds else ''))
@@ -7598,9 +8874,10 @@ def digest_text(conn, since):
         cnt = {}
         for s in sequences(conn, f):
             data = seq_state(f, s['key'])
-            k = done_label(data) if seq_done(data) else ('阻塞' if (data or {}).get('blocker') else '进行中')
+            bk = blocker_kind(data)
+            k = done_label(data) if seq_done(data) else ({'user': '阻塞', 'wait': '等待'}.get(bk) or '进行中')
             cnt[k] = cnt.get(k, 0) + 1
-            if (data or {}).get('blocker'):
+            if bk == 'user':        # #44：只列要用户动手的阻塞
                 stuck.append(f'{seq_label(f, s["key"])} 阻塞：{data["blocker"]}')
         out.append(f'   - {f["title"]}：' + ('，'.join(f'{k} {v}' for k, v in cnt.items()) or '还没有功能'))
     for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder IN ("producer","assistant")'):
@@ -7746,6 +9023,11 @@ RETRYING_RE = re.compile(r'Retrying in|attempt \d+/\d+', re.I)
 # 余额 / 额度用完：重试没用，直接提醒用户（2026-11-25 cysj #11 OpenCode 的 DeepSeek 余额不足，用户问话没人回）
 BILLING_RE = re.compile(r'Insufficient Balance|insufficient_quota|credit balance is too low|Payment Required|'
                         r'exceeded your current quota|余额不足|欠费', re.I)
+# 登录过期：重试没用，要重开会话（能 --resume 就接回原对话）。2026-12-08 caesar-games「开始懂了」「余额」登录过期被当成
+# API 报错空转 ~1.5 小时。只认屏幕尾部行首的系统报错行，免得执行者把这句话当正文引用时误判。
+LOGIN_EXPIRED_RE = re.compile(r'^\s*(?:[⎿⏺✗✖!>│]\s*)*(?:API Error:?\s*)?(?:Invalid API key\s*·\s*)?'
+                              r'(?:Login reached its time limit|OAuth token (?:has )?expired|Please run /login)', re.I | re.M)
+LOGIN_RESTART_MAX = 2   # 同一位置 30 分钟内最多自动重开几次；再过期就提醒用户去终端 /login
 _health_seen = {}       # 机位 id → [屏幕签名, transcript 修改时间, 最近一次有进展的时间]
 _health_retry = {}      # 机位 id → [自动“继续”的次数, 上次时间]
 _health_tick = [0.0]
@@ -7778,9 +9060,42 @@ def set_health(conn, c, health, note=None):
     return True
 
 
+def login_restart(conn, c, title, err_text):
+    """登录过期：重开同一个身份的会话，能接回原对话就 --resume（同一位置 30 分钟内最多 LOGIN_RESTART_MAX 次）。
+    返回 False 表示没重开（次数用完、主脑 / 不支持的角色、功能还没批准开工），由调用方提醒用户去终端 /login。"""
+    if c['role'] not in ('crew', 'producer') or not c['film_id']:
+        return False
+    recent = one(conn, 'SELECT COUNT(*) AS n FROM cameras WHERE ended_reason="login-expired" AND role=? AND film_id=? '
+                       'AND IFNULL(seq_key,"")=? AND updated>?', c['role'], c['film_id'], c['seq_key'] or '', time.time() - 1800)
+    if recent['n'] >= LOGIN_RESTART_MAX:
+        return False
+    f = film(conn, c['film_id'])
+    key = c['seq_key']
+    if not f or (c['role'] == 'crew' and kickoff_pending(f, key)):
+        return False
+    sid = None
+    try:
+        if c['claude_sid'] and has_transcript(camera_cwd(conn, c), c['claude_sid']):
+            sid = c['claude_sid']
+    except RuntimeError:
+        sid = None
+    end_camera(conn, c['id'], 'login-expired', detail=f'登录过期（{err_text}），自动重开会话')
+    tip = ('[系统] 登录已过期，麻薯已替你重开会话' + ('并接回原对话。' if sid else '，原对话接不回，按功能状态文件接着做。')
+           + '先看一眼刚才做到哪，再从断点接着做；不用回复这条。')
+    if c['role'] == 'crew':
+        request_crew(conn, f, key, tip if sid else continue_prompt(f, key, tip), resume_sid=sid, last_from='health')
+    else:
+        create_camera(conn, 'producer', c['film_id'], None, tip if sid else producer_prompt(f, tip), resume_sid=sid,
+                      last_from='health')
+    event(conn, c['film_id'], key, f'「{title}」登录过期，已自动重开会话（{"接回原对话" if sid else "原对话接不回，重新开始"}）')
+    return True
+
+
 def health_guard(conn):
     """每 20 秒看一次在运行的会话：
+    - 屏幕上出现登录过期（Login reached its time limit / Please run /login）且不再动：自动重开会话、能接回就 --resume，30 分钟内最多 2 次，再过期提醒用户 /login；
     - 屏幕上出现 API 报错且不再动：标「API 报错」，自动发“继续”（最多 api_retry_max 次，间隔 2 分钟），第一次和重试用完时提醒用户；
+      重试次数只在 transcript 真有新进展时清零（自动“继续”的粘贴本身会改屏幕，不算进展）；
     - 忙碌中但屏幕（去掉数字）和 transcript 都 stuck_minutes 分钟没变化：标「可能卡住」并提醒一次；
     - 恢复进展后自动清掉标记。"""
     now = time.time()
@@ -7800,10 +9115,17 @@ def health_guard(conn):
         seen = _health_seen.get(c['id'])
         if not seen or seen[0] != sig or seen[1] != tmt:
             _health_seen[c['id']] = [sig, tmt, now]
-            if seen and c['health']:
-                set_health(conn, c, None)
-                _health_retry.pop(c['id'], None)
-                event(conn, c['film_id'], c['seq_key'], f'「{c["name"]}」恢复正常了')
+            if seen:
+                # 报错还挂在屏幕上就不算恢复。自动“继续”的粘贴本身会改屏幕，以前一改就清标记和重试次数，
+                # caesar-games 两个会话因此空转 1.5 小时（events「恢复正常了」每 1.5 分钟一次，813 + 623 次）。
+                shown = bool(API_ERROR_RE.search('\n'.join(lines[-12:])) or LOGIN_EXPIRED_RE.search('\n'.join(lines[-6:])))
+                # 重试次数只在 transcript 真有新进展（过了最近一次“继续” 30 秒之后有写入）且报错已消失时清零
+                retry = _health_retry.get(c['id'])
+                if retry and not shown and tmt > retry[1] + 30:
+                    _health_retry.pop(c['id'], None)
+                if c['health'] and not (c['health'] == 'apierr' and shown):
+                    set_health(conn, c, None)
+                    event(conn, c['film_id'], c['seq_key'], f'「{c["name"]}」恢复正常了')
             continue
         stalled = now - max(seen[2], c['last_active'] or 0)   # 从这一轮开始算：长时间没聊、刚发新消息不算卡
         title = camera_title(conn, c)
@@ -7812,6 +9134,15 @@ def health_guard(conn):
             note = f'模型余额 / 额度不足（{bill.group(0)}），需要充值或换模型'
             if set_health(conn, c, 'apierr', note):
                 health_alert(conn, f'{title}：{note}；它停在这里，不会自动重试')
+            continue
+        login = LOGIN_EXPIRED_RE.search('\n'.join(lines[-6:]))
+        if login and stalled >= 45:
+            # 登录过期：继续发“继续”没用，重开会话（接回原对话）；重开也过期就停下来提醒用户
+            if login_restart(conn, c, title, login.group(0).strip()):
+                continue
+            note = '登录已过期（Login reached its time limit），自动重开也没用，需要你在终端 /login 重新登录'
+            if set_health(conn, c, 'apierr', note):
+                health_alert(conn, f'{title}：{note}；它停在这里，不会再自动重试')
             continue
         err = API_ERROR_RE.search('\n'.join(lines[-12:]))
         if err and stalled >= 45:
@@ -7922,6 +9253,17 @@ def handle_wrap(conn, c):
             notice(conn, channel_of(c), f'「{c["name"]}」收工：功能阻塞「{blocker}」；解除后发消息会拉起新执行者')
             return
         if not f or seq_done(seq_state(f, c['seq_key'])):
+            landing = f and _wrap_land_blocked(conn, c, f, seq_state(f, c['seq_key']), '收工', ctx=ctx_wrap)
+            if landing == 'pending':
+                return        # 后台合回中：留着 wrap_reason，下一拍再来
+            if landing == 'blocked':
+                conn.execute('UPDATE cameras SET wrap_reason=NULL WHERE id=?', (c['id'],))     # 不收工也不换会话：原会话接着修
+                conn.commit()
+                return
+            if landing == 'handed':        # 上下文用尽 / 强制收工：照常收工，修法已投给执行者频道，由新会话接手
+                end_camera(conn, c['id'], 'wrap', reason or '上下文交接')
+                notice(conn, channel_of(c), f'「{c["name"]}」收工（{reason or "上下文交接"}）；合回没成功，功能退回「进行中」，由新会话接着修')
+                return
             if f and not ctx_wrap and (cfg('crew_linger_minutes') or 0) > 0:
                 conn.execute('UPDATE cameras SET wrap_reason=NULL WHERE id=?', (c['id'],))
                 conn.commit()
@@ -7943,9 +9285,59 @@ def handle_wrap(conn, c):
     relaunch(conn, c, forced='强制' in reason)
 
 
+def _wrap_land_blocked(conn, c, f, data, source, ctx=False):
+    """#49：执行者因功能完成要被收工前，先把 worktree 里没合回的提交合回（后台线程里合，跟进 6）。返回：
+    - ''：不用合或已合回，照常收工；
+    - 'pending'：后台还在合，这一拍别收工，下一拍再来；
+    - 'blocked'：合不回去，状态已退回「进行中」、子脑已收卡，原因和修法已发给执行者（会话已退出的，投递时会重新拉起）；
+    - 'handed'：同上，但 ctx=True（上下文用尽 / 强制收工）：这个会话没法再干活，调用方照常收工，消息由新会话接手（跟进 3）。"""
+    def told():          # 只在真要发卡时才查窗格（一次 tmux 调用）
+        if ctx:
+            return '当前会话上下文已用尽（或被强制收工），照常收工，原因和修法交给新拉起的执行者会话'
+        return ('已把原因和修法发给执行者，原会话接着修' if c['pane'] in alive_panes() else
+                '执行者会话已退出，原因和修法会带给重新拉起的执行者')
+    try:
+        ok, info = done_land_gate(conn, f, c['seq_key'], data, source=source, told=told, background=True)
+    except Exception as exc:          # 兜住：合回出意外不能让整拍调度崩掉，也别把功能误收工
+        log_event(conn, 'done-land-error', level='error', film=f['id'], seq=c['seq_key'], err=f'{type(exc).__name__}: {exc}')
+        return 'pending'
+    if ok is None:
+        return 'pending'
+    if ok:
+        return ''
+    post(conn, 'system', channel_of(c), 'notice',
+         f'功能标了完成，但合回没成功，所以没算完成（状态已退回「进行中」，子脑也收到了）：{info}',
+         target=f'crew:{f["id"]}/{c["seq_key"]}')
+    return 'handed' if ctx else 'blocked'
+
+
+def land_jobs_reap(conn):
+    """#49 跟进 2/6：后台合回跑完了、但执行者会话已经不在（窗格死了 / 已收工）→ 由这里取结果：成功只记事件；
+    失败照常退回「进行中」、子脑收卡，并把原因和修法投给执行者频道（投递时会重新拉起执行者）。功能已不需要合回的结果直接丢掉。"""
+    for (fid, key), job in list(_LAND_JOBS.items()):
+        if job['thread'].is_alive() or active_crew(conn, fid, key):
+            continue
+        f = film(conn, fid)
+        data = seq_state(f, key) if f else None
+        w = feature_worktree(data)
+        if not f or not w or not landing_due(data) or time.time() - job['started'] > LAND_JOB_STALE:
+            _LAND_JOBS.pop((fid, key), None)
+            continue
+        told = '执行者会话已退出，原因和修法会带给重新拉起的执行者'
+        ok, info = done_land_gate(conn, f, key, data, source='收工后合回', told=told, background=True)
+        if ok is not None:
+            _LAND_JOBS.pop((fid, key), None)        # 已取走，或功能已不需要合回（结果作废）；None 表示 HEAD 变了、重新起了一次
+        if ok is False:
+            post(conn, 'system', f'{fid}/{key}', 'notice',
+                 f'功能标了完成，但合回没成功，所以没算完成（状态已退回「进行中」，子脑也收到了）：{info}',
+                 target=f'crew:{fid}/{key}')
+
+
 def crew_linger_guard(conn):
     """功能全部完成后留着的执行者：空闲超过 crew_linger_minutes，或功能已归档，就收工（释放并发槽和改动范围）。"""
     limit = (cfg('crew_linger_minutes') or 0) * 60
+    if _LAND_JOBS:
+        land_jobs_reap(conn)
     queued = {r['film_id'] for r in rows(conn, 'SELECT film_id FROM cameras WHERE role="crew" AND state="queued"')}
     for c in rows(conn, 'SELECT * FROM cameras WHERE role="crew" AND state IN ("running","idle") AND wrap_reason IS NULL'):
         if c['last_stop'] < c['last_active']:
@@ -7956,8 +9348,18 @@ def crew_linger_guard(conn):
         archived = bool(f) and seq_flag(conn, f, c['seq_key'], 'archive', data)
         if f and not archived and not seq_done(data):
             continue
+        # 收尾后追加的会话起了后台任务（试玩子代理、长命令）：等它跑完被唤醒，不收场，否则子代理跟着死、
+        # 起的服务成孤儿（12-08 caesar #76 r5a–r5d 连续 4 次，#2163）。归档照旧放掉。
+        if f and not archived:
+            try:
+                if bg_tasks_of(conn, c):
+                    continue
+            except Exception:
+                pass
         yield_ = c['film_id'] in queued   # 本项目有新功能在排队就让位
         if not f or archived or yield_ or limit <= 0 or time.time() - c['last_stop'] > limit:
+            if f and not archived and _wrap_land_blocked(conn, c, f, data, '自动收工'):
+                continue      # #49：后台合回中，或状态已退回「进行中」、执行者收到原因接着修
             why = ('功能已归档' if archived else '让位给排队的新功能' if yield_
                    else ('功能已完成，自动收工' if limit <= 0 else f'完成后空闲超过 {limit / 60:g} 分钟'))
             end_camera(conn, c['id'], 'wrap', why)
@@ -8127,7 +9529,8 @@ def reconcile_agy_stops(conn, alive=None, now=None):
         if text and text not in SKIP_REPLY:
             prev = one(conn, 'SELECT text FROM messages WHERE camera_id=? AND kind="reply" ORDER BY id DESC LIMIT 1', c['id'])
             if not prev or (prev['text'] or '').strip() != text:
-                _post_camera_reply(conn, camera(conn, c['id']), text)
+                current = camera(conn, c['id'])
+                _post_camera_reply(conn, current, text, turn_source=reply_process_source(conn, current, text, c['last_stop'], path=p))
 
 
 def report_timeouts(conn):
@@ -8462,10 +9865,21 @@ def _check_lock_busy(lock_path='/tmp/mashu-check.lock'):
     return False
 
 
+def _refuse_test_socket_on_real_state():
+    """测试用的 tmux socket（mashu-test-*）只能配测试数据目录。真实 state 配测试 socket 时 alive_panes
+    全部查不到，会把在跑会话误判退出（12-03 22:35 事故）。这里直接拒跑，不写库。"""
+    if (cfg('tmux_socket') or '').startswith('mashu-test-') and HOME.resolve() == (CONTENT / 'state').resolve():
+        raise RuntimeError('拒绝调度：测试 tmux socket 配了真实 state（测试漏了隔离 MASHU_HOME / studio.HOME）')
+
+
+_MASS_GONE_SKIPS = [0]   # 连续跳过的拍数（一拍里多数在跑会话同时「消失」时跳过，见 _tick）
+
+
 def tick(conn):
     """调度器一拍：出错和慢拍（> tick_slow_seconds）记进运行日志（#101 附分步耗时与检查锁状态），异常照常抛给调度线程。"""
     t0 = time.time()
     steps = {}
+    _refuse_test_socket_on_real_state()
     try:
         _tick(conn, steps=steps)
     except Exception as exc:
@@ -8498,6 +9912,21 @@ def _tick(conn, steps=None):
     _run('sync_feature_dirs', sync_all_feature_dirs, conn)   # 另一台机器开的功能随 git 拉过来：登记进本机，免得重号（features 目录没变就不扫）
     alive = _run('alive_panes', alive_panes)
     s_cam = time.time()
+    # 安全阀：一拍里多数在跑会话的窗格同时查不到，多半是 tmux 查询失败或接错了服务器，不是真的全退出。
+    # 连续 3 拍都这样才认账（tmux 真死了，会话也确实没了），之前一律跳过这一拍，不标退出。
+    live_now = rows(conn, 'SELECT * FROM cameras WHERE state IN ("running","idle")')
+    gone_now = [c for c in live_now if c['pane'] not in alive]
+    if len(live_now) >= 2 and len(gone_now) * 2 > len(live_now):
+        _MASS_GONE_SKIPS[0] += 1
+        if _MASS_GONE_SKIPS[0] <= 3:
+            log_event(conn, 'tick-skip-mass-exit', level='warn', value=len(gone_now), total=len(live_now),
+                      names=[c['name'] for c in gone_now][:8], skips=_MASS_GONE_SKIPS[0])
+        if _MASS_GONE_SKIPS[0] < 3:
+            if steps is not None:
+                steps['skipped'] = 1
+            return
+        log_event(conn, 'tick-accept-mass-exit', level='warn', value=len(gone_now), total=len(live_now))
+    _MASS_GONE_SKIPS[0] = 0
     lost_busy = []
     for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("running","idle")'):
         if c['pane'] in alive:
@@ -8524,6 +9953,7 @@ def _tick(conn, steps=None):
     _run('watch_stages', watch_stages, conn)
     _run('context_guard', context_guard, conn)
     _run('reconcile_agy_stops', reconcile_agy_stops, conn, alive)
+    _run('capture_reply_process', capture_due_reply_process, conn)
     s_wrap = time.time()
     for c in rows(conn, 'SELECT * FROM cameras WHERE wrap_reason IS NOT NULL AND state IN ("running","idle")'):
         if c['last_stop'] >= c['last_active']:
@@ -8573,8 +10003,8 @@ def read_transcript(path):
     return out
 
 
-def turn_progress(entries):
-    """最后一轮（最后一条真实用户输入之后）：(已写出的文字, 正在用的工具)。"""
+def turn_progress(entries, *, include_latest=False):
+    """取本轮文字和正在用的工具，需要时附上最后一个文字块。"""
     texts, tools = [], {}
     for d in entries:
         if d.get('isSidechain'):
@@ -8594,7 +10024,9 @@ def turn_progress(entries):
                     texts.append(b['text'])
                 elif b.get('type') == 'tool_use':
                     tools[b.get('id')] = tool_label(b)
-    return '\n\n'.join(texts).strip(), (list(tools.values())[-1] if tools else '')
+    text = '\n\n'.join(texts).strip()
+    tool = list(tools.values())[-1] if tools else ''
+    return (text, tool, texts[-1] if texts else '') if include_latest else (text, tool)
 
 
 def last_turn_text(entries):
@@ -8609,6 +10041,174 @@ def tool_label(b):
     if inp.get('file_path'):
         detail = Path(detail).name
     return f'{b.get("name") or "工具"} · {detail[:60]}' if detail else (b.get('name') or '工具')
+
+
+PROCESS_PAGE_SIZE = 24
+PROCESS_RETRY_SECONDS = 120
+
+
+def reply_process_source(conn, cam, text, previous_stop, *, path=None, turn_id=None, interrupted=False):
+    path = path or transcript_file(conn, cam)
+    before = cam['last_stop']
+    if not path or not before:
+        return None
+    provider = cam_provider(conn, cam)
+    after = previous_stop or max(0, cam['started_at'] - 1)
+    # 结束钩子与手动打断共用上一轮结束时间，抢在同一轮写入时只保留第一条。
+    turn_key = f'{cam["id"]}:{after}'
+    return dict(key=turn_key, provider=provider, path=str(path), after=after, before=before, turn_id=turn_id,
+                digest=hashlib.sha256(text.strip().encode()).hexdigest(), interrupted=interrupted)
+
+
+def chat_process_snapshot(turn, *, end, interrupted=False):
+    events = []
+    tools = 0
+    # 保留事件顺序；长文本按字符分段，避免单条撑大分页响应。
+    last = next((i for i in range(len(turn['process']) - 1, -1, -1)
+                 if turn['process'][i]['kind'] == 'progress'), None)
+    for index, event in enumerate(turn['process']):
+        kind = event['kind']
+        if kind == 'tool':
+            t = event['tool']
+            state = 'interrupted' if interrupted and t['state'] == 'doing' else t['state']
+            duration = max(0, t['end'] - t['start']) if t.get('end') and t.get('start') else None
+            detail = lp.public_tool_detail(t['name'], t.get('detail') or '')
+            if acct.redact(detail) != detail:
+                detail = ''
+            events.append(dict(kind=kind, name=acct.redact(t['name'])[:160], detail=detail, state=state, duration=duration))
+            tools += 1
+        elif kind in ('progress', 'summary'):
+            if end is not None and not interrupted and (event.get('final') or (
+                    index == last and event['text'].strip() == turn['reply'].strip())):
+                continue
+            value = acct.redact(event['text'])
+            value = re.sub(r'(?i)(https?://)[^/\s@]+@', r'\1', value)
+            value = re.sub(r'(?i)([?&](?:token|api[_-]?key|password|signature|access_token)=)[^&\s<>]+', r'\1[已隐藏]', value)
+            for offset in range(0, len(value), 4000):
+                events.append(dict(kind=kind, text=value[offset:offset + 4000], continued=offset > 0))
+    stats = dict(start=turn['start'], duration=max(0, end - turn['start']) if end is not None else None,
+                 turn_out=turn['turn_out'], tools=tools, has_summary=any(e['kind'] == 'summary' for e in events))
+    return stats, events
+
+
+def capture_reply_process(conn, record):
+    source = json.loads(record['source'])
+    now = time.time()
+    expiry = source['before'] + PROCESS_RETRY_SECONDS
+    path = Path(source['path'])
+    turns = lp.read_chat_turns(source['provider'], path, source['after'], source['before'],
+                               grace=0 if source.get('historical') else PROCESS_RETRY_SECONDS)
+    matches = []
+    # 1. 只接受该机位时间窗内且最终正文吻合的唯一轮次。
+    for turn in turns:
+        if source['turn_id'] and turn.get('id') != source['turn_id']:
+            continue
+        if source['interrupted']:
+            matches.append(turn)
+            continue
+        if turn['end'] is None and not (source['provider'] == 'opencode' and turn['incomplete']):
+            continue
+        replies = [turn['reply']]
+        # Claude 的旧 Stop 没带最后一条消息时用整轮公开正文。
+        if source['provider'] == 'claude':
+            replies.append('\n\n'.join(e['text'] for e in turn['process'] if e['kind'] == 'progress'))
+        if any(hashlib.sha256(reply.strip().encode()).hexdigest() == source['digest'] for reply in replies):
+            matches.append(turn)
+
+    # 2. 原子替换补齐后的事件。并发读取和调度重试只允许当前版本写入一次。
+    turn = matches[0] if len(matches) == 1 else None
+    if turn:
+        stats, events = chat_process_snapshot(turn, end=turn['end'] or source['before'], interrupted=source['interrupted'])
+        status = 'partial' if turn['incomplete'] else 'ready'
+    elif record['status'] == 'partial':
+        conn.execute('UPDATE reply_process SET retry_at=?, source=? WHERE reply_id=? AND retry_at IS ?',
+                     (min(expiry, now + 5) if now < expiry else None, record['source'] if now < expiry else None,
+                      record['reply_id'], record['retry_at']))
+        conn.commit()
+        return
+    else:
+        stats, events = None, []
+        status = 'pending' if now < expiry else 'missing'
+    retry = min(expiry, now + 5) if status in ('pending', 'partial') and now < expiry else None
+    with conn:
+        saved = conn.execute('UPDATE reply_process SET status=?, retry_at=?, stats=?, source=? '
+                             'WHERE reply_id=? AND retry_at IS ?',
+                             (status, retry, json.dumps(stats) if stats else None, record['source'] if retry else None,
+                              record['reply_id'], record['retry_at']))
+        if saved.rowcount:
+            conn.execute('DELETE FROM reply_process_events WHERE reply_id=?', (record['reply_id'],))
+            conn.executemany('INSERT INTO reply_process_events VALUES(?,?,?)', (
+                (record['reply_id'], i, json.dumps(e, ensure_ascii=False)) for i, e in enumerate(events)))
+    if saved.rowcount and retry is None and source['provider'] == 'opencode' and path.parent == HOME / 'live' \
+            and re.fullmatch(r'\d+-\d+\.turn\.json', path.name):
+        with contextlib.suppress(OSError):
+            path.unlink()
+
+
+def capture_due_reply_process(conn):
+    for record in rows(conn, 'SELECT * FROM reply_process WHERE retry_at<=? ORDER BY retry_at LIMIT 2', time.time()):
+        capture_reply_process(conn, record)
+
+
+@lru_cache(maxsize=8)
+def live_chat_process(provider, path, after, file_version):
+    # 同一文件版本的多页查询和重复展开共用一次解析。
+    turns = lp.read_chat_turns(provider, path, after, time.time())
+    if not turns:
+        return None
+    turn = turns[-1]
+    stats, events = chat_process_snapshot(turn, end=None)
+    return stats, events, ('partial' if turn['incomplete'] else 'live')
+
+
+def chat_process_page(conn, *, reply_id=None, cam=None, offset=0):
+    size = PROCESS_PAGE_SIZE
+    if reply_id is not None:
+        msg = one(conn, 'SELECT * FROM messages WHERE id=? AND kind="reply" AND camera_id IS NOT NULL', reply_id)
+        if not msg:
+            return None
+        record = one(conn, 'SELECT * FROM reply_process WHERE reply_id=?', reply_id)
+        if not record:
+            # 旧消息须以原始时间窗和正文对应到唯一的一轮，才允许回填。
+            old_cam = camera(conn, msg['camera_id'])
+            previous = one(conn, 'SELECT ts FROM messages WHERE camera_id=? AND kind="reply" AND id<? ORDER BY id DESC LIMIT 1',
+                           msg['camera_id'], reply_id)
+            if old_cam:
+                old_cam['last_stop'] = _iso_ts(msg['ts']) + 1
+                after = _iso_ts(previous['ts']) + 1 if previous else None
+                source = reply_process_source(conn, old_cam, msg['text'], after)
+                if source:
+                    source['historical'] = True
+                    conn.execute('INSERT OR IGNORE INTO reply_process(reply_id, source, status, retry_at) VALUES(?,?,"pending",?)',
+                                 (reply_id, json.dumps(source), min(time.time(), source['before'])))
+                    conn.commit()
+                    record = one(conn, 'SELECT * FROM reply_process WHERE reply_id=?', reply_id)
+        if record and record['retry_at'] is not None and record['retry_at'] <= time.time():
+            capture_reply_process(conn, record)
+        page = rows(conn, 'SELECT p.status, p.stats, p.retry_at, e.event FROM reply_process p LEFT JOIN reply_process_events e '
+                    'ON p.reply_id=e.reply_id AND e.position>=? AND e.position<? WHERE p.reply_id=? ORDER BY e.position',
+                    offset, offset + size + 1, reply_id)
+        status = page[0]['status'] if page else 'missing'
+        stats = json.loads(page[0]['stats']) if page and page[0]['stats'] else None
+        retrying = bool(page and page[0]['retry_at'] is not None)
+        events = [json.loads(r['event']) for r in page if r['event']]
+    else:
+        if not cam or cam['last_active'] <= cam['last_stop']:
+            return dict(status='waiting', events=[], stats=None, next=None)
+        path = transcript_file(conn, cam)
+        provider = cam_provider(conn, cam)
+        try:
+            snapshot = live_chat_process(provider, path, cam['last_stop'] or max(0, cam['started_at'] - 1),
+                                         _live_cache_key(provider, path)) if path else None
+        except OSError:
+            snapshot = None
+        if not snapshot:
+            return dict(status='waiting', events=[], stats=None, next=None)
+        stats, all_events, status = snapshot
+        retrying = True
+        events = all_events[offset:offset + size + 1]
+    return dict(status=status, stats=stats, events=events[:size], retrying=retrying,
+                next=offset + size if len(events) > size else None)
 
 
 _LIVE_CACHE = {}
@@ -8659,23 +10259,24 @@ def live_detail_of(conn, cam, tail=1_500_000):
     return res
 
 
-def turn_progress_of(conn, cam, tail=256_000):
+def turn_progress_of(conn, cam, tail=256_000, *, include_latest=False):
     """读 transcript 末尾算当前这一轮的进度；文件没变就用缓存。四家 CLI 均支持。"""
     prov = cam_provider(conn, cam)
-    if not cam['claude_sid'] and prov != 'opencode':
-        return '', ''
     if prov in ('gemini', 'codex', 'opencode'):
         d = live_detail_of(conn, cam, tail=max(tail, 1_500_000))
-        return d.get('text') or '', d.get('tool') or ''
+        out = d['text'], d['tool'], d['last_reply']
+        return out if include_latest else out[:2]
+    if not cam['claude_sid']:
+        return ('', '', '') if include_latest else ('', '')
     try:
         p = transcript_file(conn, cam)
         st = p.stat()
     except (OSError, RuntimeError, AttributeError):
-        return '', ''
+        return ('', '', '') if include_latest else ('', '')
     key = (st.st_size, st.st_mtime)
     hit = _LIVE_CACHE.get(p)
     if hit and hit[0] == key:
-        return hit[1]
+        return hit[1] if include_latest else hit[1][:2]
     with p.open('rb') as fh:
         if st.st_size > tail:
             fh.seek(st.st_size - tail)
@@ -8687,9 +10288,9 @@ def turn_progress_of(conn, cam, tail=256_000):
             entries.append(json.loads(line))
         except ValueError:
             continue
-    out = turn_progress(entries)
+    out = turn_progress(entries, include_latest=True)
     _LIVE_CACHE[p] = (key, out)
-    return out
+    return out if include_latest else out[:2]
 
 
 def bg_pending_list(entries):
@@ -8717,7 +10318,8 @@ def bg_pending_list(entries):
                     raw_desc = str(inp.get('description') or inp.get('command') or inp.get('prompt') or name or '').strip()
                     desc = raw_desc.splitlines()[0].strip()[:50] if raw_desc else name
                     kind = 'agent' if name in ('Agent', 'Task', 'Workflow') else 'shell'
-                    launched[b.get('id')] = dict(kind=kind, tool=name, desc=desc, start=ts)
+                    if b.get('id') not in launched:     # api-request-blob 会重复带上旧 tool_use（没有时间戳），不覆盖
+                        launched[b.get('id')] = dict(kind=kind, tool=name, desc=desc, start=ts)
             elif b.get('type') == 'tool_result' and b.get('tool_use_id') in launched:
                 r = b.get('content')
                 r = r if isinstance(r, str) else json.dumps(r, ensure_ascii=False)
@@ -8734,7 +10336,10 @@ def bg_pending(entries):
 _BG_CACHE = {}
 
 
-def bg_task_list(conn, cam, tail=1_000_000):
+BG_BIG_LINE = 200_000      # 超过这么长的 transcript 行（多是截图）不做 JSON 解析
+
+
+def bg_task_list(conn, cam, tail=64_000_000):
     """会话 transcript 末尾里还没结束的后台任务列表 [{kind, tool, desc, start}]；文件没变就用缓存。"""
     if not cam:
         return []
@@ -8767,9 +10372,16 @@ def bg_task_list(conn, cam, tail=1_000_000):
         if st.st_size > tail:
             fh.seek(st.st_size - tail)
             fh.readline()
-        raw = fh.read().decode(errors='ignore')
+        raw = fh.read()
     entries = []
-    for line in raw.splitlines():
+    for line in raw.split(b'\n'):
+        # 截图、试玩录像的工具结果一行就上 MB：不解析，只抽完成通知。以前只读末尾 1 MB，
+        # 几张截图就把「起后台代理」那行挤出窗口，判成没有后台任务把会话收场（12-10 caesar #76/#75/#63，#2377）
+        if len(line) > BG_BIG_LINE:
+            if b'<task-notification>' in line:
+                notes = re.findall(rb'<task-notification>.*?</task-notification>', line, re.S)
+                entries.append({'notes': [n.decode(errors='ignore') for n in notes]})
+            continue
         try:
             entries.append(json.loads(line))
         except ValueError:
@@ -8779,7 +10391,7 @@ def bg_task_list(conn, cam, tail=1_000_000):
     return list(items)
 
 
-def bg_tasks_of(conn, cam, tail=1_000_000, detail=False):
+def bg_tasks_of(conn, cam, tail=64_000_000, detail=False):
     """会话 transcript 末尾里还没结束的后台任务；默认返回数量（兼容旧接口），detail=True 返回列表。"""
     items = bg_task_list(conn, cam, tail=tail)
     return items if detail else len(items)
@@ -9049,7 +10661,7 @@ def _preview_msg_text(text, limit=80):
         s = re.sub(r'^[#>*\-\s]+', '', line).strip()
         if s:
             s = re.sub(r'\s+', ' ', s)
-            return (s[:limit - 1].rstrip() + '…') if len(s) > limit else s
+            return (s[:limit - 1].rstrip() + '…') if limit is not None and len(s) > limit else s
     return ''
 
 
@@ -9098,6 +10710,7 @@ def live_replies(conn):
         if prov in ('gemini', 'codex', 'opencode'):
             det = live_detail_of(conn, c)
             text, tool = det.get('text') or '', det.get('tool') or ''
+            latest_text = det.get('last_reply') or ''
             imgs = det.get('images') or []
             tl = det.get('tools') or []
             rtools = [dict(name=t['name'], detail=t.get('detail') or '', state=t.get('state') or 'done') for t in tl[-8:]]
@@ -9106,7 +10719,7 @@ def live_replies(conn):
             det_turn_start = det.get('turn_start')
             det_turn_input = det.get('turn_input') or ''
         else:
-            text, tool = turn_progress_of(conn, c)
+            text, tool, latest_text = turn_progress_of(conn, c, include_latest=True)
             rtools, ttotal = None, 0
             try:
                 sd = session_detail(conn, c)
@@ -9123,6 +10736,7 @@ def live_replies(conn):
         if det_turn_start and c['last_stop'] and det_turn_start < c['last_stop'] - 5:
             turn_start = c['last_active'] or c['started_at'] or None
             det_turn_input = ''
+            latest_text, tool = '', ''
         else:
             turn_start = det_turn_start or c['last_active'] or c['started_at'] or None
         turn_trigger = _turn_trigger_of(conn, c, turn_start, det_turn_input)
@@ -9138,8 +10752,12 @@ def live_replies(conn):
                 wait_sec=max(0, int(now - pts)) if pts else 0,
             ))
         seen = _health_seen.get(c['id'])      # health_guard 记的「最近一次屏幕或记录有变化」的时间
-        entry = dict(role=c['role'], name=c['name'], crew_role=c['crew_role'], film_id=c['film_id'],
-                     provider=prov, text=text, tool=tool, waiting=False,
+        # 实时气泡展示最近一条进度的首句。没有句号时保留整句，交给页面自然换行。
+        progress = _preview_msg_text(latest_text, limit=None)
+        progress = re.split(r'(?<=[。！？])|(?<=[.!?])(?=\s)', progress, maxsplit=1)[0]
+        entry = dict(role=c['role'], name=c['name'], crew_role=c['crew_role'], film_id=c['film_id'], camera_id=c['id'],
+                     provider=prov, text=text[-4096:], tool=tool, waiting=False,
+                     progress_text=progress,
                      thinking_preview=thinking_preview,
                      turn_trigger=turn_trigger,
                      turn_start=turn_start,
@@ -9179,7 +10797,13 @@ def interrupt(conn, c, by='用户'):
     conn.execute('UPDATE cameras SET state="idle", last_stop=? WHERE id=?', (time.time(), c['id']))
     conn.commit()
     if text:
-        post(conn, c['role'], channel_of(c), 'reply', text + '\n\n*（这一轮被打断）*', camera=c, images=imgs)
+        current = camera(conn, c['id'])
+        source = reply_process_source(conn, current, text, c['last_stop'], interrupted=True)
+        mid = post(conn, c['role'], channel_of(c), 'reply', text + '\n\n*（这一轮被打断）*', camera=c, images=imgs, turn_source=source)
+        if source and mid is not None:
+            record = one(conn, 'SELECT * FROM reply_process WHERE reply_id=? AND source IS NOT NULL', mid)
+            if record:
+                capture_reply_process(conn, record)
     post(conn, 'system', channel_of(c), 'handover',
          f'—— {by}打断了「{c["name"]}」这一轮{f"（当时在用 {tool}）" if tool else ""}，会话还在，等你下一句 ——')
     audit(conn, 'executive', 'interrupt', c['film_id'], c['seq_key'], c['name'])
@@ -9209,21 +10833,46 @@ VERIFIED_VERSIONS = dict(codex=('0.166', '0.172'), opencode=('1.18',))   # codex
 _PLAT_CACHE = {}
 
 
-def cli_version(prov):
-    """CLI 版本号（缓存 10 分钟）；没装或跑不起来是 None。"""
-    exe = cfg(PROV_EXE[prov])
-    hit = _PLAT_CACHE.get(('ver', exe))
-    if hit and time.time() - hit[0] < 600:
-        return hit[1]
-    v = None
+_PLAT_REFRESHING = set()
+_PLAT_LOCK = threading.Lock()
+
+
+def _cli_version_probe(exe):
     try:
         r = subprocess.run([exe, '--version'], capture_output=True, text=True, timeout=20)
         m = re.search(r'(\d+\.\d+\.\d+[\w.\-]*)', (r.stdout or '') + (r.stderr or ''))
-        v = m.group(1) if r.returncode == 0 and m else None
+        return m.group(1) if r.returncode == 0 and m else None
     except (OSError, subprocess.TimeoutExpired):
-        v = None
-    _PLAT_CACHE[('ver', exe)] = (time.time(), v)
-    return v
+        return None
+
+
+def cli_version(prov):
+    """CLI 版本号（缓存 10 分钟）；没装或跑不起来是 None。
+    12-03 实测：opencode --version 在负载 17 时要 0.4～1 秒，过期后若在状态接口请求线程里跑，与 12:34 那次 1.3 秒的 platforms 吻合。
+    所以过期后先返回旧值、后台刷新；只有从没查过时才同步查一次。MASHU_NO_BG_REFRESH（测试、测速）下保持同步。"""
+    exe = cfg(PROV_EXE[prov])
+    key = ('ver', exe)
+    hit = _PLAT_CACHE.get(key)
+    if hit is not None and time.time() - hit[0] < 600:
+        return hit[1]
+    if hit is None or os.environ.get('MASHU_NO_BG_REFRESH'):
+        v = _cli_version_probe(exe)
+        _PLAT_CACHE[key] = (time.time(), v)
+        return v
+    with _PLAT_LOCK:
+        if key in _PLAT_REFRESHING:
+            return hit[1]
+        _PLAT_REFRESHING.add(key)
+
+    def _refresh():
+        try:
+            _PLAT_CACHE[key] = (time.time(), _cli_version_probe(exe))
+        finally:
+            with _PLAT_LOCK:
+                _PLAT_REFRESHING.discard(key)
+
+    threading.Thread(target=_refresh, name=f'cli-version-{prov}', daemon=True).start()
+    return hit[1]
 
 
 def platform_status(prov):
@@ -9506,7 +11155,7 @@ def role_default_exec(role):
     pid = rp.get(role) or ''
     pr = next((p for p in presets if p['id'] == pid), None) if pid else None
     if pr:
-        return dict(cli=pr['cli'], model=pr['model'], effort=pr['effort'],
+        return dict(cli=pr['cli'], model=pr['model'], effort=pr['effort'], speed=pr.get('speed', ''),
                     account=pr['account'] if pr['cli'] in ACCT_KEY else '',
                     code=bool(pr['code_mode']) if pr['cli'] == 'claude' else False,
                     preset=pr['id'], preset_name=pr['name'])
@@ -9517,7 +11166,7 @@ def role_default_exec(role):
     model = (cfg(DEFAULT_MODELS[cli]) or {}).get(role) or ''
     effort = (cfg('efforts') or {}).get(role) or ''
     code = (cli == 'claude' and (cfg('code_modes') or {}).get(role) == 'on')
-    return dict(cli=cli, model=model, effort=effort, account='', code=code, preset='', preset_name='')
+    return dict(cli=cli, model=model, effort=effort, speed='', account='', code=code, preset='', preset_name='')
 
 
 def _base_exec_without_chat_fields(conn, c):
@@ -9528,13 +11177,13 @@ def _base_exec_without_chat_fields(conn, c):
     if ex:
         ex_pr = preset_by_id(ex.get('preset')) if ex.get('preset') else None
         if ex_pr:
-            cur = dict(cli=ex_pr['cli'], model=ex_pr['model'], effort=ex_pr['effort'],
+            cur = dict(cli=ex_pr['cli'], model=ex_pr['model'], effort=ex_pr['effort'], speed=ex_pr.get('speed', ''),
                        account=ex_pr['account'] if ex_pr['cli'] in ACCT_KEY else '',
                        code=bool(ex_pr['code_mode']) if ex_pr['cli'] == 'claude' else False,
                        preset=ex_pr['id'], preset_name=ex_pr['name'])
         ex_cli = (ex.get('cli') or '').strip()
         if ex_cli in PROVIDERS and ex_cli != cur['cli']:
-            cur = dict(cli=ex_cli, model='', effort=cur['effort'], account='', code=False, preset='', preset_name='')
+            cur = dict(cli=ex_cli, model='', effort=cur['effort'], speed='', account='', code=False, preset='', preset_name='')
         if 'model' in ex and (ex.get('model') or ''):
             cur['model'] = ex['model']
             if not ex_pr or cur['model'] != ex_pr['model']:
@@ -9543,6 +11192,8 @@ def _base_exec_without_chat_fields(conn, c):
             cur['effort'] = ex['effort']
             if not ex_pr or cur['effort'] != ex_pr['effort']:
                 cur['preset'] = cur['preset_name'] = ''
+        if ex.get('speed') in ('standard', 'fast'):
+            cur['speed'] = ex['speed']
         if cur['cli'] in ACCT_KEY and (ex.get('account') or ''):
             cur['account'] = ex['account']
             if not ex_pr or cur['account'] != ex_pr['account']:
@@ -9554,7 +11205,7 @@ def _base_exec_without_chat_fields(conn, c):
     p = get_pref(conn, channel_of(c))
     chat_pr = preset_by_id(p.get('preset')) if p.get('preset') else None
     if chat_pr:
-        cur = dict(cli=chat_pr['cli'], model=chat_pr['model'], effort=chat_pr['effort'],
+        cur = dict(cli=chat_pr['cli'], model=chat_pr['model'], effort=chat_pr['effort'], speed=chat_pr.get('speed', ''),
                    account=chat_pr['account'] if chat_pr['cli'] in ACCT_KEY else '',
                    code=bool(chat_pr['code_mode']) if chat_pr['cli'] == 'claude' else False,
                    preset=chat_pr['id'], preset_name=chat_pr['name'])
@@ -9569,6 +11220,7 @@ def resolve_exec(conn, c, provider=None):
     cli = base['cli']
     model = base['model']
     effort = base['effort']
+    speed = base['speed']
     account = base['account']
     code = base['code']
     preset_id = base['preset']
@@ -9580,10 +11232,12 @@ def resolve_exec(conn, c, provider=None):
         if pv in PROVIDERS and pv != cli:
             cli = pv
             model = ''
+            speed = ''
             account = ''
             code = False
             preset_id = ''
             preset_name = ''
+    speed = p.get('speed', speed)
     mk = MODEL_KEY[cli]
     if mk in p:
         model = p[mk] or ''
@@ -9597,6 +11251,7 @@ def resolve_exec(conn, c, provider=None):
     if provider and provider in PROVIDERS and provider != cli:
         # 锁定原 CLI（例如恢复会话）：取该 CLI 对应的模型 / 账号 / Code Mode
         cli = provider
+        speed = base['speed'] if base['cli'] == cli else ''
         ex = feature_exec(conn, c)
         ex_same = ex if (ex.get('cli') or 'claude') == cli else {}
         mk2 = MODEL_KEY[cli]
@@ -9628,11 +11283,11 @@ def resolve_exec(conn, c, provider=None):
                 preset_id = ''
                 preset_name = ''
 
-    customized = (cli, model, effort, account if cli in ACCT_KEY else '', code if cli == 'claude' else False) != (
-        base['cli'], base['model'], base['effort'], base['account'] if base['cli'] in ACCT_KEY else '',
+    customized = (cli, model, effort, speed, account if cli in ACCT_KEY else '', code if cli == 'claude' else False) != (
+        base['cli'], base['model'], base['effort'], base['speed'], base['account'] if base['cli'] in ACCT_KEY else '',
         base['code'] if base['cli'] == 'claude' else False
     )
-    return dict(cli=cli, model=model, effort=effort, account=account if cli in ACCT_KEY else '',
+    return dict(cli=cli, model=model, effort=effort, speed=speed, account=account if cli in ACCT_KEY else '',
                 code=bool(code) if cli == 'claude' else False,
                 preset=preset_id, preset_name=preset_name, customized=customized)
 
@@ -9808,7 +11463,7 @@ def resolve_launch_exec(conn, c):
         if not nxt:
             break
         hops += 1
-        cand = dict(cli=nxt['cli'], model=nxt['model'], effort=nxt['effort'],
+        cand = dict(cli=nxt['cli'], model=nxt['model'], effort=nxt['effort'], speed=nxt.get('speed', ''),
                     account=nxt['account'] if nxt['cli'] in ACCT_KEY else '',
                     code=bool(nxt['code_mode']) if nxt['cli'] == 'claude' else False,
                     preset=nxt['id'], preset_name=nxt['name'], customized=False)
@@ -9840,9 +11495,12 @@ def session_pref(conn, c, provider=None):
     """这个对话用的模型 / 思考程度：统一走 resolve_exec。"""
     prov = provider or cam_provider(conn, c)
     res = resolve_exec(conn, c, provider=prov)
-    if prov == 'claude':
-        return dict(model=res['model'], effort=res['effort'])
-    return dict(provider=prov, model=res['model'], effort=res['effort'])
+    pref = dict(model=res['model'], effort=res['effort'])
+    if prov != 'claude':
+        pref['provider'] = prov
+    if prov in ('codex', 'claude') and res['speed']:
+        pref['speed'] = res['speed']
+    return pref
 
 
 CODE_ENV = 'CLAUDE_CODE_EXPERIMENTAL_CODE_MODE'
@@ -9870,7 +11528,7 @@ def set_pref(conn, channel, defer=False, **kw):
     base_before = _base_exec_without_chat_fields(conn, _channel_dummy_cam(channel))
     if 'preset' in kw and kw['preset'] is not None:
         v = (kw.pop('preset') or '').strip()
-        for k in ('provider', 'effort', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values()):
+        for k in ('provider', 'effort', 'speed', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values()):
             p.pop(k, None)
         if v:
             pr = find_preset(v)
@@ -9880,7 +11538,7 @@ def set_pref(conn, channel, defer=False, **kw):
         else:
             p.pop('preset', None)
         meta_set(conn, f'pref:{channel}', json.dumps(p, ensure_ascii=False))
-        only_preset = all(kw.get(x) is None for x in ('model', 'effort', 'provider', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values()))
+        only_preset = all(kw.get(x) is None for x in ('model', 'effort', 'speed', 'provider', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values()))
         if only_preset:
             if defer:
                 return '已记下，下次启动生效'
@@ -9915,7 +11573,7 @@ def set_pref(conn, channel, defer=False, **kw):
         else:
             p.pop(k, None)
         meta_set(conn, f'pref:{channel}', json.dumps(p, ensure_ascii=False))
-        if all(kw.get(x) is None for x in ('model', 'effort', 'provider', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values())):
+        if all(kw.get(x) is None for x in ('model', 'effort', 'speed', 'provider', 'code') + tuple(MODEL_KEY.values()) + tuple(ACCT_KEY.values())):
             return f'已记下：{PROV_LABEL[prov]} 用{account_label(a) if a else "自动选的号"}，下次新会话（新会话 / 交接）生效；会话中途不换号'
     if kw.get('code') is not None:      # Code Mode 只对新会话生效（恢复会话必须沿用原模式），不触发重开
         v = (kw.pop('code') or '').strip()
@@ -9926,7 +11584,7 @@ def set_pref(conn, channel, defer=False, **kw):
         else:
             p.pop('code', None)
         meta_set(conn, f'pref:{channel}', json.dumps(p, ensure_ascii=False))
-        if all(kw.get(k) is None for k in ('model', 'effort', 'provider') + tuple(MODEL_KEY.values())):
+        if all(kw.get(k) is None for k in ('model', 'effort', 'speed', 'provider') + tuple(MODEL_KEY.values())):
             return f'已记下：Code Mode {"开" if v == "on" else "关" if v == "off" else "跟随默认"}，下次新会话（新会话 / 交接）生效'
     if kw.get('provider') is not None:  # Claude / Gemini 也只对新会话生效（恢复会话必须沿用原来那家），不触发重开
         v = (kw.pop('provider') or '').strip()
@@ -9938,13 +11596,24 @@ def set_pref(conn, channel, defer=False, **kw):
             p['provider'] = v
         else:
             p.pop('provider', None)
+        p.pop('speed', None)
         meta_set(conn, f'pref:{channel}', json.dumps(p, ensure_ascii=False))
-        if all(kw.get(k) is None for k in ('model', 'effort') + tuple(MODEL_KEY.values())):
+        if all(kw.get(k) is None for k in ('model', 'effort', 'speed') + tuple(MODEL_KEY.values())):
             role = 'assistant' if channel == 'assistant' else 'crew' if '/' in channel else 'producer'
             name = PROV_LABEL.get(v) or ('默认（' + PROV_LABEL.get(role_default_exec(role)['cli'], 'Claude') + '）')
             return f'已记下：改用 {name}，下次新会话（新会话 / 交接）生效；要马上换就点「新会话」'
 
     key_prov = {v: k for k, v in MODEL_KEY.items()}
+    if kw.get('speed') is not None:
+        speed = kw['speed']
+        if speed not in ('', 'standard', 'fast'):
+            raise ValueError(f'响应速度只能是 standard / fast：{speed}')
+        if speed and (p.get('provider') or base_before['cli']) not in ('codex', 'claude'):
+            raise ValueError('只有 Codex 和 Claude 支持设置响应速度')
+        if speed:
+            p['speed'] = speed
+        else:
+            p.pop('speed', None)
     for k in tuple(MODEL_KEY.values()) + ('effort',):
         if k not in kw or kw[k] is None:
             continue
@@ -10014,6 +11683,11 @@ def preset_action(conn, action, data=None):
             raise ValueError(f'不认识的 CLI：{cli}')
         model = (data.get('model') or '').strip()
         effort = (data.get('effort') or '').strip()
+        speed = data.get('speed') or ''
+        if speed not in ('', 'standard', 'fast'):
+            raise ValueError(f'响应速度只能是 standard / fast：{speed}')
+        if speed and cli not in ('codex', 'claude'):
+            raise ValueError('只有 Codex 和 Claude 支持设置响应速度')
         account = (data.get('account') or '').strip() if cli in ACCT_KEY else ''
         code_mode = bool(data.get('code_mode')) if cli == 'claude' else False
         fallback = (data.get('fallback') or '').strip()
@@ -10052,7 +11726,7 @@ def preset_action(conn, action, data=None):
                     raise ValueError(f'找不到备选预设：{fallback}')
                 if _check_fallback_cycle(ps, pid, fallback):
                     raise ValueError('备选预设不能形成循环引用')
-            item = dict(id=pid, name=name, cli=cli, model=model, effort=effort,
+            item = dict(id=pid, name=name, cli=cli, model=model, effort=effort, speed=speed,
                         account=account, code_mode=code_mode, fallback=fallback)
             if cur_idx is None:
                 ps.append(item)
@@ -10386,10 +12060,13 @@ def collect_limits(home=None):
     return res
 
 
-def read_limits():
+def read_limits(*, background=False):
     now = time.time()
     if _LIMITS_CACHE['data'] is not None and now - _LIMITS_CACHE['at'] < 60:
         return _LIMITS_CACHE['data']
+    if background and not os.environ.get('MASHU_NO_BG_REFRESH'):
+        _swr_schedule(None, 'limits', 60, read_limits, 'limits', False)
+        return _LIMITS_CACHE['data'] or {}
     data = collect_limits()
     _LIMITS_CACHE['data'] = data
     _LIMITS_CACHE['at'] = now
@@ -11473,7 +13150,20 @@ _LOCAL_PATH_RX = re.compile(r'(?<![\w])(?:~|\.{1,2})?(?:/[\w.@+\-]+){2,}/?')
 _CJK_RX = re.compile(r'[\u3400-\u9fff\uf900-\ufaff]')
 NON_ZH_MIN_CHARS = 40
 NON_ZH_MAX_RATIO = 0.20
-NON_ZH_RESEND = '请用中文重发上一条回复（代码、命令、报错保留原样）。'
+NON_ZH_NOTE = '（原文英文，系统未翻译）'
+
+
+def translate_non_zh(text):
+    """用主配置 reply_translate_cmd 把英文译成中文（stdin → stdout）；没配置、超时、失败都返回 None，调用方退回「原样 + 标注」。不新增付费 API。"""
+    cmd = (cfg('reply_translate_cmd') or '').strip()
+    if not cmd or len(text) > int(cfg('reply_translate_max_chars') or 0):
+        return None
+    try:
+        out = subprocess.run(shlex.split(cmd), input=text, capture_output=True, text=True, timeout=45)
+    except Exception:
+        return None
+    zh = (out.stdout or '').strip()
+    return zh if out.returncode == 0 and zh and _CJK_RX.search(zh) else None
 
 
 def reply_non_chinese(text):
@@ -11492,22 +13182,21 @@ def reply_non_chinese(text):
 
 
 def guard_reply_language(conn, c, text):
-    """执行者 / 子脑的回复几乎全是英文：记 reply-non-chinese/warn，并向同一会话注入一次中文重发指令。
-    重发后的那一条回复不再触发（每轮最多 1 次，防死循环）。"""
+    """执行者 / 子脑的回复几乎全是英文（#54）：记 reply-non-chinese/warn，由系统在频道里代译或标注，**不再唤起会话重发**。
+    短句只标注；长回复配了 reply_translate_cmd 就代发「系统翻译」，没配或失败就标注。"""
     if c['role'] not in ('crew', 'producer'):
         return
-    key = f'reply_nonzh:{c["id"]}'
     hit = reply_non_chinese(text)
-    if meta_get(conn, key):           # 上一条刚被要求重发：这一条无论如何放过，清标记
-        meta_set(conn, key, '')
-        if hit:
-            log_event(conn, 'reply-non-chinese', c, level='warn', value=hit[1], chars=hit[0], resent=True)
-        return
     if not hit:
         return
-    meta_set(conn, key, '1')
-    log_event(conn, 'reply-non-chinese', c, level='warn', value=hit[1], chars=hit[0], sample=text[:80])
-    post(conn, 'system', channel_of(c), 'notice', '[系统] ' + NON_ZH_RESEND, target=target_of(c))
+    short = hit[0] <= int(cfg('reply_short_chars') or 200)
+    zh = None if short else translate_non_zh(text)
+    log_event(conn, 'reply-non-chinese', c, level='warn', value=hit[1], chars=hit[0], sample=text[:80],
+              translated=bool(zh), short=short)
+    if zh:
+        post(conn, 'system', channel_of(c), 'notice', f'[系统翻译] 上一条回复是英文，译文：\n\n{zh}')
+    else:
+        post(conn, 'system', channel_of(c), 'notice', NON_ZH_NOTE)
 
 
 def turn_images_of(conn, c):
@@ -11522,10 +13211,16 @@ def turn_images_of(conn, c):
     return list(det.get('images') or [])
 
 
-def _post_camera_reply(conn, c, text):
+def _post_camera_reply(conn, c, text, *, turn_source=None):
     if text in SKIP_REPLY:
         return
-    post(conn, c['role'], channel_of(c), 'reply', text, camera=c, images=turn_images_of(conn, c))
+    mid = post(conn, c['role'], channel_of(c), 'reply', text, camera=c, images=turn_images_of(conn, c), turn_source=turn_source)
+    if mid is None:
+        return
+    if turn_source:
+        record = one(conn, 'SELECT * FROM reply_process WHERE reply_id=? AND source IS NOT NULL', mid)
+        if record:
+            capture_reply_process(conn, record)
     try:
         guard_reply_language(conn, c, text)
     except Exception:
@@ -11549,9 +13244,11 @@ def _hook_stop(payload, agy, fmt='claude'):
     c = hook_camera(conn, 'agy' if agy else fmt)
     if not c:
         return
+    previous_stop = c['last_stop']
+    path = payload.get('transcript_path')
+    if not agy and c['state'] == 'idle' and previous_stop and previous_stop >= c['last_active']:
+        return          # 打断或重复 Stop 已为这一轮入库。只有新提示才能开启下一轮。
     if fmt in ('codex', 'opencode'):
-        if c['state'] == 'idle' and c['last_stop'] >= c['last_active']:
-            return          # 已经被打断（interrupt 自己记了空闲、发了已写出的部分）：这一轮的 Stop 不再重复发
         sid = note_session(conn, c, fmt, payload.get('session_id'), payload.get('transcript_path'))
         conn.execute('UPDATE cameras SET state="idle", last_stop=? WHERE id=?', (time.time(), c['id']))
         conn.commit()
@@ -11598,7 +13295,12 @@ def _hook_stop(payload, agy, fmt='claude'):
         except Exception:  # 预算统计失败不影响回复
             pass
         text = (payload.get('last_assistant_message') or last_turn_text(entries) or '').strip()
-    _post_camera_reply(conn, c, text)
+    c = camera(conn, c['id'])
+    if fmt == 'opencode':
+        path = payload.get('process_path') or path
+    source = reply_process_source(conn, c, text, previous_stop, path=path,
+                                  turn_id=payload.get('turn_id') if fmt == 'codex' else None)
+    _post_camera_reply(conn, c, text, turn_source=source)
 
 
 def cmd_hook_notify(args):
@@ -12023,6 +13725,7 @@ def _pretool(tool, ti):
             if why:
                 audit(conn, actor_label(c), 'blocked-write', c['film_id'], c['seq_key'], why)
                 return deny(why)
+            record_edit(conn, c, ti.get('file_path') or ti.get('notebook_path') or '')     # #43：收尾归因要用「本会话写过哪些文件」
     hit = risky(tool, ti, f)
     if f and c['role'] in ('crew', 'producer') and has_adapter_hook(f, 'pretool'):
         # 项目适配器的闸门（例如工单系统的发布批准 / 结单前检查）：拒绝就拒绝；担保放行（True）就不再要麻薯的 prod 审批
@@ -12293,7 +13996,8 @@ def cam_view(c, alive):
     live = c['state'] in LIVE and c['pane'] in alive
     return dict(id=c['id'], name=c['name'], role=c['role'], crew_role=c['crew_role'], state=c['state'], alive=live,
                 busy=live and c['last_active'] > c['last_stop'], ended_reason=c['ended_reason'], pane=c['pane'],
-                context_pct=c['context_pct'], effort=c['effort'], tokens=(c['tokens_in'] or 0) + (c['tokens_out'] or 0) + (c['cache_read'] or 0) +
+                context_pct=c['context_pct'], context_window_size=c.get('ctx_window'), effort=c['effort'],
+                tokens=(c['tokens_in'] or 0) + (c['tokens_out'] or 0) + (c['cache_read'] or 0) +
                 (c['cache_write'] or 0), cost=c['cost'], model=c['model'], started_at=c['started_at'],
                 last_active=c['last_active'], last_stop=c['last_stop'], updated=c['updated'], wrap=bool(c['wrap_reason']),
                 health=c['health'] if live else None, health_note=c['health_note'] if live else None,
@@ -12340,7 +14044,8 @@ def seq_status(crew, reports_open, data, executive_open, archived=False, waits=N
     if archived:
         return 'archived', '已归档'
     if data and data.get('blocker'):
-        return 'blocked', '阻塞'
+        # #44：要用户动手 = 阻塞；等主脑 / 子脑 / 别的功能 / 外部推进 = 等待
+        return ('wait', '等待') if blocker_kind(data) == 'wait' else ('blocked', '阻塞')
     # #76：wf 结单待审或刚被打回保持「等结单审核」
     if seq_close_pending(data):
         return 'close_pending', '等结单审核'
@@ -12507,6 +14212,12 @@ def seq_detail(status_key, status_label, crew, last, ro, exec_ro, data, waits=No
         detail = '已归档'
     elif status_key == 'blocked':
         detail = f'阻塞：{_short_text((data or {}).get("blocker") or "", 40)}'
+    elif status_key == 'wait':
+        detail = f'等待：{_short_text((data or {}).get("blocker") or "", 40)}'
+        try:
+            since = datetime.datetime.fromisoformat(((data or {}).get('wait_for') or {}).get('at') or '').timestamp()
+        except (TypeError, ValueError):
+            since = None
     elif status_key in ('done', 'closed'):
         ho = (data or {}).get('handoff') or {}
         nxt = str(ho.get('next') or '').strip()
@@ -12813,6 +14524,34 @@ def auto_archive_eligible(conn, f, key, data, now=None, skip_age=False):
     return now - max(ts_list) >= limit
 
 
+_ARCHIVE_UNLANDED_CACHE = {}       # (项目, 功能) → (查的时间, 分支名, landed_at, 没合回数)：自动归档巡检限频（跟进 5）
+ARCHIVE_UNLANDED_TTL = 600
+
+
+def archive_blocked_unlanded(conn, f, key, data, source):
+    """#49：已完成但 worktree 分支上还有没合回 base 的提交 → 不归档（返回 True），原因写进事件（同一分支 HEAD 只记一次）。
+    只在别的归档条件都满足之后调用。自动归档（source=auto）每拍都会来：同一功能 10 分钟内只跑一次 git，
+    期间功能合回过（landed_at 变了）就立刻重查。"""
+    if not landing_due(data) or not feature_worktree(data):
+        return False
+    w = feature_worktree(data)
+    ck, stamp = (f['id'], key), (w['branch'], w.get('landed_at'))
+    hit = _ARCHIVE_UNLANDED_CACHE.get(ck) if source == 'auto' else None
+    if hit and hit[1] == stamp and time.time() - hit[0] < ARCHIVE_UNLANDED_TTL:
+        return bool(hit[2])
+    ahead = worktree_unlanded(f, data)
+    _ARCHIVE_UNLANDED_CACHE[ck] = (time.time(), stamp, ahead)
+    if not ahead:
+        return False
+    head = git(f['path'], 'rev-parse', w['branch'], check=False)
+    mk = f'archive-skip-unlanded:{f["id"]}/{key}'
+    if meta_get(conn, mk) != head:
+        meta_set(conn, mk, head)
+        log_event(conn, 'archive-skip-unlanded', level='warn', film=f['id'], seq=key, source=source, ahead=ahead,
+                  msg=f'{seq_label(f, key)} 有 {ahead} 个提交没合回 {w.get("base") or "main"}，跳过归档')
+    return True
+
+
 def auto_archive_tick(conn, now=None):
     """自动归档巡检：满足全部条件的已完成功能自动归档，审计带来源=auto 与批次号（#80）。"""
     now = time.time() if now is None else now
@@ -12824,6 +14563,8 @@ def auto_archive_tick(conn, now=None):
             pend = meta_get(conn, f'rearchive_pending:{f["id"]}/{s["key"]}')
             rearchive = bool(pend) and bool(data and data.get('user_archived'))
             if not auto_archive_eligible(conn, f, s['key'], data, now=now, skip_age=rearchive):
+                continue
+            if archive_blocked_unlanded(conn, f, s['key'], data, 'auto'):
                 continue
             batch = batch or _archive_batch('auto')
             cat = feature_state_cat(conn, f, s['key'], data)
@@ -12859,6 +14600,8 @@ def archive_all_done(conn, film_id):
             continue
         if one(conn, 'SELECT 1 AS x FROM reports WHERE film_id=? AND seq_key=? AND status="open" AND holder!="digest" LIMIT 1',
                f['id'], s['key']):
+            continue
+        if archive_blocked_unlanded(conn, f, s['key'], data, 'bulk'):
             continue
         ok_exit, _ = _ensure_session_exited_before_archive(conn, f, s['key'], force_stop=False)
         if not ok_exit:
@@ -12897,37 +14640,89 @@ def _slow_state_notify(conn, text):
     return True
 
 
-def record_state_timing(conn, secs, source, features=None, cold=False):
+class _StateTrace:
+    """slow-state 插桩（#1180 后续）：一次状态接口计算里各段耗时与 git 缓存命中/未命中。只在超过阈值时随 slow-state 事件落库。
+    每段耗时 = 上一个标记到本标记之间的时间；最后一个标记之后剩下的部分记为 unmarked。"""
+
+    def __init__(self):
+        self.t_last = time.time()
+        self.last_mark = 'start'
+        self.segs = {}
+        self.cache = {}
+
+    def mark(self, name):
+        now = time.time()
+        self.segs[name] = round(self.segs.get(name, 0.0) + now - self.t_last, 3)
+        self.t_last = now
+        self.last_mark = name
+
+    def cache_add(self, name, hit, secs=0.0):
+        c = self.cache.setdefault(name, dict(hit=0, miss=0, miss_secs=0.0))
+        if hit:
+            c['hit'] += 1
+        else:
+            c['miss'] += 1
+            c['miss_secs'] = round(c['miss_secs'] + secs, 3)
+
+    def summary(self, total=None):
+        segs = dict(self.segs)
+        if total is not None:
+            segs['unmarked'] = round(max(0.0, total - sum(self.segs.values())), 3)
+        return dict(segs=segs, cache=self.cache, last_mark=self.last_mark)
+
+    def where(self):
+        return f'已完成到「{self.last_mark}」，之后 {time.time() - self.t_last:.1f} 秒仍未返回'
+
+
+_STATE_TRACE = threading.local()
+
+
+def _trace_mark(name):
+    tr = getattr(_STATE_TRACE, 'cur', None)
+    if tr is not None:
+        tr.mark(name)
+
+
+def _trace_cache(name, hit, secs=0.0):
+    tr = getattr(_STATE_TRACE, 'cur', None)
+    if tr is not None:
+        tr.cache_add(name, hit, secs)
+
+
+def record_state_timing(conn, secs, source, features=None, cold=False, trace=None):
     """#67：生成状态数据的耗时。运行中单次超过 5 秒记 slow-state（warn，带耗时、sha、功能数）；
     网页来源连续 2 次超阈值通知主脑。#122：进程内第一次计时是冷启动（缓存空、模块刚加载），只记 info、不计入连续次数也不通知；
-    CLI 来源（mashu status，每次新进程，永远是冷启动）同样不计入。"""
+    CLI 来源（mashu status，每次新进程，永远是冷启动）同样不计入。
+    慢的那次还带 trace（分段耗时、缓存命中/未命中与未命中耗时），用来判断是哪一步慢。"""
     notify = source in NOTIFY_STATE_SOURCES and not cold
+    detail = trace.summary(total=secs) if trace is not None else None
     if secs <= SLOW_STATE_SECONDS:
         if notify:
             _SLOW_STATE['run'] = 0
         return
     if cold:
         log_event(conn, 'slow-state', level='info', value=round(secs, 2), sha=(runtime_info().get('sha') or '')[:12],
-                  features=features, source=source, cold=True, notify=False)
+                  features=features, source=source, cold=True, notify=False, trace=detail)
         return
     if notify:
         _SLOW_STATE['run'] += 1
     sha = runtime_info().get('sha') or ''
     log_event(conn, 'slow-state', level='warn', value=round(secs, 2), sha=sha[:12], features=features,
-              source=source, run=_SLOW_STATE['run'] if notify else None, notify=notify)
+              source=source, run=_SLOW_STATE['run'] if notify else None, notify=notify, trace=detail)
     if notify and _SLOW_STATE['run'] >= 2:
         _slow_state_notify(conn, f'连续 {_SLOW_STATE["run"]} 次超过 {SLOW_STATE_SECONDS} 秒，最近一次 {secs:.1f}s（{source}）')
 
 
 def timed_status_data(conn, source='api', fn=None, conn_factory=None):
     """status_data 加计时（#67）：网页 /api/state、CLI status 都走这里，其中的缓存刷新（嵌套仓库扫描等）一并计入。
-    网页来源超过 5 秒还没返回时看门线程先通知主脑（不等它返回），返回后按耗时记 slow-state；CLI 来源只记日志。
+    网页来源超过 5 秒还没返回时看门线程先通知主脑（不等它返回），并记一条 pending 的 slow-state（带到当时为止的分段）；
+    返回后按耗时记 slow-state；CLI 来源只记日志。
     #122：进程内第一次调用是冷启动，看门线程不通知，记录时也不计入。"""
-    fn = fn or status_data
     done = threading.Event()
     limit = SLOW_STATE_SECONDS
     cold = not _SLOW_STATE.get('warm')
     _SLOW_STATE['warm'] = True
+    tr = _StateTrace()
 
     def watchdog():
         if done.wait(limit) or source not in NOTIFY_STATE_SOURCES or cold:
@@ -12935,7 +14730,12 @@ def timed_status_data(conn, source='api', fn=None, conn_factory=None):
         try:
             c2 = (conn_factory or db)()
             try:
-                _slow_state_notify(c2, f'{limit} 秒还没返回（{source}）')
+                try:    # 看门线程与主线程并发读 trace：摘要失败只少一条 pending 事件，不能挡住通知
+                    log_event(c2, 'slow-state-pending', level='warn', value=float(limit),
+                              sha=(runtime_info().get('sha') or '')[:12], source=source, trace=tr.summary())
+                except Exception:
+                    pass
+                _slow_state_notify(c2, f'{limit} 秒还没返回（{source}，{tr.where()}）')
             finally:
                 c2.close()
         except Exception:
@@ -12943,24 +14743,28 @@ def timed_status_data(conn, source='api', fn=None, conn_factory=None):
 
     threading.Thread(target=watchdog, daemon=True, name='state-watchdog').start()
     t0 = time.time()
+    _STATE_TRACE.cur = tr
     try:
-        d = fn(conn)
+        d = fn(conn) if fn else status_data(conn, background=source == 'api')
     finally:
+        _STATE_TRACE.cur = None
         done.set()
     secs = time.time() - t0
     try:
         n = sum(len(f.get('seqs') or f.get('sequences') or []) for f in (d.get('films') or []))
     except Exception:
         n = None
-    record_state_timing(conn, secs, source, features=n, cold=cold)
+    record_state_timing(conn, secs, source, features=n, cold=cold, trace=tr)
     return d
 
 
-def status_data(conn):
+def status_data(conn, *, background=False):
     alive = alive_panes()
+    _trace_mark('tmux')
     out_films = []
     day = today()
     live_map = live_replies(conn)
+    _trace_mark('live')
     qreasons = {r['k'][8:]: r['v'] for r in rows(conn, 'SELECT k, v FROM meta WHERE k LIKE "qreason:%"')}
     last_replies = {
         r['channel']: r['text']
@@ -12983,6 +14787,7 @@ def status_data(conn):
                                                  'SUM(cost) cost FROM usage WHERE day=? GROUP BY film_id', day)}
     today_tokens = sum(int(r.get('tokens') or 0) for r in spend.values())
     today_cost = round(sum(float(r.get('cost') or 0) for r in spend.values()), 4)
+    _trace_mark('db')
     for f in films(conn):
         seqs = []
         acc = film_accounts(f)
@@ -13016,14 +14821,14 @@ def status_data(conn):
                 status=st[0], status_label=st[1], detail=det, detail_since=det_since,
                 waits=s_waits, waited_by=s_waited_by,
                 crew=crew, last=last, reports=ro, priority=s.get('priority') or 0,
-                blocker=(data or {}).get('blocker', ''), handoff=(data or {}).get('handoff') or {},
+                blocker=(data or {}).get('blocker', ''), blocker_kind=blocker_kind(data), handoff=(data or {}).get('handoff') or {},
                 branch=s.get('branch') or '', set_dir=str(set_dir(f, s['key'])), worktree=feature_worktree(data), summary=(data or {}).get('summary', ''),
                 done=seq_done(data), updated=(data or {}).get('updated_at', ''),
                 seen=seq_flag(conn, f, s['key'], 'seen', data),
                 archived_at=float(meta_get(conn, f'archived_at:{f["id"]}/{s["key"]}') or 0),
                 ac=load_ac(f, s['key']), claims=claims_of(f, s['key'], extra=False),
                 exec=(data or {}).get('exec') if isinstance((data or {}).get('exec'), dict) else None,
-                budget=(data or {}).get('budget') if isinstance((data or {}).get('budget'), dict) else None,
+                kickoff_note=(data or {}).get('kickoff_note') or None,
                 tokens=feature_total_tokens(conn, f['id'], s['key']),
                 check_review=(data or {}).get('check_review') if isinstance((data or {}).get('check_review'), dict) else None,
                 close_review=(data or {}).get('close_review') if isinstance((data or {}).get('close_review'), dict) else None,
@@ -13062,6 +14867,7 @@ def status_data(conn):
                               trust=rows(conn, 'SELECT category, streak, total, delegated FROM trust WHERE film_id=?', f['id']),
                               check_configured='MASHU_CHECK_UNCONFIGURED' not in ((film_docs(f) / 'check.sh').read_text()
                                                                                   if (film_docs(f) / 'check.sh').exists() else 'MASHU_CHECK_UNCONFIGURED')))
+    _trace_mark('films')
     cams = [cam_view(c, alive) | dict(title=camera_title(conn, c), film_id=c['film_id'], seq_key=c['seq_key'], provider=cam_provider(conn, c),
                                      account=meta_get(conn, f'camacct:{c["id"]}') or '')
             for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("queued","running","idle") ORDER BY role="crew", role="producer", id')]
@@ -13077,6 +14883,7 @@ def status_data(conn):
     if asst:
         asst['detail'] = a_det
         asst['detail_since'] = a_det_since
+    _trace_mark('cams_asst')
     ps, rp = presets_state()
     role_defs = {r: role_default_exec(r) for r in ROLES}
     pref_defaults = dict(
@@ -13088,6 +14895,17 @@ def status_data(conn):
         efforts={r: role_defs[r]['effort'] for r in ROLES if role_defs[r]['effort']},
         codes={r: 'on' for r in ROLES if role_defs[r]['cli'] == 'claude' and role_defs[r]['code']},
     )
+    _trace_mark('presets')
+    plat = platforms_view()
+    _trace_mark('platforms')
+    sbb = stale_blocking_banner(conn)
+    _trace_mark('banner')
+    # 项目状态先用已有额度，钥匙串和历史记录扫描由后台补齐。
+    limits = read_limits(background=background)
+    accounts = cli_accounts(background=background)
+    _trace_mark('quotas')
+    runtime = runtime_info(git_timeout=0.5 if background else 15)
+    _trace_mark('runtime')
     return dict(
         assistant=asst, assistant_detail=a_det, assistant_detail_since=a_det_since, films=out_films, cameras=cams,
         stages=dict(used=crew_slots(conn)[0], max=0,
@@ -13098,14 +14916,14 @@ def status_data(conn):
         decisions_pending=one(conn, 'SELECT COUNT(*) n FROM decisions WHERE status="待追认"')['n'],
         self_iterate_pending=selfiter_call('pending_count', conn, default=0),
         tmux=session_name(), stage_names=STAGES, approval_ttl_hours=cfg('approval_ttl_hours'),
-        live=live_map, limits=read_limits(), cli_accounts=cli_accounts(), vendors=vendor_info(),
+        live=live_map, limits=limits, cli_accounts=accounts, vendors=vendor_info(),
         today_usage=dict(tokens=today_tokens, cost=today_cost if today_cost > 0 else None),
         prefs={r['k'][5:]: json.loads(r['v'] or '{}') for r in rows(conn, 'SELECT k, v FROM meta WHERE k LIKE "pref:%"')},
         pref_defaults=pref_defaults,
         presets=ps, role_presets=rp, preset_fallback_pct=cfg('preset_fallback_pct'),
         model_choices=MODELS, effort_choices=EFFORTS, gemini_model_choices=gemini_models(), provider_choices=PROVIDERS,
-        gemini_models_cached=(HOME / 'gemini-models.json').exists(), platforms=platforms_view(),
-        runtime=runtime_info(), stale_blocking_banner=stale_blocking_banner(conn))
+        gemini_models_cached=(HOME / 'gemini-models.json').exists(), platforms=plat,
+        runtime=runtime, stale_blocking_banner=sbb)
 
 
 def platforms_view():
@@ -13313,7 +15131,8 @@ def cmd_callsheet(args):
             print(f'  - #{s["num"]} {s["key"]}：{s["title"]}｜' + (f'{names.get(s["account"], s["account"])}｜' if names and s['account'] else '') +
                   (f'阶段 {st["id"]} {st["name"]}·{st["status"]}｜' if st and s['status'] != 'archived' else '') + f'{s["status_label"]}｜{who}' +
                   (f'｜{det}' if show_det else '') +
-                  (f'｜阻塞：{s["blocker"]}' if s['blocker'] and not (show_det and det.startswith('阻塞：')) else '') +
+                  (f'｜{"等待" if s.get("blocker_kind") == "wait" else "阻塞"}：{s["blocker"]}'
+                   if s['blocker'] and not (show_det and det.startswith(('阻塞：', '等待：'))) else '') +
                   (f'｜下一镜：{s["handoff"].get("next")}' if s['handoff'].get('next') and not (show_det and s['status'] in ('done', 'closed')) else ''))
         if not f['sequences']:
             print('  （还没有功能）')
@@ -13370,9 +15189,9 @@ def write_runtime_meta(data):
     os.replace(tmp, p)
 
 
-def _git_output(repo, *args):
+def _git_output(repo, *args, timeout=15):
     try:
-        r = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True, timeout=15)
+        r = subprocess.run(['git', '-C', str(repo), *args], capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout.strip(), r.stderr.strip()
     except (OSError, subprocess.SubprocessError):
         return 1, '', ''
@@ -13400,26 +15219,27 @@ def _release_in_progress(meta=None):
     return None
 
 
-def runtime_info():
+def runtime_info(*, git_timeout=15):
     """返回线上运行快照状态：{sha, head, released_at, released_by, ahead, dirty, last_result, last_rollback, last_same_restart, in_progress, quarantined_head}。"""
     repo = CONTENT
     meta = read_runtime_meta()
     rdir = runtime_dir()
     active = rdir.is_dir() and (rdir / 'mashu' / 'studio.py').is_file()
-    head = git_head(repo) or ''
+    repo_is_git = is_git(repo)
+    head = _git_output(repo, 'rev-parse', 'HEAD', timeout=git_timeout)[1] if repo_is_git else ''
     if active:
-        rc, out, _ = _git_output(rdir, 'rev-parse', 'HEAD')
+        rc, out, _ = _git_output(rdir, 'rev-parse', 'HEAD', timeout=git_timeout)
         sha = out if rc == 0 and out else (meta.get('sha') or '')
     else:
         sha = meta.get('sha') or head
     ahead = 0
-    if sha and head and sha != head and is_git(repo):
-        rc, out, _ = _git_output(repo, 'rev-list', '--count', f'{sha}..{head}')
+    if sha and head and sha != head and repo_is_git:
+        rc, out, _ = _git_output(repo, 'rev-list', '--count', f'{sha}..{head}', timeout=git_timeout)
         if rc == 0 and out.isdigit():
             ahead = int(out)
     dirty = False
-    if is_git(repo):
-        rc, out, _ = _git_output(repo, 'status', '--porcelain')
+    if repo_is_git:
+        rc, out, _ = _git_output(repo, 'status', '--porcelain', timeout=git_timeout)
         dirty = bool(rc == 0 and out)
     return dict(
         sha=sha,
@@ -13677,6 +15497,12 @@ def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None
         for d in ('films', 'statusline', 'live'):
             if (home / d).is_dir():
                 shutil.copytree(home / d, ph / d, symlinks=True)
+        # git 缓存（state/cache/feature-git.json）也要带上：线上服务一直是热缓存，不带的话第一次测速永远是冷缓存，
+        # 负载 20 时 all_feature_commits 要 4.6 秒，而线上只要 0.001 秒（12-03 23:29 发布门禁误拦）。
+        cache_src = home / 'cache' / 'feature-git.json'
+        if cache_src.is_file():
+            (ph / 'cache').mkdir(exist_ok=True)
+            shutil.copy2(cache_src, ph / 'cache' / 'feature-git.json')
         copy_s = round(time.time() - t_copy, 3)
 
         r1 = _run_probe_once(code_dir, ph, limit)
@@ -13979,7 +15805,8 @@ def cmd_state_probe(args):
     if not (code / 'mashu' / 'studio.py').is_file():
         fail('not_found', f'{code} 下没有 mashu/studio.py', fix='--code 指向麻薯仓库根目录或运行快照目录', exit_code=EXIT_NOT_FOUND)
     lim = getattr(args, 'limit', None)
-    r = state_probe(code, limit=lim)
+    # --no-record：手动自测只测速，不写 events(state-probe)、不进基线历史；check.sh 与发布门禁仍记录
+    r = state_probe(code, limit=lim, record=not getattr(args, 'no_record', False))
     as_json = getattr(args, 'json', False)
     if r['status'] in ('pass', 'off'):
         return out_ok(r, _probe_text(r), as_json=as_json)
@@ -15172,7 +16999,9 @@ def cmd_send(args):
         questions=parse_questions(getattr(args, 'questions', None)),
     )
     payload = {k: v for k, v in res.items() if k != 'report'}
-    if res['route'] == 'board':
+    if res['route'] == 'remote':
+        out_ok(payload, remote_send_text(res), as_json=getattr(args, 'json', False))
+    elif res['route'] == 'board':
         out_ok(payload, '已同步到项目协作板', as_json=getattr(args, 'json', False))
     elif res['route'] == 'peer':
         if not res['online']:
@@ -15198,12 +17027,58 @@ def cmd_send(args):
 def cmd_reply(args):
     conn = db()
     c = caller(conn)
+    if str(args.id).strip().lower().startswith('x'):
+        return cmd_reply_remote(args, conn, c)
     if c and c['role'] not in ('producer', 'assistant'):
         fail('permission_denied', '执行者不能批复上报', fix='mashu inbox', exit_code=EXIT_RULE)
     text = read_text_arg(args.text, allow_empty=True, label='回复正文')
+    note = read_text_arg(args.note, allow_empty=True, label='开工备注') if getattr(args, 'note', None) else None
     answers = parse_answers_arg(getattr(args, 'answers', None))
-    res = reply_report(conn, args.id, c, text=text, choice=getattr(args, 'choice', None), answers=answers)
+    res = reply_report(conn, args.id, c, text=text, choice=getattr(args, 'choice', None), answers=answers, note=note)
+    xdev = report_meta(report(conn, res['id'])).get('xdev')
+    if xdev and xdev.get('inbox_id'):
+        # #50：回答的是跨设备消息，沿原路回信（不用写设备名）
+        row = _rmail_inbox_row(xdev['inbox_id'])
+        if row:
+            body = '\n'.join(x for x in (res['answer'], text if text and text != res['answer'] else '') if x)
+            res['remote'] = remote_reply_row(conn, c, row, body)
+            out_ok(res, f'#{res["id"]} 已批复（{res["answer"]}）并结案；' + remote_send_text(res['remote']),
+                   as_json=getattr(args, 'json', False))
+            return
     out_ok(res, f'#{res["id"]} 已批复（{res["answer"]}）并结案', as_json=getattr(args, 'json', False))
+
+
+def _rmail_inbox_row(iid):
+    rm = _rmail()
+    store = rm.MailStore()
+    try:
+        return store.inbox_row(iid)
+    finally:
+        store.close()
+
+
+def cmd_reply_remote(args, conn, c):
+    """mashu reply x<编号> "…"：回一条跨设备消息（执行者也能用）；落成上报的顺手结案。"""
+    raw = str(args.id).strip().lower()[1:]
+    if not raw.isdigit():
+        fail('usage_error', f'跨设备消息编号写成 x<数字>，例如 x12', fix='mashu inbox', exit_code=EXIT_USAGE)
+    row = _rmail_inbox_row(int(raw))
+    if not row:
+        fail('not_found', f'本机没有跨设备消息 x{raw}', fix='mashu inbox', exit_code=EXIT_NOT_FOUND)
+    text = read_text_arg(args.text, allow_empty=True, label='回信正文')
+    if getattr(args, 'choice', None) and not text.strip():
+        text = str(args.choice)
+    res = remote_reply_row(conn, c, row, text)
+    ref = row.get('local_ref') or ''
+    if ref.startswith('r') and ref[1:].isdigit():
+        r = one(conn, 'SELECT id, status FROM reports WHERE id=?', int(ref[1:]))
+        if r and r['status'] == 'open':
+            try:
+                reply_report(conn, r['id'], c, text=text)
+                res['closed_report'] = r['id']
+            except MashuError:
+                pass             # 卡片不归这个会话处理：回信照发，卡片留给持有人
+    out_ok(res, remote_send_text(res), as_json=getattr(args, 'json', False))
 
 
 def cmd_forward(args):
@@ -15549,6 +17424,260 @@ def cmd_brain(args):
     out_ok(data, text, as_json=as_json)
 
 
+# ---------- #52 上下文预算：mashu context ----------
+# 只读：不建文件、不写数据库，不进 /api/state 的调用链（只在 CLI 和自迭代报告里算）。估算与文件检查在 context_budget.py。
+DEFAULTS.setdefault('context_budget', dict(ctxbudget.DEFAULT_BUDGET))
+CONTEXT_ROLES = ('crew', 'producer', 'assistant')
+CONTEXT_ROLE_LABEL = {'crew': '执行者', 'producer': '子脑', 'assistant': '主脑'}
+
+
+def context_limits():
+    return ctxbudget.budget(cfg('context_budget'))
+
+
+def context_parts(conn, cam):
+    """把 system_prompt(conn, cam) 按来源拆成 [dict(key, label, path, text)]，各段原样拼起来就等于 system_prompt 的结果
+    （tests/test_context_budget.py 核对）。和 system_prompt 的区别：不建子脑的人格 / 记忆文件、不写 collab 基线。
+    system_prompt 改了拼法，这里要跟着改。"""
+    parts = []
+
+    def add(key, label, text, path=''):
+        if text:
+            parts.append(dict(key=key, label=label, path=str(path), text=text))
+
+    role_file = {'assistant': 'assistant.md', 'producer': 'producer.md', 'crew': 'crew.md'}[cam['role']]
+    text = (PROMPTS / role_file).read_text()
+    f = film(conn, cam['film_id']) if cam['film_id'] else None
+    vals = dict(name=cam['name'], home=str(HOME), film=cam['film_id'] or '', title=(f or {}).get('title', ''),
+                film_path=(f or {}).get('path', ''), seq=cam['seq_key'] or '', crew_role=cam['crew_role'] or '',
+                docs=str(film_docs(f)) if f else '', memory=str(MEMORY), memory_index=str(MEMORY_INDEX),
+                playbooks=str(PLAYBOOKS), kmap=str(KMAP / 'indexes' / 'docs.md'), kdir=str(KMAP),
+                manual=str(KMAP / 'references' / 'roles' / f'{cam["role"]}.md'),
+                entry=str(project_entry(f)) if f else '',
+                handoff=str(handoff_path(conn, cam)) if (f or cam['role'] == 'assistant') else '',
+                seq_dir=str(seq_dir(f, cam['seq_key'])) if f and cam['seq_key'] else '',
+                set_dir=str(set_dir(f, cam['seq_key'])) if f and cam['seq_key'] else '',
+                label=seq_label(f, cam['seq_key']) if f and cam['seq_key'] else '')
+    for k, v in vals.items():
+        text = text.replace('{{' + k + '}}', v)
+    add('cli', 'CLI 路径说明', f'> 下文所有 `mashu …` 命令的完整路径是 `{BIN / "mashu"}`。如果直接敲 `mashu` 提示找不到，就用完整路径，'
+        '不用再报告这个问题。\n\n')
+    add('template', f'角色提示词模板（{role_file}）', text, PROMPTS / role_file)
+    if cam['role'] in ('assistant', 'producer'):          # 同 brain_profile，按文件拆开
+        first = True
+        sources = [('persona', '主人格（人格.md）', MEMORY / '人格.md')]
+        if cam['role'] == 'producer' and f:
+            sources.append(('duties', '子脑职责（子脑职责.md）', film_docs(f) / '子脑职责.md'))
+        sources.append(('rules_mem', '守则（守则.md）', MEMORY / '守则.md'))
+        for key, label, path in sources:
+            if path.is_file():
+                add(key, label, ('\n\n' if first else '') + f'\n\n## {path.stem}（{path}）\n' + strip_frontmatter(path.read_text()), path)
+                first = False
+        if cam['role'] == 'producer' and f:
+            mine = brainmem.render(f['path'])
+            if mine:              # render = 人格段 + '\n\n' + 记忆段（缺哪个就没有哪段）
+                bp = brainmem.paths(f['path'])
+                cut = mine.find('## 你的记忆（')
+                soul, mem = (mine, '') if cut < 0 else (mine[:cut], mine[cut:])
+                lead = ('\n\n' if first else '') + '\n\n'
+                tail = f'\n\n（每天按 {KMAP / "workflows" / "brain-memory.md"} 复盘、维护上面两份文件。）'
+                if soul:
+                    add('soul', '项目人格（soul.md）', lead + soul + ('' if mem else tail), bp['soul'])
+                    lead = ''
+                if mem:
+                    add('memory', '项目记忆索引（memory.md）', lead + mem + tail, bp['memory'])
+                first = False
+        add('brain_manual', '管理准则（brain.md）', ('\n\n' if first else '') + '\n\n' + (PROMPTS / 'brain.md').read_text(), PROMPTS / 'brain.md')
+    if cam['role'] == 'crew' and f:
+        data = seq_state(f, cam['seq_key'])
+        stage = stage_def(data, cam['stage_no'] or 1)
+        extra = adapter_prompt(conn, f, cam['seq_key'])
+        if extra.get('replace'):
+            add('adapter', '适配器提示（替换工作流）', '\n\n' + extra['text'])
+        elif not staged(data):
+            add('workflow', '工作流（direct.md）', '\n\n' + (PROMPTS / 'direct.md').read_text().replace('{{docs}}', str(film_docs(f)))
+                .replace('{{entry}}', str(project_entry(f))), PROMPTS / 'direct.md')
+        else:
+            t = (f'\n\n## 你是这个功能唯一的执行者\n\n从当前阶段一直做到全部阶段完成，阶段之间不换会话；角色名只是你在不同阶段的工作内容。'
+                 f'现在是{stage_text_of(data, stage["id"])}，角色：{stage["role"]}。做完一个阶段：`mashu feature set <阶段号> 已完成` → '
+                 '`mashu finish`，调度器会直接告诉你下一阶段要做什么（要批准的阶段会先申请，批复后你接着做）。'
+                 f'状态文件、验收标准、claim 的用法见 {KMAP / "workflows" / "feature-state.md"}（开工先读一次）。')
+            pb = (data or {}).get('playbook') or {}
+            t += (f'\n\n### 这功能的工作流：{pb.get("name", "")} v{pb.get("version", "")}\n\n'
+                  '| 阶段 | 角色 | 要做的事 | 退出条件 |\n| --- | --- | --- | --- |\n')
+            for d in stage_defs(data):
+                need = f'（进入要{LEVEL_LABEL[d["entry"]]}批准，调度器自动申请）' if d.get('entry') else ''
+                t += f'| {d["id"]} {d["name"]}（{d["plain"]}） | {d["role"]} | {d["do"]} | {d["exit"]}{need} |\n'
+            add('workflow', f'工作流阶段表（{pb.get("name", "")}）', t)
+        if extra.get('text') and not extra.get('replace'):
+            add('adapter', '适配器附加段', '\n\n' + extra['text'])
+    if cam['role'] in ('producer', 'crew') and f:
+        rules = film_docs(f) / 'rules.md'
+        if rules.exists():
+            add('project_rules', '项目规则（rules.md）', '\n\n## 项目规则（.mashu/rules.md）\n\n' + rules.read_text(), rules)
+        add('codex', '工程法典（codex.md）', '\n\n' + project_codex(f), film_docs(f) / 'codex.md')
+        add('roster', '当前并行功能（自动）', '\n\n' + parallel_roster(conn, f))
+    return parts
+
+
+def context_camera(conn, f, role):
+    """量哪个会话：这个项目这个角色最近的会话（执行者优先挑还在跑的、功能状态还在的）；没有返回 None。"""
+    if role == 'assistant':
+        return one(conn, 'SELECT * FROM cameras WHERE role="assistant" ORDER BY id DESC LIMIT 1') or dict(
+            id=0, role='assistant', film_id=None, name='麻薯', seq_key=None, crew_role=None, stage_no=None)
+    if role == 'producer':
+        return one(conn, 'SELECT * FROM cameras WHERE role="producer" AND film_id=? ORDER BY id DESC LIMIT 1', f['id']) or dict(
+            id=0, role='producer', film_id=f['id'], name=f.get('producer_name') or '子脑', seq_key=None, crew_role=None, stage_no=None)
+    cams = rows(conn, f'SELECT * FROM cameras WHERE role="crew" AND film_id=? AND seq_key IS NOT NULL AND seq_key!="" '
+                      f'ORDER BY (state IN {ACTIVE}) DESC, id DESC LIMIT 20', f['id'])
+    return next((c for c in cams if seq_state(f, c['seq_key'])), None)
+
+
+def _context_cwd(f, cam):
+    if cam['role'] == 'assistant':
+        return HOME
+    if cam['role'] == 'producer':
+        return Path(f['path'])
+    return set_dir(f, cam['seq_key'])
+
+
+def context_hook_stats(conn, f, role, days=7, max_files=30):
+    """近 N 天这个角色的 Claude 会话里 hook 注入了多少字（读 transcript 里的 hook_success 附件），
+    外加平台自动加载的说明文件（CLAUDE.md 等，取最近一个有记录的会话）。只读，按需在 CLI / 自迭代里算。"""
+    since = time.time() - days * 86400
+    where, args = ('role="assistant"', ()) if role == 'assistant' else ('role=? AND film_id=?', (role, f['id']))
+    cams = rows(conn, f'SELECT * FROM cameras WHERE {where} AND claude_sid IS NOT NULL AND claude_sid!="" '
+                      f'AND COALESCE(last_active, started_at, 0)>=? ORDER BY id DESC LIMIT ?', *args, since, max_files)
+    turn, start, files, platform = [], [], 0, None
+    for c in cams:
+        if (meta_get(conn, f'camprov:{c["id"]}') or 'claude') != 'claude':
+            continue
+        try:
+            cwd = _context_cwd(f, c)
+        except (OSError, RuntimeError, KeyError, TypeError):
+            continue
+        p = CLAUDE_PROJECTS / re.sub(r'[^A-Za-z0-9]', '-', str(cwd)) / f'{c["claude_sid"]}.jsonl'
+        try:
+            stream = p.open(errors='replace')
+        except OSError:
+            continue
+        files += 1
+        with stream:
+            for line in stream:
+                if '"attachment"' not in line or ('"hook_success"' not in line and '"instructions"' not in line):
+                    continue
+                try:
+                    a = json.loads(line).get('attachment') or {}
+                except ValueError:
+                    continue
+                if a.get('type') == 'hook_success':
+                    n = len(a.get('content') or '')
+                    if a.get('hookEvent') == 'UserPromptSubmit':
+                        turn.append(n)
+                    elif a.get('hookEvent') == 'SessionStart':
+                        start.append(n)
+                elif a.get('type') == 'instructions' and platform is None:
+                    platform = [dict(path=x.get('path', ''), kind=x.get('type', ''), chars=len(x.get('content') or ''),
+                                     tokens=ctxbudget.tokens(x.get('content') or '')) for x in a.get('files') or []]
+    stat = lambda xs: dict(n=len(xs), avg=round(sum(xs) / len(xs)) if xs else 0, max=max(xs) if xs else 0)  # noqa: E731
+    return dict(days=days, sessions=files, turn=stat(turn), start=stat(start), platform=platform or [])
+
+
+def context_entry(conn, f, role, days=7, hooks=True):
+    """一个项目一个角色的常驻上下文：总量、按来源拆分、hook 注入、超标项。"""
+    limits = context_limits()
+    cam = context_camera(conn, f, role)
+    out = dict(project=f['id'] if f else '', role=role, camera=None, parts=[], chars=0, tokens=0, over=[])
+    if not cam:
+        out['note'] = '没有可量的会话（这个项目还没开过这个角色）'
+        return out
+    parts = context_parts(conn, cam)
+    out['camera'] = dict(id=cam['id'], name=cam['name'], seq=cam.get('seq_key') or '')
+    out['parts'] = [dict(key=p['key'], label=p['label'], path=p['path'], chars=len(p['text']), tokens=ctxbudget.tokens(p['text']))
+                    for p in parts]
+    out['chars'] = sum(p['chars'] for p in out['parts'])
+    out['tokens'] = sum(p['tokens'] for p in out['parts'])
+    if out['tokens'] > limits['resident_tokens']:
+        top = sorted(out['parts'], key=lambda p: -p['tokens'])[:3]
+        out['over'].append(f'常驻系统提示约 {out["tokens"]} token，超过上限 {limits["resident_tokens"]}；最大的：'
+                           + '、'.join(f'{p["label"]} {p["tokens"]}' + (f'（{p["path"]}）' if p['path'] else '') for p in top))
+    if hooks:
+        out['hooks'] = context_hook_stats(conn, f, role, days)
+    return out
+
+
+def context_report(conn, project=None, roles=None, days=7, hooks=True):
+    """mashu context 和自迭代报告共用：各项目各角色的常驻上下文 + 各项目的文件检查（soul / 记忆 / 法典 / 守则）。"""
+    limits = context_limits()
+    fs = [film(conn, project)] if project else films(conn)
+    roles = [r for r in (roles or CONTEXT_ROLES)]
+    entries, checks = [], []
+    if 'assistant' in roles and not project:
+        entries.append(context_entry(conn, None, 'assistant', days, hooks))
+    for f in fs:
+        for r in roles:
+            if r != 'assistant':
+                entries.append(context_entry(conn, f, r, days, hooks))
+        for x in ctxbudget.file_checks(f['path'], None, limits):
+            checks.append(dict(x, project=f['id']))
+    rule = ctxbudget.check_file('rules', MEMORY / '守则.md', limits)
+    if rule:
+        checks.append(dict(rule, project=''))
+    over = [dict(project=e['project'], role=e['role'], reason=r) for e in entries for r in e['over']]
+    over += [dict(project=x['project'], role='', reason=x['reason']) for x in checks if x['over']]
+    return dict(limits=limits, entries=entries, checks=checks, over=over)
+
+
+def context_text(rep, detail=True):
+    """mashu context 的中文输出。超标的行用红色（终端）+「⚠ 超标」。"""
+    red = (lambda s: f'\033[31m{s}\033[0m') if sys.stdout.isatty() else (lambda s: s)  # noqa: E731
+    lim = rep['limits']
+    lines = [f'预算：常驻 ≤{lim["resident_tokens"]} token · soul ≤{lim["soul_lines"]} 行 · 记忆 ≤{lim["memory_items"]} 条 · '
+             f'法典 ≤{lim["codex_lines"]} 行 · 守则 ≤{lim["rules_items"]} 条（主配置 context_budget 可改；token 按中文 1 字 1 个、其余 4 字符 1 个估算）']
+    for e in rep['entries']:
+        who = f'{e["project"] or "全局"} · {CONTEXT_ROLE_LABEL[e["role"]]}'
+        if not e['camera']:
+            lines.append(f'\n{who}：{e.get("note", "")}')
+            continue
+        cam = e['camera']
+        head = f'\n{who}（会话 {cam["id"]} {cam["name"]}{" #" + cam["seq"] if cam["seq"] else ""}）：{e["chars"]} 字 ≈ {e["tokens"]} token'
+        lines.append(red(head + ' ⚠ 超标') if e['over'] else head)
+        if detail:
+            for p in sorted(e['parts'], key=lambda p: -p['chars']):
+                lines.append(f'  - {p["label"]}：{p["chars"]} 字 ≈ {p["tokens"]} token' + (f'（{p["path"]}）' if p['path'] else ''))
+        h = e.get('hooks')
+        if h:
+            if h['sessions']:
+                lines.append(f'  - hook 每轮注入（近 {h["days"]} 天 {h["sessions"]} 个会话 {h["turn"]["n"]} 轮）：平均 {h["turn"]["avg"]} 字，'
+                             f'最大 {h["turn"]["max"]} 字；启动注入平均 {h["start"]["avg"]} 字')
+            else:
+                lines.append(f'  - hook 注入：近 {h["days"]} 天没有 Claude 会话记录')
+            for x in h['platform'] if detail else ():
+                lines.append(f'  - 平台自动加载（不在系统提示里，另算）：{x["path"]} {x["chars"]} 字 ≈ {x["tokens"]} token')
+        for r in e['over']:
+            lines.append(red(f'  ⚠ {r}'))
+    lines.append('\n文件检查：')
+    for x in rep['checks']:
+        s = f'  - {(x["project"] + " · ") if x["project"] else ""}{x["label"]}：{x["value"]}/{x["limit"]} {x["unit"]}（{x["path"]}）'
+        lines.append(red(s + ' ⚠ 超标') if x['over'] else s)
+        if x['over']:
+            lines.append(red(f'    ⚠ {x["reason"]}'))
+    who = lambda o: (o['project'] or '全局') + (f' · {CONTEXT_ROLE_LABEL[o["role"]]}' if o['role'] else '')  # noqa: E731
+    lines.append(red(f'\n超标 {len(rep["over"])} 项：' + '、'.join(who(o) for o in rep['over']) + '（原因见上面 ⚠ 行；只报告，不自动删改）')
+                 if rep['over'] else '\n都在预算内')
+    return '\n'.join(lines)
+
+
+def cmd_context(args):
+    """mashu context [项目] [--role crew|producer|assistant] [--days 7] [--brief] [--json]：只读。"""
+    conn = db()
+    if args.project and not film(conn, args.project):
+        fail('not_found', f'没有项目 {args.project}', fix='mashu status 看项目 id', exit_code=EXIT_NOT_FOUND)
+    roles = [args.role] if args.role else None
+    rep = context_report(conn, args.project, roles, days=args.days, hooks=not args.no_hooks)
+    out_ok(rep, context_text(rep, detail=not args.brief), as_json=getattr(args, 'json', False))
+
+
 def set_worktree_mode(conn, f, key, data, mode):
     """子脑按功能决定隔离（on）或不隔离（off）。已在工程目录开工的不能改成隔离；已有未合回的 worktree 不能直接关。"""
     w = feature_worktree(data)
@@ -15763,6 +17892,7 @@ def cmd_seq(args):
         out_ok(dict(film=f['id'], key=s['key'], state=seq_state(f, s['key']), text=txt), txt, as_json=as_json)
         return
     data = seq_state(f, s['key']) or new_seq_state(s['key'], s['title'], s.get('brief') or '')
+    land_info = ''
     if args.action == 'set':
         if args.status not in STATUSES:
             fail('usage_error', f'状态只能是：{" / ".join(STATUSES)}',
@@ -15778,7 +17908,15 @@ def cmd_seq(args):
                  f'进入{stage_text_of(data, args.stage)}要{LEVEL_LABEL[need]}批准：'
                  f'先把上一阶段标为已完成并 mashu finish（调度器会自动申请），或 mashu send up --type approve --confirm-stage {args.stage} "…"',
                  fix=f'mashu send up "申请进入阶段 {args.stage}" --type approve --confirm-stage {args.stage}', exit_code=EXIT_RULE)
+        prev_status = st['status']
         st.update(status=args.status, updated_at=now_iso(), note=args.note or st.get('note', ''))
+        if args.status in DONE:     # #49：标完成时先合回 worktree，合不回去不算完成
+            ok, info = done_land_gate(conn, f, s['key'], data, source='mashu feature set',
+                                      revert={args.stage: prev_status if prev_status not in DONE else '进行中'})
+            if not ok:
+                fail('land_failed', f'没标成完成，状态仍是「{st["status"]}」：{info}',
+                     fix='按上面的修法处理后重新标完成；自己修不了就 mashu send up 说明（子脑已收到卡片）', exit_code=EXIT_CONFLICT)
+            land_info = info
     elif args.action == 'handoff':        # 旧写法：同时写状态文件镜像和 handoff.md
         h = data.setdefault('handoff', {})
         for k in ('progress', 'next', 'confirm', 'context', 'risk', 'evidence'):
@@ -15798,7 +17936,7 @@ def cmd_seq(args):
     elif args.action == 'block':
         until = getattr(args, 'until_done', None)
         if args.clear:
-            data['blocker'] = ''
+            set_blocker(data, '')
             data.pop('wait_for', None)
         elif until:
             try:
@@ -15810,30 +17948,18 @@ def cmd_seq(args):
                 fail('already_satisfied', '依赖的功能都已完成或归档，不用等：直接继续做',
                      fix='mashu feature status --ref <项目>/<编号>', exit_code=EXIT_RULE)
             labels = '、'.join(f'#{t["num"]}' for t in targets)
-            data['blocker'] = args.text or f'等 {labels} 完成或有新提交'
+            set_blocker(data, args.text or f'等 {labels} 完成或有新提交', 'wait')
             data['wait_for'] = dict(targets=targets, at=now_iso(), text=args.text or '')
         else:
-            data['blocker'] = args.text or ''
+            set_blocker(data, args.text or '', 'wait' if getattr(args, 'wait', False) else 'user')
             data.pop('wait_for', None)
-    elif args.action == 'budget':
-        try:
-            who_c = caller(conn)
-            b = set_feature_budget(conn, f, s['key'],
-                                   budget=getattr(args, 'budget', None),
-                                   confirm_over=bool(getattr(args, 'confirm_over', False)),
-                                   actor=actor_label(who_c),
-                                   reason=getattr(args, 'reason', None), remaining=getattr(args, 'remaining', None))
-        except ValueError as exc:
-            need_reason = '--reason' in str(exc)
-            fail('reason_required' if need_reason else 'usage_error', str(exc),
-                 fix=f'mashu feature budget --ref {f["id"]}/{seq_num(s["key"])} --budget 4000万'
-                     + (' --reason "为什么超" --remaining "还剩哪些活"' if need_reason else ''), exit_code=EXIT_USAGE)
-        txt = status_text(f, s['key'])
-        out_ok(dict(film=f['id'], key=s['key'], budget=b, text=txt), txt, as_json=as_json)
+    elif args.action == 'budget':      # token 预算已于 12-03 取消：旧命令只给个说明，不写状态
+        txt = 'token 预算已取消（12-03），功能不再有预算，这条命令不写任何东西'
+        out_ok(dict(film=f['id'], key=s['key'], text=txt), txt, as_json=as_json)
         return
     save_state(f, s['key'], data)
-    txt = status_text(f, s['key'])
-    out_ok(dict(film=f['id'], key=s['key'], state=data, text=txt), txt, as_json=as_json)
+    txt = (f'{land_info}\n' if land_info else '') + status_text(f, s['key'])
+    out_ok(dict(film=f['id'], key=s['key'], state=data, text=txt, landed=land_info), txt, as_json=as_json)
 
 
 def cmd_gemini_models(args):
@@ -16174,11 +18300,15 @@ CMD_EXAMPLES = {
         'mashu send @crew "提交了阶段 1 代码" --type fyi',
         'printf "价格 $100\\n" | mashu send up - --type fyi',
         'mashu send user "申请开工" --type approve --gate kickoff --ref mashu/16 --supersedes 380',
+        'mashu send dev:mbp2/mashu "网关接口改了，你那边要跟着升级吗？" --type ask',
     ],
+    'devices': ['mashu devices', 'mashu devices --json'],
     'reply': [
         'mashu reply 380 --choice A',
+        'mashu reply x12 "接口按方案 A 改好了"',
         'mashu reply 380 --choice A "按方案一继续推进"',
         'mashu reply 380 "放 tests/ 目录下"',
+        'mashu reply 380 --choice A --note "先别动预算段，测试只跑 test_ask"',
         'mashu reply 381 --answers \'{"1":"现在收尾","2":"先保留"}\'',
     ],
     'forward': [
@@ -16223,6 +18353,7 @@ CMD_EXAMPLES = {
     'state-probe': [
         'mashu state-probe',
         'mashu state-probe --code state/runtime --json',
+        'mashu state-probe --no-record',
     ],
     'restart-server': [
         'mashu restart-server --reason "新代码已提交" --confirm',
@@ -16308,7 +18439,7 @@ def build_parser(include_selfiter=True):
     add('me', help='我是谁：角色、项目、功能、可发对象与手头待办')
     s = add('inbox', help='收件箱：发给我的待处理、已过时与挂久提醒')
     s.add_argument('--all', action='store_true', help='包含已结案、被取代和全部上报')
-    s = add('send', help='按对象地址发消息（user/boss/lead/up/#N/<项目>/<项目>#N/@crew）')
+    s = add('send', help='按对象地址发消息（user/boss/lead/up/#N/<项目>/<项目>#N/@crew；跨设备 dev:<设备>/<boss|项目>[#N]）')
     s.add_argument('to', help='发送对象地址')
     s.add_argument('text', help='消息正文（写 - 从标准输入读取）')
     s.add_argument('--type', choices=MSG_TYPES, help='消息类型：ask/approve/fyi/done/blocked/handoff')
@@ -16328,11 +18459,15 @@ def build_parser(include_selfiter=True):
     s.add_argument('--supersedes', help='取代某条旧卡编号并自动将其结案')
     s.add_argument('--key', help='去重键（重试安全，同键不重复建卡）')
     s.add_argument('--release-sha', help='发给主脑的麻薯发布请求目标提交 sha（该提交上线后自动结案）')
-    s = add('reply', help='回答 / 批复一条上报（支持 --choice A；多问题请示用 --answers）')
-    s.add_argument('id', help='上报编号（如 380 或 #380）')
+    s = add('devices', help='跨设备通信：列出能发的设备、在线状态和 dev:<设备>/… 地址')
+    s.add_argument('--cached', action='store_true', help='只看本机缓存，不向网关刷新')
+    add('mail-ingest', help='（connector 调用）把收到的跨设备消息投递给本机会话')
+    s = add('reply', help='回答 / 批复一条上报（支持 --choice A）；x<编号> 回跨设备消息；多问题请示用 --answers')
+    s.add_argument('id', help='上报编号（如 380 或 #380）；跨设备消息写 x12')
     s.add_argument('text', nargs='?', default='', help='回复文本或补充说明（写 - 从标准输入读取）')
     s.add_argument('--choice', help='按选项编号作答（A/B/1/2 或选项文本）')
     s.add_argument('--answers', help='多问题请示的整套作答，JSON 对象 {"1":"选项或其他文字","2":"…"}，缺题报错')
+    s.add_argument('--note', help='开工卡专用：给执行者的备注，批准时带进开工提示（≤500 字；写 - 从标准输入读取）')
     reply_parser = s
     s = add('forward', help='转交上报给上级或主脑（原 pass）')
     s.add_argument('id', help='上报编号')
@@ -16421,6 +18556,7 @@ def build_parser(include_selfiter=True):
         s.add_argument(f'--{k}')
     s.add_argument('--text'); s.add_argument('--clear', action='store_true')
     s.add_argument('--until-done', dest='until_done', help="block 用：等同项目其他功能完成 / 归档 / 有新提交后自动解除阻塞并唤醒，如 '#30,#32'")
+    s.add_argument('--wait', action='store_true', help='block 用：等主脑 / 子脑 / 别的功能 / 外部服务推进（显示「等待」，不算用户的阻塞）；缺省 = 要用户动手')
     s.add_argument('--budget', help='功能合计 token 预算（如 4000万 / 40M）')
     s.add_argument('--session-budget', help=argparse.SUPPRESS)   # 已取消单会话预算，参数仅为兼容旧命令，忽略
     s.add_argument('--confirm-over', action='store_true', help='存量功能累计已超预算时确认继续')
@@ -16434,6 +18570,11 @@ def build_parser(include_selfiter=True):
     s = add('brain', help='子脑的人格与记忆：status / active / init（#23）')
     s.add_argument('action', nargs='?', default='status', choices=['status', 'active', 'init'])
     s.add_argument('project', nargs='?'); s.add_argument('--hours', type=int, default=24)
+    s = add('context', help='各角色常驻上下文：系统提示按来源拆分的字数 / token、hook 注入、预算超标项（#52，只读）')
+    s.add_argument('project', nargs='?'); s.add_argument('--role', choices=list(CONTEXT_ROLES))
+    s.add_argument('--days', type=int, default=7, help='hook 注入统计看近几天（默认 7）')
+    s.add_argument('--brief', action='store_true', help='只列总数和超标项，不列各段')
+    s.add_argument('--no-hooks', action='store_true', help='不读会话记录（快）')
     s = add('schedule', help='定时任务：到点给主脑 / 子脑 / 执行者发一段话，可带 precheck（#23）')
     s.add_argument('action', nargs='?', default='list', choices=['list', 'add', 'rm', 'enable', 'disable', 'run'])
     s.add_argument('id', nargs='?')
@@ -16472,6 +18613,7 @@ def build_parser(include_selfiter=True):
     s = add('state-probe', help='状态接口测速：用指定代码和真实数据只读副本跑一次 status_data，超限 / 出错 / 未验证返回非 0')
     s.add_argument('--code', help='代码目录（默认工作区；可指运行快照 state/runtime）')
     s.add_argument('--limit', type=float, help='耗时上限秒数（默认 release_status_max_seconds=5）')
+    s.add_argument('--no-record', action='store_true', help='只测速，不写 events(state-probe)（不进基线历史）')
     add('tick')
     s = add('init', help='首次安装：检查依赖、建 state/、写默认配置（可重复跑）')
     s.add_argument('--scan-root', action='append', help='扫描未登记工程的根目录（可多次；默认 ~/workspace）')
@@ -16603,12 +18745,13 @@ def main(argv=None):
     args.json = as_json
     handler = {
         'me': cmd_me, 'inbox': cmd_inbox, 'send': cmd_send, 'reply': cmd_reply, 'forward': cmd_forward, 'close': cmd_close,
+        'devices': cmd_devices, 'mail-ingest': cmd_mail_ingest,
         'schema': lambda a: cmd_schema(a, p, sub), 'help': lambda a: cmd_help(a, p, sub),
         'status': cmd_callsheet, 'add-project': cmd_greenlight, 'scan': cmd_scan, 'new-feature': cmd_pitch, 'start': cmd_action,
         'stop': cmd_cut, 'restart': cmd_retake, 'note': cmd_note, 'memo': cmd_memo, 'say': cmd_say, 'ask': cmd_ask,
         'tell': cmd_tell, 'report': cmd_report, 'pass': cmd_pass, 'answer': cmd_answer, 'decide': cmd_decide, 'browser': cmd_browser,
         'finish': cmd_finish, 'handoff': cmd_handoff, 'reports': cmd_reports, 'priority': cmd_priority, 'feature': cmd_seq, 'tick': cmd_tick,
-        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'schedule': cmd_schedule, 'brain': cmd_brain, 'waive': cmd_waive, 'digest': cmd_digest,
+        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'schedule': cmd_schedule, 'brain': cmd_brain, 'context': cmd_context, 'waive': cmd_waive, 'digest': cmd_digest,
         'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills,
         'statusline': cmd_statusline, 'hook-prompt': cmd_hook_prompt, 'hook-stop': cmd_hook_stop, 'hook-notify': cmd_hook_notify,
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,

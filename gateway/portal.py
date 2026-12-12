@@ -1,0 +1,1019 @@
+"""主站页面（单页，内联 CSS/JS，不依赖外部资源）与提示页。手机优先布局。"""
+import html
+import json
+
+SECURITY_HEADERS = [
+    ('Content-Security-Policy', "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                                "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+                                "form-action 'self'"),
+    ('X-Frame-Options', 'DENY'),
+    ('X-Content-Type-Options', 'nosniff'),
+    ('Referrer-Policy', 'same-origin'),
+    ('Cache-Control', 'no-store'),
+]
+
+
+def framed_headers(main_origin, referrer=None):
+    """设备子域名上网关自己出的页面（进入页、离线 / 无权限提示）：只允许主站统一界面嵌入，不再整体禁嵌。"""
+    out = []
+    for k, v in SECURITY_HEADERS:
+        if k == 'X-Frame-Options':
+            continue
+        if k == 'Content-Security-Policy':
+            v = v.replace("frame-ancestors 'none'", f"frame-ancestors 'self' {main_origin}")
+        if k == 'Referrer-Policy' and referrer:
+            v = referrer
+        out.append((k, v))
+    return out
+
+
+def app_headers(frame_src):
+    """统一界面 /app：自己仍不许被嵌；只许嵌本网关的设备页。"""
+    return [(k, v.replace("connect-src 'self';", f"connect-src 'self'; frame-src {frame_src};"))
+            if k == 'Content-Security-Policy' else (k, v) for k, v in SECURITY_HEADERS]
+
+STYLE = """
+:root{--bg:#f6f5f2;--card:#fff;--ink:#1f2328;--mute:#6b7280;--line:#e5e2dc;--acc:#2f6f5e;--bad:#b42318;--ok:#17803d}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","Helvetica Neue",sans-serif;
+background:var(--bg);color:var(--ink)}a{color:var(--acc)}
+header{display:flex;align-items:center;gap:10px;padding:12px 16px;background:var(--card);border-bottom:1px solid var(--line);
+position:sticky;top:0;z-index:2}header b{font-size:16px}header .sp{flex:1}header .who{color:var(--mute);font-size:13px}
+main{max-width:960px;margin:0 auto;padding:16px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px;margin-bottom:12px}
+.narrow{max-width:380px;margin:40px auto}
+h2{font-size:17px;margin:0 0 12px}h3{font-size:15px;margin:16px 0 8px}
+label{display:block;font-size:13px;color:var(--mute);margin:10px 0 4px}
+input,select{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:8px;font-size:15px;background:#fff}
+input[type=checkbox]{width:auto}
+button{padding:9px 14px;border-radius:8px;border:1px solid var(--line);background:#fff;font-size:14px;cursor:pointer}
+button.pri{background:var(--acc);color:#fff;border-color:var(--acc)}button.bad{color:var(--bad)}
+button.sm{padding:5px 10px;font-size:13px}button:disabled{opacity:.5}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}.row>*{flex:0 0 auto}.grow{flex:1 1 160px!important}
+.tabs{display:flex;gap:6px;overflow-x:auto;margin-bottom:12px}.tabs button{white-space:nowrap}
+.tabs button.on{background:var(--ink);color:#fff;border-color:var(--ink)}
+.devs{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:12px}
+.dev{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;display:flex;flex-direction:column;gap:6px}
+.dev .nm{font-weight:600;font-size:16px}.dev .host{color:var(--mute);font-size:12px;word-break:break-all}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;background:#bbb}.dot.on{background:var(--ok)}
+.tag{display:inline-block;font-size:12px;padding:1px 8px;border-radius:10px;background:#eef2f0;color:var(--acc);margin-right:4px}
+.tag.mute{background:#f1f1f1;color:var(--mute)}.tag.bad{background:#fdecea;color:var(--bad)}
+.err{color:var(--bad);font-size:13px;min-height:18px;margin-top:8px}.ok{color:var(--ok)}
+.mute{color:var(--mute);font-size:13px}.mono{font-family:ui-monospace,Menlo,monospace;font-size:13px;word-break:break-all}
+.secret{background:#f4f4f2;border:1px dashed var(--line);border-radius:8px;padding:10px;margin:8px 0}
+table{width:100%;border-collapse:collapse;font-size:13px}td,th{padding:6px 4px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
+.list .item{border-bottom:1px solid var(--line);padding:10px 0}.list .item:last-child{border-bottom:0}
+@media (max-width:600px){main{padding:10px}.narrow{margin:16px auto}.hide-sm{display:none}}
+"""
+
+SCRIPT = r"""
+const $ = (s, el=document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt = t => t ? new Date(t*1000).toLocaleString() : '—';
+const ago = t => { if(!t) return '从未'; const s = Date.now()/1000 - t; if (s < 90) return '刚刚';
+  if (s < 3600) return Math.round(s/60)+' 分钟前'; if (s < 86400) return Math.round(s/3600)+' 小时前'; return Math.round(s/86400)+' 天前'; };
+const PERM = {read:'只读', control:'可控制'}, ROLE = {admin:'管理员', member:'开发者', guest:'访客'};
+const ACT = {login:'登录', register:'自助注册', register_fail:'注册失败', register_locked:'注册被限流', login_fail:'登录失败', login_totp_fail:'验证码错误', login_locked:'登录被锁定', login_inactive:'停用账号登录',
+  logout:'退出', logout_all:'全部退出', password_change:'改密码', totp_enable:'开启二次验证', totp_disable:'关闭二次验证',
+  guest_redeem:'访客注册', open_denied:'打开设备被拒', user_create:'建账号', user_update:'改账号', user_delete:'删账号', user_kick:'踢下线',
+  device_create:'加设备', device_update:'改设备', device_code:'生成设备码', device_delete:'删设备', device_register:'设备注册',
+  device_register_fail:'设备注册失败', device_connect_fail:'设备密钥无效', device_online:'设备上线', device_offline:'设备离线',
+  device_enter:'进入设备', grant_set:'授权', grant_delete:'收回授权', guest_link_create:'建访客链接', guest_link_revoke:'撤销访客链接',
+  proxy:'远程操作', proxy_denied:'越权访问', proxy_blocked:'拦截危险操作'};
+let ME = null, TAB = 'devices', DEVS = [], timer = null, PORTS = false;
+
+async function api(path, body, method) {
+  const opt = {method: method || (body === undefined ? 'GET' : 'POST'), headers: {}, credentials: 'same-origin'};
+  if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
+  const r = await fetch(path, opt);
+  let data = {}; try { data = await r.json(); } catch (e) {}
+  if (!r.ok) { const e = new Error(data.error || ('HTTP ' + r.status)); e.status = r.status; e.data = data; throw e; }
+  return data;
+}
+function view(html) { $('#app').innerHTML = html; }
+function header() {
+  $('#who').textContent = ME ? `${ME.username} · ${ROLE[ME.role]||ME.role}` : '';
+  $('#logout').hidden = !ME;
+}
+function confirmBtn(btn, fn) {           // 两次点击确认，不弹系统对话框
+  if (btn.dataset.armed) { fn(); return; }
+  btn.dataset.armed = 1; const t = btn.textContent; btn.textContent = '再点一次确认';
+  setTimeout(() => { delete btn.dataset.armed; btn.textContent = t; }, 3000);
+}
+
+// ---------- 登录 ----------
+let CAN_REG = true;
+function registerView() {
+  ME = null; header();
+  view(`<div class="card narrow"><h2>注册账号</h2>
+  <p class="mute">输入用户名和密码即可注册。新账号是「访客」：看不到任何麻薯，等开发者或管理员给你分配访问权限。</p>
+  <form id="rf"><label>用户名（2–64 位字母、数字和 _ . @ -）</label><input name="username" autocomplete="username" autocapitalize="off" required>
+  <label>密码</label><input name="password" type="password" autocomplete="new-password" required>
+  <label>再输一次密码</label><input name="password2" type="password" autocomplete="new-password" required>
+  <div class="err" id="rerr"></div><button class="pri" style="width:100%">注册并进入</button></form>
+  <p class="mute" style="margin-top:12px">已有账号？<a href="#" id="tologin">去登录</a></p></div>`);
+  $('#tologin').onclick = ev => { ev.preventDefault(); loginView(); };
+  $('#rf').onsubmit = async ev => {
+    ev.preventDefault(); const b = Object.fromEntries(new FormData(ev.target));
+    if (b.password !== b.password2) { $('#rerr').textContent = '两次输入的密码不一致'; return; }
+    delete b.password2;
+    try { await api('/auth/register', b); await boot(); } catch (e) { $('#rerr').textContent = e.message; }
+  };
+}
+function loginView(msg) {
+  ME = null; header();
+  view(`<div class="card narrow"><h2>登录麻薯远程</h2>
+  <form id="lf"><label>用户名</label><input name="username" autocomplete="username" autocapitalize="off" required>
+  <label>密码</label><input name="password" type="password" autocomplete="current-password" required>
+  <div id="totpBox" hidden><label>二次验证码（验证器 App 里的 6 位数字）</label>
+  <input name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="8"></div>
+  <div class="err" id="lerr">${esc(msg||'')}</div><button class="pri" style="width:100%">登录</button></form>
+  ${CAN_REG ? '<p class="mute" style="margin-top:12px">没有账号？<a href="#" id="toreg">注册</a></p>' : ''}</div>`);
+  if ($('#toreg')) $('#toreg').onclick = ev => { ev.preventDefault(); registerView(); };
+  $('#lf').onsubmit = async ev => {
+    ev.preventDefault(); const f = new FormData(ev.target); const b = Object.fromEntries(f);
+    try { await api('/auth/login', b); await boot(); }
+    catch (e) { if (e.data && e.data.need_totp) { $('#totpBox').hidden = false; $('input[name=totp]').focus(); }
+      $('#lerr').textContent = e.message; }
+  };
+}
+
+// ---------- 访客链接 ----------
+async function guestView(token) {
+  let info; try { info = await api('/auth/guest/' + encodeURIComponent(token)); }
+  catch (e) { view(`<div class="card narrow"><h2>访客链接</h2><p class="err">${esc(e.message)}</p><a href="/">去登录</a></div>`); return; }
+  if (!info.usable) { view(`<div class="card narrow"><h2>访客链接</h2><p class="err">这个链接已过期、已撤销或已用完。</p>
+    <p class="mute">已经用这个链接建过账号的，可以 <a href="/">直接登录</a>。</p></div>`); return; }
+  view(`<div class="card narrow"><h2>访客邀请</h2>
+  <p class="mute">可访问：${info.devices.map(d=>`<span class="tag">${esc(d)}</span>`).join('')}<br>
+  权限：${PERM[info.perm]} · 有效期到 ${fmt(info.expires)}</p>
+  <form id="gf"><label>给自己起个用户名</label><input name="username" autocapitalize="off" required>
+  <label>设置密码</label><input name="password" type="password" autocomplete="new-password" required>
+  <div class="err" id="gerr"></div><button class="pri" style="width:100%">创建访客账号并进入</button></form></div>`);
+  $('#gf').onsubmit = async ev => {
+    ev.preventDefault(); const b = Object.fromEntries(new FormData(ev.target)); b.token = token;
+    try { await api('/auth/guest/redeem', b); history.replaceState(null, '', '/'); await boot(); }
+    catch (e) { $('#gerr').textContent = e.message; }
+  };
+}
+
+// ---------- 强制开启 TOTP ----------
+function totpBlock(id) {
+  return `<div id="${id}"><button class="pri" data-act="totp-setup">生成二次验证密钥</button></div>`;
+}
+async function totpSetup(box, done) {
+  const r = await api('/auth/totp/setup', {});
+  const grouped = r.secret.replace(/(.{4})/g, '$1 ').trim();
+  box.innerHTML = `<p class="mute">在验证器 App（Google Authenticator、1Password、微软验证器等）里选「手动输入密钥」，填下面这串：</p>
+  <div class="secret mono">${esc(grouped)}</div><details><summary class="mute">otpauth 链接</summary>
+  <div class="mono">${esc(r.uri)}</div></details><label>输入 App 里显示的 6 位验证码确认</label>
+  <div class="row"><input class="grow" id="tc" inputmode="numeric" maxlength="8"><button class="pri" id="tcb">确认开启</button></div>
+  <div class="err" id="terr"></div>`;
+  $('#tcb').onclick = async () => { try { await api('/auth/totp/confirm', {code: $('#tc').value}); done(); }
+    catch (e) { $('#terr').textContent = e.message; } };
+}
+function mustTotpView() {
+  view(`<div class="card narrow"><h2>先开启二次验证</h2>
+  <p class="mute">管理员和开发者账号必须开启二次验证（TOTP）后才能使用设备。</p>${totpBlock('mt')}</div>`);
+  $('#mt button').onclick = () => totpSetup($('#mt'), boot).catch(e => alertBox(e.message));
+}
+function alertBox(msg) { const el = $('#toast'); el.textContent = msg; el.hidden = false; setTimeout(() => el.hidden = true, 4000); }
+
+// ---------- 主界面 ----------
+function shell() {
+  const tabs = [['devices','设备']];
+  if (ME.role !== 'guest') tabs.push(['mydev','我的设备'], ['links','访客链接']);
+  if (ME.role === 'admin') tabs.push(['users','账号'], ['audit','审计']);
+  tabs.push(['me','个人设置']);
+  view(`<div class="tabs"><button onclick="location.href='/app'">← 统一界面</button>${tabs.map(([k,n])=>`<button data-tab="${k}" class="${TAB===k?'on':''}">${n}</button>`).join('')}</div>
+  <div id="pane"></div>`);
+  document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => { TAB = b.dataset.tab; shell(); });
+  ({devices: devicesPane, mydev: myDevicesPane, users: usersPane, links: linksPane, audit: auditPane, me: mePane}[TAB] || devicesPane)()
+    .catch(e => { if (e.status === 401) loginView('登录已过期，请重新登录'); else $('#pane').innerHTML = `<p class="err">${esc(e.message)}</p>`; });
+}
+
+async function openDevice(name, sameTab) {
+  const w = sameTab ? null : window.open('', '_blank');
+  try { const r = await api(`/api/devices/${encodeURIComponent(name)}/open`, {});
+    if (w) { w.opener = null; w.location = r.url; } else location.href = r.url; }
+  catch (e) { if (w) w.close(); alertBox(e.message); }
+}
+
+function devCard(d) {
+  return `<div class="dev">
+    <div class="nm"><span class="dot ${d.online?'on':''}"></span>${esc(d.label || d.name)}</div>
+    <div class="host">${esc(d.url.replace(/^https?:\/\//,''))}</div>
+    <div><span class="tag ${d.online?'':'mute'}">${d.online?'在线':'离线 · '+ago(d.last_seen)}</span><span class="tag mute">${d.mine?'我的':PERM[d.perm]}</span>
+    ${d.mine?'':`<span class="mute">来自 ${esc(d.owner)}</span>`}</div>
+    <div class="row" style="margin-top:6px"><button class="pri sm" data-open="${esc(d.name)}">打开</button></div></div>`;
+}
+
+async function devicesPane() {
+  const p = $('#pane');
+  const r = await api('/api/devices'); DEVS = r.devices;
+  if (!p.isConnected) return;
+  const mine = DEVS.filter(d => d.mine), shared = DEVS.filter(d => !d.mine);
+  if (!DEVS.length) { p.innerHTML = `<div class="card"><p class="mute">还没有可访问的设备。${ME.role!=='guest'?'到「我的设备」里绑定一台开着麻薯的电脑，或者请别人把设备分享给你。':'你现在是访客，请把用户名（'+esc(ME.username)+'）告诉设备的主人，请TA在「我的设备」里把麻薯分享给你。'}</p></div>`; return; }
+  p.innerHTML = (mine.length ? `<h3>我的设备</h3><div class="devs">${mine.map(devCard).join('')}</div>` : '') +
+    (shared.length ? `<h3>分享给我的</h3><div class="devs">${shared.map(devCard).join('')}</div>` : '') +
+    `<p class="mute">每台设备在独立的${PORTS?'端口':'子域名'}里打开，可以同时开多台互不干扰。</p>`;
+  p.querySelectorAll('[data-open]').forEach(b => b.onclick = () => openDevice(b.dataset.open));
+  clearTimeout(timer); timer = setTimeout(() => { if (TAB === 'devices' && ME) devicesPane().catch(()=>{}); }, 15000);
+}
+
+async function myDevicesPane() {
+  const p = $('#pane');
+  const d = await api('/api/my/devices');
+  if (!p.isConnected) return;
+  const status = x => `<span class="dot ${x.online?'on':''}"></span><b>${esc(x.label || x.name)}</b>${x.label?`<span class="mute">${esc(x.name)}</span>`:''}
+    ${x.registered?'':'<span class="tag mute">未注册</span>'}${x.disabled?'<span class="tag bad">已停用</span>':''}
+    <span class="mute">${x.online?'在线':'最后在线 '+ago(x.last_seen)}</span>`;
+  p.innerHTML = `<div class="card"><h2>绑定一台设备</h2>
+    <p class="mute">在要接入的电脑（开着麻薯）上执行生成的命令即可绑定到你的账号。${PORTS?'每台设备分到一个独立端口（地址在设备列表里），':`设备名会成为子域名（例如 studio → studio.${esc(location.hostname)}），`}设备名只能用小写字母、数字和 -。</p>
+    <form id="df" class="row"><input class="grow" name="name" placeholder="设备名，如 studio" autocapitalize="off" required>
+    <input class="grow" name="label" placeholder="麻薯名字（可选），如 工作室 Mac" maxlength="60"><button class="pri">生成绑定命令</button></form>
+    <p class="mute">一台设备只对应一个麻薯，有自己的连接密钥；名字会显示在设备列表、分享和访客页里，没填就显示设备名。</p>
+    <div class="err" id="derr"></div><div id="dcode"></div></div>
+  <div class="card list"><h2>我的设备</h2>${d.devices.map(x => `<div class="item" data-did="${x.id}">
+    <div class="row">${status(x)}</div>
+    <div class="mute" style="margin:6px 0">分享给：${x.shares.map(s => `<span class="tag">${esc(s.username)} · ${PERM[s.perm]}
+      <a href="#" data-unshare="${s.user_id}" title="取消分享">×</a></span>`).join('') || '还没分享给任何人'}</div>
+    <div class="row"><input class="grow" data-suser placeholder="对方用户名" autocapitalize="off">
+      <select data-sperm style="width:auto"><option value="read">只读</option><option value="control">可控制</option></select>
+      <button class="sm pri" data-act="share">分享</button></div>
+    <div class="row" style="margin-top:6px"><input class="grow" data-label value="${esc(x.label)}" placeholder="麻薯名字（留空显示设备名）" maxlength="60">
+      <button class="sm" data-act="rename">保存名字</button></div>
+    <div class="row" style="margin-top:6px"><button class="sm" data-act="code">重新绑定（新命令）</button>
+    <button class="sm" data-act="toggle">${x.disabled?'启用':'停用'}</button><button class="sm bad" data-act="del">删除</button></div>
+    <div data-code></div></div>`).join('') || '<p class="mute">还没有绑定设备</p>'}</div>
+  ${ME.role==='admin' && d.others.length ? `<div class="card list"><h2>其他人的设备（管理员）</h2>
+    <p class="mute">管理员只能停用或删除，不能访问或替主人分享。</p>${d.others.map(x => `<div class="item" data-did="${x.id}" data-other>
+    <div class="row">${status(x)}<span class="tag mute">主人 ${esc(x.owner)}</span></div>
+    <div class="row" style="margin-top:6px"><button class="sm" data-act="toggle">${x.disabled?'启用':'停用'}</button>
+    <button class="sm bad" data-act="del">删除</button></div></div>`).join('')}</div>` : ''}`;
+  const showCode = (el, r) => el.innerHTML = `<div class="secret"><div class="mute">1 小时内有效、只能用一次。在那台电脑的麻薯目录里执行：</div>
+    <div class="mono">${esc(r.command)}</div></div>`;
+  $('#df').onsubmit = async ev => { ev.preventDefault();
+    try { const r = await api('/api/my/devices', Object.fromEntries(new FormData(ev.target))); await myDevicesPane(); showCode($('#dcode'), r); }
+    catch (e) { $('#derr').textContent = e.message; } };
+  p.querySelectorAll('[data-did]').forEach(item => {
+    const id = item.dataset.did;
+    item.querySelectorAll('[data-unshare]').forEach(a => a.onclick = async ev => { ev.preventDefault();
+      await api(`/api/my/devices/${id}/shares/delete`, {user_id: +a.dataset.unshare}).catch(e => alertBox(e.message)); myDevicesPane(); });
+    item.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
+      try {
+        if (b.dataset.act === 'share') { await api(`/api/my/devices/${id}/shares`, {username: $('[data-suser]', item).value.trim(), perm: $('[data-sperm]', item).value}); return myDevicesPane(); }
+        if (b.dataset.act === 'rename') { await api(`/api/my/devices/${id}`, {label: $('[data-label]', item).value.trim()}); alertBox('名字已保存'); return myDevicesPane(); }
+        if (b.dataset.act === 'code') return showCode($('[data-code]', item), await api(`/api/my/devices/${id}/code`, {}));
+        if (b.dataset.act === 'toggle') { await api(`/api/my/devices/${id}`, {disabled: b.textContent === '停用'}); return myDevicesPane(); }
+        if (b.dataset.act === 'del') return confirmBtn(b, async () => { await api(`/api/my/devices/${id}`, undefined, 'DELETE').catch(e => alertBox(e.message)); myDevicesPane(); });
+      } catch (e) { alertBox(e.message); }
+    });
+  });
+}
+
+async function usersPane() {
+  const p = $('#pane');
+  const u = await api('/api/admin/users');
+  if (!p.isConnected) return;
+  $('#pane').innerHTML = `<div class="card"><h2>新建账号</h2><form id="uf" class="row">
+    <input class="grow" name="username" placeholder="用户名" autocapitalize="off" required>
+    <input class="grow" name="password" type="password" placeholder="初始密码" autocomplete="new-password" required>
+    <select name="role" style="width:auto"><option value="guest">访客</option><option value="member" selected>开发者</option><option value="admin">管理员</option></select>
+    <button class="pri">创建</button></form><div class="err" id="uerr"></div>
+    <p class="mute">身份只有管理员能改：访客（自助注册默认，只能看到被分配的设备）、开发者（能绑定自己的麻薯、分配给别人）、管理员。
+    设备的访问权限由设备主人分配。</p></div>
+  <div class="card list">${u.users.map(x => `<div class="item" data-uid="${x.id}">
+    <div class="row"><b>${esc(x.username)}</b>${x.id!==ME.id?`<select data-role style="width:auto;padding:3px 8px">${['guest','member','admin'].map(r=>`<option value="${r}" ${r===x.role?'selected':''}>${ROLE[r]}</option>`).join('')}</select>`:`<span class="tag">${ROLE[x.role]}</span>`}
+    ${x.totp_enabled?'<span class="tag">TOTP</span>':''}${x.active?'':'<span class="tag bad">'+(x.disabled?'已停用':'已失效')+'</span>'}
+    <span class="mute">${x.sessions} 个登录${x.note?' · '+esc(x.note):''}</span></div>
+    <div class="mute" style="margin:4px 0">${x.owned.length?'拥有：'+x.owned.map(n=>`<span class="tag">${esc(n)}</span>`).join(''):''}
+      ${x.grants.length?' 可访问：'+x.grants.map(g=>`<span class="tag mute">${esc(g.device)} · ${PERM[g.perm]}</span>`).join(''):''}
+      ${!x.owned.length && !x.grants.length ? '没有设备' : ''}</div>
+    <div class="row">${x.id!==ME.id?`<button class="sm" data-act="kick">踢下线</button>
+      <button class="sm" data-act="toggle">${x.disabled?'启用':'停用'}</button>
+      <button class="sm" data-act="pw">重置密码</button>${x.totp_enabled?'<button class="sm" data-act="rtotp">重置 TOTP</button>':''}
+      <button class="sm bad" data-act="del" title="名下设备会一起删除">删除</button>`:'<span class="mute">（你自己）</span>'}</div></div>`).join('')}</div>`;
+  $('#uf').onsubmit = async ev => { ev.preventDefault();
+    try { await api('/api/admin/users', Object.fromEntries(new FormData(ev.target))); shell(); } catch (e) { $('#uerr').textContent = e.message; } };
+  document.querySelectorAll('[data-uid]').forEach(item => {
+    const uid = item.dataset.uid;
+    const rs = $('[data-role]', item);
+    if (rs) rs.onchange = async () => { try { await api(`/api/admin/users/${uid}`, {role: rs.value}); alertBox('身份已改，对方需要重新登录'); shell(); }
+      catch (e) { alertBox(e.message); shell(); } };
+    item.querySelectorAll('[data-act]').forEach(b => b.onclick = async () => {
+      const act = b.dataset.act, run = async fn => { try { await fn(); shell(); } catch (e) { alertBox(e.message); } };
+      if (act === 'kick') return run(() => api(`/api/admin/users/${uid}/kick`, {}));
+      if (act === 'toggle') return run(() => api(`/api/admin/users/${uid}`, {disabled: b.textContent === '停用'}));
+      if (act === 'rtotp') return confirmBtn(b, () => run(() => api(`/api/admin/users/${uid}`, {reset_totp: true})));
+      if (act === 'del') return confirmBtn(b, () => run(() => api(`/api/admin/users/${uid}`, undefined, 'DELETE')));
+      if (act === 'pw') { const row = b.parentElement; if ($('[data-npw]', row)) return;
+        row.insertAdjacentHTML('beforeend', `<input data-npw type="password" placeholder="新密码" class="grow" autocomplete="new-password"><button class="sm pri" data-pwok>保存</button>`);
+        $('[data-pwok]', row).onclick = () => run(() => api(`/api/admin/users/${uid}`, {password: $('[data-npw]', row).value})); }
+    });
+  });
+}
+
+async function linksPane() {
+  const p = $('#pane');
+  const [l, d] = await Promise.all([api('/api/my/guest-links'), api('/api/my/devices')]);
+  if (!p.isConnected) return;
+  $('#pane').innerHTML = `<div class="card"><h2>生成访客链接</h2>
+    <p class="mute">给没有账号的人临时访问你的设备：对方打开链接自己设个密码就能用，到期或撤销后立即失效。</p><form id="lf2">
+    <label>可访问的设备（只能选你自己的）</label><div class="row">${d.devices.map(x => `<label class="row" style="margin:0;color:inherit">
+      <input type="checkbox" name="dev" value="${x.id}"> ${esc(x.name)}</label>`).join('') || '<span class="mute">先在「我的设备」里绑定设备</span>'}</div>
+    <div class="row"><div class="grow"><label>权限</label><select name="perm"><option value="read">只读</option><option value="control">可控制</option></select></div>
+    <div class="grow"><label>有效期（小时）</label><input name="ttl_hours" type="number" value="24" min="1" max="2160"></div>
+    <div class="grow"><label>可用次数（能建几个访客账号）</label><input name="max_uses" type="number" value="1" min="1" max="100"></div></div>
+    <label>备注</label><input name="label" placeholder="给谁的">
+    <div class="err" id="lerr2"></div><button class="pri">生成</button></form><div id="lurl"></div></div>
+  <div class="card list">${l.links.map(x => `<div class="item"><div class="row"><b>#${x.id}</b><span class="mute">${esc(x.label)}</span>
+    ${x.usable?'<span class="tag">可用</span>':`<span class="tag mute">${x.revoked?'已撤销':(x.expires*1000<Date.now()?'已过期':'已用完')}</span>`}
+    <span class="tag mute">${PERM[x.perm]}</span>${x.creator!==ME.username?`<span class="mute">由 ${esc(x.creator)} 发出</span>`:''}</div>
+    <div class="mute">设备：${x.device_names.map(esc).join('、')} · 已用 ${x.uses}/${x.max_uses} · 到期 ${fmt(x.expires)}
+    ${x.guests.length?'<br>访客：'+x.guests.map(esc).join('、'):''}</div>
+    ${x.revoked?'':`<button class="sm bad" data-revoke="${x.id}">撤销（访客立即失效）</button>`}</div>`).join('') || '<p class="mute">还没有访客链接</p>'}</div>`;
+  $('#lf2').onsubmit = async ev => { ev.preventDefault(); const f = new FormData(ev.target);
+    const b = {devices: f.getAll('dev').map(Number), perm: f.get('perm'), ttl_hours: +f.get('ttl_hours'), max_uses: +f.get('max_uses'), label: f.get('label')};
+    try { const r = await api('/api/my/guest-links', b); await linksPane();
+      $('#lurl').innerHTML = `<div class="secret"><div class="mute">链接只显示这一次，复制发给访客：</div><div class="mono">${esc(r.url)}</div></div>`;
+    } catch (e) { $('#lerr2').textContent = e.message; } };
+  document.querySelectorAll('[data-revoke]').forEach(b => b.onclick = () => confirmBtn(b, async () => {
+    await api(`/api/my/guest-links/${b.dataset.revoke}/revoke`, {}).catch(e => alertBox(e.message)); shell(); }));
+}
+
+async function auditPane() {
+  const p = $('#pane');
+  const r = await api('/api/admin/audit?limit=200');
+  if (!p.isConnected) return;
+  $('#pane').innerHTML = `<div class="card" style="overflow-x:auto"><table><tr><th>时间</th><th>动作</th><th>用户</th>
+    <th class="hide-sm">IP</th><th>设备</th><th>详情</th></tr>${r.audit.map(a => `<tr><td>${fmt(a.ts)}</td><td>${esc(ACT[a.action]||a.action)}</td>
+    <td>${esc(a.user)}</td><td class="hide-sm">${esc(a.ip)}</td><td>${esc(a.device)}</td><td>${esc([a.detail, a.status && a.status !== 200 ? a.status : ''].filter(Boolean).join(' · '))}</td></tr>`).join('')}</table></div>`;
+}
+
+async function mePane() {
+  $('#pane').innerHTML = `<div class="card"><h2>修改密码</h2><form id="pf">
+    <label>原密码</label><input name="old" type="password" autocomplete="current-password" required>
+    <label>新密码</label><input name="new" type="password" autocomplete="new-password" required>
+    <div class="err" id="perr"></div><button class="pri">保存</button></form></div>
+  ${ME.role === 'guest' ? '' : `<div class="card"><h2>二次验证</h2>${ME.totp_enabled ? `<p class="ok">已开启</p>${!ME.totp_required?`<div class="row">
+    <input class="grow" id="dpw" type="password" placeholder="输入密码关闭"><button class="sm bad" id="tdis">关闭</button></div>`:'<p class="mute">你的身份必须开启二次验证，不能关闭。</p>'}`
+    : `<p class="mute">${ME.totp_required?'你的身份必须开启二次验证。':'可选。'}开启后登录要多输一次验证器 App 里的 6 位数字。</p>${totpBlock('ts')}`}</div>`}
+  <div class="card"><h2>登录设备</h2><p class="mute">退出所有地方的登录（包括已经打开的设备页面）。</p><button class="bad" id="lall">全部退出</button></div>`;
+  $('#pf').onsubmit = async ev => { ev.preventDefault();
+    try { await api('/auth/password', Object.fromEntries(new FormData(ev.target))); ev.target.reset(); alertBox('密码已修改，其他登录已退出'); }
+    catch (e) { $('#perr').textContent = e.message; } };
+  if ($('#ts button')) $('#ts button').onclick = () => totpSetup($('#ts'), boot).catch(e => alertBox(e.message));
+  if ($('#tdis')) $('#tdis').onclick = async () => { try { await api('/auth/totp/disable', {password: $('#dpw').value}); boot(); } catch (e) { alertBox(e.message); } };
+  $('#lall').onclick = b => confirmBtn(b.target, async () => { await api('/auth/logout-all', {}); loginView(); });
+}
+
+async function boot() {
+  const m = location.pathname.match(/^\/guest\/([A-Za-z0-9_-]+)/);
+  try { const r = await api('/auth/me'); ME = r.user; PORTS = r.route_by === 'port'; header();
+    if (r.must_totp) return mustTotpView();
+    const open = new URLSearchParams(location.search).get('open');
+    if (open) { history.replaceState(null, '', '/');
+      // 防循环：同一台设备 20 秒内被弹回来第二次，说明设备页的登录 cookie 没生效，停下来提示
+      const k = 'mg_open_' + open, last = +sessionStorage.getItem(k) || 0;
+      if (Date.now() - last > 20000) { sessionStorage.setItem(k, Date.now()); return openDevice(open, true); }
+      sessionStorage.removeItem(k);
+      alertBox('进入设备失败：浏览器没有保存设备页的登录状态（检查是否禁用了 cookie）'); }
+    if (m) history.replaceState(null, '', '/');
+    const tabq = new URLSearchParams(location.search).get('tab');      // 设备页右上角账号入口：/?tab=me
+    if (tabq && ['devices','mydev','links','users','audit','me'].includes(tabq)) { TAB = tabq; history.replaceState(null, '', '/'); }
+    else if (!m) return location.replace('/app');      // 登录后默认进统一界面；这里的卡片页作管理页（/?tab=…）
+    shell();
+  } catch (e) { if (e.data && e.data.allow_register === false) CAN_REG = false;
+    if (m) return guestView(m[1]); loginView(); }
+}
+document.addEventListener('DOMContentLoaded', () => {
+  $('#logout').onclick = async () => { await api('/auth/logout', {}).catch(()=>{}); loginView(); };
+  boot();
+});
+"""
+
+PAGE = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="same-origin"><title>麻薯远程</title><style>{STYLE}</style></head>
+<body><header><b>麻薯远程</b><span class="sp"></span><span class="who" id="who"></span>
+<button class="sm" id="logout" hidden>退出</button></header>
+<main id="app"><p class="mute">加载中…</p></main>
+<div id="toast" hidden style="position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1f2328;color:#fff;
+padding:10px 16px;border-radius:8px;font-size:14px;max-width:90vw"></div>
+<script>{SCRIPT}</script></body></html>"""
+
+
+def message_page(title, text, main_origin):
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)} · 麻薯远程</title>
+<style>{STYLE}</style></head><body><header><b>麻薯远程</b></header><main><div class="card narrow">
+<h2>{html.escape(title)}</h2><p>{html.escape(text)}</p><p><a href="{html.escape(main_origin if main_origin.endswith('/app') else main_origin + '/')}" target="_top">回到主站</a></p></div></main></body></html>"""
+
+
+# 统一界面打开设备时 iframe 地址是 /__gw/enter?t=…&embed=1#/chat/<频道>：hash 不发给服务器，这里原样带到 /，深链到对应位置。
+# embed=1 且确实在框架里（设备页只许主站嵌，见 device_frame_headers）时，把主站 origin 记进本标签页的 sessionStorage：
+# 设备麻薯页据此进入内嵌模式（隐藏自己的侧栏）、只向这个 origin 发切会话通知（#47）。新标签直接打开不带 embed，照常显示侧栏。
+ENTER_TEMPLATE = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>进入设备…</title></head>
+<body style="font:15px -apple-system,sans-serif;color:#6b7280;padding:40px;text-align:center">正在进入…
+<script>try { if (/[?&]embed=1(&|$)/.test(location.search) && window.top !== window.self)
+  sessionStorage.setItem('mashu.gwEmbed', JSON.stringify({origin: __MAIN_ORIGIN__})); else sessionStorage.removeItem('mashu.gwEmbed'); } catch (e) {}
+if (/^#\\/[\\w%./-]*$/.test(location.hash)) location.replace('/' + location.hash); else location.replace('/')</script><noscript><a href="/">继续</a></noscript></body></html>"""
+
+
+def enter_page(main_origin):
+    return ENTER_TEMPLATE.replace('__MAIN_ORIGIN__', json.dumps(main_origin).replace('<', '\\u003c'))
+
+
+ENTER_PAGE = enter_page('')
+
+
+# ---------- 统一界面 /app：左侧 麻薯置顶 / Bots（下挂 worker）/ 工作区 三段 + 搜索、设备筛选、状态胶囊（#48），右侧 iframe 嵌设备麻薯（#45、#47） ----------
+APP_STYLE = """
+html,body{height:100%}body{display:flex;flex-direction:column;overflow:hidden}
+header .menu{display:none}header .cur{color:var(--mute);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.shell{flex:1;display:flex;min-height:0}
+#stage{flex:1;position:relative;min-width:0;background:var(--bg)}
+#stage iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff}
+#stage .note{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}
+#stage .note .card{max-width:420px}
+/* 左侧栏：配色、状态胶囊、mashu-box、seq-row、st-detail 照麻薯网页侧栏（web/style.css）精简一份；结构是 麻薯 / Bots / 工作区 三段（#48） */
+#tree{--side:#f5f2ec;--card:#fff;--card-2:#f4f1eb;--line:#ece7df;--line-strong:#ddd6ca;--text:#27241f;--text-2:#55504a;--muted:#8a857c;
+--faint:#b2aca0;--accent:#d4733f;--accent-soft:rgba(212,115,63,.12);--green:#3e9a5e;--amber:#d1962a;--red:#cf4b3a;--blue:#4a80b8;
+--purple:#8a6fb0;--hover:rgba(36,34,28,.045);--shadow-card:0 1px 2px rgba(36,34,28,.06),0 1px 1px rgba(36,34,28,.03);
+width:320px;flex:0 0 320px;display:flex;flex-direction:column;min-height:0;background:var(--side);border-right:1px solid var(--line);
+color:var(--text);font-size:13.5px}
+#tree button{font:inherit}
+.gs-top{flex:none;padding:10px 0 0}
+.side-tools{display:flex;gap:6px;padding:0 10px 8px}
+.side-tools input{flex:1;min-width:0;width:auto;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:7px 10px;font-size:13px;outline:none}
+.side-tools input:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft)}
+.side-tools select{display:none;width:auto;flex:none;padding:6px 8px;font-size:13px;border-radius:8px;border-color:var(--line)}
+.status-board{display:flex;flex:none;gap:4px;padding:0 8px 8px;border-bottom:1px solid var(--line);overflow-x:auto;scrollbar-width:thin}
+.fcap{display:inline-flex;flex:none;align-items:center;gap:3px;height:27px;padding:0 6px;border-radius:7px;border:1px solid var(--line);
+background:var(--card);font-size:11.5px;color:var(--text-2);white-space:nowrap;cursor:pointer}
+.fcap b{font-weight:500;color:var(--faint);font-variant-numeric:tabular-nums}.fcap:hover{border-color:var(--line-strong)}
+.fcap.on{background:var(--text);border-color:var(--text);color:var(--card)}.fcap.on b{color:rgba(255,255,255,.7)}
+.fcap.f-need:not(.zero):not(.on){color:var(--accent);border-color:color-mix(in srgb,var(--accent) 35%,var(--line))}
+.fcap.f-need:not(.zero):not(.on) b{color:var(--accent);font-weight:700}
+#list{flex:1;overflow-y:auto;padding:4px 8px 16px}
+/* 执行状态统一配色（与麻薯网页一致） */
+.st-approve,.st-followup{--c:var(--amber)}.st-answer,.st-busy{--c:var(--accent)}.st-relay,.st-close_pending{--c:var(--purple)}
+.st-queued{--c:var(--muted)}.st-idle,.st-done{--c:var(--green)}.st-blocked,.st-stuck,.st-apierr{--c:var(--red)}
+.st-off,.st-rest,.st-archived{--c:var(--faint)}.st-waiting{--c:var(--blue)}.st-peer{--c:#0d9488}.st-wait{--c:#8c93a0}
+.sdot{flex:none;display:inline-block;width:7px;height:7px;border-radius:50%;background:var(--c,#c7c7c7)}
+.sdot.st-busy{animation:pulse 1.6s ease-in-out infinite}.sdot.st-stuck,.sdot.st-apierr{animation:pulse 1.2s ease-in-out infinite}
+@keyframes pulse{50%{box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 22%,transparent)}}
+.pill{flex:none;display:inline-flex;align-items:center;height:18px;padding:0 6px;border-radius:5px;font-size:11px;font-weight:500;
+color:var(--c);background:color-mix(in srgb,var(--c) 13%,transparent);white-space:nowrap}
+.pill.st-busy{background:var(--accent);color:#fff;font-weight:600}.pill.st-off,.pill.st-rest{color:var(--muted)}
+.pill.st-approve{color:color-mix(in srgb,var(--amber) 78%,var(--text))}
+.badge{display:inline-block;flex:none;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--accent);color:#fff;
+font-size:11px;line-height:18px;text-align:center;font-weight:600}
+/* 设备筛选（#48）：和状态胶囊同款，离线设备变灰仍可选 */
+.dev-board{display:flex;flex:none;flex-wrap:wrap;gap:4px;padding:0 8px 6px}
+.fcap.dcap.off:not(.on){color:var(--faint);border-style:dashed}
+#tree [hidden]{display:none!important}
+/* 三段：麻薯置顶 / Bots / 工作区 */
+.sec-h{display:flex;align-items:center;gap:6px;padding:12px 8px 5px;color:var(--muted);font-size:11.5px;font-weight:650;letter-spacing:.6px;user-select:none}
+.sec-h b{font-weight:500;color:var(--faint);font-variant-numeric:tabular-nums}
+.sec-h.fold{cursor:pointer;border-radius:7px;margin-top:6px;border-top:1px solid var(--line);border-radius:0;padding-top:12px}
+.sec-h.fold:hover{color:var(--text-2)}
+.car{color:var(--faint);font-size:10px;width:12px;flex:none;text-align:center;transition:transform .15s}.car.open{transform:rotate(90deg)}
+.tag{flex:none;margin:0;font-size:11px;line-height:17px;padding:0 6px;border-radius:4px;background:var(--card-2);color:var(--muted);white-space:nowrap}
+.dv-sub{padding:2px 8px 6px 24px;color:var(--muted);font-size:12px}
+.mashu-top{margin:2px 2px 2px;padding:4px}
+.mashu-top .main-row{padding:9px 8px}
+.mashu-top .av{width:38px;height:38px;font-size:17px}
+.mashu-top .t-line .t{font-size:15px;flex:0 0 auto}
+.mashu-top .row.off{cursor:default}.mashu-top .row.off:hover{background:none}
+.mashu-pick{flex:0 1 auto;min-width:0;max-width:140px;width:auto;margin-left:auto;padding:1px 4px;font-size:11.5px;color:var(--muted);
+background:var(--card-2);border:1px solid var(--line);border-radius:6px;cursor:pointer}
+.mashu-pick:hover{border-color:var(--line-strong);color:var(--text-2)}
+/* bot 卡：比 worker 行醒目（方形头像、大一号字、白底） */
+.bot-card{margin:0 2px 7px;padding:3px;border:1px solid var(--line);border-radius:13px;background:var(--card);box-shadow:var(--shadow-card)}
+.bot-card:hover{border-color:var(--line-strong)}.bot-card.cur{border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+.bot-head{display:flex;flex-direction:column;gap:3px;padding:8px 8px 8px 6px;border-radius:10px;cursor:pointer}
+.bot-head:hover{background:var(--hover)}
+.bot-head.active{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
+.bot-card.open>.bot-head{border-bottom:1px solid var(--line);border-radius:10px 10px 0 0;margin-bottom:3px}
+.bot-card.open>.bot-head.active{border-radius:10px}
+.bh-top{display:flex;align-items:center;gap:6px;min-width:0}
+.bh-top .caret{width:14px;flex:none;color:var(--faint);font-size:10px;text-align:center;transition:transform .15s;padding:2px 0;border-radius:4px}
+.bh-top .caret.open{transform:rotate(90deg)}.bh-top .caret:hover{color:var(--text);background:var(--hover)}
+.bav{position:relative;flex:none;width:24px;height:24px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;
+background:color-mix(in srgb,var(--c,var(--accent)) 15%,var(--card));color:color-mix(in srgb,var(--c,var(--accent)) 80%,var(--text));font-weight:700;font-size:12.5px}
+.bav .sdot{position:absolute;right:-2px;bottom:-2px;box-shadow:0 0 0 2px var(--card)}
+.bh-top .bt{flex:1 1 auto;min-width:0;font-size:14px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bh-sub,.bh-detail{display:flex;align-items:center;gap:6px;padding-left:44px;font-size:11.5px;line-height:1.35;color:var(--muted);min-width:0}
+.bh-sub .bd{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bh-sub .wk{flex:none;margin-left:auto;font-size:11px;color:var(--faint);white-space:nowrap}
+.bh-detail .st-dt{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bh-detail.em .st-dt{color:var(--text-2)}.bh-detail.bad .st-dt{color:var(--red)}
+.bot-card .row.seq-row{border-radius:9px;margin-left:14px}
+.off-dev{opacity:.85}.off-dev .t{font-weight:600;font-size:13px}
+/* 工作区段 */
+.ws{margin:0 2px 2px}
+.ws-row{display:flex;align-items:flex-start;gap:6px;padding:6px 8px 6px 6px;border-radius:9px;cursor:pointer;min-width:0}
+.ws-row:hover{background:var(--hover)}.ws-row .meta{flex:1;min-width:0}.ws-row>.car{margin-top:3px}
+.ws-row .wt{flex:1 1 auto;min-width:0;font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ws-sub{display:flex;align-items:center;gap:6px;margin-top:2px;min-width:0;font-size:11.5px;color:var(--muted)}
+.ws-sub .wd{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ws-sub .wn{flex:none;margin-left:auto;font-size:11px;color:var(--faint);white-space:nowrap}
+.add-bot{flex:none;font-size:11px;line-height:17px;padding:0 6px;border:1px dashed var(--line-strong);border-radius:6px;color:var(--faint);
+cursor:not-allowed;white-space:nowrap}
+.ws-b{padding:0 0 4px 20px}
+.ws-b .row{padding:5px 8px}.ws-b .row .t{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:10px;cursor:pointer;min-width:0;position:relative}
+.row:hover{background:var(--hover)}.row .meta{flex:1;min-width:0}
+.row.active{background:var(--card);box-shadow:var(--shadow-card),inset 3px 0 0 var(--accent)}
+.mashu-box{margin:0 2px 4px;border:1px solid var(--line);background:var(--card);border-radius:12px;box-shadow:var(--shadow-card);padding:3px}
+.mashu-box .row.active{background:var(--accent-soft);box-shadow:none}
+.main-row{padding:7px 8px;gap:10px}.main-row .t{font-weight:650;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.av{flex:none;width:30px;height:30px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;
+background:color-mix(in srgb,var(--accent) 16%,var(--card));color:var(--accent);font-weight:700;font-size:14px}
+.st-line{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin-top:2px;min-width:0}
+.st-line .st-t,.st-dt{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.st-age{flex:none;font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
+.row.seq-row{margin:1px 0;padding:5px 8px 5px 28px;align-items:flex-start;gap:10px}
+.seq-num{position:absolute;left:0;top:7px;width:28px;text-align:center;color:var(--faint);font-size:11px;font-weight:600;line-height:14px;
+font-variant-numeric:tabular-nums}
+.seq-row.active .seq-num{color:var(--muted)}
+.t-line{display:flex;align-items:center;gap:6px;min-width:0}
+.t-line .t{flex:1;min-width:0;font-weight:600;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.st-detail{display:flex;align-items:center;gap:6px;margin-top:2px;font-size:11.5px;line-height:1.35;color:var(--muted);min-width:0}
+.st-detail.dim{color:var(--faint)}
+.st-detail.em,.st-line.em .st-t{color:var(--text-2)}.st-detail.bad,.st-line.bad .st-t{color:var(--red)}
+.where{flex:none;max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--text-2);
+background:var(--card-2);border-radius:4px;padding:0 5px}
+.side-done>summary{list-style:none;cursor:pointer;color:var(--faint);font-size:11.5px;padding:4px 8px 4px 28px}
+.side-done>summary::-webkit-details-marker{display:none}.side-done>summary:hover{color:var(--muted)}
+.empty{padding:16px;color:var(--muted);font-size:13px}
+.foot{padding:12px 8px;font-size:12px;color:var(--muted)}
+.dot.err{background:#d97706}
+#scrim{display:none}
+@media (max-width:760px){
+  header .menu{display:inline-block}
+  #tree{position:fixed;top:0;bottom:0;left:0;z-index:5;width:86vw;max-width:340px;transform:translateX(-102%);transition:transform .2s;
+    box-shadow:2px 0 16px #0002;padding-top:4px}
+  body.drawer #tree{transform:none}
+  body.drawer #scrim{display:block;position:fixed;inset:0;background:#0004;z-index:4}
+  .status-board,.dev-board{display:none}.side-tools{flex-wrap:wrap}.side-tools input{flex:1 1 100%}.side-tools select{display:block;flex:1 1 40%}
+  header{padding:8px 10px;gap:6px}header>b,header .who{display:none}
+  header button,header a{white-space:nowrap;flex:0 0 auto}header .cur{flex:1 1 auto}header .sp{display:none}
+}
+"""
+
+APP_SCRIPT = r"""
+const $ = (s, el=document) => el.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ago = t => { if(!t) return '从未'; const s = Date.now()/1000 - t; if (s < 90) return '刚刚';
+  if (s < 3600) return Math.round(s/60)+' 分钟前'; if (s < 86400) return Math.round(s/3600)+' 小时前'; return Math.round(s/86400)+' 天前'; };
+const PERM = {read:'只读', control:'可控制'}, ROLE = {admin:'管理员', member:'开发者', guest:'访客'};
+// 状态键、文案、筛选分组、排序与麻薯网页 web/app.js 的 ST / ST_TIP / FILTERS / ST_RANK 保持一致（tests/test_gateway_sidebar.py 比对，防漂移）
+const ST = {
+  approve: '待审批', answer: '待回复', relay: '待回复', busy: '执行中', queued: '排队中', waiting: '等后台', peer: '等会话',
+  followup: '收尾后追加中', close_pending: '等结单审核',
+  idle: '空闲', blocked: '阻塞', wait: '等待', done: '已完成', archived: '已归档', off: '空闲', rest: '空闲',
+  stuck: '可能卡住', apierr: 'API 报错',
+};
+const ST_TIP = { blocked: '要你动手才能推进（回卡、外部操作、给指令或授权）', wait: '等别人推进（主脑 / 子脑 / 别的功能 / 外部服务），不需要你动手', relay: '在等子脑回复', queued: '排队等空位', waiting: '等待后台任务完成', peer: '发了点对点消息，在等对方会话回复', off: '还没启动', rest: '会话在休息，有事会自动叫醒',
+  followup: '功能已完成或归档，但仍有会话在运行或被唤起追加修改', close_pending: '已提交结单请求或刚被打回，等结单审核（不自动归档）',
+  stuck: '忙碌中但很久没有任何进展，可能卡住了', apierr: '调用接口报错，麻薯会自动让它继续' };
+const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'answer', 'blocked']], ['busy', '执行中', ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer', 'wait', 'close_pending']],
+  ['idle', '空闲', ['idle', 'off', 'rest']], ['done', '已完成', ['done']]];
+const ST_RANK = { approve: 0, answer: 0, blocked: 1, relay: 2, busy: 2, followup: 2, close_pending: 3, queued: 3, waiting: 3, peer: 3, wait: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
+const MAIN = 'assistant';
+const store = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
+const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d; } catch (e) { return d; } };
+let ME = null, DEVS = [], SEL = load('mg_sel', null), timer = null, FILTER = load('mg_filter', null), Q = '';
+if (!FILTERS.some(f => f[0] === FILTER) || FILTER === 'all') FILTER = null;
+const FRAMES = {};          // 设备名 → iframe：每台设备一个，切换只显隐，不重复登录、不串台
+const CLOSED_PJ = new Set(load('mg_tree_pj_closed', []));    // 收起的 bot：设备名|项目 id（有 worker 的 bot 默认展开）
+const OPEN_DONE = new Set();                                  // 展开了「已完成」折叠的 bot
+// #48：设备筛选、麻薯用哪台设备、工作区段折叠。按网关用户名分键存，同一浏览器换账号不串（boot 里拿到用户后再读）
+let DEVF = null, MASHU = null, WS_OPEN = false, WS_ITEMS = new Set();
+const ukey = k => k + ':' + (ME ? ME.username : '');
+const saveSets = () => { store('mg_tree_pj_closed', [...CLOSED_PJ]); store(ukey('mg_ws_items'), [...WS_ITEMS]); };
+function loadUserPrefs() {
+  DEVF = load(ukey('mg_devf'), null); MASHU = load(ukey('mg_mashu'), null);
+  WS_OPEN = !!load(ukey('mg_ws_open'), false); WS_ITEMS = new Set(load(ukey('mg_ws_items'), []));
+}
+
+function inFilter(k, f = FILTER) { const x = FILTERS.find(y => y[0] === f); return !x || !x[2] || x[2].includes(k); }
+// 时长与状态说明：照麻薯侧栏 compactSideDetail（网关没有实时推送，只走非实时分支）
+function ageMinutes(since) { return since ? Math.max(0, Math.floor((Date.now() / 1000 - since) / 60)) : 0; }
+function ageCompact(mins) {
+  if (!mins || mins < 1) return '';
+  if (mins < 60) return `${mins}分`;
+  const h = Math.floor(mins / 60), r = mins % 60;
+  return h >= 24 ? `${Math.floor(h / 24)}天` : (r ? `${h}h${r}m` : `${h}h`);
+}
+function compactDetail(rawDetail, since, k) {
+  const age = ['busy', 'followup', 'peer', 'waiting', 'queued', 'stuck', 'apierr', 'approve', 'answer', 'relay', 'idle'].includes(k) ? ageCompact(ageMinutes(since)) : '';
+  const full = String(rawDetail || '').trim();
+  let text = full;
+  if (!text) return { text: '', age, full: ST[k] || '' };
+  text = text.replace(/\s*在等它回复/g, ' 等回复');
+  if (k === 'blocked') text = text.replace(/^阻塞[：:]\s*/, '');
+  else if (k === 'wait') text = text.replace(/^等待[：:]\s*/, '');
+  else if (k === 'queued') text = text.replace(/^排队[：:]\s*/, '').replace(/已满\s*/, '满 ').replace(/^本项目已有\s*/, '本项目 ');
+  else if (k === 'waiting') text = text.replace(/^后台[：:]\s*/, '');
+  else if (k === 'followup') text = text.replace(/^收尾后追加中(?:\s*[·・]\s*)?/, '');
+  else if (k === 'close_pending') text = text.replace(/^等结单审核(?:\s*[·・]\s*)?/, '');
+  else if (k === 'done') text = text.replace(/^已完成(?:\s*[·・]\s*)?/, '');
+  else if (k === 'idle') text = text.replace(/^空闲(?:\s*\d+\s*分钟)?(?:\s*[·・]\s*)?/, '');
+  else if (k === 'relay') text = text.replace(/^等子脑回复\s*/, '等子脑 ');
+  else if (k === 'approve') text = text.replace(/^等用户批准开工\s*/, '批准开工 ').replace(/^等用户确认\s*/, '确认 ').replace(/^等用户审批\s*/, '审批 ');
+  else if (k === 'answer') text = text.replace(/^等用户回复\s*/, '等你回 ');
+  else if (k === 'off' || k === 'rest') { if (text === '未开始' || text === '空闲') text = ''; }
+  text = text.replace(/^待处理上报\s*/, '待处理 ');
+  if (text === ST[k]) text = '';
+  return { text, age: text.includes('分钟') || text.includes('已超时') ? '' : age, full };
+}
+function detailTone(k) {
+  if (k === 'blocked' || k === 'stuck' || k === 'apierr') return 'bad';
+  if (k === 'busy' || k === 'followup' || k === 'approve' || k === 'answer') return 'em';
+  return '';
+}
+const pill = k => `<span class="pill st-${esc(k)}"${ST_TIP[k] ? ` title="${esc(ST_TIP[k])}"` : ''}>${esc(ST[k] || k)}</span>`;
+const sdot = k => `<span class="sdot st-${esc(k)}"></span>`;
+const badge = n => n ? `<span class="badge" title="${n} 件待处理">${n}</span>` : '';
+const devName = d => d.label || d.name;
+const live = d => d.status === 'ok';
+
+// 搜索：bot（项目）、工作区、设备名、worker 标题、编号（#12 精确匹配编号）
+function matcher(q) {
+  q = String(q || '').trim().toLowerCase();
+  if (!q) return null;
+  const num = /^#(\d+)$/.exec(q);
+  return {q, num: num ? Number(num[1]) : null};
+}
+const hitText = (m, ...xs) => !m || (m.num == null && xs.join(' ').toLowerCase().includes(m.q));
+const hitSeq = (m, p, s) => !m || (m.num != null ? s.num === m.num : hitText(m, p.title, p.id, s.title, s.key, s.num != null ? '#' + s.num : ''));
+const hitDev = (m, d) => !!(m && m.num == null && hitText(m, d.label, d.name, d.owner));
+
+// 设备筛选（#48）：选了一台设备，Bots 段和工作区段都只剩这台的；选过的设备没了就当「全部」
+const devF = () => (DEVF && DEVS.some(d => d.name === DEVF) ? DEVF : null);
+const inScope = d => !devF() || d.name === devF();
+// 麻薯置顶：自己设备里选定的那台（没选过 / 选的没了：第一台在线的自己设备）上的主脑。第 2 期换成账号级麻薯，界面不变
+function mashuDev() {
+  const own = DEVS.filter(d => d.mine);
+  return own.find(d => d.name === MASHU) || own.find(live) || own[0] || null;
+}
+
+// 顶部状态胶囊：设备筛选范围内所有在线设备的 worker 合计（与各设备麻薯网页一样只数未归档的会话）
+function counts() {
+  const keys = DEVS.filter(d => live(d) && inScope(d)).flatMap(d => (d.projects || []).flatMap(p => (p.sessions || []).map(s => s.state)));
+  return FILTERS.map(([id, label]) => [id, label, keys.filter(k => inFilter(k, id)).length]);
+}
+function boardHtml(cs) {
+  return cs.map(([id, label, n]) => { const on = (FILTER || 'all') === id;
+    return `<button class="fcap f-${id} ${on ? 'on' : ''} ${n ? '' : 'zero'}" data-sfilter="${id}" aria-pressed="${on}" title="只看「${label}」的 worker">${label}<b>${n}</b></button>`; }).join('');
+}
+// 设备离线时的说明；#50 的跨设备邮箱：queued（没取走的消息条数）大于 0 才显示，缺省 / 非数字按 0
+const queuedOf = d => { const n = Number(d && d.queued); return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0; };
+const offlineText = d => `离线${queuedOf(d) ? ` · ${queuedOf(d)} 条消息在排队` : ''} · 最后在线 ${ago(d.last_seen)}`;
+const devOptLabel = d => devName(d) + (d.status === 'offline' ? '（离线）' : '');
+function devBoardHtml() {
+  if (DEVS.length < 2) return '';
+  const cur = devF();
+  return [`<button class="fcap dcap ${cur ? '' : 'on'}" data-dfilter="" aria-pressed="${!cur}">全部设备</button>`].concat(DEVS.map(d =>
+    `<button class="fcap dcap ${cur === d.name ? 'on' : ''} ${d.status === 'offline' ? 'off' : ''}" data-dfilter="${esc(d.name)}" aria-pressed="${cur === d.name}"
+      title="${esc(d.status === 'offline' ? offlineText(d) : (d.mine ? '我的设备' : '分享来的 · ' + (PERM[d.perm] || '')))}">${esc(devName(d))}</button>`)).join('');
+}
+
+const isSel = (d, ch) => !!(SEL && SEL.dev === d.name && SEL.ch === ch);
+const shareTag = d => d.mine ? '' : `<span class="tag" title="来自 ${esc(d.owner)}">分享来的 · ${PERM[d.perm] || ''}</span>`;
+// worker 卡：两行，第一行编号 + 标题 + 状态，第二行状态说明 + 已持续时长（照 #47）
+function seqHtml(d, p, s) {
+  const ch = p.id + '/' + s.key, k = s.state, det = compactDetail(s.detail, s.detail_since, k);
+  const tip = `${devName(d)} · ${p.title} ${s.num != null ? '#' + s.num + ' ' : ''}${s.title || s.key}${det.full ? '\n' + det.full : ''}`;
+  return `<div class="row seq-row ${isSel(d, ch) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(ch)}" title="${esc(tip)}">
+    ${s.num != null ? `<span class="seq-num">${esc(s.num)}</span>` : ''}
+    <div class="meta"><div class="t-line"><span class="t">${esc(s.title || s.key)}</span>${pill(k)}${badge(s.pending)}</div>
+    <div class="st-detail ${det.text ? detailTone(k) : 'dim'}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div></div>`;
+}
+// 主脑行（Bots 段末尾的「主脑 · 设备名」，照麻薯侧栏的 mashu-box）
+function mainHtml(d) {
+  const a = d.assistant || {state: 'rest', pending: 0}, det = compactDetail(a.detail, a.detail_since, a.state);
+  const err = d.status === 'error' ? `取不到状态：${d.error || ''}（仍可打开）` : '';
+  return `<div class="mashu-box"><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(devName(d) + ' 的主脑' + (det.full ? '\n' + det.full : ''))}">
+    <span class="av">${esc(Array.from(devName(d))[0] || '麻')}</span>
+    <div class="meta"><div class="t-line"><span class="t">主脑 · ${esc(devName(d))}</span>${shareTag(d)}</div>
+    <div class="st-line ${err ? 'bad' : detailTone(a.state)}">${sdot(err ? 'apierr' : a.state)}<span class="st-t">${esc(err || det.text || ST[a.state] || '')}</span>${!err && det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div>
+    ${badge(a.pending)}</div></div>`;
+}
+// 麻薯置顶卡：头像 +「麻薯」+ 设备下拉（只列自己的设备）+ 状态说明 + 待处理数。界面不写「主脑」
+function mashuHtml() {
+  const own = DEVS.filter(d => d.mine), d = mashuDev();
+  if (!d) {
+    const why = ME && ME.role === 'guest' ? '访客没有自己的麻薯，下面是分享给你的 bots' : '还没有自己的设备，到「管理」绑定一台开着麻薯的电脑';
+    return `<div class="mashu-box mashu-top"><div class="row main-row off"><span class="av">麻</span>
+      <div class="meta"><div class="t-line"><span class="t">麻薯</span></div><div class="st-line"><span class="st-t">${esc(why)}</span></div></div></div></div>`;
+  }
+  const a = d.assistant || {state: 'rest', pending: 0}, det = compactDetail(a.detail, a.detail_since, a.state);
+  let k = a.state, text = det.text || ST[k] || '', age = det.age, tone = detailTone(k);
+  if (d.status === 'offline') { k = 'off'; text = `${devName(d)} ${offlineText(d)}`; age = ''; tone = ''; }
+  else if (d.status === 'error') { k = 'apierr'; text = `取不到状态：${d.error || ''}`; age = ''; tone = 'bad'; }
+  const pick = own.length > 1 ? `<select class="mashu-pick" data-mashu-pick aria-label="麻薯用哪台设备" title="麻薯用哪台设备上的主脑（只在这个浏览器记住）">${own.map(x =>
+    `<option value="${esc(x.name)}" ${x.name === d.name ? 'selected' : ''}>${esc(devOptLabel(x))}</option>`).join('')}</select>`
+    : `<span class="mashu-pick" style="cursor:default" title="麻薯所在的设备">${esc(devName(d))}</span>`;
+  return `<div class="mashu-box mashu-top"><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" data-mashu="1" title="${esc('麻薯（' + devName(d) + '）' + (det.full ? '\n' + det.full : ''))}">
+    <span class="av">麻</span>
+    <div class="meta"><div class="t-line"><span class="t">麻薯</span>${pick}</div>
+    <div class="st-line ${tone}">${sdot(k)}<span class="st-t">${esc(text)}</span>${age ? `<span class="st-age">${esc(age)}</span>` : ''}</div></div>
+    ${d.status === 'ok' ? badge(a.pending) : ''}</div></div>`;
+}
+
+const RUN = ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'];
+const NEED = FILTERS.find(f => f[0] === 'need')[2];
+// bot 排序：有「需要我」的（bot 自己或它的 worker）在前，然后是有 worker 在跑的，最后是空闲的
+function botRank(p) {
+  const ks = [p.state, ...(p.sessions || []).map(s => s.state)];
+  return ks.some(k => NEED.includes(k)) ? 0 : ks.some(k => RUN.includes(k)) ? 1 : 2;
+}
+// bot 卡：头（方形头像 + 项目名 · 设备名 + 状态 + 待处理）+ 状态说明 + worker 数；展开是它的 worker
+function botHtml(d, p, seqs, showing, label) {
+  const all = p.sessions || [], pk = d.name + '|' + p.id, k = p.state, det = compactDetail(p.detail, p.detail_since, k);
+  const open = seqs.length > 0 && (showing || !CLOSED_PJ.has(pk));
+  const nRun = all.filter(s => RUN.includes(s.state)).length;
+  const inBot = !!(SEL && SEL.dev === d.name && (SEL.ch === p.id || SEL.ch.startsWith(p.id + '/')));
+  const caret = seqs.length && !showing ? `<span class="caret ${open ? 'open' : ''}" data-pj="${esc(pk)}" title="${open ? '收起' : '展开'} worker">▶</span>` : '<span class="caret"></span>';
+  let h = `<div class="bot-card ${inBot ? 'cur' : ''} ${open ? 'open' : ''}">
+    <div class="bot-head ${isSel(d, p.id) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(p.id)}" title="${esc(`${p.title} · ${devName(d)} 的 bot（子脑）${det.full ? '\n' + det.full : ''}`)}">
+    <div class="bh-top">${caret}<span class="bav st-${esc(k)}">${esc(Array.from(p.title || p.id)[0] || 'b')}${sdot(k)}</span>
+      <span class="bt">${esc(label || p.title)}</span>${badge(p.pending)}${pill(k)}</div>
+    <div class="bh-sub"><span class="bd">${esc(devName(d))}</span>${shareTag(d)}<span class="wk">${all.length ? `${all.length} worker${nRun ? ` · ${nRun} 在跑` : ''}` : '没有 worker'}</span></div>
+    ${det.text ? `<div class="bh-detail ${detailTone(k)}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div>` : ''}</div>`;
+  if (open) {
+    // 和麻薯侧栏一样：已完成的收进折叠（当前选中的除外），筛选 / 搜索时全部平铺
+    const done = showing ? [] : seqs.filter(s => s.state === 'done' && !isSel(d, p.id + '/' + s.key));
+    h += seqs.filter(s => !done.includes(s)).map(s => seqHtml(d, p, s)).join('');
+    if (done.length) h += `<details class="side-done" data-done="${esc(pk)}" ${OPEN_DONE.has(pk) ? 'open' : ''}><summary>▸ 已完成（${done.length}）</summary>${done.map(s => seqHtml(d, p, s)).join('')}</details>`;
+  }
+  return h + '</div>';
+}
+
+// Bots 段：设备筛选范围内每台在线设备的每个项目一个 bot；之后是其他设备的主脑；离线设备排在最后
+function botsHtml(m) {
+  const showing = !!(m || FILTER), md = mashuDev(), items = [], mains = [], offs = [];
+  DEVS.filter(inScope).forEach((d, di) => {
+    const devHit = hitDev(m, d), mm = devHit ? null : m;
+    if (d.status === 'offline') {
+      if (!FILTER && (!m || devHit)) offs.push(`<div class="row off-dev ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(d.url || '')}">
+        ${sdot('off')}<div class="meta"><div class="t-line"><span class="t">${esc(devName(d))}</span>${shareTag(d)}</div>
+        <div class="st-detail dim"><span class="st-dt">${esc(offlineText(d))}</span></div></div></div>`);
+      return;
+    }
+    if (d !== md) {         // 麻薯那台的主脑已经置顶；其他设备的主脑列在 Bots 段末尾，保证还能点进去
+      const a = d.assistant || {state: 'rest'};
+      const byState = !FILTER || (FILTER === 'need' && inFilter(a.state));
+      if (!showing || (byState && (!mm || hitText(mm, '主脑', '麻薯')))) mains.push(mainHtml(d));
+    }
+    for (const p of d.projects || []) {
+      const seqs = (p.sessions || []).filter(s => inFilter(s.state) && hitSeq(mm, p, s))
+        .sort((x, y) => (ST_RANK[x.state] ?? 9) - (ST_RANK[y.state] ?? 9));
+      // 状态胶囊作用在 worker 上；「需要我」也算 bot 自己的待处理（子脑等你回）
+      const selfHit = (!FILTER || (FILTER === 'need' && inFilter(p.state))) && (!mm || (mm.num == null && hitText(mm, p.title, p.id)));
+      if (showing && !seqs.length && !selfHit) continue;
+      items.push({d, p, seqs, rank: botRank(p), di});
+    }
+  });
+  items.sort((x, y) => x.rank - y.rank || x.di - y.di);
+  const n = items.length;
+  let body = items.map(x => botHtml(x.d, x.p, x.seqs, showing)).join('') + mains.join('') + offs.join('');
+  if (!body) body = `<div class="empty">${showing ? '没有符合条件的 bot 或 worker' : (devF() ? '这台设备还没有项目' : '还没有 bot：在设备的麻薯里建项目后，这里会出现它的子脑')}</div>`;
+  const offN = DEVS.filter(d => inScope(d) && d.status === 'offline').length;
+  if (FILTER && offN) body += `<div class="dv-sub" style="padding-left:8px">另有 ${offN} 台设备离线，未计入</div>`;
+  return `<div class="sec-h">Bots<b>${n}</b></div>` + body;
+}
+
+// 工作区段：每台设备上的项目（分享来的标记权限），默认整段折叠；本期一个工作区一个 bot，「添加 bot」先占位
+const ADD_BOT_TIP = '一个工作区多个 bot 在第 2 期支持';
+function wsHtml(m) {
+  const rows = [], offs = [];
+  for (const d of DEVS.filter(inScope)) {
+    const devHit = hitDev(m, d);
+    if (d.status === 'offline') {
+      if (!m || devHit) offs.push(`<div class="dv-sub" style="padding-left:24px">${esc(devName(d))} 离线，看不到它的工作区</div>`);
+      continue;
+    }
+    for (const p of d.projects || []) {
+      if (m && !devHit && !(m.num == null && hitText(m, p.title, p.id))) continue;
+      const wk = d.name + '|' + p.id, open = WS_ITEMS.has(wk);
+      rows.push(`<div class="ws"><div class="ws-row" data-ws="${esc(wk)}" title="${esc(p.title + ' · ' + devName(d))}"><span class="car ${open ? 'open' : ''}">▶</span>
+        <div class="meta"><div class="t-line"><span class="wt">${esc(p.title)}</span><span class="add-bot" data-addbot aria-disabled="true" title="${ADD_BOT_TIP}">+ 添加 bot</span></div>
+        <div class="ws-sub"><span class="wd">${esc(devName(d))}</span>${shareTag(d)}<span class="wn">1 bot</span></div></div></div>
+        ${open ? `<div class="ws-b"><div class="row ${isSel(d, p.id) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(p.id)}" title="打开 bot（子脑）">
+          ${sdot(p.state)}<div class="meta"><span class="t">${esc(p.title)} · ${esc(devName(d))}</span></div>${badge(p.pending)}${pill(p.state)}</div></div>` : ''}</div>`);
+    }
+  }
+  const n = rows.length, open = WS_OPEN || !!(m && n);
+  rows.push(...offs);
+  return `<div class="sec-h fold" data-ws-sec role="button" aria-expanded="${open}"><span class="car ${open ? 'open' : ''}">▶</span>工作区<b>${n}</b></div>`
+    + (open ? (rows.join('') || `<div class="dv-sub">${m ? '没有符合条件的工作区' : '还没有工作区'}</div>`) : '');
+}
+
+function listHtml() {
+  if (!DEVS.length) {
+    return mashuHtml() + `<div class="empty">还没有可访问的设备。${ME && ME.role !== 'guest' ? '到 <a href="/?tab=mydev">我的设备</a> 绑定一台开着麻薯的电脑，或请别人把设备分享给你。'
+      : '你现在是访客，请把用户名告诉设备主人，请 TA 把麻薯分享给你。'}</div>`;
+  }
+  const m = matcher(Q);
+  return mashuHtml() + botsHtml(m) + wsHtml(m)
+    + `<div class="foot">每 10 秒刷新状态。<a href="/?tab=mydev">管理设备、分享和访客链接</a></div>`;
+}
+
+function renderTree() {
+  const cs = counts();
+  const b = $('#board'), h = boardHtml(cs);
+  if (b._html !== h) { b.innerHTML = h; b._html = h; }
+  const db = $('#devboard'), dh = devBoardHtml();
+  if (db._html !== dh) { db.innerHTML = dh; db._html = dh; db.hidden = !dh; }
+  const sel = $('#fsel'), opts = cs.map(([id, label, n]) => `<option value="${id}">${label} ${n}</option>`).join('');
+  if (sel._html !== opts) { sel.innerHTML = opts; sel._html = opts; }
+  sel.value = FILTER || 'all';
+  const ds = $('#dsel'), dopts = '<option value="">全部设备</option>' + DEVS.map(d => `<option value="${esc(d.name)}">${esc(devOptLabel(d))}</option>`).join('');
+  if (ds._html !== dopts) { ds.innerHTML = dopts; ds._html = dopts; }
+  ds.value = devF() || ''; ds.hidden = DEVS.length < 2;
+  const l = $('#list'), lh = listHtml();
+  if (l._html !== lh) { l.innerHTML = lh; l._html = lh; }
+}
+
+function curTitle() {
+  if (!SEL) return '';
+  const d = DEVS.find(x => x.name === SEL.dev); if (!d) return '';
+  if (!SEL.ch || SEL.ch === MAIN) return d === mashuDev() ? `麻薯 · ${devName(d)}` : `主脑 · ${devName(d)}`;
+  const [pid, key] = SEL.ch.split(/\/(.*)/s);
+  const p = (d.projects || []).find(x => x.id === pid);
+  const s = p && key ? p.sessions.find(x => x.key === key) : null;
+  if (!p) return `${devName(d)} · ${SEL.ch}`;
+  return s ? `${s.num != null ? '#' + s.num + ' ' : ''}${s.title || s.key} · ${p.title} · ${devName(d)}` : `${p.title} · ${devName(d)}`;
+}
+
+// 选中同步（#47）：内嵌的设备麻薯页切会话时发 {type:'mashu:nav', ch}。只认当前显示的那台设备的 iframe、
+// 且 origin 必须是这台设备自己的地址（子域名 / 端口），格式不对、来源不对一律忽略。返回新的频道或 null。
+function originOf(url) { try { return new URL(url).origin; } catch (e) { return null; } }
+function navFromMessage(ev) {
+  const m = ev && ev.data;
+  if (!m || typeof m !== 'object' || m.type !== 'mashu:nav' || typeof m.ch !== 'string' || !m.ch || m.ch.length > 400) return null;
+  if (!SEL || !FRAMES[SEL.dev] || FRAMES[SEL.dev].contentWindow !== ev.source) return null;
+  const d = DEVS.find(x => x.name === SEL.dev);
+  if (!d || !ev.origin || ev.origin !== originOf(d.url)) return null;
+  return m.ch === SEL.ch ? null : m.ch;
+}
+function onFrameMessage(ev) {
+  const ch = navFromMessage(ev);
+  if (!ch) return;
+  SEL = {dev: SEL.dev, ch}; store('mg_sel', SEL);
+  renderTree(); $('#cur').textContent = curTitle();
+}
+
+function note(html) {
+  let n = $('#stage .note'); if (!n) { n = document.createElement('div'); n.className = 'note'; $('#stage').append(n); }
+  n.innerHTML = html; n.hidden = !html;
+}
+
+async function select(name, ch, fromClick) {
+  const d = DEVS.find(x => x.name === name); if (!d) return;
+  SEL = {dev: name, ch: ch || MAIN}; store('mg_sel', SEL);
+  if (SEL.ch !== MAIN) { CLOSED_PJ.delete(name + '|' + SEL.ch.split('/')[0]); saveSets(); }
+  document.body.classList.remove('drawer');
+  renderTree(); $('#cur').textContent = curTitle();
+  for (const [n, f] of Object.entries(FRAMES)) f.hidden = n !== name;
+  if (d.status === 'offline') {
+    note(`<div class="card"><h2>${esc(devName(d))} 离线</h2><p class="mute">设备没有连上网关（最后在线 ${ago(d.last_seen)}）。
+      设备恢复联网后左侧会自动变回在线，再点一次即可。其他设备不受影响。</p></div>`);
+    if (FRAMES[name]) FRAMES[name].hidden = true;
+    return;
+  }
+  note('');
+  const hash = '#/chat/' + encodeURIComponent(SEL.ch);
+  let f = FRAMES[name];
+  if (f && !fromClick && f.dataset.ready) return;
+  if (f && f.dataset.ready) { f.src = d.url + '/' + hash; f.hidden = false; return; }   // 同一文档只改 hash：不刷新、不重新登录
+  // iframe 先同步建好再去换票据：换票据期间再点这台设备只改选中项，不会重复建出第二个 iframe 盖在上面
+  if (!f) { f = document.createElement('iframe'); f.title = devName(d);
+    f.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen');
+    f.setAttribute('referrerpolicy', 'no-referrer'); FRAMES[name] = f; $('#stage').append(f); }
+  if (f.dataset.opening) return;
+  f.dataset.opening = '1';
+  try {
+    const r = await api(`/api/devices/${encodeURIComponent(name)}/open`, {});
+    if (FRAMES[name] !== f) return;                                       // 期间被移除（权限收回 / 重新进入）
+    const want = SEL && SEL.dev === name ? SEL.ch : (ch || MAIN);           // 按换票据期间最新的选中项深链
+    f.src = r.url + (r.url.includes('?') ? '&' : '?') + 'embed=1' + '#/chat/' + encodeURIComponent(want);   // embed=1：设备页隐藏自己的侧栏（#47）
+    f.dataset.ready = '1';
+    f.hidden = !(SEL && SEL.dev === name);
+  } catch (e) {
+    if (FRAMES[name] === f) reloadDevice(name);
+    if (e.status === 401) return location.replace('/');
+    if (SEL && SEL.dev === name) note(`<div class="card"><h2>打不开 ${esc(devName(d))}</h2><p class="err">${esc(e.message)}</p></div>`);
+  } finally { delete f.dataset.opening; }
+}
+
+function reloadDevice(name) { const f = FRAMES[name]; if (f) { f.remove(); delete FRAMES[name]; } }
+
+async function api(path, body) {
+  const opt = {method: body === undefined ? 'GET' : 'POST', headers: {}, credentials: 'same-origin'};
+  if (body !== undefined) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
+  const r = await fetch(path, opt);
+  let data = {}; try { data = await r.json(); } catch (e) {}
+  if (!r.ok) { const e = new Error(data.error || ('HTTP ' + r.status)); e.status = r.status; e.data = data; throw e; }
+  return data;
+}
+function toast(msg) { const el = $('#toast'); el.textContent = msg; el.hidden = false; setTimeout(() => el.hidden = true, 4000); }
+
+async function refresh() {
+  clearTimeout(timer);
+  try {
+    const r = await api('/api/overview');
+    const prev = Object.fromEntries(DEVS.map(d => [d.name, d.status]));
+    DEVS = r.devices;
+    for (const d of DEVS) {
+      if (prev[d.name] === 'offline' && d.status !== 'offline' && FRAMES[d.name]) reloadDevice(d.name);   // 断线重连后重新进入
+    }
+    for (const n of Object.keys(FRAMES)) if (!DEVS.find(d => d.name === n)) reloadDevice(n);   // 权限被收回
+    renderTree(); $('#cur').textContent = curTitle();
+    if (SEL && DEVS.find(d => d.name === SEL.dev)) {
+      const d = DEVS.find(x => x.name === SEL.dev);
+      if (d.status === 'offline' || !FRAMES[SEL.dev] || (prev[SEL.dev] === 'offline')) select(SEL.dev, SEL.ch);
+    }
+  } catch (e) {
+    if (e.status === 401) return location.replace('/');
+    if (e.status === 403) return location.replace('/');      // 要先开二次验证：主站会引导
+  }
+  timer = setTimeout(refresh, document.hidden ? 30000 : 10000);      // 标签页在后台时放慢
+}
+
+async function boot() {
+  try { const r = await api('/auth/me'); ME = r.user; if (r.must_totp) return location.replace('/'); }
+  catch (e) { return location.replace('/'); }
+  $('#who').textContent = `${ME.username} · ${ROLE[ME.role] || ME.role}`;
+  loadUserPrefs();
+  await refresh();
+  if (SEL && !DEVS.find(d => d.name === SEL.dev)) SEL = null;
+  if (!SEL) { const d = mashuDev() || DEVS.find(x => x.status === 'ok') || DEVS[0]; if (d) SEL = {dev: d.name, ch: MAIN}; }   // 默认打开麻薯
+  if (SEL) select(SEL.dev, SEL.ch);
+  else note('<div class="card"><p class="mute">左侧选一个 bot 开始。</p></div>');
+}
+
+function setFilter(f) { FILTER = !f || f === 'all' || FILTER === f ? null : f; store('mg_filter', FILTER); renderTree(); }
+function setDevF(n) { DEVF = n || null; store(ukey('mg_devf'), DEVF); renderTree(); }
+function setMashu(n) { MASHU = n; store(ukey('mg_mashu'), MASHU); select(n, MAIN, true); }
+
+document.addEventListener('DOMContentLoaded', () => {
+  $('#tree').addEventListener('click', ev => {
+    const fb = ev.target.closest('[data-sfilter]');
+    if (fb) return setFilter(fb.dataset.sfilter);
+    const df = ev.target.closest('[data-dfilter]');
+    if (df) return setDevF(df.dataset.dfilter);
+    if (ev.target.closest('[data-mashu-pick]')) return;               // 麻薯卡上的设备下拉：只换设备，不当成点卡片
+    if (ev.target.closest('[data-addbot]')) { ev.stopPropagation(); return toast(ADD_BOT_TIP); }
+    if (ev.target.closest('[data-ws-sec]')) { WS_OPEN = !WS_OPEN; store(ukey('mg_ws_open'), WS_OPEN); return renderTree(); }
+    if (ev.target.closest('.side-done > summary')) {
+      const k = ev.target.closest('.side-done').dataset.done;
+      setTimeout(() => { const el = [...document.querySelectorAll('.side-done')].find(x => x.dataset.done === k);
+        if (el && el.open) OPEN_DONE.add(k); else OPEN_DONE.delete(k); $('#list')._html = null; }, 0);
+      return;
+    }
+    const pj = ev.target.closest('[data-pj]');
+    if (pj) { ev.stopPropagation(); const k = pj.dataset.pj; CLOSED_PJ.has(k) ? CLOSED_PJ.delete(k) : CLOSED_PJ.add(k); saveSets(); renderTree(); return; }
+    const it = ev.target.closest('[data-ch]');
+    if (it) return select(it.dataset.dev, it.dataset.ch, true);
+    const w = ev.target.closest('[data-ws]');
+    if (w) { const k = w.dataset.ws; WS_ITEMS.has(k) ? WS_ITEMS.delete(k) : WS_ITEMS.add(k); saveSets(); renderTree(); }
+  });
+  $('#tree').addEventListener('change', ev => { const pk = ev.target.closest('[data-mashu-pick]'); if (pk) setMashu(pk.value); });
+  $('#q').addEventListener('input', ev => { Q = ev.target.value; renderTree(); });
+  $('#fsel').addEventListener('change', ev => { FILTER = ev.target.value === 'all' ? null : ev.target.value; store('mg_filter', FILTER); renderTree(); });
+  $('#dsel').addEventListener('change', ev => setDevF(ev.target.value));
+  window.addEventListener('message', onFrameMessage);
+  $('#menu').onclick = () => document.body.classList.toggle('drawer');
+  $('#scrim').onclick = () => document.body.classList.remove('drawer');
+  $('#newtab').onclick = async () => { if (!SEL) return;
+    const w = window.open('', '_blank');
+    try { const r = await api(`/api/devices/${encodeURIComponent(SEL.dev)}/open`, {}); w.opener = null; w.location = r.url + '#/chat/' + encodeURIComponent(SEL.ch); }
+    catch (e) { w.close(); toast(e.message); } };
+  $('#reload').onclick = () => { if (SEL) { reloadDevice(SEL.dev); select(SEL.dev, SEL.ch, true); } };
+  $('#logout').onclick = async () => { await api('/auth/logout', {}).catch(() => {}); location.replace('/'); };
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  boot();
+});
+"""
+
+APP_PAGE = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="same-origin"><title>麻薯远程 · 统一界面</title><style>{STYLE}{APP_STYLE}</style></head>
+<body><header><button class="sm menu" id="menu" title="麻薯、bots 与工作区">☰ Bots</button><b>麻薯远程</b><span class="cur" id="cur"></span>
+<span class="sp"></span><span class="who" id="who"></span><button class="sm" id="reload" title="重新进入当前设备（登录过期或页面卡住时用）">↻</button><button class="sm hide-sm" id="newtab" title="在新标签页打开当前设备">新标签打开</button>
+<a class="sm" href="/?tab=mydev" style="font-size:13px">管理</a><button class="sm" id="logout">退出</button></header>
+<div class="shell"><nav id="tree" aria-label="麻薯、bots 与工作区"><div class="gs-top"><div class="side-tools">
+<input id="q" type="search" placeholder="搜索 bot、工作区、设备、worker 或 #编号" aria-label="搜索 bot、工作区、设备、worker 或编号" autocomplete="off">
+<select id="dsel" aria-label="按设备筛选"></select><select id="fsel" aria-label="按状态筛选"></select></div>
+<div class="dev-board" id="devboard" role="group" aria-label="按设备筛选"></div>
+<div class="status-board" id="board" role="group" aria-label="worker 状态筛选"></div></div>
+<div id="list"><div class="empty">加载中…</div></div></nav><div id="scrim"></div><section id="stage"></section></div>
+<div id="toast" hidden style="position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1f2328;color:#fff;
+padding:10px 16px;border-radius:8px;font-size:14px;max-width:90vw;z-index:9"></div>
+<script>{APP_SCRIPT}</script></body></html>"""

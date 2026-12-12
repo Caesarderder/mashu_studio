@@ -66,6 +66,12 @@ def headings(text):
             yield number, match[2]
 
 
+def section_no(title):
+    """小节编号（「4.1 前 10 分钟」→ 4.1，「2. 操作」→ 2）；没编号返回空串。"""
+    m = re.match(r'^(\d{1,2}(?:\.\d+)*)(?:[.、)]|\s)', title)
+    return m[1] if m else ''
+
+
 def section_errors(root, sha, path, tag, handoff):
     parent = git(root, 'rev-parse', f'{sha}^').strip()
     if not parent:
@@ -76,6 +82,11 @@ def section_errors(root, sha, path, tag, handoff):
         return []
     restored = Counter(title for _, title in headings(git(root, 'show', f'HEAD:{path}')))
     deleted = Counter(title for _, title in before) - (after | restored)
+    # 带编号的小节只改了标题文字（「2. 操作（…）」→「2. 操作（新说法）」）算改名不算删除（12-10 caesar #63 被误拦，#2427）
+    kept = {section_no(t) for t in (after | restored)} - {''}
+    for title in list(deleted):
+        if section_no(title) in kept:
+            del deleted[title]
     if not deleted:
         return []
     out = []
@@ -91,7 +102,8 @@ def section_errors(root, sha, path, tag, handoff):
                 continue
             number_only = '#' + owner.rsplit('#', 1)[1]
             if f'允许删除 {number_only}「{title}」' not in handoff:
-                out.append(f'ERROR {root / path}：提交 {sha[:8]} 删掉了 {number_only} 的小节「{title}」（{owner}）')
+                out.append(f'ERROR {root / path}：提交 {sha[:8]} 删掉了 {number_only} 的小节「{title}」（{owner}）；'
+                           f'确属有意删除或改名，在交接里写一行 允许删除 {number_only}「{title}」 即可放行')
     return out
 
 
