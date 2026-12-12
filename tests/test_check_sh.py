@@ -125,5 +125,37 @@ class TestCheckSh(unittest.TestCase):
         self.assertIn(f'并发上限 {expected}，nice 10', r.stdout)
 
 
+class TestSuiteHygiene(unittest.TestCase):
+    """#59 防反弹：用例不能被继承后重复跑（12-12 KickoffNoteTest 被 4 个类继承，同样 11 个用例多跑 45 次）。
+    复用夹具请继承不带 test_ 方法的基类。静态检查，不导入测试模块。"""
+
+    def test_no_test_methods_inherited_into_other_test_classes(self):
+        import ast
+        tests_dir = ROOT / 'tests'
+        with_tests, alias = {}, {}
+        for p in sorted(tests_dir.glob('test*.py')):
+            mod = p.stem
+            tree = ast.parse(p.read_text())
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef) and any(isinstance(b, ast.FunctionDef) and b.name.startswith('test')
+                                                          for b in node.body):
+                    with_tests[(mod, node.name)] = True
+                if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith('test'):
+                    for a in node.names:
+                        alias[(mod, a.asname or a.name)] = (node.module, a.name)
+        bad = []
+        for p in sorted(tests_dir.glob('test*.py')):
+            mod = p.stem
+            for node in ast.parse(p.read_text()).body:
+                if not isinstance(node, ast.ClassDef):
+                    continue
+                for b in node.bases:
+                    if isinstance(b, ast.Name):
+                        target = alias.get((mod, b.id), (mod, b.id))
+                        if target in with_tests:
+                            bad.append(f'{mod}.{node.name} 继承了带用例的 {target[0]}.{target[1]}')
+        self.assertEqual(bad, [], '这些类会把父类的用例再跑一遍；把夹具拆成不带 test_ 方法的基类')
+
+
 if __name__ == '__main__':
     unittest.main()

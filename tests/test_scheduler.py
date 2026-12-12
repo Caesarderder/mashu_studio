@@ -175,7 +175,9 @@ class TestWfCloseReview(SelfIter1130Base):
         sd = studio.create_report(self.conn, 'sequence-done', None, 'demo', key, '完成', summary='完成', holder='digest')
         studio.close_report(self.conn, sd['id'], '', 'digest', status='closed')
         self.assertEqual(studio.auto_archive_tick(self.conn), [])
-        self.assertIn('没有可归档', studio.archive_all_done(self.conn, 'demo'))
+        n_arch = studio.one(self.conn, 'SELECT COUNT(*) n FROM audit WHERE action="archive"')['n']
+        studio.archive_all_done(self.conn, 'demo')
+        self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM audit WHERE action="archive"')['n'], n_arch)   # 一个都没归档
 
         # 2) 主脑打回结单请求 → 通知子脑、不盲目拉起执行者、保持等结单审核、记录 close-review-bounced
         studio.apply_adapter_result(self.conn, f, dict(sync=dict(messages=[
@@ -422,8 +424,7 @@ class TestArchiveAuditWakeAndWaivedCheck(SelfIter1130Base):
         self.assertIn('批次=single-', a_single)
 
         # 一键批量归档 k1、k2 → 共享同一个 bulk 批次号
-        res = studio.archive_all_done(self.conn, 'demo')
-        self.assertIn('已归档 2 个', res)
+        studio.archive_all_done(self.conn, 'demo')
         bulks = studio.rows(self.conn, 'SELECT detail FROM audit WHERE action="archive" AND seq_key IN (?,?)', k1, k2)
         self.assertEqual(len(bulks), 2)
         self.assertTrue(all('来源=bulk' in b['detail'] for b in bulks))
@@ -525,7 +526,9 @@ class TestPostDoneFollowupAndExitBeforeArchive(SelfIter1130Base):
             rep_d = studio.create_report(self.conn, 'sequence-done', None, 'demo', k1, '完成', summary='完成', holder='digest')
             studio.close_report(self.conn, rep_d['id'], '', 'digest', status='closed')
             self.assertEqual(studio.auto_archive_tick(self.conn), [])
-            self.assertIn('没有可归档', studio.archive_all_done(self.conn, 'demo'))
+            n_arch = studio.one(self.conn, 'SELECT COUNT(*) n FROM audit WHERE action="archive"')['n']
+            studio.archive_all_done(self.conn, 'demo')
+            self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM audit WHERE action="archive"')['n'], n_arch)
 
         # 用户给已完成功能 k1 发消息 → #57：只写事件和协作板，不附范围重叠，不发子脑 / 频道消息，也不打扰声明范围重叠的执行者 c2
         studio.user_chat(self.conn, f'demo/{k1}', '顺便改成横屏', f'crew:demo/{k1}')
