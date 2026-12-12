@@ -107,7 +107,7 @@ Codex 账号池支持兼容 OpenAI Responses 的 API 号：在「账号池」选
 ## 开发
 
 ```bash
-python3 -m unittest discover -s tests -v     # 用假 claude + 独立 tmux 服务器，不碰你的 tmux
+bin/mashu-dev test discover -s tests -v     # 全机锁排队 + nice 10；用假 claude + 独立 tmux 服务器，不碰你的 tmux
 ```
 
 | 路径 | 内容 |

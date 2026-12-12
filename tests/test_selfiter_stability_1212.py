@@ -628,5 +628,89 @@ class TmuxHealTest(StableRuntimeBase):
         self.assertEqual(a, b)
 
 
+# ---------- 5. 全机只跑一份全量单测的锁 ----------
+
+ROOT = Path(__file__).resolve().parent.parent
+SLOW_TEST = (
+    "import os, time, unittest\n"
+    "from pathlib import Path\n"
+    "class T(unittest.TestCase):\n"
+    "    def test_slow(self):\n"
+    "        with open(os.environ['MARK_FILE'], 'a') as fh:\n"
+    "            fh.write(f'start {os.getpid()} {time.time()}\\n')\n"
+    "        time.sleep(1.5)\n"
+    "        with open(os.environ['MARK_FILE'], 'a') as fh:\n"
+    "            fh.write(f'end {os.getpid()} {time.time()}\\n')\n"
+)
+
+
+class TestLockTest(unittest.TestCase):
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.tmp = Path(tempfile.mkdtemp(prefix='mashu-53-lock-')).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        (self.tmp / 'tests').mkdir()
+        (self.tmp / 'mashu').mkdir()
+        shutil.copy2(ROOT / 'tests' / 'test_00_lock.py', self.tmp / 'tests' / 'test_00_lock.py')
+        shutil.copy2(ROOT / 'mashu' / 'testlock.py', self.tmp / 'mashu' / 'testlock.py')
+        (self.tmp / 'tests' / 'test_slow.py').write_text(SLOW_TEST)
+        self.mark = self.tmp / 'marks.txt'
+        self.env = {k: v for k, v in os.environ.items() if k not in ('MASHU_CHECK_LOCKED', 'MASHU_CHECK_LOCK')}
+        self.env.update(MASHU_CHECK_LOCK=str(self.tmp / 'lock'), MARK_FILE=str(self.mark))
+
+    def _two(self, argv):
+        """同时起两份，返回 (两份的输出, [(开始, 结束)…])。"""
+        procs = [subprocess.Popen(argv, cwd=str(self.tmp), env=self.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                 for _ in range(2)]
+        outs = [p.communicate(timeout=60)[0] for p in procs]
+        self.assertEqual([p.returncode for p in procs], [0, 0], outs)
+        starts, ends = {}, {}
+        for line in self.mark.read_text().splitlines():
+            kind, pid, ts = line.split()
+            (starts if kind == 'start' else ends)[pid] = float(ts)
+        spans = sorted((starts[k], ends[k]) for k in starts)
+        return outs, spans
+
+    def test_two_full_discovers_second_waits_for_first(self):
+        outs, spans = self._two([sys.executable, '-m', 'unittest', 'discover', '-s', str(self.tmp / 'tests')])
+        self.assertEqual(len(spans), 2)
+        self.assertGreaterEqual(spans[1][0], spans[0][1] - 0.05, '第二份必须等第一份结束才开始')
+        waiting = [o for o in outs if '排队中' in o]
+        self.assertEqual(len(waiting), 1)
+        self.assertIn('前面：pid', waiting[0])                  # 打印前面是谁在跑
+
+    def test_single_module_run_does_not_queue(self):
+        outs, spans = self._two([sys.executable, '-m', 'unittest', 'discover', '-s', str(self.tmp / 'tests'), '-p', 'test_slow.py'])
+        self.assertLess(spans[1][0], spans[0][1], '只跑单个模块不排队，两份可以同时跑')
+        self.assertFalse(any('排队中' in o for o in outs))
+
+    def test_mashu_dev_test_entry_takes_same_lock(self):
+        argv = [str(ROOT / 'bin' / 'mashu-dev'), 'test', 'discover', '-s', str(self.tmp / 'tests'), '-p', 'test_slow.py']
+        outs, spans = self._two(argv)
+        self.assertGreaterEqual(spans[1][0], spans[0][1] - 0.05)
+        self.assertEqual(len([o for o in outs if '排队中' in o]), 1)
+
+    def test_lock_wrapper_does_not_requeue_children(self):
+        """check.sh / mashu-dev test 持锁后，里面的 discover 看到 MASHU_CHECK_LOCKED=1 不再排队（不会自己等自己）。"""
+        r = subprocess.run([sys.executable, str(ROOT / 'mashu' / 'testlock.py'), '--', sys.executable, '-m', 'unittest',
+                            'discover', '-s', str(self.tmp / 'tests')],
+                           cwd=str(self.tmp), env=self.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn('排队中', r.stdout + r.stderr)
+
+    def test_is_full_discover(self):
+        import importlib
+        tl = importlib.import_module('testlock')
+        full = lambda *a: tl.is_full_discover(['python', *a])  # noqa: E731
+        self.assertTrue(full('discover', '-s', 'tests'))
+        self.assertTrue(full('discover', '-s', 'tests', '-v'))
+        self.assertTrue(full())
+        self.assertFalse(full('discover', '-s', 'tests', '-p', 'test_x.py'))
+        self.assertFalse(full('discover', '-s', 'tests', '--pattern', 'test_x*.py'))
+        self.assertFalse(full('test_x'))
+        self.assertFalse(full('test_x.TestY.test_z'))
+
+
 if __name__ == '__main__':
     unittest.main()

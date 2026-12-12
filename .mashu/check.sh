@@ -1,27 +1,10 @@
 #!/usr/bin/env bash
 set -eu
 [ -x /opt/homebrew/bin/python3 ] && export PATH="/opt/homebrew/bin:$PATH"  # 需要 hashlib.scrypt（远程网关）
-# 全机只跑一份全量检查：用 state 外的锁文件 flock 排队（不继承锁 fd 给子进程，防 tmux 等后台进程占锁）。
-LOCK_FILE="${MASHU_CHECK_LOCK:-/tmp/mashu-check.lock}"
+# 全机只跑一份全量检查：锁和排队逻辑在 mashu/testlock.py（flock /tmp/mashu-check.lock，排队时打印前面是谁在跑，nice 10，
+# 不继承锁 fd 给子进程）。直接敲 python3 -m unittest discover -s tests 也会在 tests/test_00_lock.py 里排同一把锁。
 if [[ "${MASHU_CHECK_LOCKED:-}" != 1 ]]; then
-  exec python3 -c '
-import fcntl, os, signal, subprocess, sys
-lock, script, args = sys.argv[1], sys.argv[2], sys.argv[3:]
-fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o666)
-try:
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    print("另一份检查在跑，排队中", flush=True)
-    fcntl.flock(fd, fcntl.LOCK_EX)
-env = dict(os.environ, MASHU_CHECK_LOCKED="1")
-proc = subprocess.Popen(["bash", script, *args], env=env)
-def _fwd(signum, _frame):
-    if proc.poll() is None:
-        proc.send_signal(signum)
-for sig in (signal.SIGTERM, signal.SIGINT):
-    signal.signal(sig, _fwd)
-raise SystemExit(proc.wait())
-' "$LOCK_FILE" "$0" "$@"
+  exec python3 "$(dirname "$0")/../mashu/testlock.py" -- bash "$0" "$@"
 fi
 cd "$(dirname "$0")/.."
 # 单测按模块限量并行 + nice 10 降优先级，避免跟网页服务抢 CPU：
