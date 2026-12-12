@@ -1408,7 +1408,10 @@ def assemble(parts, limit):
             notes.append(f'省略「{title}」（{len(t)} 字）')
     text = '\n\n'.join(t for t in keep if t)
     if notes:
-        text += f'\n\n## 已截断 / 省略的节（总长上限 {limit} 字，按「用户原话与操作 > 事故与复发 > 异常 > 其余」保留）\n' + '\n'.join(f'- {n}' for n in notes)
+        tail = f'\n\n## 已截断 / 省略的节（总长上限 {limit} 字，按「用户原话与操作 > 事故与复发 > 异常 > 其余」保留）\n' + '\n'.join(f'- {n}' for n in notes)
+        if len(text) + len(tail) > limit:                # #56：来源多了，说明本身会超出预留的 600 字，正文让位保证总长不超上限
+            text = clip(text, max(0, limit - len(tail)))
+        text += tail
     return text
 
 
