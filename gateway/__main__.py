@@ -39,7 +39,6 @@ def _password(args, prompt='密码'):
 async def serve(cfg):
     gw = Gateway(cfg)
     srv = await Server(gw, cfg.listen_host, int(cfg.listen_port)).start()
-    print(f'mashu-gateway 监听 {cfg.listen_host}:{srv.port}，主站 {cfg.main_origin}', flush=True)
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for s in (signal.SIGINT, signal.SIGTERM):
@@ -47,6 +46,8 @@ async def serve(cfg):
             loop.add_signal_handler(s, stop.set)
         except NotImplementedError:
             pass
+    # 先装好信号处理再报「监听」：外部（systemd、测试）以这行为就绪信号，之后的 SIGTERM 都走优雅退出
+    print(f'mashu-gateway 监听 {cfg.listen_host}:{srv.port}，主站 {cfg.main_origin}', flush=True)
     await stop.wait()
     print('mashu-gateway 收到停止信号，断开隧道和长连接后退出', flush=True)
     await srv.close(grace=STOP_GRACE, on_close=gw.hub.close_all)
