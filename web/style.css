@@ -51,7 +51,9 @@ pre code { background: none; padding: 0; }
 .st-approve { --c: var(--amber); } .st-answer { --c: var(--accent); } .st-relay { --c: #8a6fb0; }
 .st-busy { --c: var(--blue); } .st-queued { --c: #8c93a0; } .st-idle { --c: var(--green); }
 .st-blocked { --c: var(--red); } .st-stuck, .st-apierr { --c: var(--red); }
-.sdot.st-stuck, .sdot.st-apierr, .pill.st-stuck, .pill.st-apierr { animation: pulse 1.2s ease-in-out infinite; } .st-done { --c: #a6a294; } .st-off, .st-rest { --c: #c3bdae; }
+.sdot.st-stuck, .sdot.st-apierr, .pill.st-stuck, .pill.st-apierr { animation: pulse 1.2s ease-in-out infinite; }
+.st-terminal { --c: #d9730d; } .sdot.st-terminal, .pill.st-terminal { animation: pulse 1.2s ease-in-out infinite; }
+.pill.st-terminal { color: #d9730d; background: color-mix(in srgb, #d9730d 14%, transparent); } .st-done { --c: #a6a294; } .st-off, .st-rest { --c: #c3bdae; }
 .pill { flex: none; display: inline-flex; align-items: center; height: 20px; padding: 0 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
   color: var(--c); background: color-mix(in srgb, var(--c) 13%, transparent); white-space: nowrap; }
 .st-off.pill, .st-rest.pill, .st-done.pill { color: var(--muted); font-weight: 500; }
@@ -3035,3 +3037,27 @@ body[data-chat-display="landscape"] :is(.wall, .vd-grid, .wf-kpis) { gap: 6px; }
 
 /* ---------- 被网关统一界面 /app 嵌入（#47）：网关左侧已有跨设备侧栏，这里隐藏自己的侧栏、拖拽条、收起按钮和手机抽屉入口，对话区占满 ---------- */
 html.embedded #side, html.embedded #sideGrip, html.embedded #sideToggle, html.embedded #mMenu, html.embedded #drawerMask { display: none !important; }
+
+/* ---------- #58 工作区 bot：项目卡里先是 bot，再是它名下的 worker ---------- */
+.film-card.multi-bot .film-head { cursor: default; }
+.bot-row { display: flex; flex-direction: column; gap: 2px; margin: 2px 0 1px; padding: 6px 8px 6px 20px; border-radius: 10px; cursor: pointer; min-width: 0; }
+.bot-row:hover { background: var(--hover); }
+.bot-row.active { background: var(--card); box-shadow: var(--shadow-card); }
+.bot-row .br-top { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.bot-row .bn { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; font-size: 13.5px; }
+.bot-row .fc { flex: none; color: var(--faint); font-size: 11.5px; white-space: nowrap; }
+.bot-row .fh-detail { display: flex; align-items: center; gap: 6px; padding-left: 14px; font-size: 11.5px; line-height: 1.35; color: var(--muted); min-width: 0; }
+.bot-row .fh-detail .st-dt { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bot-row .fh-detail.em { color: var(--text-2); }
+.bot-row .fh-detail.bad { color: var(--red); }
+.bot-tag { flex: none; font-size: 10.5px; line-height: 15px; padding: 0 5px; margin-left: 4px; border-radius: 5px; background: var(--accent-soft); color: var(--accent); font-weight: 500; vertical-align: middle; }
+.film-card.multi-bot .row.seq-row { padding-left: 38px; }
+.film-card.multi-bot .chat-fold.side-done { margin-left: 18px; }
+.film-head .mini-btn:has(.mb-t) { width: auto; padding: 0 6px; gap: 2px; }
+.film-head .mini-btn .mb-t { font-size: 11px; }
+@media (hover: none) { .film-head .mini-btn:has(.mb-t) { display: inline-flex; } }
+.bot-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); font-weight: 500; }
+.bot-field > span { padding-left: 2px; }
+.bot-field textarea { min-height: 64px; }
+/* #36 终端确认卡：终端原文原样显示（不走 Markdown） */
+.ct pre.term-raw { white-space: pre-wrap; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; margin: 0; }

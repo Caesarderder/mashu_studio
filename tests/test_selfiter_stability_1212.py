@@ -284,9 +284,10 @@ def _probe_res(status, verdict='', retest=None, seconds=6.0):
 
 
 class ProbeRetestTest(StableRuntimeBase, HooksMixin):
-    both_slow = '新旧都慢（偶发波动，复测已回落）'
+    both_slow = '新旧都慢'                                  # 基线自己也慢（机器真忙）：先等负载
+    recovered = '新旧都慢（偶发波动，复测已回落）'              # 基线正常、复测回落：不看 load，直接复测一次
 
-    def test_both_slow_and_retest_recovered_waits_then_retests_once(self):
+    def test_both_slow_and_retest_recovered_waits_then_retests_once(self):   # 基线也慢才等负载
         fc = FakeClock()
         self._hooks(load=load_seq([30, 8]), sleep=fc.sleep, clock=fc.clock)
         seq = [_probe_res('slow', self.both_slow, retest=dict(status='pass', seconds=2.0)), _probe_res('pass', seconds=2.2)]
@@ -318,6 +319,74 @@ class ProbeRetestTest(StableRuntimeBase, HooksMixin):
                 studio._probe_gate(self.repo, 'f' * 40, cur_sha='e' * 40)
         self.assertEqual(ctx.exception.code, 'release_deferred')
         self.assertEqual(sp.call_count, 1)
+
+    def test_recovered_baseline_skips_load_check_and_retests_once(self):
+        # 基线已回落正常：load 再高也不推迟、不等，直接复测一次，以复测为准（且复测要先预热）
+        self._hooks(load=load_seq([50]), sleep=lambda s: self.fail('基线已回落，不该等负载'))
+        seq = [_probe_res('slow', self.recovered, retest=dict(status='pass', seconds=2.0)), _probe_res('pass', seconds=1.6)]
+        with mock.patch.object(studio, 'state_probe', side_effect=seq) as sp:
+            r = studio._probe_gate(self.repo, 'f' * 40, cur_sha='e' * 40)
+        self.assertEqual(sp.call_count, 2)
+        self.assertTrue(sp.call_args_list[1].kwargs.get('warm'))
+        self.assertFalse(sp.call_args_list[0].kwargs.get('warm'))
+        self.assertEqual(r['status'], 'pass')
+
+    def test_recovered_retest_slow_again_fails_without_third_run(self):
+        self._hooks(load=load_seq([1]))
+        seq = [_probe_res('slow', self.recovered, retest=dict(status='pass', seconds=2.0)),
+               _probe_res('slow', '新版独慢', retest=dict(status='slow'))]
+        with mock.patch.object(studio, 'state_probe', side_effect=seq) as sp:
+            with self.assertRaises(studio.MashuError) as ctx:
+                studio._probe_gate(self.repo, 'f' * 40, cur_sha='e' * 40)
+        self.assertEqual(ctx.exception.code, 'check_failed')
+        self.assertEqual(sp.call_count, 2)                 # 只复测一次，防止无限重试
+
+    def test_cold_cache_bias_first_run_slow_then_normal_passes(self):
+        """12-12 73ce6c5 误拦复现：新代码在每份新数据副本上第一次是冷缓存（6.5s），之后正常（1.6s）；线上基线一直 1.5s。
+        修复前：门禁复测又拿到一份冷副本 → 再判失败；修复后：复测先预热再计时 → 通过。"""
+        self._hooks(load=load_seq([7.8]), sleep=lambda s: self.fail('不该等'))
+        studio.release_runtime(self.conn, actor='executive', restart=False)       # 部署线上基线（runtime 目录）
+        base_dir = (self.home / 'runtime').resolve()
+        seen = set()                                              # 记哪些数据副本上目标版本已经跑过（缓存变热）
+        calls = []
+
+        def fake(code_dir, ph, limit):
+            is_base = Path(code_dir).resolve() == base_dir
+            calls.append(('base' if is_base else 'new', str(ph)))
+            if is_base:
+                secs = 1.5
+            else:
+                secs = 1.6 if str(ph) in seen else 6.5
+                seen.add(str(ph))
+            return dict(status='pass' if secs <= limit else 'slow', seconds=secs, error='', load=[7.8, 6, 5], load1=7.8,
+                        ncpu=10, phases={})
+
+        with mock.patch.object(studio, '_run_probe_once', side_effect=fake), \
+                mock.patch.dict(studio.CONFIG_OVERRIDES, {'release_status_max_seconds': 5}):
+            r = studio._probe_gate(self.repo, 'f' * 40, cur_sha=self.v1)
+        self.assertEqual(r['status'], 'pass')
+        self.assertLess(r['seconds'], 2.0)
+        self.assertIsNotNone(r['auto_retest'])
+        self.assertEqual(r['auto_retest']['first_seconds'], 6.5)
+
+    def test_baseline_gets_warmup_before_timing(self):
+        # 对照两边都在热缓存上：基线正式计时前先跑一次预热
+        studio.release_runtime(self.conn, actor='executive', restart=False)
+        base_dir = (self.home / 'runtime').resolve()
+        order = []
+
+        def fake(code_dir, ph, limit):
+            who = 'base' if Path(code_dir).resolve() == base_dir else 'new'
+            order.append(who)
+            secs = 6.0 if order.count('new') == 1 and who == 'new' else 1.0
+            return dict(status='pass' if secs <= limit else 'slow', seconds=secs, error='', load=None, load1=None,
+                        ncpu=10, phases={})
+
+        with mock.patch.object(studio, '_run_probe_once', side_effect=fake):
+            r = studio.state_probe(self.repo, limit=5, sha='f' * 40, baseline_code=self.home / 'runtime', baseline_sha='e' * 40,
+                                   record=False)
+        self.assertEqual(order, ['new', 'base', 'base', 'new'])
+        self.assertEqual(r['baseline']['seconds'], 1.0)
 
     def test_new_version_alone_slow_still_fails_immediately(self):
         self._hooks(load=load_seq([1]))

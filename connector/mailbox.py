@@ -143,7 +143,7 @@ def sign_challenge(seed, ch):
 
 # ---------- 地址 ----------
 def parse_addr(addr):
-    """dev:<设备>/<boss|项目>[#N] → dict(device, target, kind, film, num)。格式不对抛 ValueError（中文原因）。"""
+    """dev:<设备>/<boss|项目>[#N|/<bot>] → dict(device, target, kind, film, num[, bot])。格式不对抛 ValueError（中文原因）。"""
     m = ADDR_RX.match((addr or '').strip())
     if not m:
         raise ValueError('跨设备地址要写成 dev:<设备名>/boss、dev:<设备名>/<项目id> 或 dev:<设备名>/<项目id>#N')
@@ -152,9 +152,9 @@ def parse_addr(addr):
         return dict(device=device, target='boss', kind='boss', film=None, num=None)
     if rest == 'user':
         return dict(device=device, target='user', kind='user', film=None, num=None)
-    if PHASE2_RX.match(rest):
-        raise ValueError(f'dev:{device}/<项目>/<bot名> 是第 2 期（一个工作区多个 bot）才支持的地址，'
-                         f'本期请发给项目子脑 dev:{device}/{rest.split("/")[0]}')
+    b = PHASE2_RX.match(rest)
+    if b:        # #58 dev:<设备>/<项目>/<bot>：发给工作区里的某个 bot（bot 写 id 或名字）
+        return dict(device=device, target=rest, kind='bot', film=b.group(1), num=None, bot=b.group(2))
     t = TARGET_RX.match(rest)
     if not t:
         raise ValueError(f'看不懂地址里的「{rest}」：要写 boss、<项目id> 或 <项目id>#N')
@@ -207,6 +207,9 @@ def role_label(addr, caller_kind='agent'):
     t = TARGET_RX.match(rest)
     if t and t.group(2):
         return f'执行者（{t.group(1)}#{t.group(2)}）'
+    b = PHASE2_RX.match(rest)
+    if b:
+        return f'bot（{b.group(1)}/{b.group(2)}）'
     if t:
         return f'子脑（{t.group(1)}）'
     return '会话'

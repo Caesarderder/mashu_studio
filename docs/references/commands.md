@@ -4,7 +4,7 @@ km_type: reference
 domain: mashu
 status: active
 owner: mashu
-last_verified: 2026-11-30
+last_verified: 2026-12-12
 source_of_truth:
   - mashu/studio.py
   - mashu/server.py
@@ -35,9 +35,10 @@ related:
 | --- | --- |
 | `mashu me [--json]` | 我是谁：角色、项目、功能、可发送对象地址与手头待办计数 |
 | `mashu inbox [--all] [--json]` | 收件箱：发给我的待处理、已过时（标建议 `close`）与用户挂久提醒；纯通报类（`fyi`/`done`）看过自动结案 |
-| `mashu send <对象> "…"\|- [--type ask\|approve\|fyi\|done\|blocked\|handoff] [--options "A\|B" --recommend A --why "…"] [--gate …] [--re <id>] [--supersedes <id>] [--key <去重键>] [--release-sha <sha>]` | 按地址发消息：`user`、`boss`、`lead`、`up`、`#N`、`<项目>`、`<项目>#N`、`@crew`。`--supersedes` 和同功能新建同类卡会自动把旧卡标为「已被 #N 取代」并结案；`--key` 重试去重；`--release-sha` 为子脑发给主脑的麻薯发布请求登记目标提交（该提交上线后自动结案）；权限由调度器按层级校验 |
+| `mashu send <对象> "…"\|- [--type ask\|approve\|fyi\|done\|blocked\|handoff] [--options "A\|B" --recommend A --why "…"] [--gate …] [--re <id>] [--supersedes <id>] [--key <去重键>] [--release-sha <sha>]` | 按地址发消息：`user`、`boss`、`lead`、`up`、`#N`、`<项目>`、`<项目>#N`、`@crew`、`bot:<名>` / `bot:<项目>/<名>`（#58，同项目的 bot：子脑之间互发；执行者只能发给自己所属的 bot，等同 `up`）。`--supersedes` 和同功能新建同类卡会自动把旧卡标为「已被 #N 取代」并结案；`--key` 重试去重；`--release-sha` 为子脑发给主脑的麻薯发布请求登记目标提交（该提交上线后自动结案）；权限由调度器按层级校验 |
 | `mashu reply <id> [--choice A] ["补充"\|-] [--note "备注"\|-]` | 回答 / 批复上报；用选项编号（`A`/`B`/`1`/`2`）精准匹配选项，可另附补充说明。`--note` 只给开工卡用：批准时随开工提示交给执行者（≤500 字，空备注照常批准） |
-| `mashu send dev:<设备>/<boss\|项目>[#N] "…" [--type ask\|fyi\|handoff\|done\|blocked]` | 跨设备 / 跨账号发消息（#50，经麻薯网关邮箱）：`boss` = 那台设备的主脑，`<项目>` = 那台设备上这个项目的子脑（bot），`<项目>#N` = 那里的执行者。能发的设备 = 自己的 + 别人分享来的（只读分享只能发 `ask`）；`approve` 不能跨设备。发出后先进本机发件箱，connector 交给网关；对方离线时网关排队，24 小时没取走会回你「已过期，对方没收到」。`dev:<设备>/<项目>/<bot>` 是第 2 期地址，本期会报错 |
+| `mashu send dev:<设备>/<boss\|项目>[#N] "…" [--type ask\|fyi\|handoff\|done\|blocked]` | 跨设备 / 跨账号发消息（#50，经麻薯网关邮箱）：`boss` = 那台设备的主脑，`<项目>` = 那台设备上这个项目的子脑（bot），`<项目>#N` = 那里的执行者。能发的设备 = 自己的 + 别人分享来的（只读分享只能发 `ask`）；`approve` 不能跨设备。发出后先进本机发件箱，connector 交给网关；对方离线时网关排队，24 小时没取走会回你「已过期，对方没收到」。`dev:<设备>/<项目>/<bot>`（#58）发给那台设备上这个工作区里某个 bot（写 bot id 或 ascii 名字；设备上没有这个 bot 时落给默认 bot 并注明） |
+| `mashu bot list\|show\|propose …` | 工作区 bot（#58）：`list [--film F]` 列出本项目的 bot（默认 bot、地址、功能数、会话状态）；`show <名>`；`propose <名> --scope "负责范围" --dirs a,b --purpose "一句话用途" --why "…"` 给用户发一张提议卡（agent 只能提议，用户批准也不会自动建，要用户自己在网页「+ 添加 bot」或终端新建）。新建、改名、改范围、设默认、删除（`add\|rename\|edit\|set-default\|remove`，`migrate [--dry-run]` 给每个项目补默认 bot）**只有用户本人在终端或网页上能用**，受管会话里一律 `permission_denied`。删除：项目至少留一个 bot；删默认 bot 要同时 `--new-default <名>`；它名下的功能和待处理上报转给 `--to <名>`（缺省转给默认 bot），会话收工、人格记忆文件保留 |
 | `mashu devices [--json] [--cached]` | 列出能发的设备（本机 / 我的 / 分享来的 + 权限）、在线状态、排队条数和每台设备的 `dev:` 地址 |
 | `mashu reply x<编号> "…"` | 回一条跨设备消息：自动沿原路发回发件会话，不用写设备名；执行者也能用。落成上报卡的跨设备消息直接 `mashu reply <卡号>` 也会回信 |
 | `mashu forward <id> <user\|up\|boss> "一句意见" [--recommend A --why "…"] [--confirm]` | 转交上报（原 `pass`）；审批卡转交用户需确认信封 `--confirm` |
@@ -112,6 +113,19 @@ related:
 见 [功能状态文件](../workflows/feature-state.md)（feature / ac / claim）。
 
 功能 worktree（见 [项目资料制作规范](../workflows/project-assets.md)「功能 worktree」）：子脑决定隔离的功能，执行者在独立 worktree 里做。`mashu worktree status` 查看自己的 worktree（分支、比 main 多 / 落后几个提交、未提交文件）；功能完成时 `mashu finish` 会自动合回，失败时按提示处理后再 finish。执行者不能自己开关，需要隔离就 `mashu send up` 说明理由。
+
+## 工作区 bot（#58）
+
+- 层级：麻薯 → bot → worker。**bot** 是用户在工作区里自己建的长期角色（如「自迭代 bot」「网站 bot」），有名字、负责范围（目录 + 文字）、一句话用途、自己的人格和记忆、自己的对话，日常主要和它聊天；**worker** 是 bot 派出去干活的会话（原来的执行者），每个 worker 挂在一个 bot 名下。每个工作区原来的子脑自动成为它的**默认 bot**（名字「<工作区名> 默认 bot」，可改名、改范围、删除）。
+- 数据：`bots(film_id, id, name, scope_dirs, scope_text, purpose, is_default, created_by, created_at)`；`cameras.bot`（空 = `main`，即迁移出来的默认 bot）、`sequences.bot` 和 `reports.bot`（空 = 项目当前的默认 bot）。迁移是惰性的、可重复执行：每个项目没有 bot 时建一个 `main`，`mashu bot migrate --dry-run` 预览。
+- 一个 bot 一个会话：`main` 沿用老频道 `<项目>`、老目标 `producer:<项目>`、人格记忆目录 `docs/brain/`（没有知识地图是 `.mashu/brain/`）、交接 `docs/handoff.md`；其他 bot 用频道 `<项目>@<id>`、目标 `producer:<项目>@<id>`、人格记忆 `brain/bots/<id>/`、交接 `<资料目录>/bots/<id>/handoff.md`。项目只有一个 bot 时，提示词、频道、命令输出都和以前一样；有多个 bot 时，每个 bot 的系统提示多一段「你是 bot「X」，负责…，范围外的事交给对应的 bot」和 bot 名册。
+- 归属：bot 开的功能（`new-feature`，可 `--bot <名>` 指定）挂在它名下；执行者的 `up` / 完成通报 / 请示 / 开工批复回到所属 bot，不去默认 bot；`mashu inbox` / `reports` 只看自己 bot 的；别的 bot 的上报 `reply` 会被拒（`wrong_bot`）。bot 发的卡出现在它自己的对话里。
+- 只写项目名的地址：发信（`mashu send <项目>`、`schedule --to <项目>`）= 默认 bot；落库的老频道 / 老目标 `<项目>`、`producer:<项目>` = `main`（`main` 被删了才归默认 bot）。要点名 `main` 写 `<项目>@main`：`main` 的每日复盘定时任务就是 `<项目>@main`，换默认 bot 时老的会被自动钉成 `@main`。
+- 防绕过：新建 / 改动 / 删除 bot 的命令除了「受管会话里一律拒绝」，还会查进程链：从 agent 会话里 `env -u MASHU_SESSION …` 也算（`agent_depth()>0` 拒绝）；网页接口 `/api/bots` 按连接查请求方进程，上面有 agent CLI 的改动请求一律拒绝（读不拦；查不到进程时不拦）。
+- 删 bot 的清理：它的每日复盘定时任务和「已建过复盘」标记一起删；同名重建拿**新 id**（用过的 id 记在 meta `bot-ids:<项目>` 里不再复用），不会接上旧的人格 / 交接 / 对话（旧文件留在磁盘上）；指向已删 bot 的上报（比如跨设备回信）落给默认 bot。
+- 席位：每个 bot 会话占一个「子脑」席位（`producer_desks`，默认 3，不改），空闲到点收工，有消息再拉起；删掉 bot 时它的会话收工、未投递的消息改投给接手的 bot。
+- 网页：左侧项目卡下先列 bot（默认 bot 标「默认」），每个 bot 下面是它的 worker；项目头「+ bot」弹框填名字、负责什么、一句话用途（负责目录不在网页上填，`mashu bot add --dirs` 仍可写，只当提示词里的一句说明）；bot 对话头部「bot 设置」可改名 / 改范围 / 设默认 / 删除（二次确认，要选名下功能转给谁）。接口 `POST /api/bots`（`action=list|add|edit|set-default|remove`）只给网页用户本人。
+- 网关：设备摘要的每个项目带 `bots`（id、名字、默认、状态、待处理、状态说明、频道），worker 带 `bot`；侧栏 Bots 段每个 bot 一张卡，工作区段「+ 添加 bot」跳到那台设备的麻薯网页并弹出添加框（只读分享的设备不能）。
 
 ## 跨设备通信（#50 第 1 期）
 

@@ -21,6 +21,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / 'mashu'))
 import studio  # noqa: E402
 import server  # noqa: E402
+from tmux_isolation import isolate_tmux  # noqa: E402
 
 
 def _git(repo, *args):
@@ -133,6 +134,7 @@ class StableRuntimeBase(unittest.TestCase):
         self.addCleanup(studio.CONFIG_OVERRIDES.pop, 'release_status_max_seconds', None)
         studio.CONFIG_OVERRIDES['self_iterate_weekly_enabled'] = False       # 周卡后台线程会对真仓库跑 git log -S（#59）
         self.addCleanup(studio.CONFIG_OVERRIDES.pop, 'self_iterate_weekly_enabled', None)
+        isolate_tmux(self)     # #36：进程内调度器也只用测试专用 tmux，不碰正式 mashu-studio
         prev_no_bg = os.environ.get('MASHU_NO_BG_REFRESH')
         os.environ['MASHU_NO_BG_REFRESH'] = '1'
         self.addCleanup(

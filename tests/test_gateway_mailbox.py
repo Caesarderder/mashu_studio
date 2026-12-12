@@ -69,8 +69,8 @@ class AddressTest(unittest.TestCase):
         a = mailbox.parse_addr('dev:mbp2/mashu#12')
         self.assertEqual((a['device'], a['film'], a['num'], a['kind']), ('mbp2', 'mashu', 12, 'crew'))
         self.assertEqual(mailbox.parse_addr('dev:mbp2/mashu')['kind'], 'producer')
-        with self.assertRaisesRegex(ValueError, '第 2 期'):
-            mailbox.parse_addr('dev:mbp2/mashu/engine')
+        b = mailbox.parse_addr('dev:mbp2/mashu/engine')         # #58：dev:<设备>/<项目>/<bot> 放开
+        self.assertEqual((b['kind'], b['film'], b['bot']), ('bot', 'mashu', 'engine'))
         with self.assertRaises(ValueError):
             mailbox.parse_addr('dev:MBP/boss')
 
@@ -409,8 +409,8 @@ class RoundTripTest(MailTestBase):
         self.assertEqual(cm.exception.code, 'not_found')
         self.assertIn('dev:d2/boss', cm.exception.message)
         with d1.use():
-            with self.assertRaisesRegex(studio.MashuError, '第 2 期'):
-                studio.send_message(d1.conn, d1.producer, 'dev:d2/proj/engine', 'hi', msg_type='ask')
+            dest = studio.resolve_address(d1.conn, d1.producer, 'dev:d2/proj/engine')         # #58：bot 地址能解析
+            self.assertEqual(dest['parsed']['kind'], 'bot')
 
     def test_local_addresses_unchanged(self):
         d1 = self.dev('d1', self.env.admin, project='alpha')
