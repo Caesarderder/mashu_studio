@@ -178,13 +178,14 @@ class KickoffNoteWebTest(unittest.TestCase):
         cls.css = (ROOT / 'web/style.css').read_text(encoding='utf-8')
 
     def test_no_budget_inputs_left(self):
-        for needle in ('kickBudget', 'data-kb-total', 'kick-budget', 'bk-budget', 'fmtTokCn', 'tokToWan', 'token 预算'):
-            self.assertNotIn(needle, self.js, needle)
+        for needle in ('kickBudget', 'data-kb-total', 'kick-budget', 'bk-budget', 'fmtTokCn', 'tokToWan',
+                       '<span class="k">token 预算</span>', 'ke-l">${icon(\'inbox\', 13)}token 预算'):
+            self.assertNotIn(needle, self.js, needle)     # 开工卡 / 批量 / 功能详情的预算行都没了（旧预算文案只留在过滤旧预览的正则里）
         self.assertNotIn('.kick-budget', self.css)
 
     def test_kickoff_card_has_note_box_and_it_is_sent(self):
         self.assertIn('function kickNoteHtml', self.js)
-        self.assertIn('kickExecHtml(r) + kickNoteHtml(r)', self.js)   # 开工卡（单个）带备注框
+        self.assertIn('</details>${kickNoteHtml(r)}', self.js)   # 开工卡（单个）：备注框在执行配置折叠外，始终可见
         self.assertIn('kickNoteHtml(r, true)', self.js)       # 批量开工每行也有
         self.assertIn('note: kickNoteOf(rid, row)', self.js)  # 批量提交带 note
         self.assertIn('...(note ? { note } : {})', self.js)   # 单卡批准带 note

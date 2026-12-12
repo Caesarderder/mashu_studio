@@ -53,7 +53,7 @@ related:
 | `mashu finish --reason "…"` | 本阶段完成 / 交接；执行者本会话改过代码却没跑过 `.mashu/check.sh` / caesar-docs validate 时提醒一次（不拦） |
 | `mashu release [--sha <提交>] [--rollback] [--same] [--dry-run] [--no-restart] [--reason "…"] [--json]` | 发布已提交版本到 `state/runtime/` 快照并重启服务（只给主脑和终端用户；先在临时 worktree 跑 `.mashu/check.sh`，再用目标代码和真实数据副本跑一次状态接口（超过 `release_status_max_seconds`，默认 5 秒，也算不过），失败拒绝发布返回 `code=check_failed`；`--rollback` 回滚上一版本跳过检查；`--same` 仅重启不换版本；`--no-restart` 只更新快照不重启；详见 [平台说明](platforms.md)） |
 | `mashu restart-server [--same] [--sha <提交>] [--dry-run] [--force] --reason "…" --confirm` | 和网页「重启服务」按钮同一道快速门禁：换版本时查语法和状态接口测速（约 2 秒），不跑单测；同一版本重启全免；切换后自动健康检查，不过切回旧版（只给主脑，需确认信封 `--confirm`；各会话不受影响）。同一版本 10 分钟内重复重启会拒绝（退出码 4，网页 409 弹确认框），确认后带 `--force` 放行；重启只重启网页服务与调度器，在跑的执行者不会退出；麻薯功能合入 main 后调度器替主脑排一条发布请求（同一 HEAD 一次） |
-| `mashu state-probe [--code <目录>] [--limit <秒>] [--json]` | 状态接口测速：用指定代码（默认工作区）和真实数据只读副本跑一次 `status_data`；超限（默认 5 秒）、出错、拿不到真实数据（未验证）都返回非 0。副本用完即删，报告不含密钥。发布门禁和 `.mashu/check.sh`（改到 `mashu/studio.py` / `mashu/server.py` 时）共用 |
+| `mashu state-probe [--code <目录>] [--limit <秒>] [--no-record] [--json]` | 状态接口测速：用指定代码（默认工作区）和真实数据只读副本跑一次 `status_data`；超限（默认 5 秒）、出错、拿不到真实数据（未验证）都返回非 0。副本用完即删，报告不含密钥。默认把本次耗时记入 events(state-probe) 作基线；`--no-record` 只测速、不写 events（手动自测用）。发布门禁和 `.mashu/check.sh`（改到 `mashu/studio.py` / `mashu/server.py` 时）共用，仍记录 |
 | `mashu invariants [--root <目录>] [--json]` | 核对 `.mashu/invariants.json` 登记的不可回退的用户决定（每条 id、来源、说明、file、contains / not_contains / match / not_match）；有违反返回非 0（`code=invariant_violated`）。合并上游后先跑它再发布；发布门禁换版本时按目标提交自动核对（不看检查开关），`tests/test_invariants.py` 让 `check.sh` 也覆盖 |
 | `bin/mashu-dev <命令>` | 开发入口：固定跑工作区代码（设 `MASHU_DEV=1` 绕过 `state/runtime/` 快照）；手测须配合独立临时 `MASHU_HOME` |
 
@@ -91,8 +91,9 @@ related:
 | `mashu send #<编号> "…"`（旧 `note`） | 给执行者补充指令 |
 | `mashu feature status --ref <项目>/<编号>` | 看某个功能的状态 |
 | `mashu feature budget --ref <项目>/<编号> [--budget <合计>] [--confirm-over] [--reason <原因> --remaining <剩余工作量>]` | 给功能设置或补写结构化 token 预算（第 2 次起追加必须带 `--reason` 和 `--remaining`，缺一拒收；预算只作展示，不影响开工与拉起） |
-| `mashu feature block --ref <项目>/<编号> --text "暂停：等…"` / `--clear` | 标阻塞 / 暂停：执行者 finish 时不自动申请下一阶段、直接收工；解除后发消息再拉起 |
-| `mashu feature block --until-done '#30,#32' --text "等…"` | 等同项目其他功能：全部完成 / 归档或相对登记时有新提交后，调度器（`feature_wait_tick`，约 15 秒一拍）自动清阻塞、写审计与频道通知并唤醒等待方；依赖已满足时拒收（`already_satisfied`）。执行者 `sleep` 超 300 秒 / `watch` / cron 类排程会被 PreToolUse 拦截并记 `poll-detected` 事件 |
+| `mashu feature block --ref <项目>/<编号> --text "暂停：等…"` / `--clear` | 标阻塞 / 暂停：执行者 finish 时不自动申请下一阶段、直接收工；解除后发消息再拉起。缺省 `blocker_kind=user`（要用户动手，显示「阻塞」，计入「需要我」与 KPI 阻塞）；`--clear` 同时清 `blocker_kind` |
+| `mashu feature block --wait --text "等主脑发布…"` | 标「等待」（`blocker_kind=wait`）：等主脑 / 子脑 / 别的功能 / 外部服务推进，用户不用管；收工行为同阻塞，状态显示「等待」、归入「执行中」筛选，不进「需要我」和 KPI 阻塞。请示超时挂起（`等请示 #N 回复`）按回复人自动定：在用户手上 = 阻塞，在子脑 / 主脑手上 = 等待 |
+| `mashu feature block --until-done '#30,#32' --text "等…"` | 显示「等待」（`blocker_kind=wait`）。等同项目其他功能：全部完成 / 归档或相对登记时有新提交后，调度器（`feature_wait_tick`，约 15 秒一拍）自动清阻塞、写审计与频道通知并唤醒等待方；依赖已满足时拒收（`already_satisfied`）。执行者 `sleep` 超 300 秒 / `watch` / cron 类排程会被 PreToolUse 拦截并记 `poll-detected` 事件 |
 | `mashu inbox` / `reply` / `forward` / `close` | 处理收件箱；`forward <id> user` 发到项目对话给用户；`close` 清理过时卡 |
 | `mashu waive <项目>/<编号> --reason "…"` | 自动检查失败但不是这个功能造成的，豁免一次 |
 | `mashu send boss "…"`（旧 `report`） | 跨项目的事交给主脑 |

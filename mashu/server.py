@@ -7,6 +7,7 @@
 """
 import argparse
 import contextlib
+import gzip
 import html
 import json
 import mimetypes
@@ -43,13 +44,17 @@ def restart_later():
 
 DASH_CACHE = {}           # 项目 id → (时间, 工作流面板数据)
 LAST_STATE = {}           # 上一份 /api/state 结果：全局锁被长时间占用时先回它（data / at）
-STATE_LOCK_WAIT = 2.0     # /api/state 已有快照时等全局锁的最长秒数（低于 5 秒状态上限，防被慢拍拖超时）
+STATE_LOCK_WAIT = 0.25    # 已有快照就尽快回页面，浏览器会在后台补取新状态
 FIRST_STATE_READY = threading.Event()  # 冷启动首条 /api/state 完成信号：调度器等它或超时再跑首拍（#648）
 SCHEDULER_BOOT_WAIT = 5.0              # 没人请求 /api/state 时调度器最多等这么久就开始首拍
 SCHEDULER_AFTER_STATE_WAIT = 1.0       # 首条 /api/state 完成后留短暂窗口给紧接着的缓存后检查，再跑首拍
 LOCK_STATE = {'holder': None, 'acquired_at': None}     # #97：当前持有 Handler.lock 的入口与时间戳
 FIRST_TICK = {'start': None, 'end': None, 'secs': None}  # #97：进程启动后首拍 studio.tick() 起止时间
 MSG_COLS = 'id, ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id, images'
+
+
+def web_version():
+    return str(max(p.stat().st_mtime_ns for p in WEB.rglob('*') if p.is_file()))
 
 
 @contextlib.contextmanager
@@ -150,16 +155,41 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
 
-    def send_body(self, body, ctype, code=200, cache='no-store'):
+    def send_body(self, body, ctype, code=200, cache='no-store', *, compress=False, etag=None):
+        # 资源未变时复用浏览器缓存，304 无需压缩和传输正文。
+        if etag and etag in [tag.strip() for tag in self.headers.get('If-None-Match', '').split(',')]:
+            self.send_response(304)
+            self.send_header('Cache-Control', cache)
+            self.send_header('ETag', etag)
+            if compress:
+                self.send_header('Vary', 'Accept-Encoding')
+            self.end_headers()
+            return
+        encoding = ''
+        if compress and len(body) >= 1024:
+            weights = {}
+            for item in self.headers.get('Accept-Encoding', '').lower().split(','):
+                name, _, param = item.partition(';')
+                weights[name.strip()] = param.partition('=')[2].strip() or '1'
+            with contextlib.suppress(ValueError):
+                if float(weights.get('gzip', weights.get('*', '0'))) > 0:
+                    body = gzip.compress(body, compresslevel=3, mtime=0)
+                    encoding = 'gzip'
         self.send_response(code)
         self.send_header('Content-Type', ctype)
         self.send_header('Cache-Control', cache)
+        if etag:
+            self.send_header('ETag', etag)
+        if compress:
+            self.send_header('Vary', 'Accept-Encoding')
+        if encoding:
+            self.send_header('Content-Encoding', encoding)
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-    def send_json(self, data, code=200):
-        self.send_body(json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8', code)
+    def send_json(self, data, code=200, *, compress=False):
+        self.send_body(json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8', code, compress=compress)
 
     def host_ok(self):
         host = (self.headers.get('Host') or '').lower()
@@ -192,15 +222,30 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         q = parse_qs(url.query)
         if url.path in ('/', '/index.html'):
-            v = str(int(max(f.stat().st_mtime for f in WEB.iterdir())))
-            page = (WEB / 'index.html').read_text().replace('__TOKEN__', self.token).replace('__V__', v)
+            v = web_version()
+            remote = self.headers.get('X-Mashu-Gateway') == '1'      # 只有经网关转进来的请求带（网关会剥掉客户端自带的）
+            dev = unquote(self.headers.get('X-Mashu-Device-Name') or '')[:60] if remote else ''
+            page = ((WEB / 'index.html').read_text().replace('__TOKEN__', self.token).replace('__V__', v)
+                    .replace('__REMOTE__', '1' if remote else '').replace('__DEVICE__', html.escape(dev, quote=True)))
             return self.send_body(page.encode(), 'text/html; charset=utf-8')
+        if url.path == '/static/device-avatar.png':
+            try:
+                with (studio.HOME / 'device-avatar.png').open('rb') as f:
+                    stat = os.fstat(f.fileno())
+                    etag = f'W/"avatar-{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+                    return self.send_body(f.read(), 'image/png', cache='private, no-cache', etag=etag)
+            except FileNotFoundError:
+                return self.send_body((WEB / 'mashu.jpg').read_bytes(), 'image/jpeg', cache='private, no-cache')
         if url.path.startswith('/static/'):
             f = (WEB / url.path[len('/static/'):]).resolve()
             if WEB.resolve() not in f.parents or not f.is_file():
                 return self.send_error(404)
+            stat = f.stat()
+            etag = f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+            version = q.get('v', [''])[0]
+            cache = 'private, max-age=86400, immutable' if version and version == web_version() else 'private, no-cache'
             return self.send_body(f.read_bytes(), mimetypes.guess_type(f.name)[0] or 'application/octet-stream',
-                                  cache='no-cache')
+                                  cache=cache, compress=f.suffix in ('.js', '.css'), etag=etag)
         if not self.api_ok(q):
             return self.send_json({'error': 'forbidden'}, 403)
         if url.path == '/api/events':
@@ -231,7 +276,7 @@ class Handler(BaseHTTPRequestHandler):
                                    snapshot_age=round(time.time() - LAST_STATE['at'], 1),
                                    lock_wait=lock_wait, lock_holder=holder_now,
                                    first_tick=dict(FIRST_TICK))
-                return self.send_json(d)
+                return self.send_json(d, compress=True)
             LOCK_STATE['holder'] = 'GET /api/state'
             LOCK_STATE['acquired_at'] = time.time()
             try:
@@ -252,7 +297,7 @@ class Handler(BaseHTTPRequestHandler):
             add_behaviors(d, conn)
             LAST_STATE.update(data=d, at=time.time())
             FIRST_STATE_READY.set()
-            return self.send_json(d)
+            return self.send_json(d, compress=True)
         if url.path == '/api/messages':
             if 'tail' in q:
                 data = studio.rows(conn, f'SELECT * FROM (SELECT {MSG_COLS} FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id',
@@ -260,11 +305,23 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 data = studio.rows(conn, f'SELECT {MSG_COLS} FROM messages WHERE id>? ORDER BY id LIMIT 1000',
                                    int(q.get('after', ['0'])[0]))
-            return self.send_json({'messages': data})
+            return self.send_json({'messages': data}, compress=True)
+        if url.path == '/api/chat-process':
+            offset = int(q.get('offset', ['0'])[0])
+            keys = [key for key in ('reply', 'camera') if key in q]
+            if len(keys) != 1 or not 0 <= offset <= 2**31 - studio.PROCESS_PAGE_SIZE - 1:
+                raise ValueError('请指定一条回复或当前会话，以及有效的过程位置')
+            key = keys[0]
+            ref = int(q[key][0])
+            if not 0 < ref <= 2**63 - 1:
+                raise ValueError('回复或会话编号无效')
+            data = (studio.chat_process_page(conn, reply_id=ref, offset=offset) if key == 'reply'
+                    else studio.chat_process_page(conn, cam=studio.camera(conn, ref), offset=offset))
+            return self.send_json(data, compress=True) if data is not None else self.send_json({'error': '没有这条回复'}, 404)
         if url.path == '/api/reports':
             ids = [int(x) for x in q.get('ids', [''])[0].split(',') if x.isdigit()]
             sql = 'SELECT * FROM reports' + (f' WHERE id IN ({",".join("?" * len(ids))})' if ids else ' WHERE status="open"')
-            return self.send_json({'reports': [report_view(conn, r) for r in studio.rows(conn, sql, *ids)]})
+            return self.send_json({'reports': [report_view(conn, r) for r in studio.rows(conn, sql, *ids)]}, compress=True)
         if url.path == '/api/mail':
             if 'box' not in q:
                 return self.send_json({'boxes': mail.boxes(conn)})
@@ -342,11 +399,7 @@ class Handler(BaseHTTPRequestHandler):
         beat = time.time()
         try:
             while True:
-                live = json.dumps(studio.live_replies(conn), ensure_ascii=False)
-                if live != live_last:      # 正在写的回复：分段推给页面
-                    live_last = live
-                    self.wfile.write(f'event: live\ndata: {live}\n\n'.encode())
-                    self.wfile.flush()
+                # 先通知网页读取已入库的消息，再解析正在进行的回复。
                 mid = studio.one(conn, 'SELECT MAX(id) m FROM messages')['m'] or 0
                 sig = studio.one(conn, 'SELECT (SELECT IFNULL(MAX(updated),0)+IFNULL(MAX(last_active),0)+IFNULL(MAX(last_stop),0) FROM cameras) a, '
                                        '(SELECT COUNT(*) FROM reports WHERE status="open") b, '
@@ -360,6 +413,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(b': ping\n\n')
                     self.wfile.flush()
                     beat = time.time()
+                live = json.dumps(studio.live_replies(conn), ensure_ascii=False)
+                if live != live_last:
+                    live_last = live
+                    self.wfile.write(f'event: live\ndata: {live}\n\n'.encode())
+                    self.wfile.flush()
                 time.sleep(0.8)
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
@@ -525,6 +583,35 @@ class Handler(BaseHTTPRequestHandler):
                 return self.upload()
             except OSError as exc:
                 return self.send_json({'error': f'保存失败：{exc}'}, 500)
+        if url.path == '/api/device-avatar':
+            try:
+                # 浏览器将头像统一转成 256 像素的 PNG。只保存到本设备状态目录。
+                n = int(self.headers.get('Content-Length') or 0)
+                avatar = studio.HOME / 'device-avatar.png'
+                if n == 0:
+                    avatar.unlink(missing_ok=True)
+                else:
+                    if not 36 <= n <= 512 * 1024 or self.headers.get('Content-Type') != 'image/png':
+                        self.close_connection = True
+                        return self.send_json({'error': '请选择不超过 512 KB 的头像 PNG'}, 400)
+                    data = self.rfile.read(n)
+                    if (len(data) != n or data[:24] != b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x01\x00\x00\x00\x01\x00'
+                            or not data.endswith(b'\x00\x00\x00\x00IEND\xaeB\x60\x82')):
+                        return self.send_json({'error': '头像必须是 256 × 256 的 PNG'}, 400)
+                    with tempfile.NamedTemporaryFile(dir=avatar.parent, prefix='.avatar-', delete=False) as temp:
+                        tmp = Path(temp.name)
+                        try:
+                            temp.write(data)
+                            temp.close()
+                            os.replace(tmp, avatar)
+                        finally:
+                            tmp.unlink(missing_ok=True)
+                return self.send_json({'version': str(time.time_ns())})
+            except ValueError:
+                self.close_connection = True
+                return self.send_json({'error': '头像大小无效'}, 400)
+            except OSError:
+                return self.send_json({'error': '保存头像失败'}, 500)
         if url.path == '/api/accounts':     # 账号池（#4）：要联网（Google / OpenAI），不占全局锁；令牌只进不出
             try:
                 data = self.body() or {}
@@ -628,7 +715,6 @@ class Handler(BaseHTTPRequestHandler):
                 f = studio.require_film(conn, film_id)
                 target = f'crew:{f["id"]}/{studio.find_seq(conn, f, seq)["key"]}' if seq else f'producer:{f["id"]}'
             if channel == 'assistant':
-                studio.otp_guard(conn, channel, text)
                 return {'id': studio.post(conn, 'executive', channel, 'chat', text, target=target)}
             return {'id': studio.user_chat(conn, channel, text, target)}
         if path == '/api/schedule':          # #23 定时任务：add / rm / enable / disable / run（网页 = 用户本人）
@@ -737,6 +823,8 @@ class Handler(BaseHTTPRequestHandler):
                                 kw[mk] = ex.get('model') or ''
                         if 'effort' in ex:
                             kw['effort'] = ex.get('effort') or ''
+                        if 'speed' in ex:
+                            kw['speed'] = ex.get('speed') or ''
                         if cli in studio.ACCT_KEY and 'account' in ex:
                             kw[studio.ACCT_KEY[cli]] = ex.get('account') or ''
                         if cli == 'claude' and 'code_mode' in ex:
@@ -759,7 +847,7 @@ class Handler(BaseHTTPRequestHandler):
             return studio.refresh_opencode_models()
         if action == 'pref':
             return studio.set_pref(conn, data.get('channel') or 'assistant', preset=data.get('preset'),
-                                   model=data.get('model'), effort=data.get('effort'),
+                                   model=data.get('model'), effort=data.get('effort'), speed=data.get('speed'),
                                    code=data.get('code'), provider=data.get('provider'), gmodel=data.get('gmodel'),
                                    xmodel=data.get('xmodel'), omodel=data.get('omodel'), xacct=data.get('xacct'), gacct=data.get('gacct'))
         if action == 'interrupt-all':
@@ -1112,6 +1200,11 @@ def viewable(conn, p):
             return False      # 点开头目录只给图片 / 视频（项目的 .cache、.local 截图），.ssh / .git 之类一律不给
     if p.name.startswith('.env') or p.suffix in ('.pem', '.key'):
         return False
+    # 麻薯自己的运行状态目录（studio.json 里有网页令牌和各平台账号令牌、studio.db 等）不给看，
+    # 只放行上传目录和功能工作区；否则远程只读用户经 /api/blob 就能拿走密钥（#41）
+    state = studio.HOME.resolve()
+    if (p == state or state in p.parents) and not any((state / d) in p.parents for d in ('uploads', 'worktrees')):
+        return False
     return any(r.resolve() in p.parents for r in roots if r.exists())
 
 
@@ -1271,14 +1364,15 @@ def add_behaviors(d, conn):
         traceback.print_exc()
 
 
-def scheduler(interval, boot_wait=None, after_state_wait=None):
+def scheduler(interval, boot_wait=None, after_state_wait=None, stop=None):
     # #648：先等冷启动首条 /api/state 暖好 LAST_STATE（或超时）再跑首拍，避免重启刚起来时首拍占 Handler.lock 与冷启动撞锁
+    # stop：测试用的停止信号。测试里起的调度线程必须能停，否则会在测试结束后拿真实 state 跑 tick（12-03 22:35 事故）。
     bw = SCHEDULER_BOOT_WAIT if boot_wait is None else float(boot_wait)
     aw = SCHEDULER_AFTER_STATE_WAIT if after_state_wait is None else float(after_state_wait)
     if bw > 0:
         if FIRST_STATE_READY.wait(timeout=bw) and aw > 0:
             time.sleep(aw)
-    while True:
+    while not (stop and stop.is_set()):
         is_first = FIRST_TICK['start'] is None
         t_first = time.monotonic() if is_first else 0.0
         if is_first:
@@ -1292,7 +1386,11 @@ def scheduler(interval, boot_wait=None, after_state_wait=None):
             if is_first and FIRST_TICK['end'] is None:
                 FIRST_TICK['end'] = round(time.time(), 3)
                 FIRST_TICK['secs'] = round(time.monotonic() - t_first, 3)
-        time.sleep(interval)
+        if stop is not None:
+            if stop.wait(interval):
+                break
+        else:
+            time.sleep(interval)
 
 
 def main():

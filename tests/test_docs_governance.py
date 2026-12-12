@@ -183,6 +183,22 @@ class DocsGovernanceTests(Base):
         commit(repo, '[example#5] restore section')
         self.assertFalse(docs.finish_issues(commits, '[example#5]', '', True))
 
+    def test_numbered_section_rename_is_not_deletion(self):
+        """带编号的小节只改标题文字算改名，不拦；编号也没了才算删（12-10 caesar #63，#2427）。"""
+        repo = self.make_repo('rename')
+        make_map(repo, '## 2. 操作（全是点）\n说明\n\n## 4.1 前 10 分钟（f36d66f）\n表\n')
+        commit(repo, '[example#4] sections')
+        make_map(repo, '## 2. 操作（左手摇杆）\n说明\n\n## 4.1 前 10 分钟（f36d66f）\n表\n')
+        commit(repo, '[example#5] rename')
+        commits = docs.feature_repos(repo, repo, '[example#5]')
+        self.assertFalse(docs.finish_issues(commits, '[example#5]', '', True))
+        make_map(repo, '## 2. 操作（左手摇杆）\n说明\n')
+        commit(repo, '[example#5] drop 4.1')
+        commits = docs.feature_repos(repo, repo, '[example#5]')
+        issues = docs.finish_issues(commits, '[example#5]', '', True)
+        self.assertEqual(len(issues), 1)
+        self.assertIn('允许删除 #4「4.1 前 10 分钟（f36d66f）」', issues[0])
+
     def test_report_groups_observed_usage_and_drift(self):
         repo = self.make_repo('docs-usage')
         studio.greenlight(self.conn, repo, 'example')

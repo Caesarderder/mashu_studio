@@ -566,6 +566,21 @@ class TestPostDoneFollowupAndExitBeforeArchive(SelfIter1130Base):
         linger_msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE channel=? AND text LIKE "%先留%"', f'demo/{k1}')
         self.assertEqual(linger_msgs, [])
 
+    def test_linger_guard_keeps_done_crew_with_background_tasks(self):
+        """收尾后追加的会话起了后台任务：crew_linger_guard 不收场（12-08 caesar #76 子代理被杀，#2163）；任务跑完照常收工，归档照旧放掉。"""
+        f, k, c = studio.pitch(self.conn, 'demo', 'linger-bg', '完成后后台试玩不被收场', touches=['src/b.py'])
+        self.conn.execute('UPDATE cameras SET state="idle", pane="%8", last_active=100, last_stop=200 WHERE id=?', (c['id'],))
+        self.conn.commit()
+        st = studio.seq_state(f, k)
+        st['stages'][0]['status'] = '已完成'
+        studio.save_state(f, k, st)
+        with mock.patch.object(studio, 'bg_tasks_of', return_value=[{'desc': '新手试玩', 'state': 'running'}]):
+            studio.crew_linger_guard(self.conn)
+        self.assertEqual(studio.camera(self.conn, c['id'])['state'], 'idle')
+        with mock.patch.object(studio, 'bg_tasks_of', return_value=[]):
+            studio.crew_linger_guard(self.conn)
+        self.assertEqual(studio.camera(self.conn, c['id'])['state'], 'ended')
+
 
 class TestPromptRules1130(unittest.TestCase):
     """#76/#84/#85：提示词规则落位与角色手册不重复。"""
@@ -576,12 +591,12 @@ class TestPromptRules1130(unittest.TestCase):
         self.assertIn('提结单前清掉本单未决请求并核对服务上线表', crew)
         self.assertIn('同一单被打回两次不提第三次', crew)
         self.assertIn('「测试通过」「已合入」「已上线」', crew)
-        self.assertIn('下一步在已批范围内且不需要审批或真人操作时直接做', crew)
+        self.assertIn('下一步在已批范围内且无需审批或真人操作时直接做', crew)   # #43 压缩版提示词（#2114 A）
         self.assertIn('下一步：…', crew)
         self.assertIn('需要你：', crew)
         self.assertIn('用户让依次推进时', prod)
         self.assertIn('面向终端用户的游戏或产品', prod)
-        self.assertIn('目标受众、发布平台及限制、联机和商业化形态', prod)
+        self.assertIn('目标受众、发布平台限制、联机与商业化形态', prod)   # #43 压缩版提示词（#2114 A）
         self.assertIn('调研原型可先做但标明前提未定', prod)
 
 

@@ -136,6 +136,19 @@ class AgentCliStage1Tests(Base):
         self.assertIn(t['id'], ib3['auto_closed'])
         self.assertEqual(studio.report(self.conn, t['id'])['status'], 'closed')
 
+    def test_crew_self_note_wakes_itself(self):
+        """执行者给自己的功能 note / send：当自我唤醒留话投给自己，不再报「请指定另一功能」（12-09 caesar #69 空等 10 小时，#2187）。"""
+        k1, c1 = self.pitch('feat-self')
+        self.tick()
+        c1 = self.cam(c1['id'])
+        n = studio.seq_num(k1)
+        for args in (('note', f'builda/{k1}', '后台录屏已结束'), ('send', f'#{n}', '生图已结束')):
+            res = self.cli_json(c1, *args)
+            self.assertEqual(res['route'], 'note')
+        msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target=? AND text LIKE "%已结束"', f'crew:builda/{k1}')
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(studio.active_peer_waits(self.conn, 'builda'), [])
+
     def test_ac4_routing_me_peer_and_close_confirm(self):
         """AC4：执行者 send user 返回 route_denied + fix；me / send #N 复用 peer_waits / close 用户卡确认信封。"""
         k1, c1 = self.pitch('feat-one')

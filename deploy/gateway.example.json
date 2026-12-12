@@ -1,0 +1,20 @@
+{
+  "base_domain": "mashu.geekcaesar.com",
+  "public_scheme": "https",
+  "public_port": null,
+  "listen_host": "127.0.0.1",
+  "listen_port": 8780,
+  "db_path": "/var/lib/mashu-gateway/gateway.db",
+  "cookie_secure": true,
+  "session_idle_hours": 12,
+  "session_max_days": 7,
+  "login_window_minutes": 15,
+  "login_max_user_failures": 5,
+  "login_max_ip_failures": 20,
+  "device_timeout": 60,
+  "max_body_mb": 50,
+  "max_api_body_mb": 4,
+  "trusted_proxies": ["127.0.0.1", "::1"],
+  "audit_reads": false,
+  "deny_paths": ["/api/reveal"]
+}

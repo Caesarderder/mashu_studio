@@ -1,0 +1,43 @@
+# 麻薯远程网关 · Caddy 配置（方案 B：阿里云 DNS-01 签泛域名证书，可用非标准端口）
+#
+# 适用：服务器 80 端口不能用，或想把 HTTPS 开在别的端口（例如 8443）。
+# 需要带 alidns 插件的 Caddy：
+#   xcaddy build --with github.com/caddy-dns/alidns
+# 需要阿里云 RAM 子账号（只授权 AliyunDNSFullAccess 或更小的 DNS 权限）的 AccessKey，
+# 只写在服务器的 /etc/mashu-gateway/caddy.env（权限 600），不要写进本文件或仓库：
+#   ALIYUN_ACCESS_KEY_ID=...
+#   ALIYUN_ACCESS_KEY_SECRET=...
+#   MASHU_HTTPS_PORT=8443
+# 并在 caddy 的 systemd override 里加 EnvironmentFile=/etc/mashu-gateway/caddy.env。
+#
+# 用了非 443 端口时，网关配置 gateway.json 里要同时设 "public_port": 8443，生成的链接才会带端口。
+
+{
+	https_port {$MASHU_HTTPS_PORT:443}
+	auto_https disable_redirects
+}
+
+mashu.geekcaesar.com, *.mashu.geekcaesar.com {
+	tls {
+		dns alidns {
+			access_key_id {env.ALIYUN_ACCESS_KEY_ID}
+			access_key_secret {env.ALIYUN_ACCESS_KEY_SECRET}
+		}
+	}
+
+	@ask path /__gw/tls-ask
+	respond @ask 404
+
+	reverse_proxy 127.0.0.1:8780 {
+		flush_interval -1
+		transport http {
+			read_timeout 0
+			write_timeout 0
+		}
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+}

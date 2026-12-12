@@ -4,7 +4,7 @@ km_type: reference
 domain: mashu
 status: active
 owner: mashu
-last_verified: 2026-11-30
+last_verified: 2026-12-06
 source_of_truth:
   - mashu/studio.py
   - mashu/platforms.py
@@ -12,6 +12,8 @@ source_of_truth:
   - mashu/accounts.py
   - mashu/config_file.py
   - integrations/opencode/mashu.js
+  - mashu/server.py
+  - web/app.js
 validated_by:
   - tests/test_platforms.py
   - tests/test_live_parsers.py
@@ -19,6 +21,7 @@ validated_by:
   - tests/test_accounts.py
   - tests/test_gemini_quota.py
   - tests/test_config_file.py
+  - tests/test_chat_thinking.py
   - manual-real-session
 tags:
   - domain:mashu
@@ -72,7 +75,17 @@ related:
 - **实时可见与防旧消息串台**：
   - `live_parsers.agy_tool_info()` 对 `run_command` 优先取 `toolSummary`，无 `toolSummary` 时自动剥离前导 `cd <路径> && ` / `cd <路径>; ` 后再截取命令主体；
   - `parse_agy_entries()` 新增 `thinking_preview`（最新 1–2 句、去换行与冗余 markdown，约 180 字）与 `turn_input`（剥离 `<USER_REQUEST>` 与 `[系统]` 包装）；`live_replies()` 复用已缓存解析结果，增量透出 `thinking_preview`、`pending_inputs`、`turn_trigger`、`turn_start`、`provider`；
-  - 网页 `liveHtml()` 在无正文回复时直接展示「当前思路」，存在等待 `PreInvocation` 消费的插话时展示「待下步读入：…」，并用本轮 `turn_trigger` + 时间/交接分界替代无条件抓最后一条历史用户消息，避免 `收到：` 挂十几个小时前的旧消息。
+  - 网页 `liveHtml()` 在「思考过程」展示本轮思路。存在等待 `PreInvocation` 消费的插话时，在折叠外提示「待下步读入」，并用本轮 `turn_trigger` 和时间、交接分界来定位本轮触发消息。
+
+## 响应速度
+
+模型预设和对话可为 Codex、Claude 选择标准或快速；对话可跟随预设。旧配置未设置速度时保留 CLI 原有默认。选择标准时 Codex 传 `service_tier="default"`，快速时传 `service_tier="fast"` 和 `features.fast_mode=true`；Claude 将 `fastMode` 合入原有 hooks 设置。实际可用性、模型支持和费用由 CLI 与账号决定，选项本身不代表已经加速。切换在会话空闲时恢复原会话生效。
+
+聊天展开「思考过程」时，网页向 `GET /api/chat-process` 传入当前 `camera` 或已入库的 `reply` 编号及分页 `offset`，沿用网页和远程网关的现有访问控制。过程按顺序展示公开进展、平台明确提供的可展示思考摘要，以及工具名称、简短操作摘要、状态和耗时。操作摘要仅保留已知的命令、子命令和脱敏文件名。Codex 使用 rollout 的公开 commentary 和摘要字段，其他平台展示各自明确提供的公开记录。页面会提示摘要或原始记录缺失。
+
+回复入库后，过程和本轮耗时、输出量按回复 ID 保存到 SQLite。后续回复、归档、重启和源记录轮转后仍可展开已保存的过程。原始记录晚到时补齐。旧回复仅在记录仍可取得且能由轮次时间和正文唯一匹配时回填。OpenCode 由插件生成按顺序保存的过程，新插件随新会话启动加载。实时推送携带进度预览，完整过程、诊断与会话累计统计按需查询。收到推送的消息编号时，网页立即拉取增量消息。
+
+长回复把结论写在前面，通过 `## 详情` 折叠解释。开工卡优先展示方案 `## 摘要` 或功能简述，方案与执行配置可分别展开。
 
 ## Codex 怎么接（不改 `~/.codex`）
 

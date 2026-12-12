@@ -2,27 +2,48 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="mashu-remote" content="__REMOTE__">
+  <meta name="mashu-device" content="__DEVICE__">
   <title>麻薯电脑秘书</title>
-  <link rel="icon" href="/static/mashu.jpg">
+  <link rel="icon" href="/static/device-avatar.png">
   <link rel="stylesheet" href="/static/style.css?v=__V__">
   <script>try { const t = localStorage.getItem('mashu.theme') || 'auto'; document.documentElement.dataset.theme = t === 'dark' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light'; } catch (e) {}</script>
 </head>
 <body>
+  <div class="drawer-mask" id="drawerMask" data-drawer-close></div>
   <aside class="side" id="side">
-    <div id="assistantItem"></div>
-    <div class="side-tools">
-      <input id="search" type="search" placeholder="搜索项目 / 功能 / 会话名" autocomplete="off">
-      <button class="icon-btn" id="greenlightBtn" title="登记一个项目"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></button>
+    <div class="drawer-head">
+      <div id="drawerIdentity"></div>
+      <button type="button" class="ghost-btn drawer-close" data-drawer-close aria-label="关闭侧栏" title="关闭侧栏"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
     </div>
-    <div class="status-board" id="statusBoard"></div>
-    <nav id="slate"></nav>
-    <div class="side-foot" id="sideFoot"></div>
+    <div class="side-scroll" id="sideScroll">
+      <div class="drawer-only drawer-quick">
+        <h2 id="drawerSessionTitle">当前会话</h2>
+        <div id="drawerSessions"></div>
+      </div>
+      <div id="assistantItem"></div>
+      <div class="side-tools">
+        <input id="search" type="search" placeholder="搜索项目或会话" aria-label="搜索项目、功能或会话名" autocomplete="off">
+        <select class="drawer-only" id="drawerFilter" aria-label="按状态筛选"></select>
+        <button class="icon-btn" id="greenlightBtn" aria-label="登记项目" title="登记项目"><svg class="ic" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg><span class="drawer-only">登记</span></button>
+      </div>
+      <div class="status-board" id="statusBoard" role="group" aria-label="功能状态筛选"></div>
+      <nav id="slate" aria-label="项目与功能"></nav>
+      <div class="drawer-only drawer-actions">
+        <button id="drawerQuota" aria-expanded="false" aria-controls="sideFoot">额度与用量 <span class="caret" aria-hidden="true">›</span></button>
+        <button data-drawer-view="accounts">模型池</button>
+        <button data-theme-toggle>切换主题</button>
+      </div>
+      <div class="side-foot" id="sideFoot"></div>
+    </div>
   </aside>
-  <div class="split-grip side-grip" id="sideGrip" title="拖动调整左侧栏宽度；拖到极窄松手自动收起；双击恢复默认"><div class="sg-line"></div><button class="sg-btn" data-side-toggle title="收起 / 展开左侧栏（⌘B）"></button></div>
+  <div class="split-grip side-grip" id="sideGrip" title="拖动调整左侧栏宽度；拖到极窄松手自动收起；双击恢复默认"><div class="sg-line"></div></div>
 
   <main class="main" id="workspaceMain">
     <nav class="tabs" id="tabs">
+      <button type="button" class="m-menu" id="mMenu" data-drawer-open title="会话列表" aria-label="打开会话列表" aria-controls="side" aria-expanded="false"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg><i class="m-menu-dot" id="mMenuDot" hidden></i></button>
+      <button type="button" id="sideToggle" class="ghost-btn side-toggle" data-side-toggle aria-label="收起侧栏" title="收起侧栏（⌘B）" aria-controls="side" aria-expanded="true"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg></button>
       <div class="tabs-bar" id="tabsBar">
         <button data-view="chat"><span>聊天</span></button>
         <button data-view="notes"><span>笔记</span></button>
@@ -30,6 +51,7 @@
         <button data-view="accounts"><span>模型池</span></button>
         <button data-view="selfiter"><span>自迭代</span></button>
       </div>
+      <button type="button" class="ghost-btn landscape-exit" data-chat-display="landscape" aria-label="退出横屏" title="退出横屏"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
       <span class="tabs-right" id="tabsRight"></span>
     </nav>
     <div class="ws-stage" id="wsStage">
@@ -49,9 +71,9 @@
               <button class="attach-btn" id="attachBtn" title="添加文件（也可以直接 ⌘V 粘贴截图，或拖进来）"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
               <button class="attach-btn" id="imageBtn" title="添加图片 / 截图（也可以直接 ⌘V 粘贴）"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.09-3.09a2 2 0 0 0-2.82 0L6 21"/></svg></button>
               <input type="file" id="fileInput" multiple hidden>
-              <textarea id="input" rows="1" placeholder="和麻薯说点什么… Enter 发送，Shift+Enter 换行"></textarea>
+              <textarea id="input" rows="1" aria-label="消息" placeholder="和麻薯说点什么…"></textarea>
               <span class="composer-hint"><span class="kbd">/</span> 命令 <span class="kbd">⌘V</span> 贴图 <span class="kbd">↑</span> 上一句 <span class="kbd">⌘K</span> 跳转</span>
-              <button class="stop-btn" id="stopBtn" hidden title="打断它这一轮（Esc）"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>打断</button>
+              <button class="stop-btn" id="stopBtn" hidden aria-label="打断当前回复" title="打断它这一轮（Esc）"><svg class="ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="2"/></svg><span>打断</span></button>
               <button id="sendBtn">发送</button>
             </footer>
           </section>
@@ -96,7 +118,6 @@
   <div class="modal" id="modal" hidden><div class="modal-box" id="modalBox"></div></div>
 
   <script>window.MASHU_TOKEN = "__TOKEN__";</script>
-  <script src="/static/vendor/cm6.js?v=__V__"></script>
-  <script src="/static/app.js?v=__V__"></script>
+  <script src="/static/app.js?v=__V__" data-notes-editor="/static/vendor/cm6.js?v=__V__"></script>
 </body>
 </html>

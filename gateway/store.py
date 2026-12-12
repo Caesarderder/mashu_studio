@@ -1,0 +1,472 @@
+"""网关数据：账号、设备、授权、会话、访客链接、登录失败记录、审计。SQLite，单进程单连接（asyncio 线程里同步调用）。
+
+令牌（会话、设备密钥、设备码、访客链接、跳转票据）只存 sha256，明文只在生成时返回一次。
+"""
+import json
+import re
+import sqlite3
+import time
+
+from . import security as sec
+
+ROLES = ('admin', 'member', 'guest')
+PERMS = ('read', 'control')
+DEVICE_NAME_RE = re.compile(r'^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$')
+USERNAME_RE = re.compile(r'^[A-Za-z0-9_.@-]{2,64}$')
+RESERVED_DEVICE_NAMES = {'www', 'api', 'admin', 'gateway', 'mashu', 'login', 'static', 'mail'}
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, pw_hash TEXT NOT NULL,
+  role TEXT NOT NULL, totp_secret TEXT, totp_enabled INTEGER NOT NULL DEFAULT 0, totp_pending TEXT,
+  totp_last INTEGER, disabled INTEGER NOT NULL DEFAULT 0, guest_link_id INTEGER, created REAL NOT NULL, note TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS devices(
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, label TEXT DEFAULT '', key_hash TEXT,
+  created REAL NOT NULL, last_seen REAL, disabled INTEGER NOT NULL DEFAULT 0, owner_id INTEGER);
+CREATE TABLE IF NOT EXISTS device_codes(
+  code_hash TEXT PRIMARY KEY, device_id INTEGER NOT NULL, expires REAL NOT NULL, used INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS grants(
+  user_id INTEGER NOT NULL, device_id INTEGER NOT NULL, perm TEXT NOT NULL, PRIMARY KEY(user_id, device_id));
+CREATE TABLE IF NOT EXISTS guest_links(
+  id INTEGER PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, label TEXT DEFAULT '', perm TEXT NOT NULL,
+  devices TEXT NOT NULL, expires REAL NOT NULL, max_uses INTEGER NOT NULL, uses INTEGER NOT NULL DEFAULT 0,
+  revoked INTEGER NOT NULL DEFAULT 0, created_by INTEGER, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions(
+  id_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, device_id INTEGER, parent TEXT,
+  created REAL NOT NULL, last_seen REAL NOT NULL, expires REAL NOT NULL, ip TEXT DEFAULT '', ua TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent);
+CREATE TABLE IF NOT EXISTS tickets(
+  hash TEXT PRIMARY KEY, session_hash TEXT NOT NULL, device_id INTEGER NOT NULL, expires REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS login_failures(key TEXT NOT NULL, ts REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS login_failures_key ON login_failures(key, ts);
+CREATE TABLE IF NOT EXISTS audit(
+  id INTEGER PRIMARY KEY, ts REAL NOT NULL, user TEXT DEFAULT '', ip TEXT DEFAULT '', device TEXT DEFAULT '',
+  action TEXT NOT NULL, detail TEXT DEFAULT '', status INTEGER);
+CREATE INDEX IF NOT EXISTS audit_ts ON audit(ts);
+"""
+
+
+class StoreError(ValueError):
+    pass
+
+
+def _row(r):
+    return dict(r) if r is not None else None
+
+
+class Store:
+    def __init__(self, path, clock=time.time):
+        self.path = str(path)
+        self.clock = clock
+        self.conn = sqlite3.connect(self.path, isolation_level=None, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        if self.path != ':memory:':
+            self.conn.execute('PRAGMA journal_mode=WAL')
+        self.conn.execute('PRAGMA foreign_keys=ON')
+        self.conn.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self):
+        cols = {r['name'] for r in self.q('PRAGMA table_info(devices)')}
+        if 'owner_id' not in cols:
+            self.x('ALTER TABLE devices ADD COLUMN owner_id INTEGER')
+        if 'slot' not in cols:
+            # 端口模式下设备占的端口序号（主站端口之外，从 device_port_base 起）；旧设备按 id 依次编号
+            self.x('ALTER TABLE devices ADD COLUMN slot INTEGER')
+            for i, r in enumerate(self.q('SELECT id FROM devices ORDER BY id')):
+                self.x('UPDATE devices SET slot=? WHERE id=?', (i, r['id']))
+        # 旧数据没有主人：归第一个管理员
+        if self.one('SELECT 1 FROM devices WHERE owner_id IS NULL LIMIT 1'):
+            admin = self.one("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1")
+            if admin:
+                self.x('UPDATE devices SET owner_id=? WHERE owner_id IS NULL', (admin['id'],))
+
+    def q(self, sql, args=()):
+        return [dict(r) for r in self.conn.execute(sql, args).fetchall()]
+
+    def one(self, sql, args=()):
+        return _row(self.conn.execute(sql, args).fetchone())
+
+    def x(self, sql, args=()):
+        return self.conn.execute(sql, args)
+
+    # ---- 用户 ----
+    def create_user(self, username, password, role='member', guest_link_id=None, note=''):
+        username = (username or '').strip()
+        if not USERNAME_RE.match(username):
+            raise StoreError('用户名只能用 2–64 位字母、数字和 _ . @ -')
+        if role not in ROLES:
+            raise StoreError('角色不对')
+        problem = sec.password_problem(password)
+        if problem:
+            raise StoreError(problem)
+        if self.user_by_name(username):
+            raise StoreError('用户名已存在')
+        cur = self.x('INSERT INTO users(username, pw_hash, role, guest_link_id, created, note) VALUES(?,?,?,?,?,?)',
+                     (username, sec.hash_password(password), role, guest_link_id, self.clock(), note))
+        return self.user(cur.lastrowid)
+
+    def user(self, uid):
+        return self.one('SELECT * FROM users WHERE id=?', (uid,))
+
+    def user_by_name(self, username):
+        return self.one('SELECT * FROM users WHERE username=?', ((username or '').strip(),))
+
+    def users(self):
+        return self.q('SELECT * FROM users ORDER BY id')
+
+    def set_password(self, uid, password):
+        problem = sec.password_problem(password)
+        if problem:
+            raise StoreError(problem)
+        self.x('UPDATE users SET pw_hash=? WHERE id=?', (sec.hash_password(password), uid))
+
+    def update_user(self, uid, role=None, disabled=None, note=None):
+        u = self.user(uid)
+        if not u:
+            raise StoreError('没有这个用户')
+        if role is not None:
+            if role not in ROLES:
+                raise StoreError('角色不对')
+            if u['role'] == 'admin' and role != 'admin' and self.admin_count() <= 1:
+                raise StoreError('至少保留一个管理员')
+            self.x('UPDATE users SET role=? WHERE id=?', (role, uid))
+        if disabled is not None:
+            if disabled and u['role'] == 'admin' and self.admin_count() <= 1:
+                raise StoreError('不能停用最后一个管理员')
+            self.x('UPDATE users SET disabled=? WHERE id=?', (1 if disabled else 0, uid))
+            if disabled:
+                self.kill_user_sessions(uid)
+        if note is not None:
+            self.x('UPDATE users SET note=? WHERE id=?', (str(note)[:200], uid))
+        return self.user(uid)
+
+    def delete_user(self, uid):
+        u = self.user(uid)
+        if not u:
+            raise StoreError('没有这个用户')
+        if u['role'] == 'admin' and self.admin_count() <= 1:
+            raise StoreError('不能删除最后一个管理员')
+        self.kill_user_sessions(uid)
+        for d in self.devices_owned(uid):         # 账号删了，它名下的设备一起删（设备密钥随之失效）
+            self.delete_device(d['id'])
+        self.x('DELETE FROM grants WHERE user_id=?', (uid,))
+        self.x('UPDATE guest_links SET revoked=1 WHERE created_by=?', (uid,))
+        self.x('DELETE FROM users WHERE id=?', (uid,))
+
+    def admin_count(self):
+        return self.one("SELECT COUNT(*) n FROM users WHERE role='admin' AND disabled=0")['n']
+
+    # ---- TOTP ----
+    def totp_begin(self, uid):
+        secret = sec.new_totp_secret()
+        self.x('UPDATE users SET totp_pending=? WHERE id=?', (secret, uid))
+        return secret
+
+    def totp_confirm(self, uid, code):
+        u = self.user(uid)
+        if not u or not u['totp_pending']:
+            raise StoreError('先生成二次验证密钥')
+        c = sec.totp_verify(u['totp_pending'], code, at=self.clock())
+        if c is None:
+            raise StoreError('验证码不对')
+        self.x('UPDATE users SET totp_secret=totp_pending, totp_pending=NULL, totp_enabled=1, totp_last=? WHERE id=?', (c, uid))
+
+    def totp_force(self, uid, secret):
+        """初始化命令用：直接启用给定密钥。"""
+        self.x('UPDATE users SET totp_secret=?, totp_pending=NULL, totp_enabled=1, totp_last=NULL WHERE id=?', (secret, uid))
+
+    def totp_disable(self, uid):
+        self.x('UPDATE users SET totp_secret=NULL, totp_pending=NULL, totp_enabled=0, totp_last=NULL WHERE id=?', (uid,))
+
+    def totp_check(self, u, code):
+        """校验并记下计数器（同一个码不能用两次）。
+        按库里最新的 totp_last 判断，并用条件更新占位：并发的两次登录拿着同一个码，只有一次能成功。"""
+        cur = self.user(u['id'])
+        if not cur or not cur['totp_enabled']:
+            return False
+        c = sec.totp_verify(cur['totp_secret'], code, at=self.clock(), last_counter=cur['totp_last'])
+        if c is None:
+            return False
+        n = self.x('UPDATE users SET totp_last=? WHERE id=? AND (totp_last IS NULL OR totp_last<?)', (c, u['id'], c)).rowcount
+        return n == 1
+
+    # ---- 登录限速 ----
+    def record_failure(self, *keys):
+        """记一次失败；返回这几行的 rowid（先占位后核对时，成功了再用 forget_failures 撤掉）。"""
+        now = self.clock()
+        return [self.x('INSERT INTO login_failures(key, ts) VALUES(?,?)', (k, now)).lastrowid for k in keys]
+
+    def forget_failures(self, rowids):
+        for rid in rowids or []:
+            self.x('DELETE FROM login_failures WHERE rowid=?', (rid,))
+
+    def failures(self, key, window):
+        return self.one('SELECT COUNT(*) n, MIN(ts) first FROM login_failures WHERE key=? AND ts>?',
+                        (key, self.clock() - window))
+
+    def clear_failures(self, key):
+        self.x('DELETE FROM login_failures WHERE key=?', (key,))
+
+    # ---- 设备 ----
+    def create_device(self, name, label='', owner_id=None, max_slots=None):
+        name = (name or '').strip().lower()
+        if not DEVICE_NAME_RE.match(name):
+            raise StoreError('设备名只能用小写字母、数字和 -（1–32 位，不以 - 开头结尾），会作为子域名')
+        if name in RESERVED_DEVICE_NAMES:
+            raise StoreError('这个设备名保留不用')
+        if self.device_by_name(name):
+            raise StoreError('设备名已存在')
+        owner = self.user(owner_id) if owner_id is not None else None
+        if not owner or owner['role'] == 'guest':
+            raise StoreError('设备必须属于一个正式账号')
+        used = {r['slot'] for r in self.q('SELECT slot FROM devices WHERE slot IS NOT NULL')}
+        slot = next(i for i in range(len(used) + 1) if i not in used)
+        if max_slots is not None and slot >= int(max_slots):
+            raise StoreError(f'设备数已满（最多 {int(max_slots)} 台，可以先删掉不用的设备）')
+        cur = self.x('INSERT INTO devices(name, label, created, owner_id, slot) VALUES(?,?,?,?,?)',
+                     (name, (label or '')[:60], self.clock(), owner['id'], slot))
+        return self.device(cur.lastrowid)
+
+    def device(self, did):
+        return self.one('SELECT * FROM devices WHERE id=?', (did,))
+
+    def device_by_slot(self, slot):
+        return self.one('SELECT * FROM devices WHERE slot=?', (slot,))
+
+    def device_by_name(self, name):
+        return self.one('SELECT * FROM devices WHERE name=?', ((name or '').lower(),))
+
+    def devices(self):
+        return self.q('SELECT d.*, u.username owner FROM devices d LEFT JOIN users u ON u.id=d.owner_id ORDER BY d.name')
+
+    def devices_owned(self, uid):
+        return self.q('SELECT d.*, u.username owner FROM devices d LEFT JOIN users u ON u.id=d.owner_id '
+                      'WHERE d.owner_id=? ORDER BY d.name', (uid,))
+
+    def shares(self, did):
+        return self.q('SELECT g.user_id, g.perm, u.username, u.role FROM grants g JOIN users u ON u.id=g.user_id '
+                      "WHERE g.device_id=? AND (u.role!='guest' OR u.guest_link_id IS NULL) ORDER BY u.username", (did,))
+
+    def update_device(self, did, label=None, disabled=None):
+        if label is not None:
+            self.x('UPDATE devices SET label=? WHERE id=?', (str(label)[:60], did))
+        if disabled is not None:
+            self.x('UPDATE devices SET disabled=? WHERE id=?', (1 if disabled else 0, did))
+        return self.device(did)
+
+    def delete_device(self, did):
+        self.x('DELETE FROM grants WHERE device_id=?', (did,))
+        self.x('DELETE FROM device_codes WHERE device_id=?', (did,))
+        self.x('DELETE FROM sessions WHERE device_id=?', (did,))
+        self.x('DELETE FROM tickets WHERE device_id=?', (did,))
+        self.x('DELETE FROM devices WHERE id=?', (did,))
+
+    def new_device_code(self, did, ttl=3600):
+        code = 'mdc_' + sec.new_token(18)
+        self.x('DELETE FROM device_codes WHERE device_id=?', (did,))
+        self.x('INSERT INTO device_codes(code_hash, device_id, expires) VALUES(?,?,?)',
+               (sec.token_hash(code), did, self.clock() + ttl))
+        return code
+
+    def redeem_device_code(self, code):
+        """设备码换设备密钥（一次性）。返回 (device, key)；旧密钥作废。"""
+        row = self.one('SELECT * FROM device_codes WHERE code_hash=?', (sec.token_hash(code),))
+        if not row or row['used'] or row['expires'] < self.clock():
+            raise StoreError('设备码无效或已过期')
+        dev = self.device(row['device_id'])
+        if not dev:
+            raise StoreError('设备已删除')
+        key = 'mdk_' + sec.new_token(32)
+        self.x('UPDATE device_codes SET used=1 WHERE code_hash=?', (row['code_hash'],))
+        self.x('UPDATE devices SET key_hash=? WHERE id=?', (sec.token_hash(key), dev['id']))
+        return dev, key
+
+    def device_by_key(self, key):
+        if not key:
+            return None
+        d = self.one('SELECT * FROM devices WHERE key_hash=?', (sec.token_hash(key),))
+        return d if d and not d['disabled'] else None
+
+    def touch_device(self, did):
+        self.x('UPDATE devices SET last_seen=? WHERE id=?', (self.clock(), did))
+
+    # ---- 授权 ----
+    def set_grant(self, uid, did, perm):
+        if perm not in PERMS:
+            raise StoreError('权限只能是 read 或 control')
+        if not self.user(uid) or not self.device(did):
+            raise StoreError('用户或设备不存在')
+        self.x('INSERT INTO grants(user_id, device_id, perm) VALUES(?,?,?) '
+               'ON CONFLICT(user_id, device_id) DO UPDATE SET perm=excluded.perm', (uid, did, perm))
+
+    def delete_grant(self, uid, did):
+        self.x('DELETE FROM grants WHERE user_id=? AND device_id=?', (uid, did))
+
+    def grants(self, uid=None):
+        sql = ('SELECT g.user_id, g.device_id, g.perm, u.username, d.name device FROM grants g '
+               'JOIN users u ON u.id=g.user_id JOIN devices d ON d.id=g.device_id')
+        if uid is not None:
+            return self.q(sql + ' WHERE g.user_id=? ORDER BY d.name', (uid,))
+        return self.q(sql + ' ORDER BY u.username, d.name')
+
+    def user_active(self, u):
+        """账号此刻能不能用：未停用；访客还要求链接未撤销、未过期。"""
+        if not u or u['disabled']:
+            return False
+        if u['role'] == 'guest' and u['guest_link_id']:       # 自助注册的访客（没有链接）只看是否停用
+            link = self.guest_link(u['guest_link_id'])
+            if not link or link['revoked'] or link['expires'] < self.clock():
+                return False
+        return True
+
+    def device_perm(self, u, dev):
+        """账号对设备的权限：'control' / 'read' / None。
+        设备主人是 control；其他人（包括管理员）只有被主人分享（或经主人的访客链接）才有权限。
+        自助注册的访客（没有访客链接）只看主人分配的授权；降级成访客的人不再因主人身份拥有设备。"""
+        if not dev or dev['disabled'] or not self.user_active(u):
+            return None
+        if dev['owner_id'] == u['id'] and u['role'] != 'guest':
+            return 'control'
+        g = self.one('SELECT perm FROM grants WHERE user_id=? AND device_id=?', (u['id'], dev['id']))
+        if not g:
+            return None
+        perm = g['perm']
+        if u['role'] == 'guest' and u['guest_link_id']:
+            link = self.guest_link(u['guest_link_id'])
+            if dev['id'] not in json.loads(link['devices'] or '[]') or dev['owner_id'] != link['created_by']:
+                return None
+            if link['perm'] == 'read':
+                perm = 'read'
+        return perm
+
+    # ---- 访客链接 ----
+    def create_guest_link(self, created_by, device_ids, perm='read', ttl_hours=24, max_uses=1, label=''):
+        if perm not in PERMS:
+            raise StoreError('权限只能是 read 或 control')
+        ids = []
+        for did in device_ids or []:
+            if not self.device(int(did)):
+                raise StoreError(f'设备 {did} 不存在')
+            ids.append(int(did))
+        if not ids:
+            raise StoreError('至少选一台设备')
+        ttl_hours = float(ttl_hours)
+        max_uses = int(max_uses)
+        if not (0 < ttl_hours <= 24 * 90):
+            raise StoreError('有效期 1 小时到 90 天')
+        if not (0 < max_uses <= 100):
+            raise StoreError('使用次数 1–100')
+        token = 'mgl_' + sec.new_token(24)
+        cur = self.x('INSERT INTO guest_links(token_hash, label, perm, devices, expires, max_uses, created_by, created) '
+                     'VALUES(?,?,?,?,?,?,?,?)', (sec.token_hash(token), (label or '')[:60], perm, json.dumps(ids),
+                                                 self.clock() + ttl_hours * 3600, max_uses, created_by, self.clock()))
+        return self.guest_link(cur.lastrowid), token
+
+    def guest_link(self, lid):
+        return self.one('SELECT * FROM guest_links WHERE id=?', (lid,))
+
+    def guest_link_by_token(self, token):
+        return self.one('SELECT * FROM guest_links WHERE token_hash=?', (sec.token_hash(token),))
+
+    def guest_links(self):
+        return self.q('SELECT * FROM guest_links ORDER BY id DESC')
+
+    def guest_link_usable(self, link):
+        return bool(link) and not link['revoked'] and link['expires'] >= self.clock() and link['uses'] < link['max_uses']
+
+    def redeem_guest_link(self, token, username, password):
+        link = self.guest_link_by_token(token)
+        if not self.guest_link_usable(link):
+            raise StoreError('访客链接无效、已过期或已用完')
+        u = self.create_user(username, password, role='guest', guest_link_id=link['id'], note=f'访客链接 #{link["id"]}')
+        for did in json.loads(link['devices']):
+            if self.device(did):
+                self.set_grant(u['id'], did, link['perm'])
+        self.x('UPDATE guest_links SET uses=uses+1 WHERE id=?', (link['id'],))
+        return u
+
+    def revoke_guest_link(self, lid):
+        self.x('UPDATE guest_links SET revoked=1 WHERE id=?', (lid,))
+        for u in self.q('SELECT id FROM users WHERE guest_link_id=?', (lid,)):
+            self.kill_user_sessions(u['id'])
+
+    # ---- 会话 ----
+    def create_session(self, uid, ttl, kind='main', device_id=None, parent=None, ip='', ua=''):
+        token = sec.new_token(32)
+        now = self.clock()
+        self.x('INSERT INTO sessions(id_hash, user_id, kind, device_id, parent, created, last_seen, expires, ip, ua) '
+               'VALUES(?,?,?,?,?,?,?,?,?,?)', (sec.token_hash(token), uid, kind, device_id, parent, now, now, now + ttl,
+                                               ip[:64], (ua or '')[:200]))
+        return token
+
+    def session(self, token, idle):
+        """有效会话（含父会话校验）返回行，否则 None；过期的顺手删掉。"""
+        if not token:
+            return None
+        return self.session_by_hash(sec.token_hash(token), idle)
+
+    def session_by_hash(self, h, idle):
+        s = self.one('SELECT * FROM sessions WHERE id_hash=?', (h,))
+        if not s:
+            return None
+        now = self.clock()
+        if s['expires'] < now or s['last_seen'] + idle < now:
+            self.kill_session_hash(h)
+            return None
+        if s['parent']:
+            p = self.one('SELECT * FROM sessions WHERE id_hash=?', (s['parent'],))
+            if not p or p['expires'] < now or p['last_seen'] + idle < now:
+                self.kill_session_hash(h)
+                return None
+        if now - s['last_seen'] > 60:
+            self.x('UPDATE sessions SET last_seen=? WHERE id_hash=?', (now, h))
+            if s['parent']:
+                self.x('UPDATE sessions SET last_seen=? WHERE id_hash=? AND last_seen<?', (now, s['parent'], now - 60))
+        return s
+
+    def kill_session_hash(self, h):
+        self.x('DELETE FROM sessions WHERE id_hash=? OR parent=?', (h, h))
+        self.x('DELETE FROM tickets WHERE session_hash=?', (h,))
+
+    def kill_user_sessions(self, uid):
+        for s in self.q('SELECT id_hash FROM sessions WHERE user_id=?', (uid,)):
+            self.kill_session_hash(s['id_hash'])
+
+    def sessions_of(self, uid):
+        return self.q("SELECT id_hash, kind, device_id, created, last_seen, expires, ip, ua FROM sessions "
+                      "WHERE user_id=? ORDER BY last_seen DESC", (uid,))
+
+    def new_ticket(self, session_hash, did, ttl=60):
+        t = 'mgt_' + sec.new_token(24)
+        self.x('INSERT INTO tickets(hash, session_hash, device_id, expires) VALUES(?,?,?,?)',
+               (sec.token_hash(t), session_hash, did, self.clock() + ttl))
+        return t
+
+    def take_ticket(self, ticket):
+        h = sec.token_hash(ticket or '')
+        row = self.one('SELECT * FROM tickets WHERE hash=?', (h,))
+        self.x('DELETE FROM tickets WHERE hash=? OR expires<?', (h, self.clock()))
+        if not row or row['expires'] < self.clock():
+            return None
+        return row
+
+    def gc(self):
+        now = self.clock()
+        self.x('DELETE FROM sessions WHERE expires<?', (now,))
+        self.x('DELETE FROM sessions WHERE parent IS NOT NULL AND parent NOT IN (SELECT id_hash FROM sessions)')
+        self.x('DELETE FROM tickets WHERE expires<?', (now,))
+        self.x('DELETE FROM login_failures WHERE ts<?', (now - 86400,))
+        self.x('DELETE FROM device_codes WHERE expires<?', (now - 86400,))
+        self.x('DELETE FROM audit WHERE ts<?', (now - 90 * 86400,))
+
+    # ---- 审计 ----
+    def audit(self, action, user='', ip='', device='', detail='', status=None):
+        self.x('INSERT INTO audit(ts, user, ip, device, action, detail, status) VALUES(?,?,?,?,?,?,?)',
+               (self.clock(), user or '', ip or '', device or '', action, (detail or '')[:300], status))
+
+    def audit_log(self, limit=200, before=None):
+        if before:
+            return self.q('SELECT * FROM audit WHERE id<? ORDER BY id DESC LIMIT ?', (int(before), int(limit)))
+        return self.q('SELECT * FROM audit ORDER BY id DESC LIMIT ?', (int(limit),))
