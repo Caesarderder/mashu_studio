@@ -670,13 +670,16 @@ function boardHtml(cs) {
   return cs.map(([id, label, n]) => { const on = (FILTER || 'all') === id;
     return `<button class="fcap f-${id} ${on ? 'on' : ''} ${n ? '' : 'zero'}" data-sfilter="${id}" aria-pressed="${on}" title="只看「${label}」的 worker">${label}<b>${n}</b></button>`; }).join('');
 }
+// 设备离线时的说明；#50 的跨设备邮箱：queued（没取走的消息条数）大于 0 才显示，缺省 / 非数字按 0
+const queuedOf = d => { const n = Number(d && d.queued); return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0; };
+const offlineText = d => `离线${queuedOf(d) ? ` · ${queuedOf(d)} 条消息在排队` : ''} · 最后在线 ${ago(d.last_seen)}`;
 const devOptLabel = d => devName(d) + (d.status === 'offline' ? '（离线）' : '');
 function devBoardHtml() {
   if (DEVS.length < 2) return '';
   const cur = devF();
   return [`<button class="fcap dcap ${cur ? '' : 'on'}" data-dfilter="" aria-pressed="${!cur}">全部设备</button>`].concat(DEVS.map(d =>
     `<button class="fcap dcap ${cur === d.name ? 'on' : ''} ${d.status === 'offline' ? 'off' : ''}" data-dfilter="${esc(d.name)}" aria-pressed="${cur === d.name}"
-      title="${esc(d.status === 'offline' ? '离线 · 最后在线 ' + ago(d.last_seen) : (d.mine ? '我的设备' : '分享来的 · ' + (PERM[d.perm] || '')))}">${esc(devName(d))}</button>`)).join('');
+      title="${esc(d.status === 'offline' ? offlineText(d) : (d.mine ? '我的设备' : '分享来的 · ' + (PERM[d.perm] || '')))}">${esc(devName(d))}</button>`)).join('');
 }
 
 const isSel = (d, ch) => !!(SEL && SEL.dev === d.name && SEL.ch === ch);
@@ -710,7 +713,7 @@ function mashuHtml() {
   }
   const a = d.assistant || {state: 'rest', pending: 0}, det = compactDetail(a.detail, a.detail_since, a.state);
   let k = a.state, text = det.text || ST[k] || '', age = det.age, tone = detailTone(k);
-  if (d.status === 'offline') { k = 'off'; text = `${devName(d)} 离线 · 最后在线 ${ago(d.last_seen)}`; age = ''; tone = ''; }
+  if (d.status === 'offline') { k = 'off'; text = `${devName(d)} ${offlineText(d)}`; age = ''; tone = ''; }
   else if (d.status === 'error') { k = 'apierr'; text = `取不到状态：${d.error || ''}`; age = ''; tone = 'bad'; }
   const pick = own.length > 1 ? `<select class="mashu-pick" data-mashu-pick aria-label="麻薯用哪台设备" title="麻薯用哪台设备上的主脑（只在这个浏览器记住）">${own.map(x =>
     `<option value="${esc(x.name)}" ${x.name === d.name ? 'selected' : ''}>${esc(devOptLabel(x))}</option>`).join('')}</select>`
@@ -759,7 +762,7 @@ function botsHtml(m) {
     if (d.status === 'offline') {
       if (!FILTER && (!m || devHit)) offs.push(`<div class="row off-dev ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(d.url || '')}">
         ${sdot('off')}<div class="meta"><div class="t-line"><span class="t">${esc(devName(d))}</span>${shareTag(d)}</div>
-        <div class="st-detail dim"><span class="st-dt">离线 · 最后在线 ${esc(ago(d.last_seen))}</span></div></div></div>`);
+        <div class="st-detail dim"><span class="st-dt">${esc(offlineText(d))}</span></div></div></div>`);
       return;
     }
     if (d !== md) {         // 麻薯那台的主脑已经置顶；其他设备的主脑列在 Bots 段末尾，保证还能点进去

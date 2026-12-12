@@ -307,6 +307,26 @@ console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n])
         out = self.render(mashu='old')                                    # 选了离线设备：卡片如实显示离线
         self.assertIn('旧电脑 离线 · 最后在线', out['html'][:out['html'].index('Bots<b>')])
 
+    def test_offline_queued_messages(self):
+        """#50 邮箱：离线且 queued>0 显示「N 条消息在排队」；没有字段 / 0 / 非数字 / 在线时都不显示、不报错。"""
+        def run(extra):
+            devs = json.loads(json.dumps(DEVS2, ensure_ascii=False))
+            for d in devs:
+                if d['name'] == 'old':
+                    d.update(extra)
+                if d['name'] == 'studio':
+                    d['queued'] = 5           # 在线设备不显示
+            return run_gateway(f"DEVS = {json.dumps(devs, ensure_ascii=False)}; ME = {{username: 'a', role: 'admin'}};"
+                               "console.log(JSON.stringify([listHtml(), devBoardHtml()]));")
+        html, board = run({'queued': 3})
+        self.assertIn('离线 · 3 条消息在排队 · 最后在线', html)
+        self.assertIn('离线 · 3 条消息在排队', board)
+        self.assertNotIn('5 条消息', html)
+        for extra in ({}, {'queued': 0}, {'queued': 'x'}, {'queued': None}, {'queued': -2}):
+            html, board = run(extra)
+            self.assertNotIn('条消息在排队', html + board)
+            self.assertIn('离线 · 最后在线', html)
+
     def test_guest_without_own_device(self):
         html = run_gateway(f"""
 DEVS = {json.dumps([d for d in DEVS2 if not d['mine']], ensure_ascii=False)}; ME = {{username: 'g', role: 'guest'}};
