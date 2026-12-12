@@ -9283,14 +9283,20 @@ _term_seen = {}       # 机位 id -> 已出卡（或已被用户静默）的提�
 _term_pending = {}    # 机位 id -> (签名, 时间, 按键前的屏幕)：刚替用户按了键，两秒后复查窗格
 
 
+def _term_indent(l):
+    return len(l) - len(l.lstrip())
+
+
 def parse_terminal_prompt(text):
-    """在窗格末尾找交互式选择框。返回 None 或 dict(sig, block, options=[{n, label}])。
-    block 是卡片正文：标题句上方的工具名和命令（「Bash command / rm -rf ~」）也在里面，并算进指纹——
-    同样的选择框换了命令，就是另一件事，旧卡不能替它按键（#36 安全评审第 1 条）。"""
+    """在窗格末尾找交互式选择框。返回 None 或 dict(sig, block, tail, options=[{n, label}], blind)。
+    指纹覆盖整个工具框：从框的上边线（横线，下一行是顶格的工具名「Bash command」）到选项和底部提示，
+    一行不截——换了命令就是另一件事，旧卡不能替它按键（#36 安全评审第 1 条及两轮复核）。
+    找不到框的上边线（命令太长、开头滚出屏幕，或者不是工具框）时 blind=True、options 为空：
+    卡片只提醒去终端看，不给可点的按钮（信任框、导入框例外：它们没有命令，内容全在问句以下）。"""
     raw = [_TERM_BOX_EDGE_RE.sub('', l).rstrip() for l in str(text or '').splitlines()]
     raw = [l for l in raw if l.strip()]
-    rule_at = [i for i, l in enumerate(raw) if _TERM_BOX_RULE_RE.match(l)]   # 边框横线的位置：工具框从这里开始
-    pos = [i for i, l in enumerate(raw) if not _TERM_BOX_RULE_RE.match(l)]  # 内容行在 raw 里的位置
+    is_rule = [bool(_TERM_BOX_RULE_RE.match(l)) for l in raw]
+    pos = [i for i, r in enumerate(is_rule) if not r]          # 内容行在 raw 里的位置
     lines = [raw[i] for i in pos]
     end = next((i for i in range(len(lines) - 1, -1, -1) if _TERM_OPT_RE.match(lines[i])), None)
     if end is None:
@@ -9301,8 +9307,13 @@ def parse_terminal_prompt(text):
     opts = [_TERM_OPT_RE.match(l) for l in lines[start:end + 1]]
     if [int(m.group(2)) for m in opts] != list(range(1, len(opts) + 1)):
         return None
-    # 取离选项最远的标题句：「Allow external CLAUDE.md file imports?」这类总标题在问句上面
-    heads = [i for i in range(start - 1, max(-1, start - 12), -1) if any(h in lines[i] for h in TERM_PROMPT_HEADS)]
+    # 框的上边线：选项上方最近的一条横线，且紧接着的下一行顶格（缩进 ≤1）。命令里的「════」或折行出来的「────」
+    # 下一行是缩进 3 格的命令正文，不算上边线。
+    top = next((r for r in range(pos[start] - 1, -1, -1)
+                if is_rule[r] and r + 1 < len(raw) and not is_rule[r + 1] and _term_indent(raw[r + 1]) <= 1), None)
+    lo = 0 if top is None else next(i for i, p_ in enumerate(pos) if p_ > top)
+    # 标题句只在框内找；取离选项最远的（「Allow external CLAUDE.md file imports?」这类总标题在问句上面）
+    heads = [i for i in range(start - 1, max(lo - 1, start - 12), -1) if any(h in lines[i] for h in TERM_PROMPT_HEADS)]
     if not heads:
         return None
     head = heads[-1]
@@ -9310,17 +9321,17 @@ def parse_terminal_prompt(text):
     selected = any(m.group(1) for m in opts)
     if not (footer or selected):
         return None
-    tail = lines[head:end + 3]
-    if len(tail) > 10:
-        tail = tail[:1] + tail[-9:]
-    # 标题句上方：从最近的一条边框横线（工具框起点）到标题句，整段都是工具名、命令和说明；没有横线就取到屏幕顶。
-    # 整段算进指纹，不设行数上限——长命令、被折成多行的命令，开头不同指纹就不同（#36 安全评审第 1 条复核）。
-    top = max([r for r in rule_at if r < pos[head]], default=-1)
-    above = [lines[i] for i in range(head) if pos[i] > top]
-    sig = hashlib.sha1('\n'.join(re.sub(r'\s+', ' ', l) for l in above + tail).encode()).hexdigest()[:12]
-    shown = above if len(above) <= 14 else above[:10] + [f'  …（命令中间省略 {len(above) - 13} 行，完整内容请到终端看）'] + above[-3:]
-    return dict(sig=sig, block=shown + tail, tail=tail,
-                options=[dict(n=int(m.group(2)), label=m.group(3)[:60]) for m in opts])
+    last = max([i for i in range(end + 1, min(end + 3, len(lines))) if _TERM_FOOT_RE.search(lines[i])], default=end)
+    tail = lines[head:last + 1]
+    body = lines[lo:last + 1]                                   # 框内全部内容行：卡片正文
+    span = raw[(top + 1 if top is not None else 0):pos[last] + 1]  # 指纹：框内所有行（含命令里的横线），不截
+    sig = hashlib.sha1('\n'.join(re.sub(r'\s+', ' ', l) for l in span).encode()).hexdigest()[:12]
+    blind = top is None and not any(m in '\n'.join(tail) for m in (*TRUST_MARKERS, IMPORT_PROMPT))
+    shown = body if len(body) <= 24 else body[:12] + [f'  …（中间省略 {len(body) - 22} 行，完整内容请到终端看）'] + body[-10:]
+    if blind:
+        shown = ['（没找到这个确认框的开头，可能命令太长已滚出屏幕。为了不批错命令，这张卡不给按钮，请到终端确认。）'] + shown
+    return dict(sig=sig, block=shown, tail=tail, blind=blind,
+                options=[] if blind else [dict(n=int(m.group(2)), label=m.group(3)[:60]) for m in opts])
 
 
 def terminal_prompts_now(conn, alive):

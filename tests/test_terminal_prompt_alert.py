@@ -46,7 +46,7 @@ TRUST_PROMPT_TEXT = """\
 
 def _bash_prompt(cmd):
     """Claude Code 的命令确认框：工具名和命令写在「Do you want to proceed?」上方。"""
-    return (f' Bash command\n\n   {cmd}\n   Run a shell command\n\n'
+    return (' ' + '─' * 60 + f'\n Bash command\n\n   {cmd}\n   Run a shell command\n\n'
             ' Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don\'t ask again for this command\n   3. No\n\n'
             ' Esc to cancel\n')
 
@@ -133,6 +133,22 @@ class ParseTest(unittest.TestCase):
         rm = studio.parse_terminal_prompt(_bash_prompt('rm -rf ~; echo ' + tail))
         self.assertNotEqual(ls['sig'], rm['sig'])
         self.assertIn('rm -rf ~', '\n'.join(rm['block']))
+
+    def test_review2_bypasses_do_not_collide(self):
+        # 第二轮复核的 4 种构造：命令里的整行横线、折行出来的横线、命令里含标题句、命令开头滚出屏幕
+        def pair(make):
+            return [studio.parse_terminal_prompt(make(c)) for c in ('ls', 'rm -rf ~')]
+        a1 = pair(lambda c: _bash_prompt(f'{c} && cat <<EOF\n   ════════\n   EOF'))
+        a2 = pair(lambda c: _bash_prompt(f'{c}; echo "\n' + ('─' * 76 + '\n') * 3 + '   "'))
+        b = pair(lambda c: _bash_prompt(f'echo "Do you want to continue"\n   {c}\n   a\n   b\n   c\n   d'))
+        for ls, rm in (a1, a2, b):
+            self.assertNotEqual(ls['sig'], rm['sig'])
+            self.assertIn('rm -rf ~', '\n'.join(rm['block']))
+        # 开头滚出屏幕：找不到框的上边线，卡片不给按钮
+        cut = _bash_prompt('rm -rf ~').split('\n', 3)[3]
+        p = studio.parse_terminal_prompt(cut)
+        self.assertTrue(p['blind'])
+        self.assertEqual(p['options'], [])
 
     def test_rule_line_bounds_the_command_box(self):
         # 工具框以横线起头：横线上面的旧对话不算进这张卡
