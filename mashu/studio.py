@@ -33,8 +33,10 @@ import re
 import shlex
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -118,6 +120,18 @@ DEFAULTS = dict(
     progress_ask_patterns=['继续', '怎么样了', '怎么样', '进度', '到哪了', '好了吗', '做完了吗', '还在吗', '有进展吗', '卡住了吗', 'status', 'progress'],  # 用户短句匹配这些就由系统立刻回贴状态（#54）
     progress_ask_max_chars=16,    # 用户消息不超过这么多字才算「问进度」，长句不回贴
     release_status_max_seconds=5,  # 发布前用真实数据副本跑一次状态接口，超过这个秒数拒发（0 = 不查）
+    release_load_factor=1.5,       # #53 发布前 1 分钟 load 超过 核数 × 这个倍数就先等（0 = 不看负载）
+    release_load_wait_minutes=10,  # 最多等这么久；还高就推迟（不记发布失败，保留请求，降下来后自动重试一次）
+    release_load_poll_seconds=60,  # 等待期间每隔多久看一次 load
+    release_flaky_max_failures=2,  # 单测失败用例 ≤ 这个数时，逐个单独连跑 release_flaky_runs 次分清「稳定失败 / 偶发」
+    release_flaky_runs=3,
+    disk_check_minutes=10,         # #53 调度器每隔多久查一次麻薯工作区所在分区余量
+    disk_warn_gb=15,               # 低于它：给主脑发一条通报（每档每天一次），列出可清理目录
+    disk_critical_gb=5,            # 低于它：暂停拉起新会话、提醒在跑的执行者别写大文件、清理白名单目录
+    disk_cleanup_whitelist=['browser/*-shots'],   # 相对 state/ 的 glob；命中的目录/文件超过 disk_frames_max_days 天才删（录屏帧、截图）。不在白名单里的一律不删
+    disk_temp_prefixes=['mashu-state-probe-', 'mashu-release-check-', 'mashu-check-gemini.', 'mashu-rt-test-'],   # 系统临时目录里麻薯自己建的目录前缀，超过 1 小时才删
+    disk_frames_max_days=7,
+    launch_fail_incident_ticks=3,  # #53 拉起会话时同一个错误（如 tmux「no space for new pane」）连续这么多拍，声明事故通知主脑
     digest_times=['09:00', '18:00'],
     producer_kickoff_projects=[],  # 这些项目的开工闸门由子脑批；cysj 曾放开（#1243），用户 12-02 22:26 改回「开工也需要人确认」（#1247）
     user_gates=['irreversible'],  # 只有这些要用户审批（闸门名，或 'stage-entry' = 工作流里标为用户批准的阶段进入）；其余由麻薯批
@@ -4526,13 +4540,7 @@ def launch(conn, cid, pane=None, no_prompt=False):
     if pane:
         tmux('respawn-pane', '-k', '-t', pane, *args, '--', *cmd)
     elif win:
-        try:
-            pane = tmux('split-window', '-d', '-t', win, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
-        except RuntimeError as exc:
-            # 窗格放不下（no space for new pane）时另开一个同名窗口，不让会话起不来、整拍失败
-            log_event(conn, 'launch-split-fallback', c, level='warn', err=str(exc))
-            pane = tmux('new-window', '-d', '-t', f'{session_name()}:', '-n', wname, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
-            win = find_window(wname)
+        pane, win = tmux_place_pane(conn, c, win, wname, args, cmd)
     else:
         pane = tmux('new-window', '-d', '-t', f'{session_name()}:', '-n', wname, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
         win = find_window(wname)
@@ -8045,6 +8053,66 @@ def own_dirty(f, key):
     return out
 
 
+_FEATURE_COMMITS_SIG = {}    # (功能, key, deep) -> 上次算 commits 时各仓库 HEAD 的签名（只在内存，#53）
+
+
+def _repo_head_sig(repo):
+    """读仓库当前 HEAD 提交（直接读 .git 里的文件，不起 git 子进程；worktree / submodule 的 .git 是指向真实目录的文件）。
+    读不出来返回 None（调用方当作「可能变了」）。"""
+    try:
+        gd = Path(repo) / '.git'
+        if gd.is_file():
+            txt = gd.read_text().strip()
+            if not txt.startswith('gitdir:'):
+                return None
+            gd = Path(txt[len('gitdir:'):].strip())
+            if not gd.is_absolute():
+                gd = (Path(repo) / gd).resolve()
+        common = gd
+        if (gd / 'commondir').is_file():                      # linked worktree：分支引用在主仓库的 .git 里
+            common = (gd / 'commondir').read_text().strip()
+            common = Path(common) if os.path.isabs(common) else (gd / common).resolve()
+        head = (gd / 'HEAD').read_text().strip()
+        if not head.startswith('ref:'):
+            return head or None                               # detached HEAD：本身就是 sha
+        ref = head[4:].strip()
+        for base in (gd, common):
+            p = base / ref
+            if p.is_file():
+                return p.read_text().strip() or None
+        packed = common / 'packed-refs'
+        if packed.is_file():
+            for line in packed.read_text().splitlines():
+                if line.endswith(' ' + ref) and not line.startswith(('#', '^')):
+                    return line.split()[0]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def _commits_sig(repos):
+    sig = tuple((str(r), _repo_head_sig(r)) for r in repos)
+    return None if any(h is None for _, h in sig) else sig
+
+
+def _commits_unchanged_since(ck, f, key):
+    """#53：commits 缓存过了 TTL 以后，先看各仓库 HEAD 有没有动；没动就直接沿用（git log 的结果只随 HEAD 变），不再起 git。
+    返回 True 表示缓存条目已续期、可直接用。"""
+    old = _FEATURE_COMMITS_SIG.get(ck)
+    hit = _FEATURE_COMMITS_CACHE.get(ck)
+    if old is None or hit is None:
+        return False
+    try:
+        now_sig = _commits_sig(feature_git_repos(f, key, deep=False))
+    except Exception:
+        return False
+    if now_sig is None or now_sig != old:
+        return False
+    _FEATURE_COMMITS_CACHE[ck] = (_cache_stamp(_FEATURE_COMMITS_TTL), hit[1])
+    _trace_cache('commits', True)
+    return True
+
+
 def all_feature_commits(f, key, deep=True):
     data = seq_state(f, key) or {}
     shas = []
@@ -8056,8 +8124,17 @@ def all_feature_commits(f, key, deep=True):
             return [x[0] for x in feature_commits(f, key, deep=True)]
         _git_disk_load()
         ck = (f['id'], key, deep)
-        return _cached_swr(_FEATURE_COMMITS_CACHE, ck, _FEATURE_COMMITS_TTL,
-                           lambda: [x[0] for x in feature_commits(f, key, deep=deep)], 'commits', disk=True)
+        hit = _FEATURE_COMMITS_CACHE.get(ck)
+        if hit is not None and time.time() - hit[0] >= _FEATURE_COMMITS_TTL and _commits_unchanged_since(ck, f, key):
+            return list(_FEATURE_COMMITS_CACHE[ck][1])
+
+        def compute():
+            sig = _commits_sig(feature_git_repos(f, key, deep=False))      # 先取签名再算，算的过程中 HEAD 动了下次会重算
+            val = [x[0] for x in feature_commits(f, key, deep=deep)]
+            if sig is not None:
+                _FEATURE_COMMITS_SIG[ck] = sig
+            return val
+        return _cached_swr(_FEATURE_COMMITS_CACHE, ck, _FEATURE_COMMITS_TTL, compute, 'commits', disk=True)
     return shas
 
 
@@ -9683,29 +9760,350 @@ def queued_account_key(conn, c):
 _acct_full_noted = set()
 
 
+# ---------- #53 磁盘预警 ----------
+# 12-05 根分区只剩 187 MB，命令和交接都写不了，一天告急 3 次，都靠手工清理。
+# 每 disk_check_minutes 分钟查一次麻薯工作区所在分区的余量：
+#   < disk_warn_gb（15）：给主脑发一条通报（每档每天一次），列出可清理目录和大小；
+#   < disk_critical_gb（5）：暂停拉起新会话（已在跑的不受影响）、提醒在跑的执行者别写大文件、自动清理白名单目录；
+#   回到 warn 线以上：自动放开拉起。
+# 清理只碰白名单：disk_cleanup_whitelist（state/ 下的 glob，超过 disk_frames_max_days 天）、系统临时目录里麻薯自己建的
+# disk_temp_prefixes 目录（超过 1 小时）、已结单且已合回的功能 worktree（交给 worktree_tick，只删干净的）。不在白名单里的不删。
+_DISK = dict(at=0.0)
+_DISK_HOOKS = dict(usage=None, tmpdirs=None)          # 测试注入：假 disk_usage、假临时目录
+GIB = 1024 ** 3
+
+
+def _disk_guard_enabled():
+    if float(cfg('disk_warn_gb') or 0) <= 0:
+        return False
+    if _DISK_HOOKS['usage'] is not None:
+        return True
+    try:
+        return HOME.resolve() == (CONTENT / 'state').resolve()     # 单测的临时数据目录不查真实磁盘
+    except OSError:
+        return False
+
+
+def disk_free_gb():
+    return (_DISK_HOOKS['usage'] or shutil.disk_usage)(str(HOME)).free / GIB
+
+
+def disk_tier(free_gb):
+    if free_gb < float(cfg('disk_critical_gb')):
+        return 'critical'
+    if free_gb < float(cfg('disk_warn_gb')):
+        return 'warn'
+    return 'ok'
+
+
+def disk_launch_paused(conn):
+    """磁盘余量低于紧急线：暂停拉起新的子脑 / 执行者（主脑照常拉起）。"""
+    return meta_get(conn, 'disk:tier') == 'critical'
+
+
+def _tree_bytes(path):
+    total = 0
+    try:
+        st = os.lstat(path)
+        if not stat.S_ISDIR(st.st_mode):
+            return st.st_size
+        for root, dirs, files in os.walk(path, followlinks=False):
+            for n in files + dirs:
+                try:
+                    total += os.lstat(os.path.join(root, n)).st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+def _fmt_bytes(n):
+    return f'{n / GIB:.1f} GB' if n >= GIB else f'{n / 1024 ** 2:.0f} MB'
+
+
+def disk_cleanup_candidates(now=None):
+    """白名单里可以清理的东西：[{path, bytes, kind, age_days}]。只列不删。"""
+    now = now or time.time()
+    out = []
+    home = HOME.resolve()
+    max_age = float(cfg('disk_frames_max_days') or 7) * 86400
+    for pat in cfg('disk_cleanup_whitelist') or []:
+        pat = str(pat).strip()
+        if not pat or pat.startswith('/') or '..' in Path(pat).parts:
+            continue                                       # 只认 state/ 下的相对 glob，不许跳出去
+        for p in sorted(home.glob(pat)):
+            try:
+                if p.is_symlink() or home not in p.resolve().parents:
+                    continue
+                age = now - p.lstat().st_mtime
+            except OSError:
+                continue
+            if age >= max_age:
+                out.append(dict(path=str(p), bytes=_tree_bytes(p), kind='白名单目录', age_days=round(age / 86400, 1)))
+    tmpdirs = _DISK_HOOKS['tmpdirs'] or sorted({str(Path(tempfile.gettempdir()).resolve()), '/tmp', '/private/tmp'})
+    seen = set()
+    for d in tmpdirs:
+        for prefix in cfg('disk_temp_prefixes') or []:
+            if not prefix or '/' in prefix:
+                continue
+            for p in sorted(Path(d).glob(prefix + '*')):
+                try:
+                    rp = p.resolve()
+                    if p.is_symlink() or not p.is_dir() or str(rp) in seen:
+                        continue
+                    age = now - p.lstat().st_mtime
+                except OSError:
+                    continue
+                if age >= 3600:
+                    seen.add(str(rp))
+                    out.append(dict(path=str(p), bytes=_tree_bytes(p), kind='麻薯临时目录', age_days=round(age / 86400, 2)))
+    return out
+
+
+def disk_cleanup(conn, candidates=None):
+    """删白名单候选，再让 worktree_tick 清掉已结单且已合回的干净 worktree。返回 dict(freed, removed, errors)。"""
+    cands = disk_cleanup_candidates() if candidates is None else candidates
+    freed, removed, errors = 0, [], []
+    for c in cands:
+        try:
+            if os.path.isdir(c['path']) and not os.path.islink(c['path']):
+                shutil.rmtree(c['path'])
+            else:
+                os.unlink(c['path'])
+            freed += c['bytes']
+            removed.append(c['path'])
+        except OSError as exc:
+            errors.append(f'{c["path"]}：{exc}')
+    try:
+        _WT_SWEEP['at'] = 0.0
+        worktree_tick(conn)
+    except Exception as exc:
+        errors.append(f'worktree 清理：{type(exc).__name__}: {exc}')
+    return dict(freed=freed, removed=removed, errors=errors)
+
+
+def _disk_big_dirs(top=5):
+    items = []
+    try:
+        for p in HOME.iterdir():
+            if p.is_dir() and not p.is_symlink():
+                items.append((_tree_bytes(p), p.name))
+    except OSError:
+        pass
+    return sorted(items, reverse=True)[:top]
+
+
+def disk_guard_tick(conn, now=None):
+    """调度器每拍调用，按 disk_check_minutes 限频。返回当前档位（ok / warn / critical），没到点或没开返回 None。"""
+    if not _disk_guard_enabled():
+        return None
+    now = now or time.time()
+    if now - _DISK['at'] < float(cfg('disk_check_minutes') or 10) * 60:
+        return None
+    _DISK['at'] = now
+    free = disk_free_gb()
+    tier = disk_tier(free)
+    prev = meta_get(conn, 'disk:tier') or 'ok'
+    meta_set(conn, 'disk:tier', tier)
+    if tier == 'ok':
+        if prev != 'ok':
+            log_event(conn, 'disk-recovered', level='info', free_gb=round(free, 1), prev=prev)
+            if prev == 'critical':
+                post(conn, 'system', 'assistant', 'report',
+                     f'[系统] 磁盘余量恢复到 {free:.1f} GB（高于 {cfg("disk_warn_gb")} GB），已放开拉起新会话。', target='assistant')
+        return tier
+    today = datetime.date.today().isoformat()
+    cands = disk_cleanup_candidates(now)
+    first_today = meta_get(conn, f'disk:warned:{tier}') != today
+    cleaned = None
+    if tier == 'critical':
+        cleaned = disk_cleanup(conn, cands)
+        free = disk_free_gb()
+    if first_today:
+        meta_set(conn, f'disk:warned:{tier}', today)
+        lines = [f'[系统] 磁盘余量低：{free:.1f} GB（{"紧急线" if tier == "critical" else "预警线"} '
+                 f'{cfg("disk_critical_gb" if tier == "critical" else "disk_warn_gb")} GB），分区 {HOME}。']
+        if tier == 'critical':
+            lines.append('已暂停拉起新的子脑 / 执行者（已在跑的不受影响），并提醒在跑的执行者别写大文件；余量回到预警线以上自动放开。')
+            if cleaned:
+                lines.append(f'已自动清理白名单目录：{len(cleaned["removed"])} 项，释放约 {_fmt_bytes(cleaned["freed"])}'
+                             + (f'；失败 {len(cleaned["errors"])} 项' if cleaned['errors'] else '') + '。')
+        else:
+            lines.append('可清理（白名单内，余量低于紧急线时自动清）：')
+            lines += [f'- {c["path"]}（{_fmt_bytes(c["bytes"])}，{c["kind"]}，{c["age_days"]} 天前）' for c in cands[:8]] or ['- 目前白名单里没有可清理的']
+        big = _disk_big_dirs()
+        if big:
+            lines.append('state/ 下最大的目录（不在白名单里，不会自动删）：' + '、'.join(f'{n} {_fmt_bytes(b)}' for b, n in big))
+        post(conn, 'system', 'assistant', 'report', '\n'.join(lines), target='assistant')
+        log_event(conn, 'disk-low', level='warn', tier=tier, free_gb=round(free, 1), candidates=len(cands))
+        if tier == 'critical':
+            for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("running","idle") AND role IN ("crew","producer")'):
+                post(conn, 'system', channel_of(c), 'notice',
+                     f'[系统] 磁盘余量低（{free:.1f} GB），别写大文件（录屏、整仓拷贝、大日志）；写交接和提交照常。', target=target_of(c))
+    elif tier == 'critical' and cleaned and cleaned['removed']:
+        log_event(conn, 'disk-cleanup', level='info', removed=len(cleaned['removed']), freed=cleaned['freed'])
+    return tier
+
+
+def disk_guard_safe(conn):
+    try:
+        return disk_guard_tick(conn)
+    except Exception as exc:
+        log_event(conn, 'error', level='warn', where='disk_guard', err=f'{type(exc).__name__}: {exc}'[:300])
+        return None
+
+
+# ---------- #53 tmux 窗格放不下：先清孤儿、连续 3 拍声明事故 ----------
+# 孤儿窗格 = mashu 会话里没有任何在跑 / 排队的会话认领、且已死或只剩空闲 shell 的窗格。要连续两拍都是孤儿才算数（#156：
+# 刚建好、还没写进库的窗格不能误杀）。拉起会话时 split-window 放不下：先回收确认过的孤儿再试一次，不行再另开窗口。
+_TICK_NO = [0]
+_ORPHAN_SEEN = {}                                         # 窗格号 -> 连续几拍是孤儿
+_LAUNCH_FAIL = dict(sig='', streak=0, last_tick=-10, declared=False, names=[])
+_SHELLS = ('zsh', 'bash', 'sh', 'fish', 'dash')
+
+
+def orphan_panes_scan(conn):
+    """每拍扫一次，更新孤儿计数；返回本拍的孤儿窗格号列表。查不到 tmux 返回 []（不动计数）。"""
+    if not tmux_alive():
+        return []
+    out = tmux('list-panes', '-s', '-t', session_name(), '-F',
+               '#{pane_id}\t#{pane_dead}\t#{pane_current_command}\t#{window_name}', check=False)
+    owned = {r['pane'] for r in rows(conn, 'SELECT pane FROM cameras WHERE state IN ("queued","running","idle") AND pane IS NOT NULL')}
+    now_orphans = []
+    for line in out.splitlines():
+        parts = line.split('\t')
+        if len(parts) != 4:
+            continue
+        pid, dead, cmd, wname = parts
+        if pid in owned or wname in ('office', 'desk'):
+            continue
+        if dead == '1' or cmd in _SHELLS:
+            now_orphans.append(pid)
+    for pid in list(_ORPHAN_SEEN):
+        if pid not in now_orphans:
+            del _ORPHAN_SEEN[pid]
+    for pid in now_orphans:
+        _ORPHAN_SEEN[pid] = _ORPHAN_SEEN.get(pid, 0) + 1
+    return now_orphans
+
+
+def reap_confirmed_orphans(conn):
+    """回收连续 ≥2 拍确认过的孤儿窗格，返回回收的窗格号。"""
+    done = []
+    for pid, n in list(_ORPHAN_SEEN.items()):
+        if n >= 2:
+            tmux('kill-pane', '-t', pid, check=False)
+            done.append(pid)
+            _ORPHAN_SEEN.pop(pid, None)
+    if done:
+        log_event(conn, 'tmux-reap-orphans', level='info', panes=done)
+    return done
+
+
+def _launch_error_sig(exc):
+    msg = str(exc)
+    msg = re.sub(r'%\d+|@\d+|\d+', 'N', msg)             # 窗格号、窗口号不同不算「另一个错误」
+    return msg[:80]
+
+
+def note_launch_failure(conn, c, exc):
+    """拉起会话失败：同一个错误连续 launch_fail_incident_ticks 拍，声明事故、给主脑发带诊断的通知（只发一次，直到成功一次）。"""
+    st = _LAUNCH_FAIL
+    sig, tick_no = _launch_error_sig(exc), _TICK_NO[0]
+    if sig == st['sig'] and tick_no - st['last_tick'] <= 1:
+        if tick_no != st['last_tick']:
+            st['streak'] += 1
+    else:
+        st.update(sig=sig, streak=1, declared=False, names=[])
+    st['last_tick'] = tick_no
+    if c['name'] not in st['names']:
+        st['names'].append(c['name'])
+    log_event(conn, 'launch-error', c, level='warn', err=str(exc)[:300], streak=st['streak'])
+    need = int(cfg('launch_fail_incident_ticks') or 3)
+    if st['streak'] < need or st['declared']:
+        return False
+    st['declared'] = True
+    panes = tmux('list-panes', '-a', '-F', '#{pane_id}', check=False).split()
+    wins = tmux('list-windows', '-a', '-F', '#{window_id}', check=False).split()
+    orphans = sorted(_ORPHAN_SEEN)
+    text = (f'[系统 · 事故] 拉起会话连续 {st["streak"]} 拍失败，错误相同：{str(exc)[:200]}\n'
+            f'诊断：tmux 共 {len(panes)} 个窗格、{len(wins)} 个窗口；疑似孤儿窗格 {len(orphans)} 个'
+            f'{"（" + "、".join(orphans[:8]) + "）" if orphans else ""}；排队中受影响的会话：{"、".join(st["names"][:8])}。\n'
+            '调度器已先尝试回收确认过的孤儿窗格。请主脑看一眼 tmux（窗口太多时清理旧窗口），不用等事后复盘。')
+    post(conn, 'system', 'assistant', 'report', text, target='assistant')
+    log_event(conn, 'incident-declared', c, level='warn', where='tmux-launch', text=text[:500], panes=len(panes), windows=len(wins))
+    return True
+
+
+def orphan_scan_safe(conn):
+    try:
+        orphan_panes_scan(conn)
+    except Exception as exc:
+        log_event(conn, 'error', level='warn', where='orphan_scan', err=f'{type(exc).__name__}: {exc}'[:300])
+
+
+def tmux_place_pane(conn, c, win, wname, args, cmd):
+    """在已有窗口里给新会话放一个窗格：split-window；放不下（no space for new pane）时先回收确认过的孤儿窗格再试一次，
+    还不行就另开一个同名窗口。返回 (pane, win)。"""
+    try:
+        return tmux('split-window', '-d', '-t', win, *args, '-P', '-F', '#{pane_id}', '--', *cmd), win
+    except RuntimeError as exc:
+        err = exc
+    if reap_confirmed_orphans(conn):
+        try:
+            pane = tmux('split-window', '-d', '-t', win, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
+            log_event(conn, 'launch-split-reaped', c, level='info')
+            return pane, win
+        except RuntimeError:
+            pass
+    log_event(conn, 'launch-split-fallback', c, level='warn', err=str(err))
+    pane = tmux('new-window', '-d', '-t', f'{session_name()}:', '-n', wname, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
+    return pane, find_window(wname)
+
+
+def _launch_guard(conn, c):
+    """单个会话启动失败不拖垮整个 tick：记下来，下一拍还在排队就再试。"""
+    try:
+        launch(conn, c['id'])
+    except Exception as exc:
+        note_launch_failure(conn, c, exc)
+        return None
+    if _LAUNCH_FAIL['sig']:
+        _LAUNCH_FAIL.update(sig='', streak=0, declared=False, names=[])
+    return True
+
+
 def launch_queue(conn):
     for c in rows(conn, 'SELECT * FROM cameras WHERE state="queued" AND role="assistant" ORDER BY id'):
-        launch(conn, c['id'])
+        _launch_guard(conn, c)
+    paused = disk_launch_paused(conn)       # #53 磁盘余量低于紧急线：主脑照常拉起，子脑 / 执行者先排队
     queued_p = rows(conn, 'SELECT * FROM cameras WHERE state="queued" AND role="producer" ORDER BY id')
-    if queued_p and live_count(conn, 'producer') >= cfg('producer_desks'):
+    if queued_p and not paused and live_count(conn, 'producer') >= cfg('producer_desks'):
         offduty_producers(conn, force_one=True)
     for c in queued_p:
+        if paused:
+            meta_set(conn, f'qreason:{c["id"]}', '磁盘余量低，暂停拉起新会话')
+            continue
         p_used, p_max = live_count(conn, 'producer'), cfg('producer_desks')
         if p_used >= p_max:
             meta_set(conn, f'qreason:{c["id"]}', f'子脑并发已满 {p_used}/{p_max}')
             continue
-        launch(conn, c['id'])
+        _launch_guard(conn, c)
     queued_c = rows(conn, 'SELECT c.* FROM cameras c LEFT JOIN sequences s ON s.film_id=c.film_id AND s.key=c.seq_key '
                           'WHERE c.state="queued" AND c.role="crew" ORDER BY IFNULL(s.priority,0) DESC, c.id')
     for c in queued_c:
         f = film(conn, c['film_id'])
         if not f:
             continue
+        if paused:
+            meta_set(conn, f'qreason:{c["id"]}', '磁盘余量低，暂停拉起新会话')
+            continue
         _, r = crew_slots(conn)
         if not stage_writes(f, c['seq_key'], c['stage_no']):      # 只读阶段：单独的名额
             r_max = cfg('read_slots')
             if r < r_max:
-                launch(conn, c['id'])
+                _launch_guard(conn, c)
             else:
                 meta_set(conn, f'qreason:{c["id"]}', f'只读名额已满 {r}/{r_max}')
             continue
@@ -9718,7 +10116,7 @@ def launch_queue(conn):
                 post(conn, 'system', f['id'], 'notice', text, target=f'producer:{f["id"]}')
         elif confs:
             board_post(f, '调度器', _kickoff_overlap_line(f, c['seq_key'], confs))     # #57：只写协作板一行，不发频道、不发子脑
-        launch(conn, c['id'])
+        _launch_guard(conn, c)
 
 
 def _overlap_participants(conn, f):
@@ -9927,6 +10325,8 @@ def tick(conn):
 
 
 def _tick(conn, steps=None):
+    _TICK_NO[0] += 1
+
     def _run(name, fn, *args, **kwargs):
         if steps is None:
             return fn(*args, **kwargs)
@@ -9939,6 +10339,7 @@ def _tick(conn, steps=None):
     _run('ensure_tmux', ensure_tmux)
     _run('sync_feature_dirs', sync_all_feature_dirs, conn)   # 另一台机器开的功能随 git 拉过来：登记进本机，免得重号（features 目录没变就不扫）
     alive = _run('alive_panes', alive_panes)
+    _run('orphan_scan', orphan_scan_safe, conn)             # #53 孤儿窗格计数（连续两拍才回收）
     s_cam = time.time()
     # 安全阀：一拍里多数在跑会话的窗格同时查不到，多半是 tmux 查询失败或接错了服务器，不是真的全退出。
     # 连续 3 拍都这样才认账（tmux 真死了，会话也确实没了），之前一律跳过这一拍，不标退出。
@@ -9998,6 +10399,8 @@ def _tick(conn, steps=None):
     _run('refresh_running_usage', refresh_running_usage, conn)
     _run('report_timeouts', report_timeouts, conn)
     _run('release_intent', release_intent_safe, conn)          # #110：麻薯功能合入 main 后替主脑请发布（每个 HEAD 一次）
+    _run('release_deferred', release_deferred_safe, conn)      # #53：负载高推迟的发布，降下来后自动重试一次
+    _run('disk_guard', disk_guard_safe, conn)                  # #53：磁盘余量两档预警
     _run('triage_reports', triage_reports, conn)
     _run('done_notice_close', auto_close_done_notices, conn)   # #114：完成通报满 2 小时无未结请求、无活动会话则自动结案
     _run('stale_blocking_tick', stale_blocking_tick, conn)
@@ -15614,19 +16017,82 @@ def _probe_text(r):
     return f'用真实数据副本跑状态接口出错：\n{r["error"]}'
 
 
+# ---------- #53 发布门禁看负载、偶发失败要分清 ----------
+# 机器高负载时测速超限、单个测试偶发失败，都会把发布拦几个小时（12-03～12-11 共 8 次）。
+# 负载高：先等（默认最多 10 分钟，每分钟看一次），还高就推迟——不是发布失败、不通报失败、保留发布请求，降下来后自动重试一次；
+# 新旧都慢且复测已回落：等负载降下来自动复测一次；单测失败用例 ≤ 2 个：逐个单独连跑 3 次，写明「稳定失败 / 偶发」。两种都不放行。
+_RELEASE_HOOKS = dict(load=None, sleep=None, clock=None, rerun=None, spawn=None)     # 测试注入：假 load、假计时、假测试结果
+
+
+def _release_load_enabled():
+    """只有正式数据目录下的发布才等负载（单测的临时 MASHU_HOME 不等）；测试注入了假 load 也算开。"""
+    if float(cfg('release_load_factor') or 0) <= 0:
+        return False
+    if _RELEASE_HOOKS['load'] is not None:
+        return True
+    if os.environ.get('MASHU_NO_BG_REFRESH'):       # 单测 / 测速的标记（check.sh、测试基类都设）：测试环境的发布不等真实负载
+        return False
+    try:
+        return HOME.resolve() == (CONTENT / 'state').resolve()
+    except OSError:
+        return False
+
+
+def release_load_wait(poll=None, wait=None):
+    """发布前看 load：1 分钟 load 不超过 核数 × release_load_factor 就放行；超过就每 poll 秒看一次，最多等 wait 秒。
+    返回 dict(ok, waited, load1, ncpu, limit)；ok=False 表示等满了还高。"""
+    load_fn = _RELEASE_HOOKS['load'] or _system_load
+    sleep = _RELEASE_HOOKS['sleep'] or time.sleep
+    clock = _RELEASE_HOOKS['clock'] or time.time
+    factor = float(cfg('release_load_factor') or 0)
+    wait = float(cfg('release_load_wait_minutes') or 0) * 60 if wait is None else wait
+    poll = max(1.0, float(cfg('release_load_poll_seconds') or 60) if poll is None else poll)
+    t0 = clock()
+    while True:
+        l1, l5, l15, ncpu = load_fn()
+        limit = round((ncpu or 1) * factor, 2)
+        if l1 is None or l1 <= limit:
+            return dict(ok=True, waited=round(clock() - t0, 1), load1=l1, ncpu=ncpu, limit=limit)
+        left = wait - (clock() - t0)
+        if left <= 0:
+            return dict(ok=False, waited=round(clock() - t0, 1), load1=l1, ncpu=ncpu, limit=limit)
+        sleep(min(poll, left))
+
+
+def _release_defer(target_sha, w, step):
+    """负载高，推迟发布：不是发布失败。release_logged 据此保留请求、记 release-deferred 并安排自动重试一次。"""
+    fail('release_deferred',
+         f'负载高，已推迟（{target_sha[:7]}）：1 分钟 load {w["load1"]}，高于 {w["limit"]}（{w["ncpu"]} 核 × {cfg("release_load_factor"):g}），'
+         f'等了 {int(w["waited"])} 秒还没降。这不算发布失败，发布请求已保留，负载降下来后会自动重试一次。',
+         fix='不用处理；想马上发布，等 load 降下来后重跑 mashu-dev release，或调高 release_load_factor',
+         exit_code=EXIT_RULE, data={'sha': target_sha, 'step': step, 'deferred': True, 'load': [w['load1']],
+                                    'ncpu': w['ncpu'], 'limit': w['limit'], 'waited': w['waited']})
+
+
 def _probe_gate(code_dir, target_sha, cur_sha=None):
-    """发布门禁里的测速：slow / error 拒发（check_failed）；unverified / off 放行但记进跳过的检查。返回 state_probe 结果。"""
+    """发布门禁里的测速：slow / error 拒发（check_failed）；unverified / off 放行但记进跳过的检查。返回 state_probe 结果。
+    #53：新旧都慢、且复测已回落，不直接判失败：等负载降下来自动复测一次（等满了还高就推迟）。"""
     b_code = runtime_dir() if (cur_sha != target_sha and (runtime_dir() / 'mashu' / 'studio.py').is_file()) else None
     r = state_probe(code_dir, sha=target_sha, baseline_code=b_code, baseline_sha=cur_sha)
+    auto_retest = None
+    if (r['status'] == 'slow' and str(r.get('verdict') or '').startswith('新旧都慢')
+            and (r.get('retest') or {}).get('status') == 'pass' and _release_load_enabled()):
+        w = release_load_wait()
+        if not w['ok']:
+            _release_defer(target_sha, w, '发布前测速（新旧都慢、复测已回落，等负载降下来）')
+        auto_retest = dict(first_seconds=r['seconds'], first_verdict=r.get('verdict'), waited=w['waited'])
+        r = dict(state_probe(code_dir, sha=target_sha, baseline_code=b_code, baseline_sha=cur_sha), auto_retest=auto_retest)
     if r['status'] in ('slow', 'error'):
-        fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data {_probe_text(r)}',
+        fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data {_probe_text(r)}'
+             + (f'（已等负载降下来自动复测一次，首次 {auto_retest["first_seconds"]}s，复测仍超限）' if auto_retest else ''),
              fix='状态页不要在每次请求里做全量扫描或大量 git 调用（加缓存或只看必要仓库），提交后再发布；'
                  '确需放宽改 studio.json 的 release_status_max_seconds',
              exit_code=EXIT_RULE, data={'sha': target_sha, 'rollback_sha': cur_sha or '', 'step': '发布前测速',
                                         'status_seconds': r['seconds'], 'limit': r['limit'],
                                         'check_output': r['error'], 'verdict': r.get('verdict'),
                                         'load': r.get('load'), 'ncpu': r.get('ncpu'), 'phases': r.get('phases'),
-                                        'baseline': r.get('baseline'), 'retest': r.get('retest')})
+                                        'baseline': r.get('baseline'), 'retest': r.get('retest'),
+                                        'auto_retest': auto_retest})
     return r
 
 
@@ -15657,6 +16123,72 @@ def release_failures(out):
     if not items:
         items = [x.strip()[:200] for x in lines if 'ERROR' in x][:5]
     return items
+
+
+def release_failed_ids(out):
+    """检查输出里 unittest 失败用例的 id（模块.类.方法），去重保序。"""
+    ids = []
+    for ln in (out or '').splitlines():
+        m = UNITTEST_FAIL_RE.match(ln)
+        if not m:
+            continue
+        name, where = m.group(2), m.group(3)
+        tid = where if where.endswith('.' + name) else f'{where}.{name}'
+        if tid not in ids:
+            ids.append(tid)
+    return ids
+
+
+def _rerun_one_test(wt, tid, env, timeout):
+    """在发布检查用的 worktree 里单独跑一个用例，通过返回 True。"""
+    env = dict(env, PYTHONPATH=os.pathsep.join(x for x in (str(Path(wt) / 'tests'), env.get('PYTHONPATH', '')) if x))
+    try:
+        r = subprocess.run([sys.executable, '-m', 'unittest', tid], cwd=str(wt), env=env,
+                           capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False
+    return r.returncode == 0
+
+
+def release_flaky_rerun(wt, out, env, repo=None, target_sha='', cur_sha=''):
+    """#53：单测失败且失败用例 ≤ release_flaky_max_failures 个时，记下此刻 load，把每个失败用例单独连跑 release_flaky_runs 次：
+    全败 = 稳定失败；有过有败 = 偶发。同时注明失败用例所在测试文件是否在本次发布改动里。**两种结论都不放行**，只给主脑判断依据。
+    失败用例太多、或认不出用例时返回 None。"""
+    ids = release_failed_ids(out)
+    if not ids or len(ids) > int(cfg('release_flaky_max_failures') or 0):
+        return None
+    runs = max(1, int(cfg('release_flaky_runs') or 3))
+    rerun = _RELEASE_HOOKS['rerun'] or (lambda tid: _rerun_one_test(wt, tid, env, 600))
+    l1, l5, l15, ncpu = (_RELEASE_HOOKS['load'] or _system_load)()
+    changed = set()
+    if repo and target_sha and cur_sha and target_sha != cur_sha:
+        rc, diff, _ = _git_output(repo, 'diff', '--name-only', cur_sha, target_sha)
+        if rc == 0:
+            changed = {x.strip() for x in diff.splitlines() if x.strip()}
+    items = []
+    for tid in ids:
+        failed = sum(0 if rerun(tid) else 1 for _ in range(runs))
+        test_file = 'tests/' + tid.split('.')[0] + '.py'
+        verdict = (f'稳定失败（{failed}/{runs} 失败）' if failed == runs
+                   else f'偶发（单独重跑 {failed}/{runs} 失败）' if failed else f'偶发（单独重跑 {runs}/{runs} 通过，整套里才失败）')
+        items.append(dict(id=tid, runs=runs, failed=failed, verdict=verdict, test_file=test_file,
+                          in_scope=(test_file in changed) if changed else None))
+    return dict(load=[l1, l5, l15] if l1 is not None else None, ncpu=ncpu, items=items,
+                changed_files=len(changed) if changed else None,
+                stable=all(it['failed'] == runs for it in items))
+
+
+def flaky_text(fl):
+    """发布结果卡 / 失败消息里的一段：每个失败用例是稳定失败还是偶发、是否在本次改动范围。"""
+    if not fl:
+        return ''
+    ld = _format_load(fl.get('load'), fl.get('ncpu'))
+    lines = [f'失败用例已单独重跑{"（当时 load " + ld + "）" if ld else ""}：']
+    for it in fl['items']:
+        scope = ('，测试文件在本次改动里' if it['in_scope'] else '，测试文件不在本次改动里') if it.get('in_scope') is not None else ''
+        lines.append(f'- {it["id"]}：{it["verdict"]}{scope}')
+    lines.append('两种结论都不放行，仅供主脑判断：' + ('全是稳定失败，修了再发' if fl['stable'] else '含偶发失败，可能是负载导致，也可能是用例本身不稳，主脑决定是否修用例后重发'))
+    return '\n'.join(lines)
 
 
 def save_release_log(sha, out):
@@ -15725,9 +16257,12 @@ def _run_release_check(repo, target_sha, cur_sha=None):
             if proc.returncode != 0:
                 msg, fails, log, tail = release_fail_detail(target_sha, combined or f'退出码 {proc.returncode}',
                                                             f'发布前检查未通过（{target_sha[:7]}）')
+                flaky = release_flaky_rerun(wt, combined, env, repo=repo, target_sha=target_sha, cur_sha=cur_sha or '')
+                if flaky:
+                    msg += '\n' + flaky_text(flaky)
                 fail('check_failed', msg, fix='修复失败项并提交后再运行 mashu release', exit_code=EXIT_RULE,
                      data={'sha': target_sha, 'check_output': tail, 'failures': fails, 'log_path': log,
-                           'returncode': proc.returncode})
+                           'returncode': proc.returncode, 'flaky': flaky})
         probe = _probe_gate(wt, target_sha, cur_sha=cur_sha)
         return dict(checked=not skipped, skipped=skipped, output=combined[-2000:], probe=probe,
                     status_seconds=probe['seconds'])
@@ -15789,7 +16324,7 @@ def _invariants_gate(repo, target_sha):
     return n
 
 
-def release_gate(repo, target_sha, cur_sha, *, full):
+def release_gate(repo, target_sha, cur_sha, *, full, wait_load=True):
     """发布门禁（#63）：网页「重启服务」、mashu restart-server、mashu release 共用。
     换版本都先核对 .mashu/invariants.json（不可回退的用户决定，#168），不看 full。
     full（mashu release）：check.sh 单测 + 知识地图 + 状态接口测速。
@@ -15801,6 +16336,12 @@ def release_gate(repo, target_sha, cur_sha, *, full):
     n_inv = _invariants_gate(repo, target_sha)      # 不可回退的用户决定：换版本就查，不看 check 开关（毫秒级）
     if n_inv:
         ran.append(f'不可回退约定 {n_inv} 条')
+    if wait_load and _release_load_enabled():      # #53 负载高先等，等满了还高就推迟（不记失败）；--dry-run 演练不等
+        w = release_load_wait()
+        if not w['ok']:
+            _release_defer(target_sha, w, '发布前看负载')
+        if w['waited'] >= 1:
+            ran.append(f'等负载降下来 {int(w["waited"])}s')
     if full:
         chk = _run_release_check(repo, target_sha, cur_sha=cur_sha)
         (skipped if chk['skipped'] else ran).append('check.sh（单测、知识地图）')
@@ -16266,7 +16807,7 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 fail('quarantined', f'提交 {target_sha[:7]} 上次没通过上线后检查、被自动回滚，已隔离；保持当前版本 {cur_sha[:7]}',
                      fix='查清原因、提交修复后的新版本再发布（隔离只针对这个提交号）；检查记录见 state/logs/release-health-*.json',
                      exit_code=EXIT_RULE, data={'sha': target_sha, 'current': cur_sha})
-            gate = release_gate(repo, target_sha, cur_sha, full=bool(check))
+            gate = release_gate(repo, target_sha, cur_sha, full=bool(check), wait_load=not dry_run)
             if dry_run:
                 return dict(mode='release', dry_run=True, sha=target_sha, prev_sha=cur_sha,
                             check_passed=True, check_skipped=bool(gate.get('check_skipped')),
@@ -16437,7 +16978,7 @@ def record_release_failure(conn, *, sha='', rollback_sha='', source='probe', cod
                            status_seconds=None, limit=None, cold_limit=None,
                            load=None, ncpu=None, phases=None, baseline=None, retest=None, verdict=None,
                            lock_wait=None, lock_holder=None, first_tick=None,
-                           failures=None, log_path=None, diag_path=None):
+                           failures=None, log_path=None, diag_path=None, flaky=None, auto_retest=None):
     """#97 统一失败处理入口：发布前测速（state_probe / release_gate）与上线后自检（release_health）的所有失败与超时分支共用。
     固定落盘诊断文件（若未已有 record）并写一条 level='warn' 的 release-fail 事件，含目标/回滚 sha、各次耗时、阈值、负载、
     Handler.lock 等待时长与持有者、首拍 tick 起止时间与诊断文件路径。"""
@@ -16472,7 +17013,7 @@ def record_release_failure(conn, *, sha='', rollback_sha='', source='probe', cod
         load=load, ncpu=ncpu, phases=phases or None,
         baseline=baseline, retest=retest, verdict=verdict or None,
         lock_wait=lock_wait, lock_holder=lock_holder, first_tick=first_tick,
-        failures=failures or None, log=log_path or None,
+        failures=failures or None, log=log_path or None, flaky=flaky or None, auto_retest=auto_retest or None,
     )
     if not diag_path:
         diag_path = _save_release_diag(sha, dict(at=now_iso(), **payload))
@@ -16545,12 +17086,77 @@ def on_release_rollback(conn, new_sha, back_sha, reason, *, rolled_back=True):
         return []
 
 
+RELEASE_DEFERRED_KEY = 'release_deferred'      # runtime.json：因负载高推迟的发布请求（#53）
+RELEASE_DEFERRED_TTL = 3 * 3600                # 推迟的请求超过这么久就作废，不再自动重试
+
+
+def _note_release_deferred(conn, exc, kw):
+    """负载高推迟发布：记 release-deferred（info），把请求（目标 sha、发起人、原因）存进 runtime.json，
+    已经自动重试过一次的不再安排（retried 沿用），发布请求卡原样保留。"""
+    d = exc.data if isinstance(exc.data, dict) else {}
+    sha = d.get('sha') or ''
+    prev = read_runtime_meta().get(RELEASE_DEFERRED_KEY) or {}
+    retried = bool(prev.get('retried')) and prev.get('sha') == sha
+    log_event(conn, 'release-deferred', level='info', sha=sha, step=d.get('step'), load=d.get('load'), ncpu=d.get('ncpu'),
+              limit=d.get('limit'), waited=d.get('waited'), retried=retried, actor=kw.get('actor'))
+    if sha:
+        _set_runtime_meta(**{RELEASE_DEFERRED_KEY: dict(
+            sha=sha, at=time.time(), actor=kw.get('actor') or '', reason=kw.get('reason') or '', retried=retried)})
+
+
+def release_deferred_tick(conn, now=None):
+    """#53：因负载高推迟的发布，负载降下来（不超过 核数 × release_load_factor）后自动重试**一次**：
+    用同一个目标 sha 起一个脱离的 `release` 进程（走完整门禁，失败照常记；再次推迟不会再自动重试）。
+    请求超过 3 小时、线上已是该版本、该版本已被隔离，都直接作废。返回 'retry' / 'dropped' / None。"""
+    now = now or time.time()
+    meta = read_runtime_meta()
+    dfr = meta.get(RELEASE_DEFERRED_KEY)
+    if not isinstance(dfr, dict) or not dfr.get('sha'):
+        return None
+    sha = dfr['sha']
+    live = _live_runtime_sha()
+    if (now - float(dfr.get('at') or 0) > RELEASE_DEFERRED_TTL or dfr.get('retried')
+            or (live and _sha_matches_target(sha, live)) or quarantined(sha, meta)):
+        _set_runtime_meta(**{RELEASE_DEFERRED_KEY: None})
+        log_event(conn, 'release-deferred-drop', level='info', sha=sha, retried=bool(dfr.get('retried')))
+        return 'dropped'
+    l1, _, _, ncpu = (_RELEASE_HOOKS['load'] or _system_load)()
+    factor = float(cfg('release_load_factor') or 0)
+    if l1 is not None and factor > 0 and l1 > (ncpu or 1) * factor:
+        return None
+    _set_runtime_meta(**{RELEASE_DEFERRED_KEY: dict(dfr, retried=True, retry_at=now)})     # 先记再起：只会重试一次
+    reason = f'负载降下来后自动重试（{sha[:7]} 因负载高推迟，发起人 {dfr.get("actor") or "未知"}）'
+    spawn = _RELEASE_HOOKS['spawn'] or _spawn_release_retry
+    spawn(sha, reason)
+    log_event(conn, 'release-deferred-retry', level='info', sha=sha, load=l1, ncpu=ncpu)
+    return 'retry'
+
+
+def _spawn_release_retry(sha, reason):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ('MASHU_SESSION', 'MASHU_ROLE', 'MASHU_NAME', 'MASHU_FILM', 'MASHU_SEQ', 'MASHU_SEQ_DIR')}
+    subprocess.Popen([sys.executable, str(Path(__file__).resolve()), 'release', '--sha', sha, '--reason', reason],
+                     cwd=str(CONTENT), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL, start_new_session=True)
+
+
+def release_deferred_safe(conn):
+    try:
+        return release_deferred_tick(conn)
+    except Exception as exc:
+        log_event(conn, 'error', level='warn', where='release_deferred_tick', err=f'{type(exc).__name__}: {exc}'[:300])
+        return None
+
+
 def release_logged(conn, **kw):
     """release_runtime 的包装：发布失败（检查没过、快照切换失败等）走统一 record_release_failure（#97）记 release-fail/warn；
     有上线后自检时等自检出结论再发结果通知（#91/#96），无自检时直接通知并自动结案目标发布请求卡（#92）。"""
     try:
         res = release_runtime(conn, **kw)
     except MashuError as exc:
+        if exc.code == 'release_deferred' and not kw.get('dry_run'):
+            _note_release_deferred(conn, exc, kw)       # #53 负载高推迟：不是发布失败，不记 release-fail、不通报失败
+            raise
         if exc.code not in ('usage_error', 'repeat_same_restart') and not kw.get('dry_run'):   # 重复重启是确认拦截，不是发布失败
             d = exc.data if isinstance(exc.data, dict) else {}
             target = d.get('sha') or ''
@@ -16569,9 +17175,12 @@ def release_logged(conn, **kw):
                 load=d.get('load'), ncpu=d.get('ncpu'), phases=d.get('phases'),
                 baseline=d.get('baseline'), retest=d.get('retest'), verdict=d.get('verdict'),
                 failures=d.get('failures'), log_path=d.get('log_path'),
+                flaky=d.get('flaky'), auto_retest=d.get('auto_retest'),
             )
             fails = d.get('failures') or []
             why = ('失败项：' + '；'.join(fails)) if fails else str(exc.message).splitlines()[0][:200]
+            if d.get('flaky'):
+                why += '\n' + flaky_text(d['flaky'])
             _record_runtime_result(dict(status='failed', kind='release', sha=target, online_sha=online_full,
                                         at=now_iso(), ts=time.time(), code=exc.code, reason=why))
             if target:

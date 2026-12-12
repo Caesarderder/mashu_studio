@@ -4,6 +4,14 @@
 set -euo pipefail
 [ -x /opt/homebrew/bin/python3 ] && export PATH="/opt/homebrew/bin:$PATH"  # 需要 hashlib.scrypt（远程网关）
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# mashu-dev test [unittest 参数]：带全机锁 + nice 10 跑单测，排队时打印前面是谁在跑（不带参数 = discover -s tests）。
+# 直接敲 python3 -m unittest discover -s tests 也会在 tests/test_00_lock.py 里自己排队；这个入口更直接。
+if [[ "${1:-}" == test ]]; then
+  shift
+  cd "$DIR/.."
+  [[ $# -eq 0 ]] && set -- discover -s tests
+  exec python3 "$DIR/../mashu/testlock.py" -- python3 -m unittest "$@"
+fi
 ROOT="$(cd "$DIR/.." && pwd)"
 if [[ "$(basename "$ROOT")" == "runtime" ]] && [[ "$(basename "$(dirname "$ROOT")")" == "state" ]] && [[ -e "$(dirname "$(dirname "$ROOT")")/.git" ]]; then
   ROOT="$(cd "$ROOT/../.." && pwd)"
