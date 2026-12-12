@@ -225,9 +225,16 @@ class TestNudgeOnlyBlocking(CardBase):
             t += 86400
         return studio.user_ask_nudge(self.conn, t)
 
-    def test_plain_ask_not_nudged(self):
-        self._age(self.user_card('受众定哪个？')['id'])
-        self.assertIsNone(self._nudge())
+    def test_plain_ask_not_nudged_before_six_hours(self):
+        # #54 评审跟进：普通请示 6 小时内不催，挂满 6 小时并进合并催办（见 test_selfiter_less_interrupt_1212.PlainNudgeTest）
+        rid = self.user_card('受众定哪个？')['id']
+        noon = studio.datetime.datetime.now(studio.datetime.timezone(studio.datetime.timedelta(hours=8))).replace(hour=12)
+        t = noon.timestamp()
+        while t < time.time():
+            t += 86400
+        self.conn.execute('UPDATE reports SET holder_since=?, created_at=? WHERE id=?', (t - 3 * 3600, t - 3 * 3600, rid))
+        self.conn.commit()
+        self.assertIsNone(studio.user_ask_nudge(self.conn, t))
 
     def test_blocking_card_nudged(self):
         self._age(self.user_card('需要你插 U 盾', meta=dict(human=True), options=['已插', '做不了'])['id'])

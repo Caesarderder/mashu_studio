@@ -85,6 +85,7 @@ DEFAULTS = dict(
     report_timeout_minutes=10,    # 上报在某一级停留超时后自动上交
     urgent_timeout_minutes=3,     # 闸门审批、阶段确认的超时
     user_ask_remind_minutes=120,  # 发给用户的 ask 挂了这么久没人回：回到发卡子脑 inbox 提醒，不再重复推用户
+    user_ask_plain_nudge_hours=6,  # 普通请示 / 审批（非阻塞）挂满这么久，并进一条合并催办，每天最多一次（#54，评审跟进）
     user_ask_nudge_hours=6,       # 同一批挂满 2 小时的用户卡，微信「还有 N 张卡在等你」最多隔这么久再推一次（#156）
     approval_ttl_hours=2,
     context_window=200000,
@@ -5354,33 +5355,57 @@ def triage_reports(conn, notify_remind=True, now=None):
                 cards=[rid], text=f'#{rid} 停掉空闲执行者「{st_info["camera_name"]}」：{st_info["summary"]}'[:300],
             )
         user_ask_nudge(conn, now)
+        flush_quiet_cards(conn, now)
     return dict(updated=changed, reminded=reminded, auto_stopped=auto_stopped, notified=notified_ids)
+
+
+def _nudge_items(rs, limit):
+    return '；'.join(f'#{r["id"]} {(r["summary"] or "").strip()[:40]}' for r in rs[:limit]) + ('……' if len(rs) > limit else '')
 
 
 def user_ask_nudge(conn, now=None):
     """发给用户的阻塞卡（开工 / 闸门 / 阶段确认 / 外部 / --human）挂满 2 小时：主对话发一句（微信 ClawBot 会转发）「还有 N 张卡在等你」。
-    其余等用户的卡只在简报第 1 项列出（#51）。
-    同一批卡每 6 小时最多推一次，有新卡挂满 2 小时算新一批；北京时间 23:00–08:00 不推（自迭代 #156）。"""
+    同一批卡每 6 小时最多推一次，有新卡挂满 2 小时算新一批；北京时间 23:00–08:00 不推（自迭代 #156）。
+    普通请示和审批（非阻塞）挂满 user_ask_plain_nudge_hours（默认 6）小时后，并进这一条合并催办（没有阻塞卡要催时单独发），
+    每天最多一次，写清最老的几张（#54：评审指出普通卡过去永远不再催）。"""
     now = now or time.time()
     if not 8 <= datetime.datetime.fromtimestamp(now, datetime.timezone(datetime.timedelta(hours=8))).hour < 23:
         return None
     wait = (cfg('user_ask_remind_minutes') or 120) * 60
-    due = [r for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" ORDER BY id')
-           if infer_msg_type(r) in ('ask', 'approve') and is_blocking_user_card(r)
-           and now - (r['holder_since'] or r['created_at'] or now) >= wait]       # #51：非阻塞的等用户卡只进简报，不单独催
-    if not due:
-        return None
+    waiting = [r for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" ORDER BY id')
+               if infer_msg_type(r) in ('ask', 'approve')]
+    due = [r for r in waiting if is_blocking_user_card(r) and now - (r['holder_since'] or r['created_at'] or now) >= wait]
     try:
         last = json.loads(meta_get(conn, 'user_ask_nudge') or '{}')
     except ValueError:
         last = {}
     ids = [r['id'] for r in due]
-    if not set(ids) - set(last.get('ids') or []) and now - (last.get('at') or 0) < (cfg('user_ask_nudge_hours') or 6) * 3600:
+    send_blocking = bool(due) and (bool(set(ids) - set(last.get('ids') or []))
+                                   or now - (last.get('at') or 0) >= (cfg('user_ask_nudge_hours') or 6) * 3600)
+    plain_sec = float(cfg('user_ask_plain_nudge_hours') or 6) * 3600
+    plain = sorted((r for r in waiting if not is_blocking_user_card(r)
+                    and now - (r['holder_since'] or r['created_at'] or now) >= plain_sec),
+                   key=lambda r: (r['holder_since'] or r['created_at'] or now))         # 最老的在前
+    try:
+        plain_last = float((json.loads(meta_get(conn, 'user_plain_nudge') or '{}')).get('at') or 0)
+    except ValueError:
+        plain_last = 0
+    send_plain = bool(plain) and now - plain_last >= 86400
+    if not send_blocking and not send_plain:
         return None
-    items = '；'.join(f'#{r["id"]} {(r["summary"] or "").strip()[:40]}' for r in due[:8]) + ('……' if len(due) > 8 else '')
-    text = f'还有 {len(due)} 张卡在等你：{items}'
+    parts = []
+    if send_blocking:
+        parts.append(f'还有 {len(due)} 张卡在等你：{_nudge_items(due, 8)}')
+    if send_plain:
+        parts.append(f'另有 {len(plain)} 张普通请示 / 审批挂了 {int(plain_sec // 3600)} 小时以上，最老的几张：{_nudge_items(plain, 5)}'
+                     if send_blocking else
+                     f'有 {len(plain)} 张普通请示 / 审批挂了 {int(plain_sec // 3600)} 小时以上没回，最老的几张：{_nudge_items(plain, 5)}')
+    text = '；'.join(parts)
     post(conn, 'assistant', 'assistant', 'reply', text)
-    meta_set(conn, 'user_ask_nudge', json.dumps(dict(at=now, ids=ids)))
+    if send_blocking:
+        meta_set(conn, 'user_ask_nudge', json.dumps(dict(at=now, ids=ids)))
+    if send_plain:
+        meta_set(conn, 'user_plain_nudge', json.dumps(dict(at=now, ids=[r['id'] for r in plain])))
     return text
 
 
@@ -5516,6 +5541,47 @@ def user_in_dialog(conn, film_id, now=None):
     return False
 
 
+QUIET_PENDING_KEY = 'card_quiet_pending'
+
+
+def quiet_pending_add(conn, rid, where, summary):
+    try:
+        pend = json.loads(meta_get(conn, QUIET_PENDING_KEY) or '[]')
+    except ValueError:
+        pend = []
+    if rid not in [x.get('id') for x in pend]:
+        pend.append(dict(id=rid, where=where, summary=str(summary or '').strip().split('\n')[0][:40]))
+    meta_set(conn, QUIET_PENDING_KEY, json.dumps(pend[-50:], ensure_ascii=False))
+
+
+def flush_quiet_cards(conn, now=None):
+    """10 分钟弹窗限流期内被压住通知的卡，窗口结束后补发一条合并通知「这段时间又来了 N 张卡：…」。
+    仍在等用户的才算；用户正在对话里或夜间（北京时间 23:00–08:00）先留着；补发后重新计 10 分钟窗口。"""
+    now = time.time() if now is None else now
+    try:
+        pend = json.loads(meta_get(conn, QUIET_PENDING_KEY) or '[]')
+    except ValueError:
+        pend = []
+    if not pend or now - float(meta_get(conn, 'card_push_at') or 0) <= CARD_MERGE_SECONDS:
+        return None
+    if not 8 <= datetime.datetime.fromtimestamp(now, datetime.timezone(datetime.timedelta(hours=8))).hour < 23:
+        return None
+    live = []
+    for x in pend:
+        r = report(conn, x['id'])
+        if r and r['status'] == 'open' and r['holder'] == 'executive':
+            live.append(x)
+    meta_set(conn, QUIET_PENDING_KEY, '[]')
+    if not live:
+        return None
+    items = '；'.join(f'#{x["id"]} {x["summary"]}' for x in live[:5]) + ('……' if len(live) > 5 else '')
+    text = f'这段时间又来了 {len(live)} 张卡：{items}'
+    meta_set(conn, 'card_push_at', now)
+    mac_notify('麻薯电脑秘书 · 需要您', text)
+    log_event(conn, 'card-quiet-flush', value=len(live), cards=[x['id'] for x in live])
+    return text
+
+
 def deliver_report(conn, rid):
     r = report(conn, rid)
     if r['holder'] == 'digest':      # 例行通报：不唤醒任何 agent，等简报时间由麻薯汇总
@@ -5550,6 +5616,7 @@ def deliver_report(conn, rid):
         elif time.time() - float(meta_get(conn, push_key) or 0) <= CARD_MERGE_SECONDS:
             # 10 分钟内已经弹过一次（任何项目）：卡照样单独在对话和待处理里，只是合并成一次通知
             log_event(conn, 'card-quiet', film=r['film_id'], seq=r['seq_key'], report=rid, why='pushed-recently')
+            quiet_pending_add(conn, rid, where, r['summary'] or r['text'])      # 窗口结束后补发一条合并通知（#54，评审跟进）
         else:
             meta_set(conn, push_key, time.time())
             mac_notify('麻薯电脑秘书 · 需要您', f'{where}：{r["summary"] or r["text"]}')

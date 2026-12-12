@@ -1,6 +1,7 @@
 """#54 自迭代②少打扰：开工卡合一（批量批准 / 取消勾选 / 改配置）、问进度系统直接回贴、英文回复代译不再叫执行者重写。"""
 import json
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -173,6 +174,101 @@ class NonChineseReplyTest(_Fixture):
         self._post(key, '已完成，改了 `studio.py` 里的 budget_guard，测试全部通过，请你看一下 the result 是否符合预期，谢谢。')
         self.assertEqual(self._notices('%原文英文%'), [])
         self.assertEqual(studio.rows(self.conn, 'SELECT * FROM events WHERE kind="reply-non-chinese"'), [])
+
+
+from test_user_card_reduction import CardBase  # noqa: E402
+
+
+class QuietFlushTest(CardBase):
+    """评审跟进①：10 分钟限流压住的通知，窗口结束后补发一条合并通知。"""
+    def _noon(self, plus=0):
+        noon = studio.datetime.datetime.now(studio.datetime.timezone(studio.datetime.timedelta(hours=8))).replace(hour=12)
+        t = noon.timestamp()
+        while t < time.time() + plus:
+            t += 86400
+        return t + plus
+
+    def test_suppressed_cards_get_one_merged_notice_after_window(self):
+        self.away()
+        r1 = self.user_card('受众定哪个？')
+        # 后两张是必须单独到用户手上的卡（--human、不可逆）：不并入头卡，只是通知被 10 分钟限流压住
+        r2 = self.user_card('需要你插 U 盾', meta=dict(human=True), options=['已插', '做不了'])
+        r3 = self.user_card('删除旧数据表', kind='gate', gate='irreversible', options=['审批', '驳回'])
+        self.assertEqual(len(self.notified), 1)                       # 只弹了第一张
+        self.assertIsNone(studio.flush_quiet_cards(self.conn))        # 窗口还没结束：不补发
+        t = self._noon()
+        studio.meta_set(self.conn, 'card_push_at', t - studio.CARD_MERGE_SECONDS - 5)
+        text = studio.flush_quiet_cards(self.conn, t)
+        self.assertIn('这段时间又来了 2 张卡', text)
+        self.assertIn(f'#{r2["id"]}', text)
+        self.assertIn(f'#{r3["id"]}', text)
+        self.assertNotIn(f'#{r1["id"]}', text)
+        self.assertEqual(len(self.notified), 2)
+        self.assertEqual(studio.flush_quiet_cards(self.conn, t + 1), None)     # 补发过不重复
+        ev = studio.rows(self.conn, 'SELECT * FROM events WHERE kind="card-quiet-flush"')
+        self.assertEqual(len(ev), 1)
+
+    def test_answered_cards_are_not_included(self):
+        self.away()
+        self.user_card('受众定哪个？')
+        r2 = self.user_card('需要你插 U 盾', meta=dict(human=True), options=['已插', '做不了'])
+        studio.close_report(self.conn, r2['id'], 'x', 'executive')
+        t = self._noon()
+        studio.meta_set(self.conn, 'card_push_at', t - studio.CARD_MERGE_SECONDS - 5)
+        self.assertIsNone(studio.flush_quiet_cards(self.conn, t))
+        self.assertEqual(len(self.notified), 1)
+
+
+class PlainNudgeTest(CardBase):
+    """评审跟进②：普通请示 / 审批挂满 6 小时并进一条合并催办，每天最多一次；阻塞卡催办不变。"""
+    def _age(self, rid, hours):
+        base = self._t()           # 以「评估时刻」（未来的北京时间中午）为基准算挂了多久
+        self.conn.execute('UPDATE reports SET holder_since=?, created_at=? WHERE id=?',
+                          (base - hours * 3600, base - hours * 3600, rid))
+        self.conn.commit()
+
+    def _t(self, plus=0):
+        noon = studio.datetime.datetime.now(studio.datetime.timezone(studio.datetime.timedelta(hours=8))).replace(hour=12)
+        t = noon.timestamp()
+        while t < time.time():
+            t += 86400
+        return t + plus
+
+    def test_plain_ask_nudged_after_six_hours_once_a_day(self):
+        old = self.user_card('受众定哪个？'); new = self.user_card('价格定多少？')
+        self._age(old['id'], 30); self._age(new['id'], 3)
+        t = self._t()
+        text = studio.user_ask_nudge(self.conn, t)
+        self.assertIn('1 张普通请示', text)
+        self.assertIn(f'#{old["id"]}', text)
+        self.assertNotIn(f'#{new["id"]}', text)                       # 没满 6 小时的不催
+        self.assertIsNone(studio.user_ask_nudge(self.conn, t + 3600))  # 一天内不再催
+        self.assertIsNotNone(studio.user_ask_nudge(self.conn, t + 86400 + 60))   # 隔天又催
+
+    def test_not_nudged_before_six_hours(self):
+        self._age(self.user_card('受众定哪个？')['id'], 5)
+        self.assertIsNone(studio.user_ask_nudge(self.conn, self._t()))
+
+    def test_merged_with_blocking_nudge_in_one_message(self):
+        plain = self.user_card('受众定哪个？')
+        block = self.user_card('需要你插 U 盾', meta=dict(human=True), options=['已插', '做不了'])
+        self._age(plain['id'], 10); self._age(block['id'], 3)
+        before = studio.one(self.conn, 'SELECT COUNT(*) n FROM messages WHERE sender="assistant" AND kind="reply"')['n']
+        text = studio.user_ask_nudge(self.conn, self._t())
+        self.assertIn('还有 1 张卡在等你', text)
+        self.assertIn('另有 1 张普通请示', text)
+        after = studio.one(self.conn, 'SELECT COUNT(*) n FROM messages WHERE sender="assistant" AND kind="reply"')['n']
+        self.assertEqual(after - before, 1)                           # 合并成一条消息
+
+    def test_blocking_nudge_unchanged_and_configurable(self):
+        block = self.user_card('需要你插 U 盾', meta=dict(human=True), options=['已插', '做不了'])
+        self._age(block['id'], 3)
+        t = self._t()
+        self.assertIn('还有 1 张卡在等你', studio.user_ask_nudge(self.conn, t))
+        self.assertIsNone(studio.user_ask_nudge(self.conn, t + 60))    # 同一批 6 小时内不重复
+        studio.CONFIG_OVERRIDES['user_ask_plain_nudge_hours'] = 1
+        plain = self.user_card('受众定哪个？'); self._age(plain['id'], 2)
+        self.assertIn('1 张普通请示', studio.user_ask_nudge(self.conn, t + 120) or '')
 
 
 if __name__ == '__main__':
