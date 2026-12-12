@@ -15,8 +15,8 @@
 | --- | --- | --- | --- |
 | #50 第 1 期底座：网关邮箱 + 设备身份 + 跨设备通信（代码已完成，等独立安全审查，未合回） | worktree | `gateway/store.py`、`gateway/tunnel.py`、`gateway/security.py`、`gateway/app.py`（只加邮箱、验签、审计相关）、`bin/mashu-remote`；`mashu/studio.py` 只改 `resolve_address`、`cmd_send`/`cmd_reply` 的跨设备分支、新增 `cmd_devices` 和收件落地；`docs/references/commands.md`；`tests/test_gateway_mailbox.py` | `.mashu/plans/agent-team-phase1-mailbox.md` |
 | #51 卡片减量（已开工） | worktree | `mashu/studio.py`：`create_report`、`triage_reports`、简报函数、各处发给用户的系统卡；`mashu/prompts/producer.md`、`assistant.md`；`tests/test_user_card_reduction.py`。先交分析报告，子脑认可后再改代码 | `.mashu/plans/user-card-reduction.md` |
-| #53 自迭代①稳定性（待批开工） | worktree | `mashu/studio.py`：`all_feature_commits`、`cmd_release`、tick 里新增磁盘检查、拉起会话的 tmux 段、`health_guard`；`mashu/release_health.py`；`tests/test_selfiter_stability_1212.py` | `.mashu/plans/selfiter-stability-1212.md` |
-| #54 自迭代②少打扰（待批开工） | worktree | `mashu/studio.py`：`kickoff_*`、`kickoff_card_exec`、开工卡创建处、用户消息进频道的处理、英文回复检测；`mashu/server.py` 批量开工接口；`web/app.js`、`web/style.css` 只改开工卡与批量开工那段；`tests/test_selfiter_less_interrupt_1212.py` | `.mashu/plans/selfiter-less-interrupt-1212.md` |
+| #53 自迭代①稳定性（已开工） | worktree | `mashu/studio.py`：`all_feature_commits`、`cmd_release`、tick 里新增磁盘检查、拉起会话的 tmux 段、`health_guard`；`mashu/release_health.py`；`tests/test_selfiter_stability_1212.py` | `.mashu/plans/selfiter-stability-1212.md` |
+| #54 自迭代②少打扰（已开工） | worktree | `mashu/studio.py`：`kickoff_*`、`kickoff_card_exec`、开工卡创建处、用户消息进频道的处理、英文回复检测；`mashu/server.py` 批量开工接口；`web/app.js`、`web/style.css` 只改开工卡与批量开工那段；`tests/test_selfiter_less_interrupt_1212.py` | `.mashu/plans/selfiter-less-interrupt-1212.md` |
 | #49 跟进修（评审 6 条） | worktree | `mashu/worktrees.py` 合回段；`mashu/studio.py` 只改 #49 动过的函数：`done_land_gate`、`_wrap_land_blocked`、`landing_due`、`worktree_unlanded`、`archive_blocked_unlanded`、`auto_archive_tick`、`crew_linger_guard`、`handle_wrap`、适配器 done 段、`_tick` 中 pane 已死分支；`tests/test_done_land_guard.py` | `.mashu/features/49-done-land-guard/docs/review-followups.md` |
 
 **交叉点**
