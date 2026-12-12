@@ -55,10 +55,14 @@ class DoneLandGuardBase(unittest.TestCase):
         studio.CONFIG_OVERRIDES.clear()
         studio.CONFIG_OVERRIDES.update(notify=False, strict_checks=False, crew_linger_minutes=0)
         studio._WT_SWEEP['at'] = 0.0
+        studio._LAND_JOBS.clear()
+        studio._ARCHIVE_UNLANDED_CACHE.clear()
         self.conn = studio.db()
         self.film, _ = studio.greenlight(self.conn, str(self.repo), 'demo', '演示项目')
 
     def tearDown(self):
+        studio.land_jobs_join(30)
+        studio._LAND_JOBS.clear()
         try:
             self.conn.close()
         except Exception:
@@ -80,6 +84,14 @@ class DoneLandGuardBase(unittest.TestCase):
         studio.save_state(f, key, data)
         w = studio.feature_worktree(data)
         return f, key, cam, (Path(w['path']) if w else None)
+
+    def drain(self, fn, *args, rounds=5):
+        """调度拍里的合回在后台线程（跟进 6）：跑一拍 → 等后台合完 → 再跑，直到没有在跑的合回。"""
+        for _ in range(rounds):
+            fn(*args)
+            if not studio._LAND_JOBS:
+                return
+            studio.land_jobs_join(30)
 
     def idle(self, cam):
         self.conn.execute('UPDATE cameras SET state="idle", pane="%9", last_active=100, last_stop=200, wrap_reason=NULL, '
@@ -253,6 +265,8 @@ class TestAutoWrapPaths(DoneLandGuardBase):
         self.mark_done_raw(f, key)
         c = self.idle(cam)
         studio.crew_linger_guard(self.conn)
+        self.assertEqual(studio.camera(self.conn, c['id'])['state'], 'idle')     # 第一拍只起后台合回，不收工
+        self.drain(studio.crew_linger_guard, self.conn)
         self.assertTrue(self.on_main('src/a.py'))
         self.assertEqual(studio.camera(self.conn, c['id'])['state'], 'ended')
 
@@ -262,7 +276,7 @@ class TestAutoWrapPaths(DoneLandGuardBase):
         _commit(self.repo, 'README.md', '# theirs\n', 'theirs')
         self.mark_done_raw(f, key)
         c = self.idle(cam)
-        studio.crew_linger_guard(self.conn)
+        self.drain(studio.crew_linger_guard, self.conn)
         self.assertEqual(studio.camera(self.conn, c['id'])['state'], 'idle')
         self.assertEqual(self.stage_status(f, key), '进行中')
         msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target=?', f'crew:demo/{key}')
@@ -279,7 +293,7 @@ class TestAutoWrapPaths(DoneLandGuardBase):
         self.idle(cam)
         self.conn.execute('UPDATE cameras SET wrap_reason="完成" WHERE id=?', (cam['id'],))
         self.conn.commit()
-        studio.handle_wrap(self.conn, studio.camera(self.conn, cam['id']))
+        self.drain(lambda: studio.handle_wrap(self.conn, studio.camera(self.conn, cam['id'])))
         c = studio.camera(self.conn, cam['id'])
         self.assertEqual(c['state'], 'idle')
         self.assertIsNone(c['wrap_reason'])
@@ -367,6 +381,226 @@ class TestPatrolAndArchive(DoneLandGuardBase):
         self.assertFalse(self.on_main('src/a.py'))
         self.assertEqual(len(self.land_cards(key)), 0)
 
+
+
+class TestReviewFollowups(DoneLandGuardBase):
+    """#49 独立评审 6 条跟进项（.mashu/features/49-done-land-guard/docs/review-followups.md）。"""
+
+    def _branch(self, name, rel, content):
+        wt = self.base / f'wt-{name}'
+        _run(self.repo, 'git', 'worktree', 'add', '-b', name, str(wt), 'main')
+        _commit(wt, rel, content, f'{name} {rel}')
+        return wt
+
+    # ---- 1. 合回加跨进程锁、撞 index.lock 退避重试 ----
+    def test_1_concurrent_lands_both_succeed(self):
+        import threading
+        wts = [self._branch(f'b{i}', f'src/f{i}.py', f'x = {i}\n') for i in range(4)]
+        errs, threads = [], []
+
+        def go(i, wt):
+            try:
+                studio.wtree.land(self.repo, wt, f'b{i}', 'main')
+            except Exception as e:      # noqa: BLE001
+                errs.append(e)
+        for i, wt in enumerate(wts):
+            threads.append(threading.Thread(target=go, args=(i, wt)))
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(60)
+        self.assertEqual(errs, [])
+        for i in range(4):
+            self.assertTrue(self.on_main(f'src/f{i}.py'))
+
+    def test_1_concurrent_lands_across_processes(self):
+        wts = [self._branch(f'p{i}', f'src/p{i}.py', f'y = {i}\n') for i in range(3)]
+        code = ('import sys; sys.path.insert(0, sys.argv[1]); import worktrees as w; '
+                'w.land(sys.argv[2], sys.argv[3], sys.argv[4], "main")')
+        procs = [subprocess.Popen([sys.executable, '-c', code, str(ROOT / 'mashu'), str(self.repo), str(wt), f'p{i}'],
+                                  stderr=subprocess.PIPE, text=True) for i, wt in enumerate(wts)]
+        for pr in procs:
+            _, err = pr.communicate(timeout=120)
+            self.assertEqual(pr.returncode, 0, err)
+        for i in range(3):
+            self.assertTrue(self.on_main(f'src/p{i}.py'))
+
+    def test_1_index_lock_retried_with_backoff(self):
+        import threading
+        wt = self._branch('lk', 'src/lk.py', 'z = 1\n')
+        lock = self.repo / '.git' / 'index.lock'
+        lock.write_text('')
+        threading.Timer(1.2, lambda: lock.unlink(missing_ok=True)).start()      # 有人在主目录提交，1 秒多后提交完
+        res = studio.wtree.land(self.repo, wt, 'lk', 'main')
+        self.assertEqual(res['landed'], 1)
+        self.assertTrue(self.on_main('src/lk.py'))
+
+    def test_1_land_waits_for_lock_held_by_other_process(self):
+        """另一个进程正在合回（拿着锁）：这边等它放锁再合，不并发改主检出。"""
+        wt = self._branch('hold', 'src/hold.py', 'h = 1\n')
+        code = ('import sys, time; sys.path.insert(0, sys.argv[1]); import worktrees as w\n'
+                'with w.land_lock(sys.argv[2]):\n    print("locked", flush=True); time.sleep(1.5)')
+        pr = subprocess.Popen([sys.executable, '-c', code, str(ROOT / 'mashu'), str(self.repo)], stdout=subprocess.PIPE, text=True)
+        self.assertEqual(pr.stdout.readline().strip(), 'locked')
+        t0 = time.time()
+        studio.wtree.land(self.repo, wt, 'hold', 'main')
+        self.assertGreater(time.time() - t0, 1.0)
+        pr.wait(10)
+        self.assertTrue(self.on_main('src/hold.py'))
+
+    def test_1_land_lock_wait_times_out_as_locked(self):
+        wt = self._branch('lw', 'src/lw.py', 'w = 1\n')
+        with studio.wtree.land_lock(self.repo):
+            with self.assertRaises(studio.wtree.WorktreeError) as cm:
+                studio.wtree.land(self.repo, wt, 'lw', 'main', lock_wait=0.3)
+        self.assertEqual(cm.exception.code, 'locked')
+        self.assertFalse(self.on_main('src/lw.py'))
+
+    # ---- 2. 适配器 done：先合回再收工；合不回去原会话接着修，卡片文字对得上 ----
+    def test_2_adapter_land_fail_keeps_session_and_tells_it(self):
+        f, key, cam, wt = self.feature('adp-bad')
+        _commit(wt, 'README.md', '# mine\n', f'{studio.feature_tag(f, key)} readme')
+        _commit(self.repo, 'README.md', '# theirs\n', 'theirs')
+        c = self.idle(cam)
+        studio.apply_idle_action(self.conn, f, c, dict(action='done', note='工单已结'))
+        self.assertEqual(studio.camera(self.conn, c['id'])['state'], 'idle')        # 没收工
+        self.assertEqual(self.stage_status(f, key), '进行中')
+        msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target=?', f'crew:demo/{key}')
+        self.assertTrue(any('合回没成功' in m['text'] and 'git rebase main' in m['text'] for m in msgs))
+        card = self.land_cards(key)[0]
+        self.assertIn('原执行者会话接着修', card['text'])
+        self.assertFalse(studio.meta_get(self.conn, f'adapter-handoff:{c["id"]}'))
+
+    def test_2_dead_pane_wrap_fail_relaunches_executor(self):
+        """_tick 里窗格已死的分支：handle_wrap 起后台合回 → 会话标退出 → 合回失败由 land_jobs_reap 取结果，
+        卡片写「会话已退出、会带给重新拉起的执行者」，修法投到执行者频道（投递时拉起新会话）。"""
+        f, key, cam, wt = self.feature('dead')
+        _commit(wt, 'README.md', '# mine\n', f'{studio.feature_tag(f, key)} readme')
+        _commit(self.repo, 'README.md', '# theirs\n', 'theirs')
+        self.mark_done_raw(f, key)
+        self.idle(cam)
+        self.conn.execute('UPDATE cameras SET wrap_reason="完成" WHERE id=?', (cam['id'],))
+        self.conn.commit()
+        with mock.patch.object(studio, 'alive_panes', return_value=set()):
+            studio.handle_wrap(self.conn, studio.camera(self.conn, cam['id']))     # _tick 窗格已死分支的顺序
+            studio.end_camera(self.conn, cam['id'], 'exited')
+            self.drain(studio.crew_linger_guard, self.conn)
+        self.assertEqual(self.stage_status(f, key), '进行中')
+        card = self.land_cards(key)[0]
+        self.assertIn('会话已退出', card['text'])
+        msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target=? AND delivered=0', f'crew:demo/{key}')
+        self.assertTrue(any('合回没成功' in m['text'] for m in msgs))
+        self.assertEqual(studio._LAND_JOBS, {})
+
+    # ---- 3. 上下文用尽 / 强制收工：照常收工，换新会话修 ----
+    def test_3_ctx_wrap_land_fail_still_wraps_and_hands_to_new_session(self):
+        f, key, cam, wt = self.feature('ctx')
+        _commit(wt, 'README.md', '# mine\n', f'{studio.feature_tag(f, key)} readme')
+        _commit(self.repo, 'README.md', '# theirs\n', 'theirs')
+        self.mark_done_raw(f, key)
+        self.idle(cam)
+        self.conn.execute('UPDATE cameras SET wrap_reason="上下文交接", context_warned=1 WHERE id=?', (cam['id'],))
+        self.conn.commit()
+        self.drain(lambda: studio.handle_wrap(self.conn, studio.camera(self.conn, cam['id'])))
+        c = studio.camera(self.conn, cam['id'])
+        self.assertEqual(c['state'], 'ended')
+        self.assertFalse(studio.can_resume(self.conn, c))          # 不会 --resume 这个耗尽的会话
+        self.assertEqual(self.stage_status(f, key), '进行中')
+        self.assertIn('新拉起的执行者', self.land_cards(key)[0]['text'])
+        msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target=? AND delivered=0', f'crew:demo/{key}')
+        self.assertTrue(any('合回没成功' in m['text'] for m in msgs))
+
+    # ---- 4. squash / cherry-pick 合入的不算没合回 ----
+    def test_4_squash_and_cherry_pick_count_as_landed(self):
+        f, key, cam, wt = self.feature('squash')
+        tag = studio.feature_tag(f, key)
+        _commit(wt, 'src/a.py', 'a = 1\n', f'{tag} a')
+        _commit(wt, 'src/b.py', 'b = 1\n', f'{tag} b')
+        self.mark_done_raw(f, key)
+        data = studio.seq_state(f, key)
+        branch = studio.feature_worktree(data)['branch']
+        self.assertEqual(studio.worktree_unlanded(f, data), 2)
+        _run(self.repo, 'git', 'merge', '--squash', branch)
+        _run(self.repo, 'git', 'commit', '-m', 'squash')
+        self.assertEqual(studio.worktree_unlanded(f, data), 0)
+        self._ended(cam)
+        with mock.patch.object(studio, 'auto_archive_eligible', return_value=True):
+            self.assertEqual(studio.auto_archive_tick(self.conn), [f'demo/{key}'])
+        self._tick()
+        self.assertEqual(len(self.land_cards(key)), 0)
+
+        f2, key2, cam2, wt2 = self.feature('cherry')
+        sha = _commit(wt2, 'src/c.py', 'c = 1\n', f'{studio.feature_tag(f2, key2)} c')
+        _run(self.repo, 'git', 'cherry-pick', sha)
+        self.assertEqual(studio.worktree_unlanded(f2, studio.seq_state(f2, key2)), 0)
+
+    def _ended(self, cam):
+        self.conn.execute('UPDATE cameras SET state="ended" WHERE id=?', (cam['id'],))
+        self.conn.commit()
+
+    def _tick(self):
+        studio._WT_SWEEP['at'] = 0.0
+        studio.worktree_tick(self.conn, now=time.time())
+
+    # ---- 5. 自动归档巡检限频 ----
+    def test_5_auto_archive_unlanded_check_rate_limited(self):
+        f, key, cam, wt = self.feature('rate')
+        _commit(wt, 'src/a.py', 'a = 1\n', f'{studio.feature_tag(f, key)} a')
+        self.mark_done_raw(f, key)
+        self._ended(cam)
+        real = studio.worktree_unlanded
+        with mock.patch.object(studio, 'auto_archive_eligible', return_value=True), \
+                mock.patch.object(studio, 'worktree_unlanded', side_effect=real) as spy:
+            for _ in range(5):
+                self.assertEqual(studio.auto_archive_tick(self.conn), [])
+            self.assertEqual(spy.call_count, 1)                    # 10 分钟内只查一次
+            ck = ('demo', key)
+            t, stamp, n = studio._ARCHIVE_UNLANDED_CACHE[ck]
+            studio._ARCHIVE_UNLANDED_CACHE[ck] = (t - studio.ARCHIVE_UNLANDED_TTL - 1, stamp, n)
+            self.assertEqual(studio.auto_archive_tick(self.conn), [])
+            self.assertEqual(spy.call_count, 2)                    # 过期重查
+            studio.land_feature_worktree(f, key, studio.seq_state(f, key))
+            self.assertEqual(studio.auto_archive_tick(self.conn), [f'demo/{key}'])   # 合回过（landed_at 变了）立刻重查
+            self.assertEqual(spy.call_count, 3)
+
+    # ---- 6. 调度拍里的合回放后台线程，不卡整拍；异常兜住 ----
+    def test_6_wrap_landing_runs_in_background(self):
+        import threading
+        f, key, cam, wt = self.feature('bg')
+        _commit(wt, 'src/a.py', 'a = 1\n', f'{studio.feature_tag(f, key)} a')
+        self.mark_done_raw(f, key)
+        c = self.idle(cam)
+        gate = threading.Event()
+        real = studio.wtree.land
+
+        def slow_land(*a, **kw):
+            gate.wait(30)
+            return real(*a, **kw)
+        with mock.patch.object(studio.wtree, 'land', side_effect=slow_land):
+            t0 = time.time()
+            studio.crew_linger_guard(self.conn)
+            studio.crew_linger_guard(self.conn)
+            self.assertLess(time.time() - t0, 5)                    # 没等合回
+            self.assertEqual(studio.camera(self.conn, c['id'])['state'], 'idle')
+            self.assertEqual(len(studio._LAND_JOBS), 1)             # 两拍只起一个后台合回
+            gate.set()
+            self.drain(studio.crew_linger_guard, self.conn)
+        self.assertTrue(self.on_main('src/a.py'))
+        self.assertEqual(studio.camera(self.conn, c['id'])['state'], 'ended')
+
+    def test_6_unexpected_land_exception_is_contained(self):
+        f, key, cam, wt = self.feature('boom')
+        _commit(wt, 'src/a.py', 'a = 1\n', f'{studio.feature_tag(f, key)} a')
+        self.mark_done_raw(f, key)
+        c = self.idle(cam)
+        with mock.patch.object(studio.wtree, 'land', side_effect=RuntimeError('磁盘满了')):
+            self.drain(studio.crew_linger_guard, self.conn)          # 不抛
+            ok, err = self.set_done(key)                             # CLI 同步路径也兜住
+        self.assertFalse(ok)
+        self.assertIn('磁盘满了', err)
+        self.assertEqual(studio.camera(self.conn, c['id'])['state'], 'idle')
+        self.assertEqual(self.stage_status(f, key), '进行中')
+        self.assertTrue(any('磁盘满了' in r['text'] for r in self.land_cards(key)))
 
 if __name__ == '__main__':
     unittest.main()

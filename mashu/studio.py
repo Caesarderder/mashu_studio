@@ -1025,20 +1025,32 @@ def wants_worktree(data, conf=None):
     return bool(conf and conf.get('enabled'))
 
 
-def land_feature_worktree(f, key, data):
-    """把功能 worktree 的分支合回主检出。返回 (成功?, 说明)；没有 worktree 时 (True, '')。成功会写 landed_at / landed_sha。"""
+def land_feature_worktree(f, key, data, outcome=None):
+    """把功能 worktree 的分支合回主检出。返回 (成功?, 说明)；没有 worktree 时 (True, '')。成功会写 landed_at / landed_sha。
+    outcome：后台合回线程的结果（wtree.land 的返回值或 WorktreeError），给了就不再同步合回（#49 跟进）。"""
     w = feature_worktree(data)
     if not w:
         return True, ''
     last = (data.get('stages') or [{}])[-1].get('id') or 1
     again = f'再 mashu feature set {last} 已完成 → mashu finish'
     try:
-        res = wtree.land(f['path'], w['path'], w['branch'], w.get('base'))
+        if outcome is None:
+            try:
+                outcome = wtree.land(f['path'], w['path'], w['branch'], w.get('base'))
+            except wtree.WorktreeError:
+                raise
+            except Exception as exc:          # 兜住意外异常：别让一次合回打断整拍调度
+                raise wtree.WorktreeError('error', f'合回时出错：{type(exc).__name__}: {exc}')
+        if isinstance(outcome, wtree.WorktreeError):
+            raise outcome
+        res = outcome
     except wtree.WorktreeError as e:
         fix = {
             'dirty': f'先在 {w["path"]} 里提交自己的改动（git commit -m "{feature_tag(f, key)} …" -- <文件>），{again}',
             'conflict': f'在 {w["path"]} 里运行 git rebase {w.get("base") or "main"}，解决冲突（{", ".join(e.files[:8])}）后 git rebase --continue，{again}',
             'root_dirty': '主检出里有别人的未提交改动挡住了快进合并：mashu send up 请子脑处理',
+            'locked': f'别的功能正在合回，稍等一两分钟{again}',
+            'ff_failed': f'稍后{again}；连续失败就 mashu send up 请子脑看主检出',
         }.get(e.code, 'mashu send up 请子脑处理')
         return False, f'合回 {w.get("base") or "main"} 失败：{e.msg}。{fix}'
     w['landed_at'] = now_iso()
@@ -1051,8 +1063,8 @@ def land_feature_worktree(f, key, data):
 
 # ---------- #49 完成即合回 ----------
 # 写「已完成」的路径（12-12 列全）：mashu feature set（cmd_seq）、mashu finish（finish_checks）、适配器 done（apply_idle_action）、
-# 调度器自动收工（handle_wrap / crew_linger_guard）。前三条写状态前先合回，后两条收工前再合一次（标完成后又提交的）；
-# 巡检兜底在 worktree_tick，自动归档 / 一键归档跳过没合回的。
+# 调度器自动收工（handle_wrap / crew_linger_guard）。前三条写状态前先合回（适配器先合回再收工），后两条收工前再合一次
+# （标完成后又提交的），在后台线程里合、调度拍只取结果（跟进 6）；巡检兜底在 worktree_tick，自动归档 / 一键归档跳过没合回的。
 
 def landing_due(data):
     """#49：功能全部收尾、且不是整单跳过（已关闭）——这时有 worktree 就该把提交合回 base。"""
@@ -1060,30 +1072,79 @@ def landing_due(data):
 
 
 def worktree_unlanded(f, data):
-    """#49：功能 worktree 分支上还没进 base 的提交数（只数提交）；没有 worktree、分支已删返回 0。"""
+    """#49：功能 worktree 分支上还没进 base 的提交数（按内容算：cherry-pick、squash 合入的不算，见 wtree.unlanded_count）；
+    没有 worktree、分支已删返回 0。"""
     w = feature_worktree(data)
     if not w:
         return 0
-    out = git(f['path'], 'rev-list', '--count', f'{w.get("base") or "main"}..{w["branch"]}', check=False)
     try:
-        return int(out or 0)
-    except ValueError:
+        return wtree.unlanded_count(f['path'], w['branch'], w.get('base') or 'main')
+    except Exception:
         return 0
 
 
-def done_land_gate(conn, f, key, data, revert=None, source=''):
+_LAND_JOBS = {}           # (项目, 功能) → dict(thread, out, head, started)：调度器里的后台合回（跟进 6）
+_LAND_JOBS_LOCK = threading.Lock()
+LAND_JOB_STALE = 3600     # 合完一小时没人取的结果丢掉
+
+
+def _land_job(f, key, w):
+    """后台合回：没有任务就起一个线程跑 wtree.land，返回 None（进行中）；跑完返回结果（dict 或 WorktreeError）并取走。
+    分支 HEAD 在合回期间变了（又有新提交）的结果作废，重新起一次。"""
+    k = (f['id'], key)
+    head = git(f['path'], 'rev-parse', w['branch'], check=False)
+    with _LAND_JOBS_LOCK:
+        job = _LAND_JOBS.get(k)
+        if job and not job['thread'].is_alive():
+            _LAND_JOBS.pop(k, None)
+            if head in (job['head'], job.get('after')):
+                return job['out']
+            job = None
+        if job:
+            return None
+        job = dict(out=None, head=head, started=time.time())
+
+        def run(job=job, path=f['path'], wt=w['path'], branch=w['branch'], base=w.get('base')):
+            try:
+                job['out'] = wtree.land(path, wt, branch, base)
+            except wtree.WorktreeError as e:
+                job['out'] = e
+            except Exception as e:
+                job['out'] = wtree.WorktreeError('error', f'合回时出错：{type(e).__name__}: {e}')
+            job['after'] = git(path, 'rev-parse', branch, check=False)    # rebase 之后的 HEAD：合回自己改了 HEAD 不算作废
+        job['thread'] = threading.Thread(target=run, daemon=True, name=f'mashu-land-{f["id"]}-{key}')
+        _LAND_JOBS[k] = job
+        job['thread'].start()
+        return None
+
+
+def land_jobs_join(timeout=30):
+    """等所有后台合回跑完（测试和退出前用）。"""
+    deadline = time.time() + timeout
+    for job in list(_LAND_JOBS.values()):
+        job['thread'].join(max(0.0, deadline - time.time()))
+
+
+def done_land_gate(conn, f, key, data, revert=None, source='', told=None, background=False):
     """#49 统一完成入口：data 已写成全部完成（还没保存或刚保存）、有 worktree 时先合回 base。返回 (成功?, 说明)。
     - 没有 worktree / 没收尾 / 整单跳过 / 已合回且没有新提交：(True, '')，什么都不做。
+    - background=True（调度拍里用）：合回放到后台线程，还没合完返回 (None, '合回进行中')，调用方下一拍再来取。
     - 合回成功：land_feature_worktree 已写 landed_at 并保存 data。
     - 合回失败：revert（{阶段号: 状态}，默认最后一个已完成阶段 → 进行中）退回并保存，记事件，给子脑发卡（同一分支 HEAD、
-      同一原因只发一次）；说明里带原因和修法（沿用 land_feature_worktree 的文案）。"""
+      同一原因只发一次）；说明里带原因和修法（沿用 land_feature_worktree 的文案）。told：卡片里写原因和修法交给了谁（可以是函数，发卡时才调）。"""
     w = feature_worktree(data)
     if not w or not landing_due(data):
         return True, ''
     ahead = worktree_unlanded(f, data)
-    if not ahead and (w.get('landed_at') or not wtree.is_worktree(w['path'])):
-        return True, ''
-    ok, info = land_feature_worktree(f, key, data)
+    if not ahead and (w.get('landed_at') or not wtree.is_worktree(w['path']) or not wtree.dirty_files(w['path'])):
+        return True, ''           # 没有要合的提交；从没合回过且 worktree 有未提交改动的，照样走合回报 dirty
+    if background:
+        out = _land_job(f, key, w)
+        if out is None:
+            return None, '合回进行中'
+        ok, info = land_feature_worktree(f, key, data, outcome=out)
+    else:
+        ok, info = land_feature_worktree(f, key, data)
     if ok:
         if info:
             log_event(conn, 'done-land', film=f['id'], seq=key, source=source, msg=info)
@@ -1101,9 +1162,9 @@ def done_land_gate(conn, f, key, data, revert=None, source=''):
     if meta_get(conn, mk) != sig:
         meta_set(conn, mk, sig)
         label, base = seq_label(f, key), w.get('base') or 'main'
+        told = (told() if callable(told) else told) or '原因和修法已在命令输出里给出'
         create_report(conn, 'tell', None, f['id'], key,
-                      f'{label} 标完成时合回 {base} 失败（{source or "标完成"}），没算完成：状态已退回「进行中」，执行者不会被自动收工，'
-                      f'已把原因和修法发给执行者。\n{info}\n'
+                      f'{label} 标完成时合回 {base} 失败（{source or "标完成"}），没算完成：状态已退回「进行中」。{told}。\n{info}\n'
                       f'执行者自己修不了的（比如主检出被别人的未提交改动挡住），请子脑清掉阻挡后 mashu worktree land --feature {key}，'
                       '再叫执行者重新标完成。',
                       summary=f'{label} 合回 {base} 失败，未算完成', holder='producer')
@@ -1153,9 +1214,10 @@ def worktree_tick(conn, now=None):
             if not w.get('landed_at') and not seq_done(data):
                 continue
             st = wtree.status(f['path'], w['path'], w['branch'], w.get('base') or 'main')
-            if st['ahead'] and due:
-                unlanded_alert(conn, f, s['key'], data, st['ahead'])
-            if st['ahead'] or (not w.get('landed_at') and st['dirty']):
+            ahead = worktree_unlanded(f, data) if st['ahead'] else 0      # 按内容算：squash / cherry-pick 合入的不算没合回
+            if ahead and due:
+                unlanded_alert(conn, f, s['key'], data, ahead)
+            if ahead or (not w.get('landed_at') and st['dirty']):
                 continue
             ok, why = wtree.remove(f['path'], w['path'], w['branch'])
             log_event(conn, 'worktree-sweep', level='info' if ok else 'warn', film=f['id'], seq=s['key'], msg=why)
@@ -1965,10 +2027,6 @@ def apply_idle_action(conn, f, c0, act):
         create_camera(conn, 'crew', f['id'], key, continue_prompt(f, key, act.get('prompt') or ''), name=name)
         notice(conn, channel, f'「{c["name"]}」交班' + (f'：{note}' if note else '') + f'；由新会话「{name}」接手')
         return
-    end_camera(conn, c['id'], 'wrap', f'适配器：{note}' if note else '适配器：收工')
-    conn.execute('DELETE FROM meta WHERE k=?', (f'adapter-handoff:{c["id"]}',))
-    conn.commit()
-    close_state = 'pending' if act['action'] == 'close_pending' else _infer_close_state(note, act.get('close_state'))
     data = seq_state(f, key)
     changed = False
     if data and act['action'] == 'done' and not seq_done(data):
@@ -1978,9 +2036,20 @@ def apply_idle_action(conn, f, c0, act):
                 prev[st['id']] = st['status']
                 st.update(status='已完成', updated_at=now_iso(), note=note or st.get('note', ''))
         changed = True
-        ok, info = done_land_gate(conn, f, key, data, revert=prev, source='适配器收工')     # #49：合不回去不算完成
+        # #49：先合回再收工（跟进 2）。合不回去不算完成、不收工：原会话收到原因和修法接着修，下次空闲适配器再判
+        ok, info = done_land_gate(conn, f, key, data, revert=prev, source='适配器收工',
+                                  told='适配器没收工，已把原因和修法发给原执行者会话接着修')
         if not ok:
-            notice(conn, channel, f'「{c["name"]}」收工，但功能没算完成：{info}')
+            conn.execute('DELETE FROM meta WHERE k=?', (f'adapter-handoff:{c["id"]}',))
+            conn.commit()
+            post(conn, 'system', channel, 'notice',
+                 f'适配器判定可以收工，但合回没成功，功能没算完成（状态已退回「进行中」，子脑也收到了）：{info}',
+                 target=f'crew:{f["id"]}/{key}')
+            return
+    end_camera(conn, c['id'], 'wrap', f'适配器：{note}' if note else '适配器：收工')
+    conn.execute('DELETE FROM meta WHERE k=?', (f'adapter-handoff:{c["id"]}',))
+    conn.commit()
+    close_state = 'pending' if act['action'] == 'close_pending' else _infer_close_state(note, act.get('close_state'))
     if data and close_state == 'pending':
         prev_cr = data.get('close_review') if isinstance(data.get('close_review'), dict) else {}
         data['close_review'] = dict(status='pending', note=note[:300], ref=act.get('ref') or prev_cr.get('ref') or '',
@@ -8973,9 +9042,16 @@ def handle_wrap(conn, c):
             notice(conn, channel_of(c), f'「{c["name"]}」收工：功能阻塞「{blocker}」；解除后发消息会拉起新执行者')
             return
         if not f or seq_done(seq_state(f, c['seq_key'])):
-            if f and _wrap_land_blocked(conn, c, f, seq_state(f, c['seq_key']), '收工'):
+            landing = f and _wrap_land_blocked(conn, c, f, seq_state(f, c['seq_key']), '收工', ctx=ctx_wrap)
+            if landing == 'pending':
+                return        # 后台合回中：留着 wrap_reason，下一拍再来
+            if landing == 'blocked':
                 conn.execute('UPDATE cameras SET wrap_reason=NULL WHERE id=?', (c['id'],))     # 不收工也不换会话：原会话接着修
                 conn.commit()
+                return
+            if landing == 'handed':        # 上下文用尽 / 强制收工：照常收工，修法已投给执行者频道，由新会话接手
+                end_camera(conn, c['id'], 'wrap', reason or '上下文交接')
+                notice(conn, channel_of(c), f'「{c["name"]}」收工（{reason or "上下文交接"}）；合回没成功，功能退回「进行中」，由新会话接着修')
                 return
             if f and not ctx_wrap and (cfg('crew_linger_minutes') or 0) > 0:
                 conn.execute('UPDATE cameras SET wrap_reason=NULL WHERE id=?', (c['id'],))
@@ -8998,21 +9074,59 @@ def handle_wrap(conn, c):
     relaunch(conn, c, forced='强制' in reason)
 
 
-def _wrap_land_blocked(conn, c, f, data, source):
-    """#49：执行者因功能完成要被收工前，先把 worktree 里没合回的提交合回。合不回去返回 True：状态已退回「进行中」、
-    子脑已收卡，这里再把原因和修法发给执行者叫它接着修（调用方别收工）。"""
-    ok, info = done_land_gate(conn, f, c['seq_key'], data, source=source)
+def _wrap_land_blocked(conn, c, f, data, source, ctx=False):
+    """#49：执行者因功能完成要被收工前，先把 worktree 里没合回的提交合回（后台线程里合，跟进 6）。返回：
+    - ''：不用合或已合回，照常收工；
+    - 'pending'：后台还在合，这一拍别收工，下一拍再来；
+    - 'blocked'：合不回去，状态已退回「进行中」、子脑已收卡，原因和修法已发给执行者（会话已退出的，投递时会重新拉起）；
+    - 'handed'：同上，但 ctx=True（上下文用尽 / 强制收工）：这个会话没法再干活，调用方照常收工，消息由新会话接手（跟进 3）。"""
+    def told():          # 只在真要发卡时才查窗格（一次 tmux 调用）
+        if ctx:
+            return '当前会话上下文已用尽（或被强制收工），照常收工，原因和修法交给新拉起的执行者会话'
+        return ('已把原因和修法发给执行者，原会话接着修' if c['pane'] in alive_panes() else
+                '执行者会话已退出，原因和修法会带给重新拉起的执行者')
+    try:
+        ok, info = done_land_gate(conn, f, c['seq_key'], data, source=source, told=told, background=True)
+    except Exception as exc:          # 兜住：合回出意外不能让整拍调度崩掉，也别把功能误收工
+        log_event(conn, 'done-land-error', level='error', film=f['id'], seq=c['seq_key'], err=f'{type(exc).__name__}: {exc}')
+        return 'pending'
+    if ok is None:
+        return 'pending'
     if ok:
-        return False
+        return ''
     post(conn, 'system', channel_of(c), 'notice',
          f'功能标了完成，但合回没成功，所以没算完成（状态已退回「进行中」，子脑也收到了）：{info}',
          target=f'crew:{f["id"]}/{c["seq_key"]}')
-    return True
+    return 'handed' if ctx else 'blocked'
+
+
+def land_jobs_reap(conn):
+    """#49 跟进 2/6：后台合回跑完了、但执行者会话已经不在（窗格死了 / 已收工）→ 由这里取结果：成功只记事件；
+    失败照常退回「进行中」、子脑收卡，并把原因和修法投给执行者频道（投递时会重新拉起执行者）。功能已不需要合回的结果直接丢掉。"""
+    for (fid, key), job in list(_LAND_JOBS.items()):
+        if job['thread'].is_alive() or active_crew(conn, fid, key):
+            continue
+        f = film(conn, fid)
+        data = seq_state(f, key) if f else None
+        w = feature_worktree(data)
+        if not f or not w or not landing_due(data) or time.time() - job['started'] > LAND_JOB_STALE:
+            _LAND_JOBS.pop((fid, key), None)
+            continue
+        told = '执行者会话已退出，原因和修法会带给重新拉起的执行者'
+        ok, info = done_land_gate(conn, f, key, data, source='收工后合回', told=told, background=True)
+        if ok is not None:
+            _LAND_JOBS.pop((fid, key), None)        # 已取走，或功能已不需要合回（结果作废）；None 表示 HEAD 变了、重新起了一次
+        if ok is False:
+            post(conn, 'system', f'{fid}/{key}', 'notice',
+                 f'功能标了完成，但合回没成功，所以没算完成（状态已退回「进行中」，子脑也收到了）：{info}',
+                 target=f'crew:{fid}/{key}')
 
 
 def crew_linger_guard(conn):
     """功能全部完成后留着的执行者：空闲超过 crew_linger_minutes，或功能已归档，就收工（释放并发槽和改动范围）。"""
     limit = (cfg('crew_linger_minutes') or 0) * 60
+    if _LAND_JOBS:
+        land_jobs_reap(conn)
     queued = {r['film_id'] for r in rows(conn, 'SELECT film_id FROM cameras WHERE role="crew" AND state="queued"')}
     for c in rows(conn, 'SELECT * FROM cameras WHERE role="crew" AND state IN ("running","idle") AND wrap_reason IS NULL'):
         if c['last_stop'] < c['last_active']:
@@ -9034,7 +9148,7 @@ def crew_linger_guard(conn):
         yield_ = c['film_id'] in queued   # 本项目有新功能在排队就让位
         if not f or archived or yield_ or limit <= 0 or time.time() - c['last_stop'] > limit:
             if f and not archived and _wrap_land_blocked(conn, c, f, data, '自动收工'):
-                continue      # #49：状态已退回「进行中」，执行者收到原因接着修
+                continue      # #49：后台合回中，或状态已退回「进行中」、执行者收到原因接着修
             why = ('功能已归档' if archived else '让位给排队的新功能' if yield_
                    else ('功能已完成，自动收工' if limit <= 0 else f'完成后空闲超过 {limit / 60:g} 分钟'))
             end_camera(conn, c['id'], 'wrap', why)
@@ -14199,15 +14313,25 @@ def auto_archive_eligible(conn, f, key, data, now=None, skip_age=False):
     return now - max(ts_list) >= limit
 
 
+_ARCHIVE_UNLANDED_CACHE = {}       # (项目, 功能) → (查的时间, 分支名, landed_at, 没合回数)：自动归档巡检限频（跟进 5）
+ARCHIVE_UNLANDED_TTL = 600
+
+
 def archive_blocked_unlanded(conn, f, key, data, source):
     """#49：已完成但 worktree 分支上还有没合回 base 的提交 → 不归档（返回 True），原因写进事件（同一分支 HEAD 只记一次）。
-    只在别的归档条件都满足之后调用（要跑一次 git），所以不会每轮都扫。"""
+    只在别的归档条件都满足之后调用。自动归档（source=auto）每拍都会来：同一功能 10 分钟内只跑一次 git，
+    期间功能合回过（landed_at 变了）就立刻重查。"""
     if not landing_due(data) or not feature_worktree(data):
         return False
+    w = feature_worktree(data)
+    ck, stamp = (f['id'], key), (w['branch'], w.get('landed_at'))
+    hit = _ARCHIVE_UNLANDED_CACHE.get(ck) if source == 'auto' else None
+    if hit and hit[1] == stamp and time.time() - hit[0] < ARCHIVE_UNLANDED_TTL:
+        return bool(hit[2])
     ahead = worktree_unlanded(f, data)
+    _ARCHIVE_UNLANDED_CACHE[ck] = (time.time(), stamp, ahead)
     if not ahead:
         return False
-    w = feature_worktree(data)
     head = git(f['path'], 'rev-parse', w['branch'], check=False)
     mk = f'archive-skip-unlanded:{f["id"]}/{key}'
     if meta_get(conn, mk) != head:

@@ -6,6 +6,8 @@
 worktree 放在工程目录外（`<MASHU_HOME>/worktrees/<项目>/<功能>`），分支 `mashu/<功能key>`。
 本模块只做 git 与文件操作，不碰数据库；状态文件的读写由 studio.py 负责。
 """
+import contextlib
+import fcntl
 import json
 import os
 import shutil
@@ -15,7 +17,10 @@ from pathlib import Path
 
 CONF_NAME = 'worktree.json'
 SETUP_TIMEOUT = 600
-LAND_RETRIES = 3
+LAND_RETRIES = 6
+LAND_BACKOFF = (0.5, 1, 2, 4, 8)       # 撞上 index.lock / main 又前进时的退避（秒），合计约 15 秒
+LAND_LOCK_WAIT = 600                   # 等别的执行者合回的最长时间：rebase 最长 300 秒 + merge 120 秒，留余量
+LAND_LOCK_NAME = 'mashu-land.lock'
 
 
 class WorktreeError(Exception):
@@ -180,10 +185,58 @@ def status(root, wt, branch, base):
     return info
 
 
-def land(root, wt, branch, base=None):
-    """把功能分支合回 root 当前分支：worktree 里 rebase，再在 root 里 --ff-only。
-    返回 dict(landed=提交数, sha)；失败抛 WorktreeError（code: dirty / conflict / root_dirty / detached / ff_failed）。"""
+@contextlib.contextmanager
+def land_lock(root, wait=None):
+    """同一仓库的合回串行化（#49 跟进）：在 git 公共目录下拿 fcntl 排他锁，跨进程、跨 worktree 都生效。
+    两个执行者同时标完成时后到的等前一个合完，不再撞 index.lock 被判 ff_failed。等满 wait 秒还拿不到抛 WorktreeError('locked')。"""
+    wait = LAND_LOCK_WAIT if wait is None else wait
+    rc, gdir, _ = _git(root, 'rev-parse', '--git-common-dir')
+    gdir = Path(gdir) if not rc and gdir else Path(root) / '.git'
+    if not gdir.is_absolute():
+        gdir = Path(root) / gdir
+    fd = os.open(str(gdir / LAND_LOCK_NAME), os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        deadline = time.time() + wait
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= deadline:
+                    raise WorktreeError('locked', f'等别的合回超过 {wait:g} 秒还没结束（锁 {gdir / LAND_LOCK_NAME}）')
+                time.sleep(0.2)
+        yield
+    finally:
+        os.close(fd)          # 关掉即释放 flock
+
+
+def unlanded_count(root, branch, base):
+    """分支上还没进 base 的提交数，按内容算（#49 跟进）：rev-list 数提交之后，再用 git cherry（patch-id）去掉
+    被 cherry-pick 进 base 的；剩下的再试合一次（merge-tree），合完 base 的树不变就说明是 squash 合入，算 0。
+    分支不存在返回 0。"""
+    rc, n, _ = _git(root, 'rev-list', '--count', f'{base}..{branch}')
+    if rc or not int(n or 0):
+        return 0
+    rc, out, _ = _git(root, 'cherry', base, branch)
+    plus = sum(1 for line in out.splitlines() if line.startswith('+')) if not rc else int(n)
+    if not plus:
+        return 0
+    rc, tree, _ = _git(root, 'merge-tree', '--write-tree', base, branch)
+    rc2, base_tree, _ = _git(root, 'rev-parse', f'{base}^{{tree}}')
+    if not rc and not rc2 and tree.splitlines()[:1] == [base_tree]:
+        return 0
+    return plus
+
+
+def land(root, wt, branch, base=None, lock_wait=None):
+    """把功能分支合回 root 当前分支：worktree 里 rebase，再在 root 里 --ff-only。整段拿仓库合回锁（land_lock）。
+    返回 dict(landed=提交数, sha)；失败抛 WorktreeError（code: dirty / conflict / root_dirty / detached / ff_failed / locked）。"""
     root = Path(root).resolve()
+    with land_lock(root, lock_wait):
+        return _land_locked(root, wt, branch, base)
+
+
+def _land_locked(root, wt, branch, base):
     cur = repo_branch(root)
     if not cur:
         raise WorktreeError('detached', f'主检出 {root} 不在任何分支上，没法合回')
@@ -194,6 +247,7 @@ def land(root, wt, branch, base=None):
         dirty = dirty_files(wt)
         if dirty:
             raise WorktreeError('dirty', 'worktree 里还有未提交的改动：' + '、'.join(dirty[:10]), dirty)
+    err = ''
     for attempt in range(LAND_RETRIES):
         rc, n, _ = _git(root, 'rev-list', '--count', f'{base}..{branch}')
         if rc:
@@ -203,10 +257,14 @@ def land(root, wt, branch, base=None):
             return dict(landed=0, sha=sha)
         rc, behind, _ = _git(root, 'rev-list', '--count', f'{branch}..{base}')
         if int(behind or 0) and is_worktree(wt):
-            rc, _, err = _git(wt, 'rebase', base, timeout=300)
+            rc, _, rerr = _git(wt, 'rebase', base, timeout=300)
             if rc:
                 _, files, _ = _git(wt, 'diff', '--name-only', '--diff-filter=U')
                 _git(wt, 'rebase', '--abort')
+                if 'index.lock' in rerr and attempt < LAND_RETRIES - 1:
+                    err = rerr
+                    time.sleep(LAND_BACKOFF[min(attempt, len(LAND_BACKOFF) - 1)])
+                    continue
                 raise WorktreeError('conflict', f'把 {branch} rebase 到 {base} 时有冲突', files.splitlines())
         rc, _, err = _git(root, 'merge', '--ff-only', branch)
         if rc == 0:
@@ -214,8 +272,11 @@ def land(root, wt, branch, base=None):
             return dict(landed=int(n), sha=sha)
         if 'overwritten' in err or 'would be overwritten' in err:
             raise WorktreeError('root_dirty', f'主检出里有未提交的改动会被这次合并覆盖：{err[-400:]}')
-        time.sleep(0.2)       # main 期间又前进了：重新 rebase 再试
-    raise WorktreeError('ff_failed', f'快进合并 {branch} 到 {base} 连续 {LAND_RETRIES} 次失败')
+        if attempt < LAND_RETRIES - 1:
+            # 主检出有人正在提交（index.lock）或 main 期间又前进了：退避后重新 rebase 再试
+            time.sleep(LAND_BACKOFF[min(attempt, len(LAND_BACKOFF) - 1)])
+    why = '主检出的 index.lock 一直被占着（有人在主目录提交 / git 进程卡住）' if 'index.lock' in err else err[-300:]
+    raise WorktreeError('ff_failed', f'快进合并 {branch} 到 {base} 连续 {LAND_RETRIES} 次失败：{why}')
 
 
 def remove(root, wt, branch):
