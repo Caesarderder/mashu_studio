@@ -1041,6 +1041,29 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   boot();
 });
+
+// 统一界面的使用埋点（#56）：只记「哪类操作发生了」，不带账号、搜索词、设备名，攒着每 30 秒或离开页面时发一次，发不出去就丢
+document.addEventListener('DOMContentLoaded', () => {
+  const q = [];
+  const clean = t => String(t || '').replace(/[^A-Za-z0-9_:./-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  const add = (type, name) => { name = clean(name); if (name && q.length < 100) q.push({ type, name }); };
+  const flush = () => {
+    if (!q.length) return;
+    const events = q.splice(0, 20);
+    try { fetch('/auth/ui-events', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ events }) }).catch(() => {}); } catch (e) {}
+  };
+  document.addEventListener('click', ev => {
+    const el = ev.target instanceof Element ? ev.target.closest('[data-sfilter],[data-dfilter],[data-ch],[data-pj],[data-ws-sec],[data-addbot],header button,header a') : null;
+    if (!el) return;
+    const k = ['sfilter', 'dfilter', 'ch', 'pj', 'ws-sec', 'addbot'].find(x => el.hasAttribute('data-' + x));
+    add('click', 'portal:' + (k ? (k === 'sfilter' ? k + '=' + clean(el.getAttribute('data-sfilter')) : k) : (el.id || el.tagName.toLowerCase())));
+  }, true);
+  window.addEventListener('error', ev => add('error', 'portal-js:' + String(ev.filename || '').split('/').pop().split('?')[0] + ':' + (ev.lineno || 0)));
+  setInterval(flush, 30000);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
+  window.addEventListener('pagehide', flush);
+});
 """
 
 APP_PAGE = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
