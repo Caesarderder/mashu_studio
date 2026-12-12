@@ -838,7 +838,12 @@ def post_to_producer(conn, sender, film_id, kind, text, key=None, bot=None, **kw
 
 def _bot_slug(conn, film_id, name):
     base = '' if re.search(r'[^\x00-\x7f]', str(name)) else re.sub(r'[^a-z0-9]+', '-', str(name).lower()).strip('-')[:24]     # 名字里有中文就用 b2 / b3
-    used = {b['id'] for b in bots_of(conn, film_id)} | {MAIN_BOT}
+    # 用过的 id 不再用（删掉的 bot 重建同名时拿新 id，不会接上旧的人格 / 交接 / 对话），也不和现有 bot 的名字撞
+    used = {b['id'] for b in bots_of(conn, film_id)} | {MAIN_BOT} | {(b['name'] or '').lower() for b in bots_of(conn, film_id)}
+    try:
+        used |= set(json.loads(meta_get(conn, f'bot-ids:{film_id}') or '[]'))
+    except ValueError:
+        pass
     if base and base not in used:
         return base
     n = 2
@@ -888,6 +893,11 @@ def bot_add(conn, film_id, name, scope_dirs=None, scope_text='', purpose='', by=
     if re.search(r'[/@:]', name):
         _bot_error('bot 名字里不能有 / @ : 这几个符号（会和地址冲突）')
     bid = _bot_slug(conn, f['id'], name)
+    try:
+        ids = json.loads(meta_get(conn, f'bot-ids:{f["id"]}') or '[]')
+    except ValueError:
+        ids = []
+    meta_set(conn, f'bot-ids:{f["id"]}', json.dumps(ids + [bid]))
     conn.execute('INSERT INTO bots(film_id, id, name, scope_dirs, scope_text, purpose, is_default, created_by, created_at) '
                  'VALUES(?,?,?,?,?,?,0,?,?)',
                  (f['id'], bid, name, json.dumps(_clean_scope_dirs(scope_dirs), ensure_ascii=False),
@@ -936,6 +946,25 @@ def _materialize_default(conn, film_id, default_id):
     conn.execute('UPDATE reports SET bot=? WHERE film_id=? AND bot IS NULL AND status="open"', (default_id, film_id))
 
 
+def _pin_main_schedule(f):
+    """main 的每日复盘固定发给 <项目>@main：换默认 bot 后「只写项目名 = 默认 bot」不会让它跑到别的 bot 头上。"""
+    sid = brain_schedule_id(f)
+
+    def pin(lst):
+        return [dict(x, to=f'{f["id"]}@{MAIN_BOT}') if isinstance(x, dict) and x.get('id') == sid and x.get('to') == f['id'] else x for x in lst]
+    if any(x['id'] == sid and x['to'] == f['id'] for x in schedules_all()):
+        schedules_save(pin)
+
+
+def _drop_bot_schedules(conn, f, bot_id):
+    """删 bot：它的每日复盘定时任务和「已建过复盘」标记一起清掉（同名重建不会接上旧的）。"""
+    sid = brain_schedule_id(f, bot_id)
+    if any(x['id'] == sid for x in schedules_all()):
+        schedule_action(conn, dict(action='rm', id=sid))
+    conn.execute('DELETE FROM meta WHERE k=?', (f'brain-schedule:{f["id"]}' + ('' if bot_id == MAIN_BOT else f':{bot_id}'),))
+    conn.commit()
+
+
 def bot_set_default(conn, film_id, ref, by='user'):
     f = require_film(conn, film_id)
     b = find_bot(conn, f['id'], ref)
@@ -945,6 +974,7 @@ def bot_set_default(conn, film_id, ref, by='user'):
     if cur['id'] == b['id']:
         return b
     _materialize_default(conn, f['id'], cur['id'])
+    _pin_main_schedule(f)
     conn.execute('UPDATE bots SET is_default=0 WHERE film_id=?', (f['id'],))
     conn.execute('UPDATE bots SET is_default=1 WHERE film_id=? AND id=?', (f['id'], b['id']))
     conn.commit()
@@ -976,6 +1006,7 @@ def bot_remove(conn, film_id, ref, to=None, new_default=None, by='user'):
     if not dest or dest['id'] == b['id']:
         _bot_error(f'接手功能的 bot「{to}」不在项目里（或就是要删的这个）')
     _materialize_default(conn, f['id'], default_bot(conn, f['id'])['id'])
+    _pin_main_schedule(f)
     feats = rows(conn, 'SELECT key FROM sequences WHERE film_id=? AND bot=?', f['id'], b['id'])
     open_feats = [x['key'] for x in feats if not seq_done(seq_state(f, x['key']))]
     conn.execute('UPDATE sequences SET bot=? WHERE film_id=? AND bot=?', (dest['id'], f['id'], b['id']))
@@ -988,6 +1019,7 @@ def bot_remove(conn, film_id, ref, to=None, new_default=None, by='user'):
                   f['id'], b['id']):
         end_camera(conn, c['id'], 'offduty', f'用户删除了 bot「{b["name"]}」')
     conn.execute('DELETE FROM bots WHERE film_id=? AND id=?', (f['id'], b['id']))
+    _drop_bot_schedules(conn, f, b['id'])
     if nd:
         conn.execute('UPDATE bots SET is_default=0 WHERE film_id=?', (f['id'],))
         conn.execute('UPDATE bots SET is_default=1 WHERE film_id=? AND id=?', (f['id'], nd['id']))
@@ -1746,7 +1778,7 @@ def schedule_action(conn, data, cam=None):
     def allowed(to):
         if role != 'producer':
             return True
-        return to.split('/', 1)[0] == cam['film_id']
+        return to.split('/', 1)[0].split('@', 1)[0] == cam['film_id']
 
     items = schedules_all()
     if action == 'list':
@@ -1844,7 +1876,7 @@ def ensure_brain_schedules(conn, now=None):
                 try:
                     schedule_action(conn, dict(
                         action='add', id=sid, name=f'{f["title"]} {"子脑" if main else b["name"]}每日复盘',
-                        when=f'daily {cfg("brain_review_time")}', to=f['id'] if main else bot_channel(f['id'], b['id']),
+                        when=f'daily {cfg("brain_review_time")}', to=f'{f["id"]}@{b["id"]}',
                         prompt=brain_review_prompt(f, b['id']), grace_minutes=180, enabled=False,
                         precheck=f'{shlex.quote(str(BIN / "mashu"))} brain active {shlex.quote(f["id"])} --hours 24'))
                 except (ValueError, LookupError, PermissionError) as e:
@@ -3743,7 +3775,7 @@ def relaunch(conn, c, forced=False):
         prompt = producer_prompt(f, f'[系统] 你是{"子脑" if cam_bot(c) == MAIN_BOT else "这个 bot"}换上的新会话。{tip}', bot_of_cam(conn, c))
     else:
         prompt = continue_prompt(f, c['seq_key'], f'[系统] {tip}')
-    new = create_camera(conn, c['role'], c['film_id'], c['seq_key'], prompt, name=c['name'], quiet=True, bot=c.get('bot'))
+    new = create_camera(conn, c['role'], c['film_id'], c['seq_key'], prompt, name=c['name'], quiet=True, bot=cam_bot(c))
     post(conn, 'system', channel_of(c), 'handover',
          f'—— 上下文交接{"（强制）" if forced else ""}：「{c["name"]}」换新会话接着做，交接见 {p} ——', camera=new)
     if c['pane'] and c['pane'] in alive_panes():
@@ -6094,9 +6126,13 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
             return dup
     if holder == 'executive' and mt in ('fyi', 'done') and kind in NOTIFY_KINDS and not meta.get('external'):
         holder = 'digest'       # #51：通报不占用户的待处理、不在对话里出卡片，记入简报
+    if film_id and bot and not find_bot(conn, film_id, bot):
+        bot = None              # 指的 bot 已被删 / 不存在：落给默认 bot，不产生谁都处理不了的卡（独立评审 #1）
     if film_id and not bot:
         bot = cam_bot(source) if source and source.get('role') == 'producer' and source.get('film_id') == film_id \
             else (seq_bot(conn, film_id, key) if key else default_bot_id(conn, film_id))
+        if not find_bot(conn, film_id, bot):
+            bot = default_bot_id(conn, film_id)
     cur = conn.execute(
         'INSERT INTO reports(kind, film_id, seq_key, source_camera, source_role, source_name, text, summary, options, gate, '
         'confirm_stage, need, holder, holder_since, route, created_at, meta, msg_type, to_addr, supersedes, re_id, dedupe_key, bot) '
@@ -10739,6 +10775,10 @@ def _overlap_pair_text(f, a_lbl, b_lbl, a_ref, b_ref, confs):
     return '\n'.join(lines)
 
 
+def _overlap_backlog_key(film_id, bot_id):
+    return f'overlap_backlog:{film_id}' + ('' if bot_id == MAIN_BOT else f':{bot_id}')
+
+
 def _overlap_notify(conn, f, pair_key, involved, text, files):
     """真冲突提醒：点对点发给当事执行者（peer_inbox）和子脑收件箱，不进项目频道、不弹给用户。"""
     for key in involved:
@@ -10746,18 +10786,21 @@ def _overlap_notify(conn, f, pair_key, involved, text, files):
         if cam:
             conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (cam['id'], text))
     conn.commit()
-    prod = active_producer(conn, f['id'])
-    if prod:
-        conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (prod['id'], text))
-        conn.commit()
-    else:      # 子脑不在线：攒着，下一拍有子脑时补上
-        bk = f'overlap_backlog:{f["id"]}'
-        try:
-            back = json.loads(meta_get(conn, bk) or '[]')
-        except ValueError:
-            back = []
-        back.append(text)
-        meta_set(conn, bk, json.dumps(back[-10:], ensure_ascii=False))
+    # #58：按涉及功能所属的 bot 分发（没有涉及功能 = 默认 bot）
+    bot_ids = list(dict.fromkeys(seq_bot(conn, f['id'], key) for key in involved)) or [default_bot_id(conn, f['id'])]
+    for bid in bot_ids:
+        prod = active_producer(conn, f['id'], bid)
+        if prod:
+            conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (prod['id'], text))
+            conn.commit()
+        else:      # 这个 bot 不在线：攒着，下一拍有它的会话时补上
+            bk = _overlap_backlog_key(f['id'], bid)
+            try:
+                back = json.loads(meta_get(conn, bk) or '[]')
+            except ValueError:
+                back = []
+            back.append(text)
+            meta_set(conn, bk, json.dumps(back[-10:], ensure_ascii=False))
     log_event(conn, 'overlap-conflict', level='warn', film=f['id'], pair=pair_key, involved=[str(k) for k in involved], files=files[:10])
 
 
@@ -10775,18 +10818,19 @@ def overlap_conflict_tick(conn, force=False):
         if not force and now - float(meta_get(conn, ck) or 0) < interval:
             continue
         meta_set(conn, ck, now)
-        bk = f'overlap_backlog:{f["id"]}'
-        prod = active_producer(conn, f['id'])
-        if prod:
-            try:
-                back = json.loads(meta_get(conn, bk) or '[]')
-            except ValueError:
-                back = []
-            if back:
-                for t in back:
-                    conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (prod['id'], t))
-                conn.commit()
-                meta_set(conn, bk, '[]')
+        for ob in bots_of(conn, f['id']):
+            bk = _overlap_backlog_key(f['id'], ob['id'])
+            prod = active_producer(conn, f['id'], ob['id'])
+            if prod:
+                try:
+                    back = json.loads(meta_get(conn, bk) or '[]')
+                except ValueError:
+                    back = []
+                if back:
+                    for t in back:
+                        conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (prod['id'], t))
+                    conn.commit()
+                    meta_set(conn, bk, '[]')
         root = f['path']
         try:
             base = wtree.repo_branch(root)
@@ -12990,6 +13034,8 @@ def fresh_session(conn, channel, by='用户'):
     f = require_film(conn, film_id) if film_id else None
     role = 'assistant' if channel == 'assistant' else ('crew' if key else 'producer')
     bot_id = (c.get('bot') if c else None) or (channel_bot_id(conn, film_id, bot_ref) if role == 'producer' else None)
+    if role == 'producer' and not find_bot(conn, film_id, bot_id):
+        raise ValueError(f'项目 {film_id} 里没有 bot「{bot_id}」（可能已被删除）')
     if c and c['wrap_reason']:
         return f'「{c["name"]}」正在交接，等它换完再开'
     if c:
@@ -13902,9 +13948,10 @@ def env_camera(conn):
 AGENT_BINS = {'codex', 'agy', 'claude', 'opencode', '.opencode'}
 
 
-def agent_depth():
+def agent_depth(pid=None):
     """hook 进程往上数有几层 agent CLI（按进程名）。执行者在会话里再起 codex exec / agy -p 做实测时，
-    子会话继承了 MASHU_SESSION 和麻薯 hooks，它的 hook 上面就有两层 CLI。"""
+    子会话继承了 MASHU_SESSION 和麻薯 hooks，它的 hook 上面就有两层 CLI。
+    pid：从这个进程（含它自己）往上数；不写 = 从当前进程的父进程数（#58 网页接口按请求方进程查）。"""
     try:
         out = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,comm='], capture_output=True, text=True, timeout=3).stdout
     except Exception:
@@ -13915,7 +13962,7 @@ def agent_depth():
         if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
             parent[int(parts[0])] = int(parts[1])
             name[int(parts[0])] = os.path.basename(parts[2].strip())
-    n, pid, seen = 0, os.getppid(), set()
+    n, pid, seen = 0, os.getppid() if pid is None else pid, set()
     while pid > 1 and pid in parent and pid not in seen:
         seen.add(pid)
         n += name.get(pid) in AGENT_BINS
@@ -18702,9 +18749,12 @@ def cmd_schedule(args):
 SCHEDULE_FIX = 'mashu schedule add --id daily-check --when "weekdays 09:00" --to boss --prompt "…" [--precheck "命令"]'
 
 
-def bots_api(conn, data):
-    """网页 /api/bots（用户本人）：action = list | add | edit | remove | set-default。ValueError 的中文原因直接给用户看。"""
+def bots_api(conn, data, peer_pid=None):
+    """网页 /api/bots（用户本人）：action = list | add | edit | remove | set-default。ValueError 的中文原因直接给用户看。
+    peer_pid：请求方进程（服务端按连接查到的）；它上面有 agent CLI 就拒绝改动 —— agent 读到网页令牌也不能用接口建 / 删 bot。"""
     act = (data.get('action') or 'list').strip()
+    if act != 'list' and peer_pid and agent_depth(peer_pid) > 0:
+        raise ValueError('新建、改动、删除 bot 只能用户本人在网页上做：这个请求来自 agent 会话')
     fid = data.get('film')
     f = require_film(conn, fid)
     ref = data.get('bot')
@@ -18735,6 +18785,9 @@ def cmd_bot(args):
     cam = caller(conn)
     act = args.action
     as_json = getattr(args, 'json', False)
+    if act in BOT_USER_ONLY and not cam and agent_depth() > 0:
+        fail('permission_denied', '新建、改动、删除 bot 只能用户本人做：这条命令是从 agent 会话里（去掉 MASHU_SESSION 也算）发起的',
+             fix='mashu bot propose <名字> --scope "负责范围" --purpose "一句话用途" --why "为什么要加"', exit_code=EXIT_RULE)
     if act in BOT_USER_ONLY and cam:
         fail('permission_denied', f'新建、改动、删除 bot 只能用户本人做（网页项目头的「+ 添加 bot」或用户自己在终端运行）；'
              f'你是{LEVEL_LABEL.get(cam["role"], cam["role"])}，只能提议',

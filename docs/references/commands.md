@@ -120,6 +120,9 @@ related:
 - 数据：`bots(film_id, id, name, scope_dirs, scope_text, purpose, is_default, created_by, created_at)`；`cameras.bot`（空 = `main`，即迁移出来的默认 bot）、`sequences.bot` 和 `reports.bot`（空 = 项目当前的默认 bot）。迁移是惰性的、可重复执行：每个项目没有 bot 时建一个 `main`，`mashu bot migrate --dry-run` 预览。
 - 一个 bot 一个会话：`main` 沿用老频道 `<项目>`、老目标 `producer:<项目>`、人格记忆目录 `docs/brain/`（没有知识地图是 `.mashu/brain/`）、交接 `docs/handoff.md`；其他 bot 用频道 `<项目>@<id>`、目标 `producer:<项目>@<id>`、人格记忆 `brain/bots/<id>/`、交接 `<资料目录>/bots/<id>/handoff.md`。项目只有一个 bot 时，提示词、频道、命令输出都和以前一样；有多个 bot 时，每个 bot 的系统提示多一段「你是 bot「X」，负责…，范围外的事交给对应的 bot」和 bot 名册。
 - 归属：bot 开的功能（`new-feature`，可 `--bot <名>` 指定）挂在它名下；执行者的 `up` / 完成通报 / 请示 / 开工批复回到所属 bot，不去默认 bot；`mashu inbox` / `reports` 只看自己 bot 的；别的 bot 的上报 `reply` 会被拒（`wrong_bot`）。bot 发的卡出现在它自己的对话里。
+- 只写项目名的地址：发信（`mashu send <项目>`、`schedule --to <项目>`）= 默认 bot；落库的老频道 / 老目标 `<项目>`、`producer:<项目>` = `main`（`main` 被删了才归默认 bot）。要点名 `main` 写 `<项目>@main`：`main` 的每日复盘定时任务就是 `<项目>@main`，换默认 bot 时老的会被自动钉成 `@main`。
+- 防绕过：新建 / 改动 / 删除 bot 的命令除了「受管会话里一律拒绝」，还会查进程链：从 agent 会话里 `env -u MASHU_SESSION …` 也算（`agent_depth()>0` 拒绝）；网页接口 `/api/bots` 按连接查请求方进程，上面有 agent CLI 的改动请求一律拒绝（读不拦；查不到进程时不拦）。
+- 删 bot 的清理：它的每日复盘定时任务和「已建过复盘」标记一起删；同名重建拿**新 id**（用过的 id 记在 meta `bot-ids:<项目>` 里不再复用），不会接上旧的人格 / 交接 / 对话（旧文件留在磁盘上）；指向已删 bot 的上报（比如跨设备回信）落给默认 bot。
 - 席位：每个 bot 会话占一个「子脑」席位（`producer_desks`，默认 3，不改），空闲到点收工，有消息再拉起；删掉 bot 时它的会话收工、未投递的消息改投给接手的 bot。
 - 网页：左侧项目卡下先列 bot（默认 bot 标「默认」），每个 bot 下面是它的 worker；项目头「+ bot」弹框填名字、负责范围、目录、用途；bot 对话头部「bot 设置」可改名 / 改范围 / 设默认 / 删除（二次确认，要选名下功能转给谁）。接口 `POST /api/bots`（`action=list|add|edit|set-default|remove`）只给网页用户本人。
 - 网关：设备摘要的每个项目带 `bots`（id、名字、默认、状态、待处理、状态说明、频道），worker 带 `bot`；侧栏 Bots 段每个 bot 一张卡，工作区段「+ 添加 bot」跳到那台设备的麻薯网页并弹出添加框（只读分享的设备不能）。

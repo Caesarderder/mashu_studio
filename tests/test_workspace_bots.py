@@ -283,7 +283,8 @@ class PermissionAndDeleteTest(BotBase):
         self.assertEqual([b['id'] for b in studio.bots_of(self.conn, 'demo')], ['main'])        # 提议不会自动建
 
     def test_user_in_terminal_can_manage(self):
-        with mock.patch.object(studio, 'caller', return_value=None), mock.patch('builtins.print'):
+        with mock.patch.object(studio, 'caller', return_value=None), mock.patch.object(studio, 'agent_depth', return_value=0), \
+                mock.patch('builtins.print'):
             studio.cmd_bot(self._args(action='add', name='网站 bot', scope='官网', dirs='web,site'))
             studio.cmd_bot(self._args(action='rename', name='网站 bot', new_name='官网 bot'))
         b = studio.find_bot(self.conn, 'demo', '官网 bot')
@@ -363,6 +364,118 @@ class StateTest(BotBase):
         self.assertEqual(next(s for s in film['sequences'] if s['key'] == k)['bot'], 'web')
 
 
+class ReviewFixesTest(BotBase):
+    """独立评审（review-independent.md）6 条 + #57 重叠提醒按 bot 分发。"""
+
+    def setUp(self):
+        super().setUp()
+        self.web = studio.bot_add(self.conn, 'demo', 'web')
+        self.default_cam = self._make_producer()
+
+    def test_1_report_for_deleted_bot_falls_back_to_default(self):
+        web_cam = self._bot_cam('web')
+        studio.bot_remove(self.conn, 'demo', 'web')
+        r = studio.create_report(self.conn, 'ask', None, 'demo', None, '回信', holder='producer', msg_type='ask', bot='web')
+        self.assertEqual(r['bot'], 'main')                                   # 修复前是 'web'：谁都处理不了
+        studio.check_holder(self.conn, studio.report(self.conn, r['id']), self.default_cam)
+        # 跨设备回信：发件会话所属的 bot 已删
+        dest = studio._remote_dest_sender(dict(role='producer', film_id='demo', bot='web'))
+        r2 = studio.create_report(self.conn, 'tell', None, dest['film_id'], None, '回信', holder='producer', bot=dest.get('bot'))
+        self.assertEqual(r2['bot'], 'main')
+        self.assertEqual([x['id'] for x in studio.open_reports(self.conn, 'producer', 'demo', 'main')], [r['id'], r2['id']])
+
+    def test_2_fresh_session_rejects_unknown_bot(self):
+        n = studio.one(self.conn, 'SELECT COUNT(*) n FROM cameras')['n']
+        with mock.patch.object(studio, 'alive_panes', return_value=set()):
+            for ch in ('demo@..', 'demo@nope'):
+                with self.assertRaises(ValueError):
+                    studio.fresh_session(self.conn, ch)
+        self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM cameras')['n'], n)       # 没白占席位
+        with mock.patch.object(studio, 'alive_panes', return_value=set()):
+            studio.fresh_session(self.conn, 'demo@web')                                          # 真有的 bot 照常
+        self.assertEqual(studio.one(self.conn, 'SELECT bot FROM cameras ORDER BY id DESC LIMIT 1')['bot'], 'web')
+
+    def test_3_relaunch_keeps_main_after_default_changed(self):
+        old = self._make_producer()                                           # 迁移前的老会话：cameras.bot 为空
+        studio.bot_set_default(self.conn, 'demo', 'web')
+        created = []
+        real = studio.create_camera
+        with mock.patch.object(studio, 'wrote_handoff', return_value=True), \
+                mock.patch.object(studio, 'alive_panes', return_value=set()), \
+                mock.patch.object(studio, 'launch', return_value=None), \
+                mock.patch.object(studio, 'create_camera', side_effect=lambda *a, **k: created.append(k.get('bot')) or real(*a, **k)):
+            studio.relaunch(self.conn, studio.camera(self.conn, old['id']))
+        self.assertEqual(created, ['main'])
+
+    def test_4_main_review_schedule_is_explicit_and_pinned(self):
+        studio.CONFIG_OVERRIDES['brain_review_enabled'] = True
+        studio._BRAIN_SCHED['at'] = 0
+        studio.ensure_brain_schedules(self.conn)
+        by_id = {x['id']: x for x in studio.schedules_all()}
+        f = studio.film(self.conn, 'demo')
+        main_sid, web_sid = studio.brain_schedule_id(f), studio.brain_schedule_id(f, 'web')
+        self.assertEqual(by_id[main_sid]['to'], 'demo@main')
+        self.assertEqual(by_id[web_sid]['to'], 'demo@web')
+        studio.bot_set_default(self.conn, 'demo', 'web')
+        self.assertEqual(studio.schedule_target(self.conn, 'demo@main')[:2], ('demo', 'producer:demo'))     # main 的复盘还是 main
+        self.assertEqual(studio.schedule_target(self.conn, 'demo')[:2], ('demo@web', 'producer:demo@web'))   # 只写项目名 = 默认 bot
+        # 老的（to 只写项目名）复盘任务在换默认 bot 时被钉成 @main
+        studio.bot_set_default(self.conn, 'demo', 'main')
+        studio.schedules_save(lambda lst: [dict(x, to='demo') if x.get('id') == main_sid else x for x in lst])
+        studio.bot_set_default(self.conn, 'demo', 'web')
+        self.assertEqual({x['id']: x['to'] for x in studio.schedules_all()}[main_sid], 'demo@main')
+
+    def test_5_agent_cannot_bypass_by_unsetting_session(self):
+        with mock.patch.object(studio, 'caller', return_value=None), mock.patch.object(studio, 'agent_depth', return_value=1):
+            for act in ('add', 'remove', 'set-default'):
+                with self.assertRaises(studio.MashuError) as cm:
+                    studio.cmd_bot(self._args(action=act, name='x'))
+                self.assertEqual(cm.exception.code, 'permission_denied')
+        self.assertEqual(len(studio.bots_of(self.conn, 'demo')), 2)
+        # 网页接口：请求方进程上面有 agent CLI 就拒绝改动，读不拒
+        with mock.patch.object(studio, 'agent_depth', return_value=1):
+            with self.assertRaisesRegex(ValueError, 'agent'):
+                studio.bots_api(self.conn, dict(action='add', film='demo', name='偷建'), peer_pid=4242)
+            self.assertEqual(len(studio.bots_api(self.conn, dict(action='list', film='demo'), peer_pid=4242)['bots']), 2)
+        with mock.patch.object(studio, 'agent_depth', return_value=0):
+            studio.bots_api(self.conn, dict(action='add', film='demo', name='用户建的'), peer_pid=4242)
+        self.assertEqual(len(studio.bots_api(self.conn, dict(action='list', film='demo'))['bots']), 3)
+
+    def test_6_delete_cleans_schedule_and_recreate_gets_new_id(self):
+        studio.CONFIG_OVERRIDES['brain_review_enabled'] = True
+        studio._BRAIN_SCHED['at'] = 0
+        studio.ensure_brain_schedules(self.conn)
+        f = studio.film(self.conn, 'demo')
+        sid = studio.brain_schedule_id(f, 'web')
+        self.assertIn(sid, {x['id'] for x in studio.schedules_all()})
+        self.assertTrue(studio.meta_get(self.conn, 'brain-schedule:demo:web'))
+        studio.ensure_brain(f, studio.find_bot(self.conn, 'demo', 'web'))                         # 建出旧的人格文件
+        studio.bot_remove(self.conn, 'demo', 'web')
+        self.assertNotIn(sid, {x['id'] for x in studio.schedules_all()})
+        self.assertIsNone(studio.meta_get(self.conn, 'brain-schedule:demo:web'))
+        again = studio.bot_add(self.conn, 'demo', 'web')                                          # 同名重建
+        self.assertNotEqual(again['id'], 'web')                                                   # 新 id，不接旧人格
+        self.assertTrue((bm.brain_dir(Path(f['path']), 'web') / 'soul.md').is_file())             # 旧文件还在磁盘上（不删）
+        self.assertFalse((bm.brain_dir(Path(f['path']), again['id']) / 'soul.md').exists())
+        # id 不撞别的 bot 的名字
+        studio.bot_add(self.conn, 'demo', 'b3')
+        self.assertNotEqual(studio.bot_add(self.conn, 'demo', '中文')['id'], 'b3')
+
+    def test_57_overlap_alert_goes_to_owner_bot(self):
+        web_cam = self._bot_cam('web')
+        f, k, _ = studio.pitch(self.conn, 'demo', 'site', '需求', title='官网', by=web_cam, plan='# 方案\n')
+        self._make_crew(k)
+        f = studio.film(self.conn, 'demo')
+        studio._overlap_notify(self.conn, f, 'p', [k], '[重叠] 测试', ['a.py'])
+        got = lambda cid: [x['text'] for x in studio.rows(self.conn, 'SELECT text FROM peer_inbox WHERE camera_id=?', cid)]
+        self.assertEqual(got(web_cam['id']), ['[重叠] 测试'])
+        self.assertEqual(got(self.default_cam['id']), [])
+        self.conn.execute('UPDATE cameras SET state="ended" WHERE id=?', (web_cam['id'],))       # bot 不在线：攒着，会话回来补上
+        self.conn.commit()
+        studio._overlap_notify(self.conn, f, 'p', [k], '[重叠] 第二条', ['b.py'])
+        self.assertEqual(json.loads(studio.meta_get(self.conn, 'overlap_backlog:demo:web')), ['[重叠] 第二条'])
+
+
 class GatewayBotsTest(unittest.TestCase):
     """网关侧栏：summarize_state 的 bots 白名单；Bots 段每个 bot 一张卡、worker 按所属 bot 分；「+ 添加 bot」可点。"""
     FILM = {'id': 'demo', 'title': '我的游戏', 'path': '/secret/path', 'reports': 0,
@@ -413,7 +526,7 @@ console.log(JSON.stringify({{html: listHtml(), title: (SEL = {{dev: 'studio', ch
 
 
 # 只跑本文件的用例，不重复跑父类的
-for _cls in (BotBase, MigrationTest, BotLifecycleTest, RoutingTest, AddressTest, PermissionAndDeleteTest, StateTest):
+for _cls in (BotBase, MigrationTest, BotLifecycleTest, RoutingTest, AddressTest, PermissionAndDeleteTest, StateTest, ReviewFixesTest):
     for _n in [n for n in dir(base.BudgetStaleArchiveTest) if n.startswith('test_')]:
         if _n not in _cls.__dict__:
             setattr(_cls, _n, None)

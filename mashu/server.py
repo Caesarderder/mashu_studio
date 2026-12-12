@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import shutil
 import sys
 import tempfile
@@ -194,6 +195,21 @@ class Handler(BaseHTTPRequestHandler):
     def host_ok(self):
         host = (self.headers.get('Host') or '').lower()
         return host in (f'127.0.0.1:{self.port}', f'localhost:{self.port}')
+
+    def peer_pid(self):
+        """发起这次请求的本机进程（按 127.0.0.1 连接的客户端端口查 lsof）；查不到返回 None（不拦，只在用户专属接口上用）。"""
+        try:
+            port = int(self.client_address[1])
+            out = subprocess.run(['lsof', '-nP', f'-iTCP:{port}', '-sTCP:ESTABLISHED', '-Fpn'], capture_output=True, text=True, timeout=3).stdout
+        except Exception:
+            return None
+        pid = None
+        for line in out.splitlines():
+            if line.startswith('p'):
+                pid = int(line[1:]) if line[1:].isdigit() else None
+            elif line.startswith('n') and pid and f':{port}->' in line and pid != os.getpid():
+                return pid
+        return None
 
     def api_ok(self, query=None):
         given = self.headers.get('X-Mashu-Token') or ((query or {}).get('token') or [''])[0]
@@ -790,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
                                           workflow=bool(data.get('workflow')), exec_cfg=ex, bot=data.get('bot') or None)
             return {'key': key, 'crew': cam['name']}
         if path == '/api/bots':        # #58 工作区 bot：新建 / 改 / 删只给网页上的用户本人
-            return studio.bots_api(conn, data)
+            return studio.bots_api(conn, data, peer_pid=self.peer_pid())
         if path == '/api/reveal':      # 聊天里的文件 / 文件夹：在访达里打开（文件选中显示，文件夹直接打开）
             import subprocess
             p = Path(str(data.get('path') or '')).expanduser().resolve()
