@@ -23,7 +23,8 @@ import studio  # noqa: E402
 from test_budget_stale_archive import _git_init, _git_commit  # noqa: E402
 
 
-class KickoffNoteTest(unittest.TestCase):
+class KickoffNoteBase(unittest.TestCase):
+    """夹具（别的测试复用它时不连带把下面的用例再跑一遍，#59）。"""
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix='mashu-t38-')
         self.base = Path(self.tmp.name)
@@ -76,8 +77,9 @@ class KickoffNoteTest(unittest.TestCase):
         return studio.answer_report(self.conn, rid, None, json.loads(
             studio.one(self.conn, 'SELECT options FROM reports WHERE id=?', rid)['options'])[0], note=note)
 
-    # ---------- 去预算 ----------
 
+class KickoffNoteTest(KickoffNoteBase):
+    # ---------- 去预算 ----------
     def test_kickoff_without_any_budget_is_approved_and_launched(self):
         f, key, r = self._kickoff('nobudget')
         self.assertNotIn('budget', studio.seq_state(f, key))

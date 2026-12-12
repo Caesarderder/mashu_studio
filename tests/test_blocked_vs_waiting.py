@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / 'mashu'))
 sys.path.insert(0, str(ROOT / 'tests'))
 
 import studio  # noqa: E402
-from test_selfiter_1201_harness import Base  # noqa: E402
+from test_scheduler import HarnessBase as Base  # noqa: E402
 
 
 class TestBlockerKind(Base):

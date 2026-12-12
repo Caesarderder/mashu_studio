@@ -671,12 +671,19 @@ class TestRegressionScenes(LoopBase):
         self.assertFalse(res['flaky']['ok'])                                         # 第 2 次失败 → 不算通过
         self.assertEqual(res['flaky']['passed'], 1)
 
-    def test_every_declared_scene_passes_once(self):
-        """场景指向的测试没被改名 / 删掉：每个场景跑一次必须过（整组 pass^3 用 mashu self-iterate regress 跑，交接里记结果）。"""
-        for s in selfiter_regress.load_scenes(Path(__file__).resolve().parents[1]):
-            with self.subTest(scene=s['id']):
-                r = selfiter_regress.run_scene(s, times=1, root=Path(__file__).resolve().parents[1])
-                self.assertTrue(r['ok'], r['out'])
+    def test_every_declared_scene_points_at_existing_tests(self):
+        """场景指向的测试没被改名 / 删掉：每个 id 都能加载成至少一个用例。
+        #59：不再在子进程里把它们重跑一遍（全量里本来就跑；连跑 pass^3 用 mashu self-iterate regress，交接里记结果）。"""
+        root = Path(__file__).resolve().parents[1]
+        loader = unittest.TestLoader()
+        for s in selfiter_regress.load_scenes(root):
+            ids = list(s.get('tests') or [])
+            self.assertTrue(ids or s.get('replay'), s['id'])
+            for tid in ids:
+                with self.subTest(scene=s['id'], test=tid):
+                    suite = loader.loadTestsFromName(tid)
+                    self.assertEqual(suite.countTestCases(), 1)
+                    self.assertFalse(loader.errors, loader.errors)
 
     def test_red_scene_marks_linked_item_as_recurred(self):
         sig = dict(kind='event', query='x', expect='下降')

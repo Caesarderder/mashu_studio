@@ -388,8 +388,9 @@ console.log(JSON.stringify(listHtml()));""")
         rows = re.findall(r'class="ws-row" data-ws="([^"]+)"', ws)
         self.assertEqual(rows, ['studio|mashu', 'studio|idlep', 'studio|relayp', 'home|game', 'laptop|caesar'])
         self.assertEqual(ws.count('+ 添加 bot'), 5)
-        self.assertEqual(ws.count('aria-disabled="true" title="一个工作区多个 bot 在第 2 期支持"'), 5)
-        self.assertNotRegex(ws, r'<button[^>]*data-addbot')
+        self.assertEqual(len(re.findall(r'class="add-bot" data-addbot="[^"|]+\|[^"]+"', ws)), 5)      # #58：「+ 添加 bot」可点，带设备|工作区
+        self.assertNotIn('aria-disabled', ws)
+        self.assertNotIn('第 2 期支持', ws)
         self.assertIn('分享来的 · 只读', ws)
         self.assertIn('旧电脑 离线，看不到它的工作区', ws)
         # 展开的工作区下面是它的 bot，点了打开子脑

@@ -128,6 +128,8 @@ def summarize_state(st):
             continue
         fid = f.get('id')
         fin = [r for r in inbox if r.get('film_id') == fid]
+        raw_bots = [b for b in (f.get('bots') or []) if isinstance(b, dict) and b.get('id')][:40]
+        dflt = next((b['id'] for b in raw_bots if b.get('is_default')), raw_bots[0]['id'] if raw_bots else None)
         sessions, archived = [], 0
         for s in f.get('sequences') or []:
             if not isinstance(s, dict):
@@ -141,7 +143,9 @@ def summarize_state(st):
                              'title': _s(s.get('title')), 'state': _need(sin) or SEQ_ST.get(s.get('status'), 'off'),
                              'pending': len(sin), 'detail': _s(s.get('detail')),
                              'detail_since': _since(s.get('detail_since')),
-                             'blocker_kind': s.get('blocker_kind') if s.get('blocker_kind') in ('user', 'wait') else None})
+
+                             'blocker_kind': s.get('blocker_kind') if s.get('blocker_kind') in ('user', 'wait') else None,
+                             **({'bot': _s(s.get('bot'), 80)} if s.get('bot') else {})})
         sessions.sort(key=lambda x: (ST_RANK.get(x['state'], 9), -(x['num'] or 0)))
         prod = f.get('producer')
         state = _need(fin) or ('relay' if f.get('reports') else None)
@@ -152,9 +156,25 @@ def summarize_state(st):
         prod_since = prod.get('detail_since') if isinstance(prod, dict) else None
         # bot（子脑）那一行的状态说明：项目上没挂时从 producer 取（老版本设备只在 producer 上有）
         prod_detail = prod.get('detail') if isinstance(prod, dict) else None
+        # #58 工作区的 bot（白名单：名字、默认、状态、待处理、状态说明）；频道 <项目> 是默认的老频道，<项目>@<id> 是别的 bot
+        bots = []
+        for b in raw_bots:
+            bid = _s(b['id'], 80)
+            bin_ = [r for r in fin if (r.get('bot') or dflt) == b['id']]
+            bprod = b.get('producer')
+            bstate = _need(bin_) or ('relay' if b.get('reports') else None)
+            if not bstate:
+                bstate = _cam_state(bprod)
+                if bstate == 'idle' and b.get('waits'):
+                    bstate = 'peer'
+            bots.append({'id': bid, 'name': _s(b.get('name') or bid, 60), 'is_default': bool(b.get('is_default')),
+                         'channel': _s(fid, 200) if bid == 'main' else f'{_s(fid, 200)}@{bid}',
+                         'state': bstate, 'pending': len(bin_),
+                         'detail': _s(b.get('detail') or (bprod.get('detail') if isinstance(bprod, dict) else '')),
+                         'detail_since': _since(b.get('detail_since') or (bprod.get('detail_since') if isinstance(bprod, dict) else None))})
         projects.append({'id': _s(fid, 200), 'title': _s(f.get('title') or fid), 'state': state, 'pending': len(fin),
                          'detail': _s(f.get('detail') or prod_detail), 'detail_since': _since(f.get('detail_since') or prod_since),
-                         'sessions': sessions, 'archived': archived})
+                         'sessions': sessions, 'archived': archived, **({'bots': bots} if bots else {})})
     main_in = [r for r in inbox if not r.get('film_id')]
     return {'assistant': {'state': _need(main_in) or _cam_state(st.get('assistant')), 'pending': len(main_in),
                           'detail': _s(st.get('assistant_detail')),

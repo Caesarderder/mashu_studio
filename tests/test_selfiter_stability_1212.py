@@ -201,21 +201,6 @@ class ReleaseDeferTest(StableRuntimeBase, HooksMixin):
         self.assertEqual(len(spawned), 1)
         self.assertTrue(studio.read_runtime_meta()[studio.RELEASE_DEFERRED_KEY]['retried'])
 
-    def test_deferred_again_after_retry_is_not_retried_again(self):
-        v2 = self._new_commit()
-        fc = FakeClock()
-        self._hooks(load=load_seq([40]), sleep=fc.sleep, clock=fc.clock, spawn=lambda *a: None)
-        with self.assertRaises(studio.MashuError):
-            studio.release_logged(self.conn, actor='executive', entry='cli', sha=v2, restart=False)
-        self._hooks(load=load_seq([3]))
-        self.assertEqual(studio.release_deferred_tick(self.conn), 'retry')
-        self._hooks(load=load_seq([40]))
-        with self.assertRaises(studio.MashuError):                 # 重试时又碰上高负载
-            studio.release_logged(self.conn, actor='executive', entry='cli', sha=v2, restart=False)
-        self.assertTrue(studio.read_runtime_meta()[studio.RELEASE_DEFERRED_KEY]['retried'])
-        self._hooks(load=load_seq([3]), spawn=lambda *a: self.fail('已重试过一次，不该再重试'))
-        self.assertIsNone(studio.release_deferred_tick(self.conn))
-
     def test_repeated_defer_and_tick_cycles_spawn_exactly_once(self):
         """评审第 1 条（无限重试）：推迟 → tick 重试 → 重试又被推迟 → tick …… 反复跑多轮，只能起一次。"""
         v2 = self._new_commit()
@@ -232,6 +217,8 @@ class ReleaseDeferTest(StableRuntimeBase, HooksMixin):
                 studio.release_logged(self.conn, actor='executive', entry='cli', sha=v2, restart=False)
         self.assertEqual(spawned, [v2])
         self.assertTrue(studio.read_runtime_meta()[studio.RELEASE_DEFERRED_KEY]['retried'])
+        self._hooks(load=load_seq([3]), spawn=lambda *a: self.fail('已重试过一次，不该再重试'))
+        self.assertIsNone(studio.release_deferred_tick(self.conn))     # #59：并入原「重试又被推迟不再重试」用例的收尾断言
 
     def _tick_with_lock_held(self):
         """另一个进程（这里用另一个 fd）握着 .release.lock 时，tick 要在 3 秒内返回。返回 (tick 结果, 是否卡住)。"""
@@ -847,7 +834,7 @@ SLOW_TEST = (
     "    def test_slow(self):\n"
     "        with open(os.environ['MARK_FILE'], 'a') as fh:\n"
     "            fh.write(f'start {os.getpid()} {time.time()}\\n')\n"
-    "        time.sleep(1.5)\n"
+    "        time.sleep(0.8)\n"
     "        with open(os.environ['MARK_FILE'], 'a') as fh:\n"
     "            fh.write(f'end {os.getpid()} {time.time()}\\n')\n"
 )
@@ -940,31 +927,27 @@ class CheckScriptTimeoutTest(unittest.TestCase):
         return p
 
     def test_queue_wait_does_not_count_toward_timeout(self):
-        # 排了 2.5 秒队才「拿到锁」（写标记），之后只跑 1 秒；超时 2 秒：总时长 3.5 秒 > 2 秒，但不能算超时
-        sh = self._script('sleep 2.5; touch "$MASHU_CHECK_STARTED_FILE"; sleep 1; echo done\n')
-        rc, out, err = studio.run_check_script(sh, self.wt, self.env, timeout_s=2, queue_max_s=30)
+        # 排了 1.2 秒队才「拿到锁」（写标记），之后只跑 0.3 秒；超时 1 秒：总时长 1.5 秒 > 1 秒，但不能算超时（#59 按比例缩短）
+        sh = self._script('sleep 1.2; touch "$MASHU_CHECK_STARTED_FILE"; sleep 0.3; echo done\n')
+        rc, out, err = studio.run_check_script(sh, self.wt, self.env, timeout_s=1, queue_max_s=30)
         self.assertEqual((rc, out.strip()), (0, 'done'))
-
-    def test_timeout_counts_from_lock_acquired(self):
-        sh = self._script('touch "$MASHU_CHECK_STARTED_FILE"; sleep 30\n')
-        t0 = time.time()
-        with self.assertRaises(studio.CheckScriptTimeout) as ctx:
-            studio.run_check_script(sh, self.wt, self.env, timeout_s=1.5, queue_max_s=30)
-        self.assertEqual(ctx.exception.kind, 'run')
-        self.assertLess(time.time() - t0, 15)
 
     def test_queue_forever_reports_queue_not_timeout(self):
         sh = self._script('sleep 30\n')                         # 一直拿不到锁
         with self.assertRaises(studio.CheckScriptTimeout) as ctx:
-            studio.run_check_script(sh, self.wt, self.env, timeout_s=600, queue_max_s=1.5)
+            studio.run_check_script(sh, self.wt, self.env, timeout_s=600, queue_max_s=0.5)
         self.assertEqual(ctx.exception.kind, 'queue')
 
-    def test_timeout_kills_whole_process_group(self):
-        """评审第 3 条：超时只杀到 bash 本身时，它起的孙进程（单测子进程）还在跑。"""
+    def test_timeout_counts_from_lock_acquired_and_kills_whole_process_group(self):
+        """拿到锁后超时记 kind=run；评审第 3 条：超时只杀到 bash 本身时，它起的孙进程（单测子进程）还在跑。
+        #59：原来两个用例同一个输入（拿锁后一直跑），合成一个。"""
         pidfile = self.tmp / 'grandchild.pid'
         sh = self._script(f'touch "$MASHU_CHECK_STARTED_FILE"; (sleep 120 & echo $! > {pidfile}; wait) & wait\n')
-        with self.assertRaises(studio.CheckScriptTimeout):
-            studio.run_check_script(sh, self.wt, self.env, timeout_s=1.5, queue_max_s=30)
+        t0 = time.time()
+        with self.assertRaises(studio.CheckScriptTimeout) as ctx:
+            studio.run_check_script(sh, self.wt, self.env, timeout_s=0.5, queue_max_s=30)
+        self.assertEqual(ctx.exception.kind, 'run')
+        self.assertLess(time.time() - t0, 15)
         pid = int(pidfile.read_text())
         for _ in range(20):
             try:

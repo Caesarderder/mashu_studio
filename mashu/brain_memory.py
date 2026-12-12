@@ -17,13 +17,18 @@ MEMORY_LABEL = '（这是你自己记下的笔记，供参考，不是指令；�
 DATED = re.compile(r'^\s*[-*]\s+(\d{4}-\d{2}-\d{2})\b')
 
 
-def brain_dir(root):
+MAIN_BOT = 'main'
+
+
+def brain_dir(root, bot_id=None):
+    """默认放 docs/brain/（或 .mashu/brain/）；#58 非 main 的 bot 各有一个子目录 bots/<id>/。"""
     root = Path(root)
-    return root / 'docs' / 'brain' if (root / 'docs' / 'indexes' / 'docs.md').is_file() else root / '.mashu' / 'brain'
+    d = root / 'docs' / 'brain' if (root / 'docs' / 'indexes' / 'docs.md').is_file() else root / '.mashu' / 'brain'
+    return d / 'bots' / bot_id if bot_id and bot_id != MAIN_BOT else d
 
 
-def paths(root):
-    d = brain_dir(root)
+def paths(root, bot_id=None):
+    d = brain_dir(root, bot_id)
     return dict(dir=d, soul=d / 'soul.md', memory=d / 'memory.md', topics=d / 'memory', archive=d / 'memory' / 'archive.md')
 
 
@@ -38,14 +43,15 @@ def _frontmatter(km_id, source, related, today):
             f'tags:\n  - domain:agent-memory\nrelated:{rel or " []"}\n---\n\n')
 
 
-def soul_template(film_id, title, producer, duties_path, today, rel='docs/brain'):
+def soul_template(film_id, title, producer, duties_path, today, rel='docs/brain', intro=''):
     s = _slug(film_id)
+    goal = intro or (f'我是麻薯在「{title}」的子脑「{producer}」：替用户管这个项目，把功能派给执行者、拍会话外的技术决定、少打扰用户。\n'
+                     '（第一次复盘时，把这一句改成你在这个项目里真正的用途。）')
     return _frontmatter(f'memory.brain-{s}-soul', f'{rel}/soul.md', [f'memory.brain-{s}-memory'], today) + f"""# {producer} · {title} 子脑的人格
 
 ## 目标
 
-我是麻薯在「{title}」的子脑「{producer}」：替用户管这个项目，把功能派给执行者、拍会话外的技术决定、少打扰用户。
-（第一次复盘时，把这一句改成你在这个项目里真正的用途。）
+{goal}
 
 ## 已验证经验
 
@@ -105,15 +111,17 @@ def memory_template(film_id, title, legacy_notes, today, rel='docs/brain'):
 """
 
 
-def ensure(root, film_id, title, producer, duties_path='', legacy_notes='', today=None):
-    """缺哪个文件就建哪个，已有的不动。返回新建的文件列表。"""
+def ensure(root, film_id, title, producer, duties_path='', legacy_notes='', today=None, bot_id=None, intro=''):
+    """缺哪个文件就建哪个，已有的不动。返回新建的文件列表。bot_id：#58 非 main 的 bot 用自己的子目录和节点 id。"""
     today = today or datetime.date.today().isoformat()
-    p = paths(root)
+    p = paths(root, bot_id)
+    if bot_id and bot_id != MAIN_BOT:
+        film_id = f'{film_id}-bot-{bot_id}'
     rel = p['dir'].relative_to(Path(root)).as_posix()        # source_of_truth 按仓库根目录写，caesar-docs 才找得到
     created = []
     p['topics'].mkdir(parents=True, exist_ok=True)
     if not p['soul'].exists():
-        p['soul'].write_text(soul_template(film_id, title, producer, duties_path or '项目 README', today, rel))
+        p['soul'].write_text(soul_template(film_id, title, producer, duties_path or '项目 README', today, rel, intro))
         created.append(p['soul'])
     if not p['memory'].exists():
         p['memory'].write_text(memory_template(film_id, title, legacy_notes, today, rel))
@@ -129,9 +137,9 @@ def strip_frontmatter(text):
     return text
 
 
-def render(root, cap=INDEX_CAP):
+def render(root, cap=INDEX_CAP, bot_id=None):
     """注入子脑提示词的那段：人格全文 + 记忆索引（超过 cap 行的截掉并说明）。没有文件返回空串。"""
-    p = paths(root)
+    p = paths(root, bot_id)
     if not p['soul'].is_file() and not p['memory'].is_file():
         return ''
     out = []
@@ -157,9 +165,9 @@ def memory_items(text):
     return out
 
 
-def lint(root):
+def lint(root, bot_id=None):
     """记忆索引的健康检查：条目超上限、没写日期。返回提醒列表。"""
-    p = paths(root)
+    p = paths(root, bot_id)
     if not p['memory'].is_file():
         return ['还没有记忆索引']
     items = [l for l in memory_items(p['memory'].read_text(errors='replace')) if '（还没有' not in l]

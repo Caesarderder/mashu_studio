@@ -116,7 +116,7 @@ class BrainStudioTest(unittest.TestCase):
         self.assertEqual([x['id'] for x in items], ['brain-demo'])
         it = items[0]
         self.assertFalse(it['enabled'])
-        self.assertEqual(it['to'], 'demo')
+        self.assertEqual(it['to'], 'demo@main')      # #58 评审第 4 条：main 的复盘显式写 @main
         self.assertIn('brain active demo', it['precheck'])
         self.assertIn('caesar-docs', it['prompt'])
         studio.schedule_action(self.conn, dict(action='rm', id='brain-demo'))      # 用户删了不再重建

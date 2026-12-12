@@ -258,7 +258,7 @@ assert.equal(detailsOpen(key), '');
         src = self.js
         states = src[src.index('const ST = {'):src.index('function pill(k)')]
         side = src[src.index('function renderStatusBoard()'):src.index('  setH(\'#sideFoot\', sideFootHtml());')]
-        detail = src[src.index('function seqOf(ch)'):src.index('function seqLabel(')]
+        detail = src[src.index('// ---------- bot（#58）'):src.index('function seqLabel(')]      # bot 辅助函数 + seqOf
         target = src[src.index('function pendingCardTarget('):src.index('function pendingCardMap(')]
         code = '\n'.join((r"""
         const MAIN = 'assistant', MASHU_NAME = '麻薯';

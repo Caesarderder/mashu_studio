@@ -273,6 +273,7 @@ class ReleaseFailEventFieldsTest(StableRuntimeBase):
 
     def test_real_probe_reports_cache_counters(self):
         """测速子进程真的把缓存命中数打出来（线上旧版本没有插桩时留空，不报错）。"""
+        self.real_probe()        # #59：StableRuntimeBase 默认假测速，这里测的就是真测速子进程
         r = studio.state_probe(self.repo, limit=120, record=False)
         self.assertEqual(r['status'], 'pass', r)
         self.assertIsInstance(r['cache'], dict)

@@ -7,7 +7,7 @@ if [[ "${MASHU_CHECK_LOCKED:-}" != 1 ]]; then
   exec python3 "$(dirname "$0")/../mashu/testlock.py" -- bash "$0" "$@"
 fi
 cd "$(dirname "$0")/.."
-# 单测按模块限量并行 + nice 10 降优先级，避免跟网页服务抢 CPU：
+# 单测按测试类切块限量并行 + nice 10 降优先级，避免跟网页服务抢 CPU（bin/mashu-dev test 不带参数走同一个调度器）：
 # 默认并发上限 min(4, 核数/2)，可用 MASHU_TEST_JOBS 覆盖；MASHU_TEST_SERIAL=1 退回串行。
 # 禁止单测触发后台 opencode/gemini 模型刷新（否则每个临时目录残留 62 MB .opencode/node_modules）。
 export MASHU_NO_BG_REFRESH=1
@@ -22,79 +22,8 @@ fi
 if [[ "${MASHU_TEST_SERIAL:-}" == 1 ]]; then
   nice -n 10 python3 -m unittest discover -s tests || { echo 'ERROR 麻薯单测失败'; exit 1; }
 else
-  python3 - <<'PY'
-import concurrent.futures, glob, os, re, subprocess, sys
-
-cpus = os.cpu_count() or 2
-default_jobs = min(4, max(1, cpus // 2))
-raw_jobs = os.environ.get('MASHU_TEST_JOBS', '').strip()
-if raw_jobs:
-    try:
-        jobs = max(1, int(raw_jobs))
-    except ValueError:
-        sys.stderr.write(f'ERROR 非法 MASHU_TEST_JOBS={raw_jobs!r}\n')
-        raise SystemExit(2)
-else:
-    jobs = default_jobs
-
-mods = sorted(
-    (os.path.basename(p) for p in glob.glob('tests/test_*.py') if not p.endswith('_harness.py')),  # *_harness.py 是被其他测试 import 的辅助模块，没有用例
-    key=lambda m: (-os.path.getsize(os.path.join('tests', m)), m),
-)
-if not mods:
-    print('ERROR 未找到 tests/test_*.py')
-    raise SystemExit(1)
-
-def run_mod(name):
-    p = subprocess.run(
-        ['nice', '-n', '10', sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-p', name],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-    )
-    return name, p.returncode, p.stdout or ''
-
-results = []
-with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(mods))) as ex:
-    futs = [ex.submit(run_mod, m) for m in mods]
-    for fut in concurrent.futures.as_completed(futs):
-        results.append(fut.result())
-
-results.sort(key=lambda x: x[0])
-total = 0
-failed = []
-for name, rc, out in results:
-    matches = re.findall(r'^Ran (\d+) tests? in ', out, flags=re.M)
-    if matches:
-        total += int(matches[-1])
-    if rc != 0:
-        failed.append((name, out))
-
-def fail_blocks(out):
-    """#127：每个失败用例的 unittest 块（FAIL/ERROR 头 + 断言全文），不截断；拿不到块时返回空列表。"""
-    sep = '=' * 70
-    parts = ('\n' + out).split('\n' + sep + '\n')     # 前补换行：第一个块前面没有空行也能切到
-    blocks = []
-    for p in parts[1:]:
-        if not re.match(r'(FAIL|ERROR): ', p):
-            continue
-        blocks.append(sep + '\n' + re.split(r'\n-{70}\nRan ', p)[0].rstrip('\n'))
-    return blocks
-
-if failed:
-    for name, out in failed:
-        print(f'---------- {name} ----------')
-        blocks = fail_blocks(out)
-        if blocks:
-            print('\n'.join(blocks))
-            print(f'---------- {name} 失败用例 {len(blocks)} 个（全文如上）----------')
-        else:
-            lines = out.splitlines()
-            print('\n'.join(lines[-60:]))
-    print('ERROR 麻薯单测失败：' + ' '.join(n for n, _ in failed))
-    raise SystemExit(1)
-
-print(f'Ran {total} tests（{len(mods)} 个模块，并发上限 {jobs}，nice 10）')
-print('OK')
-PY
+  # #59：按测试类切块、上次最慢的先跑；跑完打印总耗时（超 180 秒 WARN）和单个超过 5 秒的用例。实现在 mashu/testlock.py suite()。
+  python3 mashu/testlock.py --suite tests || exit 1
 fi
 # 状态接口测速（#69）：改到 mashu/studio.py 或 mashu/server.py（相对线上版本或工作区未提交）时，
 # 用工作区代码和真实数据只读副本跑一次 status_data，超 5 秒、出错、拿不到真实数据（未验证）都不算通过。

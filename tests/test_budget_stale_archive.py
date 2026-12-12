@@ -47,7 +47,7 @@ class BudgetStaleArchiveTest(unittest.TestCase):
         studio.HOME = self.home
         studio.HOME.mkdir(parents=True, exist_ok=True)
         studio.CONFIG_OVERRIDES.clear()
-        studio.CONFIG_OVERRIDES.update(
+        studio.CONFIG_OVERRIDES.update(self_iterate_weekly_enabled=False, 
             notify=False,
             default_session_budget=30_000_000,
             user_ask_remind_minutes=120,

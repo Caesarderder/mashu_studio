@@ -66,7 +66,7 @@ class TickTest(unittest.TestCase):
         studio.HOME.mkdir()
         studio._cfg_cache['mtime'] = None
         studio.CONFIG_OVERRIDES.clear()
-        studio.CONFIG_OVERRIDES.update(notify=False, default_session_budget=30_000_000)
+        studio.CONFIG_OVERRIDES.update(self_iterate_weekly_enabled=False, notify=False, default_session_budget=30_000_000)
         isolate_tmux(self)      # #36：不往正式 mashu-studio 会话里开窗格
         studio._SCHED.update(at=0.0, pending={})
         self.conn = studio.db()

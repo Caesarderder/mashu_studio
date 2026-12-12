@@ -326,6 +326,9 @@ CREATE TABLE IF NOT EXISTS usage(
   id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT, camera_id INTEGER, role TEXT, film_id TEXT, seq_key TEXT, model TEXT,
   tokens_in INTEGER, tokens_out INTEGER, cache_read INTEGER, cache_write INTEGER, cost REAL);
 CREATE TABLE IF NOT EXISTS stage_watch(film_id TEXT, seq_key TEXT, statuses TEXT, PRIMARY KEY(film_id, seq_key));
+CREATE TABLE IF NOT EXISTS bots(
+  film_id TEXT, id TEXT, name TEXT, scope_dirs TEXT, scope_text TEXT, purpose TEXT, is_default INTEGER DEFAULT 0,
+  created_by TEXT, created_at TEXT, PRIMARY KEY(film_id, id));
 """
 
 
@@ -386,7 +389,8 @@ def db():
                        ('cameras', 'handoff_at REAL'), ('cameras', 'effort TEXT'), ('cameras', 'pref_applied TEXT'),
                        ('cameras', 'ctx_window INTEGER'), ('cameras', 'health TEXT'), ('cameras', 'health_at REAL'),
                        ('cameras', 'health_note TEXT'), ('peer_waits', 'timed_out_at REAL'),
-                       ('messages', 'images TEXT')):
+                       ('messages', 'images TEXT'), ('cameras', 'bot TEXT'), ('sequences', 'bot TEXT'),
+                       ('reports', 'bot TEXT')):
         if col.split()[0] not in {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}:
             conn.execute(f'ALTER TABLE {table} ADD COLUMN {col}')
     # 旧数据按 kind / gate / confirm_stage 回填 msg_type（只填 NULL 行，幂等）
@@ -518,7 +522,17 @@ def split_channel(channel):
     if channel == 'assistant':
         return None, None
     film, _, seq = channel.partition('/')
-    return film, (seq or None)
+    return film.partition('@')[0], (seq or None)
+
+
+def parse_channel(channel):
+    """频道 → (项目, 功能 key, bot id)。'<项目>' 和 '<项目>@<bot>' 是 bot 的对话（没写 bot = 默认 bot，bot 为 None）；
+    '<项目>/<功能>' 是执行者的。"""
+    if channel == 'assistant':
+        return None, None, None
+    film, _, seq = channel.partition('/')
+    film, _, bot = film.partition('@')
+    return film, (seq or None), (bot or None)
 
 
 TEMP_DIRS = ('/tmp/', '/private/tmp/', '/var/folders/', '/private/var/folders/')
@@ -723,6 +737,321 @@ def require_film(conn, film_id):
     if not f:
         raise ValueError(f'项目列表里没有项目 {film_id}（先 mashu add-project <path>）')
     return f
+
+# ---------- #58 工作区 bot：用户自己建的长期角色，一个 bot 一个会话；worker（执行者）挂在 bot 下 ----------
+# 约定：cameras.bot 为空 = 'main'（迁移出来的默认 bot，沿用老频道 <项目>、老目标 producer:<项目>、老人格目录）；
+# sequences.bot / reports.bot 为空 = 该项目当前的默认 bot。其他 bot 的频道 <项目>@<id>、目标 producer:<项目>@<id>。
+MAIN_BOT = 'main'
+
+
+def _bot_row(r):
+    if r is None:
+        return None
+    r = dict(r)
+    try:
+        r['scope_dirs'] = json.loads(r.get('scope_dirs') or '[]')
+    except ValueError:
+        r['scope_dirs'] = []
+    r['is_default'] = bool(r.get('is_default'))
+    return r
+
+
+def ensure_main_bot(conn, film_id):
+    """项目还没有任何 bot 就建默认 bot「main」（迁移，可重复执行）。只读库写不进去时返回虚拟的一行，不影响读。"""
+    if one(conn, 'SELECT 1 x FROM bots WHERE film_id=?', film_id):
+        return False
+    f = one(conn, 'SELECT id, title FROM films WHERE id=?', film_id)
+    if not f:
+        return False
+    try:
+        conn.execute('INSERT OR IGNORE INTO bots(film_id, id, name, scope_dirs, scope_text, purpose, is_default, created_by, created_at) '
+                     'VALUES(?,?,?,?,?,?,1,?,?)',
+                     (film_id, MAIN_BOT, f'{f["title"]} 默认 bot', '[]', '', '', 'migration', now_iso()))
+        conn.commit()
+    except sqlite3.OperationalError:
+        pass
+    return True
+
+
+def bots_of(conn, film_id):
+    """项目的所有 bot：默认的在前，其余按创建顺序。"""
+    ensure_main_bot(conn, film_id)
+    out = [_bot_row(r) for r in conn.execute('SELECT * FROM bots WHERE film_id=? ORDER BY is_default DESC, created_at, id', (film_id,))]
+    if not out:        # 只读副本、还没迁移：给一个虚拟的默认 bot
+        f = one(conn, 'SELECT title FROM films WHERE id=?', film_id) or {}
+        out = [_bot_row(dict(film_id=film_id, id=MAIN_BOT, name=f'{f.get("title", film_id)} 默认 bot', scope_dirs='[]',
+                             scope_text='', purpose='', is_default=1, created_by='migration', created_at=''))]
+    return out
+
+
+def default_bot(conn, film_id):
+    bs = bots_of(conn, film_id)
+    return next((b for b in bs if b['is_default']), bs[0])
+
+
+def default_bot_id(conn, film_id):
+    return default_bot(conn, film_id)['id']
+
+
+def find_bot(conn, film_id, ref):
+    """按 id 或名字找 bot（名字不分大小写）；找不到返回 None。ref 为空 = 默认 bot。"""
+    if not ref:
+        return default_bot(conn, film_id)
+    ref = str(ref).strip()
+    for b in bots_of(conn, film_id):
+        if b['id'] == ref or (b['name'] or '').lower() == ref.lower():
+            return b
+    return None
+
+
+def channel_bot_id(conn, film_id, bot_ref=None):
+    """频道里的 bot：写了 @id 就是它；只写 <项目> 的老频道属于 main（main 已被删就归默认 bot）。"""
+    if bot_ref:
+        return bot_ref
+    return MAIN_BOT if find_bot(conn, film_id, MAIN_BOT) else default_bot_id(conn, film_id)
+
+
+def bot_channel(film_id, bot_id=None):
+    return film_id if not bot_id or bot_id == MAIN_BOT else f'{film_id}@{bot_id}'
+
+
+def bot_target(film_id, bot_id=None):
+    return f'producer:{bot_channel(film_id, bot_id)}'
+
+
+def cam_bot(c):
+    """机位所属 bot id（只有子脑机位有；老数据为空 = main）。"""
+    return (c.get('bot') or MAIN_BOT) if c and c.get('role') == 'producer' else None
+
+
+def seq_bot(conn, film_id, key):
+    """功能挂在哪个 bot 名下：自己记的，没记就是默认 bot。"""
+    r = one(conn, 'SELECT bot FROM sequences WHERE film_id=? AND key=?', film_id, key) if key else None
+    return (r or {}).get('bot') or default_bot_id(conn, film_id)
+
+
+def producer_route(conn, film_id, key=None, bot=None):
+    """项目里「子脑那一端」的频道和投递目标。bot 优先，其次看功能挂在哪个 bot 名下，都没有 = 默认 bot。
+    返回 (bot id, 频道, 目标)。"""
+    bid = bot or (seq_bot(conn, film_id, key) if key else None) or default_bot_id(conn, film_id)
+    return bid, bot_channel(film_id, bid), bot_target(film_id, bid)
+
+
+def producer_target(conn, film_id, key=None, bot=None):
+    return producer_route(conn, film_id, key, bot)[2]
+
+
+def post_to_producer(conn, sender, film_id, kind, text, key=None, bot=None, **kw):
+    """发给项目里某个 bot（频道和目标一起算好）。"""
+    _, ch, tgt = producer_route(conn, film_id, key, bot)
+    return post(conn, sender, ch, kind, text, target=tgt, **kw)
+
+
+def _bot_slug(conn, film_id, name):
+    base = '' if re.search(r'[^\x00-\x7f]', str(name)) else re.sub(r'[^a-z0-9]+', '-', str(name).lower()).strip('-')[:24]     # 名字里有中文就用 b2 / b3
+    # 用过的 id 不再用（删掉的 bot 重建同名时拿新 id，不会接上旧的人格 / 交接 / 对话），也不和现有 bot 的名字撞
+    used = {b['id'] for b in bots_of(conn, film_id)} | {MAIN_BOT} | {(b['name'] or '').lower() for b in bots_of(conn, film_id)}
+    try:
+        used |= set(json.loads(meta_get(conn, f'bot-ids:{film_id}') or '[]'))
+    except ValueError:
+        pass
+    if base and base not in used:
+        return base
+    n = 2
+    while True:
+        cand = f'{base}-{n}' if base else f'b{n}'
+        if cand not in used:
+            return cand
+        n += 1
+
+
+def _clean_bot_text(v, limit=400):
+    return re.sub(r'\s+', ' ', str(v or '')).strip()[:limit]
+
+
+def _clean_scope_dirs(dirs):
+    if isinstance(dirs, str):
+        dirs = [x for x in re.split(r'[,\n，、]+', dirs)]
+    return [d.strip() for d in (dirs or []) if str(d).strip()][:20]
+
+
+
+def _bot_error(msg):
+    raise ValueError(msg)
+
+
+def migrate_bots(conn, dry=False):
+    """每个项目正好一个默认 bot（已有 bot 的项目不动）。可重复执行；dry=True 只列出会建哪些。"""
+    todo = [r['id'] for r in rows(conn, 'SELECT id FROM films ORDER BY created_at')
+            if not one(conn, 'SELECT 1 x FROM bots WHERE film_id=?', r['id'])]
+    if not dry:
+        for fid in todo:
+            ensure_main_bot(conn, fid)
+    total = one(conn, 'SELECT COUNT(*) n FROM films')['n']
+    return dict(films=total, created=todo, dry_run=bool(dry))
+
+
+def bot_add(conn, film_id, name, scope_dirs=None, scope_text='', purpose='', by='user', make_default=False):
+    """新建 bot（只有用户本人能调：网页 /api/bots、终端 mashu bot add）。返回 bot 行。"""
+    f = require_film(conn, film_id)
+    name = _clean_bot_text(name, 40)
+    if not name:
+        _bot_error('bot 要有名字')
+    exist = bots_of(conn, f['id'])
+    low = name.lower()
+    if any((b['name'] or '').lower() == low or b['id'] == low for b in exist):
+        _bot_error(f'项目 {f["id"]} 里已经有叫「{name}」的 bot')
+    if re.search(r'[/@:]', name):
+        _bot_error('bot 名字里不能有 / @ : 这几个符号（会和地址冲突）')
+    bid = _bot_slug(conn, f['id'], name)
+    try:
+        ids = json.loads(meta_get(conn, f'bot-ids:{f["id"]}') or '[]')
+    except ValueError:
+        ids = []
+    meta_set(conn, f'bot-ids:{f["id"]}', json.dumps(ids + [bid]))
+    conn.execute('INSERT INTO bots(film_id, id, name, scope_dirs, scope_text, purpose, is_default, created_by, created_at) '
+                 'VALUES(?,?,?,?,?,?,0,?,?)',
+                 (f['id'], bid, name, json.dumps(_clean_scope_dirs(scope_dirs), ensure_ascii=False),
+                  _clean_bot_text(scope_text, 600), _clean_bot_text(purpose, 200), by, now_iso()))
+    conn.commit()
+    if make_default:
+        bot_set_default(conn, f['id'], bid)
+    audit(conn, by, 'bot-add', f['id'], None, f'{bid}（{name}）')
+    notice(conn, bot_channel(f['id'], bid), f'—— 用户新建了 bot「{name}」——')
+    return find_bot(conn, f['id'], bid)
+
+
+def bot_edit(conn, film_id, ref, name=None, scope_dirs=None, scope_text=None, purpose=None, by='user'):
+    f = require_film(conn, film_id)
+    b = find_bot(conn, f['id'], ref)
+    if not b:
+        _bot_error(f'项目 {f["id"]} 里没有 bot「{ref}」')
+    sets, vals = [], []
+    if name is not None:
+        name = _clean_bot_text(name, 40)
+        if not name:
+            _bot_error('bot 要有名字')
+        if re.search(r'[/@:]', name):
+            _bot_error('bot 名字里不能有 / @ : 这几个符号（会和地址冲突）')
+        if any(x['id'] != b['id'] and ((x['name'] or '').lower() == name.lower() or x['id'] == name.lower()) for x in bots_of(conn, f['id'])):
+            _bot_error(f'项目 {f["id"]} 里已经有叫「{name}」的 bot')
+        sets.append('name=?'); vals.append(name)
+    if scope_dirs is not None:
+        sets.append('scope_dirs=?'); vals.append(json.dumps(_clean_scope_dirs(scope_dirs), ensure_ascii=False))
+    if scope_text is not None:
+        sets.append('scope_text=?'); vals.append(_clean_bot_text(scope_text, 600))
+    if purpose is not None:
+        sets.append('purpose=?'); vals.append(_clean_bot_text(purpose, 200))
+    if not sets:
+        return b
+    ensure_main_bot(conn, f['id'])
+    conn.execute(f'UPDATE bots SET {", ".join(sets)} WHERE film_id=? AND id=?', (*vals, f['id'], b['id']))
+    conn.commit()
+    audit(conn, by, 'bot-edit', f['id'], None, f'{b["id"]}：' + '、'.join(x.split('=')[0] for x in sets))
+    return find_bot(conn, f['id'], b['id'])
+
+
+def _materialize_default(conn, film_id, default_id):
+    """把「没写 bot = 默认 bot」的功能和开着的上报固定记到当前默认 bot 名下，换默认 bot 时它们不跟着漂。"""
+    conn.execute('UPDATE sequences SET bot=? WHERE film_id=? AND bot IS NULL', (default_id, film_id))
+    conn.execute('UPDATE reports SET bot=? WHERE film_id=? AND bot IS NULL AND status="open"', (default_id, film_id))
+
+
+def _pin_main_schedule(f):
+    """main 的每日复盘固定发给 <项目>@main：换默认 bot 后「只写项目名 = 默认 bot」不会让它跑到别的 bot 头上。"""
+    sid = brain_schedule_id(f)
+
+    def pin(lst):
+        return [dict(x, to=f'{f["id"]}@{MAIN_BOT}') if isinstance(x, dict) and x.get('id') == sid and x.get('to') == f['id'] else x for x in lst]
+    if any(x['id'] == sid and x['to'] == f['id'] for x in schedules_all()):
+        schedules_save(pin)
+
+
+def _drop_bot_schedules(conn, f, bot_id):
+    """删 bot：它的每日复盘定时任务和「已建过复盘」标记一起清掉（同名重建不会接上旧的）。"""
+    sid = brain_schedule_id(f, bot_id)
+    if any(x['id'] == sid for x in schedules_all()):
+        schedule_action(conn, dict(action='rm', id=sid))
+    conn.execute('DELETE FROM meta WHERE k=?', (f'brain-schedule:{f["id"]}' + ('' if bot_id == MAIN_BOT else f':{bot_id}'),))
+    conn.commit()
+
+
+def bot_set_default(conn, film_id, ref, by='user'):
+    f = require_film(conn, film_id)
+    b = find_bot(conn, f['id'], ref)
+    if not b:
+        _bot_error(f'项目 {f["id"]} 里没有 bot「{ref}」')
+    cur = default_bot(conn, f['id'])
+    if cur['id'] == b['id']:
+        return b
+    _materialize_default(conn, f['id'], cur['id'])
+    _pin_main_schedule(f)
+    conn.execute('UPDATE bots SET is_default=0 WHERE film_id=?', (f['id'],))
+    conn.execute('UPDATE bots SET is_default=1 WHERE film_id=? AND id=?', (f['id'], b['id']))
+    conn.commit()
+    audit(conn, by, 'bot-default', f['id'], None, f'{cur["id"]} → {b["id"]}')
+    return find_bot(conn, f['id'], b['id'])
+
+
+def bot_remove(conn, film_id, ref, to=None, new_default=None, by='user'):
+    """删 bot（只有用户本人）。规则：至少留一个；删默认 bot 要同时指定新的默认；它名下的功能和待处理上报转给 to（默认转给默认 bot）。
+    返回 dict(moved_features, moved_open_features, moved_reports, to, new_default)。"""
+    f = require_film(conn, film_id)
+    bs = bots_of(conn, f['id'])
+    b = find_bot(conn, f['id'], ref)
+    if not b:
+        _bot_error(f'项目 {f["id"]} 里没有 bot「{ref}」')
+    if len(bs) <= 1:
+        _bot_error('这是项目里最后一个 bot，不能删：先新建一个 bot，再删这个')
+    others = [x for x in bs if x['id'] != b['id']]
+    nd = None
+    if b['is_default']:
+        if not new_default:
+            _bot_error(f'「{b["name"]}」是默认 bot，删它要先指定新的默认 bot（--new-default <名>）：' + '、'.join(x['name'] for x in others))
+        nd = next((x for x in others if x['id'] == new_default or (x['name'] or '').lower() == str(new_default).lower()), None)
+        if not nd:
+            _bot_error(f'新的默认 bot「{new_default}」不在项目里（或就是要删的这个）')
+    dest = nd if nd else (find_bot(conn, f['id'], to) if to else default_bot(conn, f['id']))
+    if to and nd:
+        dest = next((x for x in others if x['id'] == to or (x['name'] or '').lower() == str(to).lower()), None)
+    if not dest or dest['id'] == b['id']:
+        _bot_error(f'接手功能的 bot「{to}」不在项目里（或就是要删的这个）')
+    _materialize_default(conn, f['id'], default_bot(conn, f['id'])['id'])
+    _pin_main_schedule(f)
+    feats = rows(conn, 'SELECT key FROM sequences WHERE film_id=? AND bot=?', f['id'], b['id'])
+    open_feats = [x['key'] for x in feats if not seq_done(seq_state(f, x['key']))]
+    conn.execute('UPDATE sequences SET bot=? WHERE film_id=? AND bot=?', (dest['id'], f['id'], b['id']))
+    n_rep = conn.execute('UPDATE reports SET bot=? WHERE film_id=? AND bot=? AND status="open"', (dest['id'], f['id'], b['id'])).rowcount
+    # 还没投递的消息改投给接手的 bot；它的会话收工，频道历史留着
+    old_t = bot_target(f['id'], b['id'])
+    new_t = bot_target(f['id'], dest['id'])
+    conn.execute('UPDATE messages SET target=? WHERE delivered=0 AND target=?', (new_t, old_t))
+    for c in rows(conn, f'SELECT * FROM cameras WHERE role="producer" AND film_id=? AND IFNULL(bot,"{MAIN_BOT}")=? AND state IN {ACTIVE}',
+                  f['id'], b['id']):
+        end_camera(conn, c['id'], 'offduty', f'用户删除了 bot「{b["name"]}」')
+    conn.execute('DELETE FROM bots WHERE film_id=? AND id=?', (f['id'], b['id']))
+    _drop_bot_schedules(conn, f, b['id'])
+    if nd:
+        conn.execute('UPDATE bots SET is_default=0 WHERE film_id=?', (f['id'],))
+        conn.execute('UPDATE bots SET is_default=1 WHERE film_id=? AND id=?', (f['id'], nd['id']))
+    conn.commit()
+    audit(conn, by, 'bot-remove', f['id'], None,
+          f'{b["id"]}（{b["name"]}）→ 功能 {len(feats)} 个（未完成 {len(open_feats)}）、上报 {n_rep} 张转给 {dest["id"]}'
+          + (f'；新默认 {nd["id"]}' if nd else ''))
+    notice(conn, bot_channel(f['id'], dest['id']),
+           f'—— 用户删除了 bot「{b["name"]}」，它名下的 {len(feats)} 个功能（未完成 {len(open_feats)} 个）转给了「{dest["name"]}」——')
+    return dict(removed=b['id'], moved_features=len(feats), moved_open_features=len(open_feats), moved_reports=n_rep,
+                to=dest['id'], new_default=nd['id'] if nd else None)
+
+
+def bot_view(conn, b, film_id):
+    """CLI / 接口用的 bot 摘要。"""
+    seqs = [x['key'] for x in rows(conn, 'SELECT key, bot FROM sequences WHERE film_id=? AND archived=0', film_id)
+            if (x.get('bot') or default_bot_id(conn, film_id)) == b['id']]
+    cam = active_producer(conn, film_id, b['id'])
+    return dict(id=b['id'], name=b['name'], is_default=b['is_default'], scope_dirs=b['scope_dirs'], scope_text=b['scope_text'],
+                purpose=b['purpose'], created_by=b['created_by'], created_at=b['created_at'], channel=bot_channel(film_id, b['id']),
+                address=bot_addr(b), features=len(seqs), session=cam['state'] if cam else None)
 
 
 def git(path, *args, check=True):
@@ -956,17 +1285,60 @@ def ensure_film_docs(f):
     return d
 
 
-def ensure_brain(f):
-    """#23 子脑的人格与记忆：缺哪个建哪个（有知识地图放 docs/brain/，否则 .mashu/brain/）。出错不影响登记项目。"""
+def ensure_brain(f, bot=None):
+    """#23 子脑的人格与记忆：缺哪个建哪个（有知识地图放 docs/brain/，否则 .mashu/brain/）。出错不影响登记项目。
+    bot（#58）：非 main 的 bot 用 brain/bots/<id>/，人格开头写它自己的名字、范围、用途。"""
     d = film_docs(f)
     try:
+        duties = d / '子脑职责.md'
+        duties_path = str(duties) if duties.is_file() else str(d / 'README.md')
+        if bot and bot['id'] != MAIN_BOT:
+            return brainmem.ensure(f['path'], f['id'], f['title'], bot['name'], duties_path, '', bot_id=bot['id'],
+                                   intro=bot_intro(bot, f))
         notes = d / 'producer-notes.md'
         legacy = str(notes) if notes.is_file() and len(notes.read_text(errors='replace').strip().splitlines()) > 3 else ''
-        duties = d / '子脑职责.md'
-        return brainmem.ensure(f['path'], f['id'], f['title'], f.get('producer_name') or '子脑',
-                               str(duties) if duties.is_file() else str(d / 'README.md'), legacy)
+        return brainmem.ensure(f['path'], f['id'], f['title'], f.get('producer_name') or '子脑', duties_path, legacy)
     except OSError:
         return []
+
+
+def bot_scope_text(bot):
+    parts = []
+    if bot.get('scope_dirs'):
+        parts.append('目录 ' + '、'.join(bot['scope_dirs']))
+    if bot.get('scope_text'):
+        parts.append(bot['scope_text'])
+    return '；'.join(parts)
+
+
+def bot_intro(bot, f):
+    scope = bot_scope_text(bot) or '（用户还没写，向用户问清楚后记在这里）'
+    return (f'我是「{bot["name"]}」，麻薯在「{f["title"]}」里的 bot：负责 {scope}；用途：{bot.get("purpose") or "（待补）"}。\n'
+            '范围外的事交给对应的 bot 或默认 bot；具体的活派给 worker（执行者）。（第一次复盘时按真实情况改写。）')
+
+
+def bot_of_cam(conn, c):
+    """子脑机位对应的 bot 行；执行者 / 主脑返回 None。"""
+    if not c or c.get('role') != 'producer' or not c.get('film_id'):
+        return None
+    return find_bot(conn, c['film_id'], cam_bot(c))
+
+
+def bot_roster_text(conn, f, bot):
+    """系统提示里的 bot 身份段。项目只有一个 bot 时返回空串，所以没建过新 bot 的项目提示词一个字都不变。"""
+    bs = bots_of(conn, f['id'])
+    if len(bs) < 2 or not bot:
+        return ''
+    lines = []
+    for b in bs:
+        tag = ('（默认）' if b['is_default'] else '') + ('（你）' if b['id'] == bot['id'] else '')
+        what = '；'.join(x for x in (bot_scope_text(b), b.get('purpose')) if x) or '没写范围，兜底'
+        lines.append(f'- {b["name"]}{tag}：{what}')
+    mine = bot_scope_text(bot) or '没单独划范围'
+    return (f'\n\n## 你是 bot「{bot["name"]}」\n\n你是麻薯在项目 {f["title"]} 里的一个 bot，负责：{mine}；用途：{bot.get("purpose") or "（未写）"}。'
+            '范围外的事交给对应的 bot 或默认 bot。你开的功能自动挂在你名下，完成通报和请示回到你这里；'
+            '要找别的 bot 用 `mashu send bot:<名字> "…"`。新建、删除 bot 只有用户本人能做，你想加 bot 用 `mashu bot propose`。\n'
+            '本项目的 bot：\n' + '\n'.join(lines))
 
 
 def seq_dir(f, key):
@@ -1387,13 +1759,18 @@ def schedule_target(conn, to):
     if to in ('boss', 'assistant'):
         return 'assistant', 'assistant', None
     fid, _, key = to.partition('/')
+    fid, _, bref = fid.partition('@')          # <项目>@<bot>：发给项目里的某个 bot（#58）
     f = film(conn, fid)
     if not f:
         raise ValueError(f'没有项目 {fid}')
     if key:
         key = find_seq(conn, f, key)['key']
         return f'{f["id"]}/{key}', f'crew:{f["id"]}/{key}', f
-    return f['id'], f'producer:{f["id"]}', f
+    bot = find_bot(conn, f['id'], bref) if bref else None
+    if bref and not bot:
+        raise ValueError(f'项目 {f["id"]} 里没有 bot「{bref}」')
+    _, ch, tgt = producer_route(conn, f['id'], bot=bot['id'] if bot else None)
+    return ch, tgt, f
 
 
 def _sched_record(conn, sid, status, slot='', detail=''):
@@ -1503,7 +1880,7 @@ def schedule_action(conn, data, cam=None):
     def allowed(to):
         if role != 'producer':
             return True
-        return to.split('/', 1)[0] == cam['film_id']
+        return to.split('/', 1)[0].split('@', 1)[0] == cam['film_id']
 
     items = schedules_all()
     if action == 'list':
@@ -1558,12 +1935,15 @@ def schedule_action(conn, data, cam=None):
 _BRAIN_SCHED = {'at': 0.0}
 
 
-def brain_schedule_id(f):
-    return 'brain-' + re.sub(r'[^a-z0-9-]+', '-', f['id'].lower()).strip('-')[:34]
+def brain_schedule_id(f, bot_id=None):
+    sid = 'brain-' + re.sub(r'[^a-z0-9-]+', '-', f['id'].lower()).strip('-')[:34]
+    if bot_id and bot_id != MAIN_BOT:        # #58 每个 bot 有自己的人格和记忆，各复盘各的
+        sid += '-b-' + re.sub(r'[^a-z0-9-]+', '-', bot_id.lower()).strip('-')[:20]
+    return sid
 
 
-def brain_review_prompt(f):
-    p = brainmem.paths(f['path'])
+def brain_review_prompt(f, bot_id=None):
+    p = brainmem.paths(f['path'], bot_id)
     return (f'【每日记忆复盘】按 {KMAP / "workflows" / "brain-memory.md"} 复盘这个项目过去 24 小时：从用户的话、批复、交接、'
             f'执行者的上报里提炼用户的偏好、定下的决定、踩过的坑，用 caesar-docs 的做法更新你的人格 {p["soul"]} 和记忆 {p["memory"]}'
             f'（每条带日期和来源，索引最多 {brainmem.INDEX_CAP} 条，细节放 memory/<主题>.md，旧的移到 archive.md）。'
@@ -1602,19 +1982,23 @@ def ensure_brain_schedules(conn, now=None):
             return lst
         schedules_save(refresh)
     for f in films(conn):
-        if meta_get(conn, f'brain-schedule:{f["id"]}'):
-            continue
-        sid = brain_schedule_id(f)
-        if sid not in have:
-            try:
-                schedule_action(conn, dict(
-                    action='add', id=sid, name=f'{f["title"]} 子脑每日复盘', when=f'daily {cfg("brain_review_time")}', to=f['id'],
-                    prompt=brain_review_prompt(f), grace_minutes=180, enabled=False,
-                    precheck=f'{shlex.quote(str(BIN / "mashu"))} brain active {shlex.quote(f["id"])} --hours 24'))
-            except (ValueError, LookupError, PermissionError) as e:
-                log_event(conn, 'brain-schedule-fail', level='warn', film=f['id'], err=str(e))
+        for b in bots_of(conn, f['id']):
+            main = b['id'] == MAIN_BOT
+            mkey = f'brain-schedule:{f["id"]}' + ('' if main else f':{b["id"]}')
+            if meta_get(conn, mkey):
                 continue
-        meta_set(conn, f'brain-schedule:{f["id"]}', now_iso())
+            sid = brain_schedule_id(f, b['id'])
+            if sid not in have:
+                try:
+                    schedule_action(conn, dict(
+                        action='add', id=sid, name=f'{f["title"]} {"子脑" if main else b["name"]}每日复盘',
+                        when=f'daily {cfg("brain_review_time")}', to=f'{f["id"]}@{b["id"]}',
+                        prompt=brain_review_prompt(f, b['id']), grace_minutes=180, enabled=False,
+                        precheck=f'{shlex.quote(str(BIN / "mashu"))} brain active {shlex.quote(f["id"])} --hours 24'))
+                except (ValueError, LookupError, PermissionError) as e:
+                    log_event(conn, 'brain-schedule-fail', level='warn', film=f['id'], err=str(e))
+                    continue
+            meta_set(conn, mkey, now_iso())
 
 
 def state_path(f, key):
@@ -2078,11 +2462,10 @@ def apply_adapter_result(conn, f, res):
                 unarchive_feature(conn, f, key, reason=f'wf 结单被打回（{ref_str or "结单审核"}）', actor='adapter', trigger='close-bounced')
             notice(conn, f'{f["id"]}/{key}', text)
             warn_repeat = f'已连续被打回 {bounces} 次，请子脑直接介入核对，勿让执行者盲目重提第三次。' if bounces >= 2 else ''
-            post(conn, 'system', f['id'], 'notice',
+            post_to_producer(conn, 'system', f['id'], 'notice',
                  f'[结单打回] {seq_label(f, key)}（第 {bounces} 次）：{text[:300]}\n'
                  f'功能已保持「等结单审核」且不自动归档。{warn_repeat}'
-                 f'请子脑核对原因后决定是否 `mashu note {f["id"]}/{seq_num(key)} "…"` 叫回执行者。',
-                 target=f'producer:{f["id"]}')
+                 f'请子脑核对原因后决定是否 `mashu note {f["id"]}/{seq_num(key)} "…"` 叫回执行者。', key=key)
             log_event(conn, 'close-review-bounced', level='warn', film=f['id'], seq=key, bounces=bounces, ref=ref_str, text=text[:300])
             if m.get('wake_crew'):
                 post(conn, 'system', f'{f["id"]}/{key}', 'notice', text, target=f'crew:{f["id"]}/{key}')
@@ -2798,11 +3181,24 @@ def sync_all_feature_dirs(conn, force=False):
 
 
 def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workflow=False, touches=None, plan=None, account=None,
-          workdir=None, exec_cfg=None, budget=None, worktree=False):
+          workdir=None, exec_cfg=None, budget=None, worktree=False, bot=None):
     """新建一个功能：默认直接做（不分阶段）；workflow=True 用项目的专门工作流，playbook=<模板id> 用指定模板。
     by=麻薯（主脑 / 子脑）开的功能先不派执行者：带着方案（plan，需求 + 技术方案）申请用户批准开工，批准后才启动。
     budget 参数已于 12-03 取消（功能不再有 token 预算），保留只为兼容旧调用，忽略。"""
     f = require_film(conn, film_id)
+    # #58 功能挂在哪个 bot 名下：指定的 > 子脑自己 > 执行者所属功能的 bot > 默认 bot
+    if bot:
+        b = find_bot(conn, f['id'], bot)
+        if not b:
+            raise ValueError(f'项目 {f["id"]} 里没有 bot「{bot}」，可选：' + '、'.join(x['id'] for x in bots_of(conn, f['id'])))
+        bot_id = b['id']
+    elif by and by.get('role') == 'producer' and by.get('film_id') == f['id']:
+        bot_id = cam_bot(by)
+    elif by and by.get('role') == 'crew' and by.get('film_id') == f['id']:
+        bot_id = seq_bot(conn, f['id'], by.get('seq_key'))
+    else:
+        bot_id = default_bot_id(conn, f['id'])
+    bot_ch = bot_channel(f['id'], bot_id)
     acc = film_accounts(f)
     if account and acc and account not in {a['id'] for a in acc['accounts']}:
         raise ValueError(f'没有账号「{account}」，可选：' + '、'.join(f'{a["id"]}（{a["name"]}）' for a in acc['accounts']))
@@ -2844,8 +3240,8 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
         if plan:
             (d / 'docs' / 'plan.md').write_text(plan)
     save_state(f, key, data)
-    conn.execute('INSERT INTO sequences(film_id, key, num, slug, title, brief, branch, created_at) VALUES(?,?,?,?,?,?,?,?)',
-                 (f['id'], key, num, slug, title or slug, brief, '', now_iso()))
+    conn.execute('INSERT INTO sequences(film_id, key, num, slug, title, brief, branch, created_at, bot) VALUES(?,?,?,?,?,?,?,?,?)',
+                 (f['id'], key, num, slug, title or slug, brief, '', now_iso(), bot_id))
     conn.commit()
     channel = f'{f["id"]}/{key}'
     flow = (f'工作流「{pb.get("name")}」v{pb.get("version")}：{" → ".join(x["name"] for x in pb["stages"])}' if staged(pb)
@@ -2858,10 +3254,10 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
         where = pre.get('ref') or '项目系统'
         grant_kickoff(conn, f, key, f'项目已确认（{where}）')
         add_note = f'方案已在 {where} 确认' + (f'（{pre["who"]}）' if pre.get('who') else '') + '，跳过开工审批，直接开工'
-        notice(conn, f['id'], f'{LEVEL_LABEL.get(by["role"], by["role"])}「{by["name"]}」开了#{num}：{title or slug}；{add_note}')
+        notice(conn, bot_ch, f'{LEVEL_LABEL.get(by["role"], by["role"])}「{by["name"]}」开了#{num}：{title or slug}；{add_note}')
         notice(conn, channel, add_note)
     elif by:
-        notice(conn, f['id'], f'{LEVEL_LABEL.get(by["role"], by["role"])}「{by["name"]}」开了#{num}：{title or slug}，等用户批准开工')
+        notice(conn, bot_ch, f'{LEVEL_LABEL.get(by["role"], by["role"])}「{by["name"]}」开了#{num}：{title or slug}，等用户批准开工')
         ex = kickoff_exec(conn, f, key)
         pr_obj = preset_by_id(ex.get('preset')) if ex.get('preset') else None
         exec_txt = (f'预设「{pr_obj["name"]}」（{exec_label(ex["cli"], ex["model"], ex["effort"])}）' if pr_obj
@@ -2889,7 +3285,7 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
             # 用户把这个项目的开工批准交给子脑（12-03 #1243「开工也交给子脑」）：子脑开功能即视为批准，不再发卡给用户
             who = '子脑（用户授权 #1243）'
             grant_kickoff(conn, f, key, who)
-            post(conn, 'system', f['id'], 'report', f'[系统] {seq_label(f, key)} 由子脑直接开工（用户已把本项目的开工批准交给子脑，#1243）。')
+            post(conn, 'system', bot_ch, 'report', f'[系统] {seq_label(f, key)} 由子脑直接开工（用户已把本项目的开工批准交给子脑，#1243）。')
             data2 = seq_state(f, key)
             request_crew(conn, f, key, continue_prompt(
                 f, key, f'[系统] {who}已批准开工。需求：\n{data2.get("summary") or brief}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
@@ -2917,11 +3313,10 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     cam, _ = request_crew(conn, f, key, continue_prompt(f, key, f'新功能的需求（来自{by["name"] if by else "用户"}）：\n{need}'))
     if not by and existing_crews:
         wt_self = '独立 worktree' if (wants_worktree(data, wtree.load_conf(f['path'])) and not data.get('workdir')) else '主目录'
-        post(conn, 'system', f['id'], 'notice',
+        post_to_producer(conn, 'system', f['id'], 'notice',
              f'用户从网页直开了并发功能 #{num}（{title or slug}，{wt_self}），'
              f'项目当前已有在跑功能：{"、".join(existing_crews)}。'
-             f'请核对 .mashu/codex.md 补充分工，后续再开冲突/大改功能注意加 --worktree 隔离。',
-             target=f'producer:{f["id"]}')
+             f'请核对 .mashu/codex.md 补充分工，后续再开冲突/大改功能注意加 --worktree 隔离。', key=key)
     return f, key, cam
 
 
@@ -3041,8 +3436,18 @@ def active_assistant(conn):
     return one(conn, f'SELECT * FROM cameras WHERE role="assistant" AND state IN {ACTIVE} ORDER BY id DESC LIMIT 1')
 
 
-def active_producer(conn, film_id):
-    return one(conn, f'SELECT * FROM cameras WHERE role="producer" AND film_id=? AND state IN {ACTIVE} ORDER BY id DESC LIMIT 1', film_id)
+def active_producer(conn, film_id, bot=None):
+    """项目里某个 bot 在跑的会话；bot 不写 = 默认 bot（没建过新 bot 的项目就是原来的子脑）。"""
+    bot = bot or default_bot_id(conn, film_id)
+    return one(conn, f'SELECT * FROM cameras WHERE role="producer" AND film_id=? AND IFNULL(bot,"{MAIN_BOT}")=? AND state IN {ACTIVE} '
+                     'ORDER BY id DESC LIMIT 1', film_id, bot)
+
+
+def active_producers(conn, film_id):
+    """项目里所有 bot 在跑的会话（默认 bot 在前）。"""
+    out = rows(conn, f'SELECT * FROM cameras WHERE role="producer" AND film_id=? AND state IN {ACTIVE} ORDER BY id DESC', film_id)
+    d = default_bot_id(conn, film_id)
+    return sorted(out, key=lambda c: (cam_bot(c) != d, -c['id']))
 
 
 def active_crew(conn, film_id, key):
@@ -3050,7 +3455,10 @@ def active_crew(conn, film_id, key):
                      'ORDER BY id DESC LIMIT 1', film_id, key)
 
 
-def last_camera(conn, role, film_id=None, key=None):
+def last_camera(conn, role, film_id=None, key=None, bot=None):
+    if role == 'producer' and bot:
+        return one(conn, f'SELECT * FROM cameras WHERE role=? AND IFNULL(film_id,"")=? AND IFNULL(bot,"{MAIN_BOT}")=? '
+                         'ORDER BY id DESC LIMIT 1', role, film_id or '', bot)
     return one(conn, 'SELECT * FROM cameras WHERE role=? AND IFNULL(film_id,"")=? AND IFNULL(seq_key,"")=? ORDER BY id DESC LIMIT 1',
                role, film_id or '', key or '')
 
@@ -3075,18 +3483,23 @@ def camera_title(conn, cam):
     f = film(conn, cam['film_id'])
     title = f['title'] if f else cam['film_id']
     if cam['role'] == 'producer':
+        if cam_bot(cam) != MAIN_BOT:
+            b = find_bot(conn, cam['film_id'], cam_bot(cam))
+            return f'麻薯 · {title} · {b["name"] if b else cam_bot(cam)}'
         return f'麻薯 · {title} 子脑'
     return f'{cam["name"]} · {title} #{seq_num(cam["seq_key"]) or cam["seq_key"]} · {cam["crew_role"] or "执行者"}'
 
 
-def create_camera(conn, role, film_id, key, prompt, resume_sid=None, last_from=None, name=None, quiet=False):
+def create_camera(conn, role, film_id, key, prompt, resume_sid=None, last_from=None, name=None, quiet=False, bot=None):
     """新建机位（排队）；由调度器 tick 按棚位启动。执行者默认沿用这个功能上一个执行者的名字（restart 才换人）。"""
     f = film(conn, film_id) if film_id else None
     crew_role, stage_no = None, None
     if role == 'assistant':
         name = ASSISTANT_NAME
     elif role == 'producer':
-        name = f['producer_name']
+        bot = bot or default_bot_id(conn, film_id)
+        b = find_bot(conn, film_id, bot) or {}
+        name = f['producer_name'] if bot == MAIN_BOT else (b.get('name') or bot)
     else:
         data = seq_state(f, key)
         cur = current_stage(data)
@@ -3095,9 +3508,9 @@ def create_camera(conn, role, film_id, key, prompt, resume_sid=None, last_from=N
         last = last_camera(conn, 'crew', film_id, key)
         name = name or (last['name'] if last and last['ended_reason'] not in ('retake', 'cut') else pick_song(conn, film_id, key))
     cur = conn.execute('INSERT INTO cameras(role, film_id, seq_key, name, crew_role, stage_no, state, prompt, resume_sid, '
-                       'claude_sid, last_from, updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                       'claude_sid, last_from, updated, bot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (role, film_id, key, name, crew_role, stage_no, 'queued', prompt, resume_sid, resume_sid, last_from,
-                        time.time()))
+                        time.time(), bot if role == 'producer' else None))
     conn.commit()
     cam = camera(conn, cur.lastrowid)
     if role == 'crew' and not quiet:
@@ -3274,6 +3687,8 @@ def handoff_path(conn, c):
         return HOME / 'handoff' / 'handoff.md'
     f = film(conn, c['film_id'])
     if c['role'] == 'producer':
+        if cam_bot(c) != MAIN_BOT:
+            return film_docs(f) / 'bots' / cam_bot(c) / 'handoff.md'
         return film_docs(f) / 'handoff.md'
     return seq_dir(f, c['seq_key']) / 'handoff.md'
 
@@ -3299,6 +3714,9 @@ def handoff_title(conn, c):
         return '麻薯 · 主脑'
     f = film(conn, c['film_id'])
     if c['role'] == 'producer':
+        if cam_bot(c) != MAIN_BOT:
+            b = find_bot(conn, c['film_id'], cam_bot(c))
+            return f'{f["title"]} · {b["name"] if b else cam_bot(c)}'
         return f'{f["title"]} 子脑'
     return f'{seq_label(f, c["seq_key"])} 执行者'
 
@@ -3404,8 +3822,9 @@ def handoff_context(conn, c):
     if not p.exists():
         return ''
     if c['role'] != 'crew':
-        prev = one(conn, 'SELECT ended_reason FROM cameras WHERE role=? AND IFNULL(film_id,"")=? AND id<? ORDER BY id DESC LIMIT 1',
-                   c['role'], c['film_id'] or '', c['id'])
+        prev = one(conn, 'SELECT ended_reason FROM cameras WHERE role=? AND IFNULL(film_id,"")=? AND id<? '
+                         f'AND (role<>"producer" OR IFNULL(bot,"{MAIN_BOT}")=?) ORDER BY id DESC LIMIT 1',
+                   c['role'], c['film_id'] or '', c['id'], cam_bot(c) or MAIN_BOT)
         if not prev or prev['ended_reason'] not in ('handoff', 'handoff-forced'):
             return ''
     return (f'\n\n[交接 · 先读这里] {p}\n{p.read_text(errors="replace")[:8000]}\n'
@@ -3469,10 +3888,10 @@ def relaunch(conn, c, forced=False):
     if c['role'] == 'assistant':
         prompt = f'[系统] 你是麻薯主脑换上的新会话。{tip}'
     elif c['role'] == 'producer':
-        prompt = producer_prompt(f, f'[系统] 你是子脑换上的新会话。{tip}')
+        prompt = producer_prompt(f, f'[系统] 你是{"子脑" if cam_bot(c) == MAIN_BOT else "这个 bot"}换上的新会话。{tip}', bot_of_cam(conn, c))
     else:
         prompt = continue_prompt(f, c['seq_key'], f'[系统] {tip}')
-    new = create_camera(conn, c['role'], c['film_id'], c['seq_key'], prompt, name=c['name'], quiet=True)
+    new = create_camera(conn, c['role'], c['film_id'], c['seq_key'], prompt, name=c['name'], quiet=True, bot=cam_bot(c))
     post(conn, 'system', channel_of(c), 'handover',
          f'—— 上下文交接{"（强制）" if forced else ""}：「{c["name"]}」换新会话接着做，交接见 {p} ——', camera=new)
     if c['pane'] and c['pane'] in alive_panes():
@@ -4264,7 +4683,7 @@ def sync_project_skills(conn, project=None):
         notice(conn, project or 'assistant', f'docs skill 同步提示：{error}')
 
 
-def brain_profile(role, f=None):
+def brain_profile(role, f=None, bot_id=None):
     sources = [MEMORY / '人格.md']
     if role == 'producer' and f:
         sources.append(film_docs(f) / '子脑职责.md')
@@ -4273,7 +4692,7 @@ def brain_profile(role, f=None):
         if path.is_file():
             text += f'\n\n## {path.stem}（{path}）\n' + strip_frontmatter(path.read_text())
     if role == 'producer' and f:
-        mine = brainmem.render(f['path'])     # #23：这个项目子脑自己的人格与记忆；改了会经 collaboration_context 推给在跑的子脑
+        mine = brainmem.render(f['path'], bot_id=bot_id)     # #23：这个项目子脑自己的人格与记忆；改了会经 collaboration_context 推给在跑的子脑
         if mine:
             text += '\n\n' + mine + f'\n\n（每天按 {KMAP / "workflows" / "brain-memory.md"} 复盘、维护上面两份文件。）'
     return text + '\n\n' + (PROMPTS / 'brain.md').read_text()
@@ -4299,10 +4718,12 @@ def system_prompt(conn, cam):
     # Claude 的 Bash 工具会加载用户的 shell 配置，可能覆盖 tmux 传进来的 PATH：写明完整路径
     text = (f'> 下文所有 `mashu …` 命令的完整路径是 `{BIN / "mashu"}`。如果直接敲 `mashu` 提示找不到，就用完整路径，'
             '不用再报告这个问题。\n\n') + text
+    my_bot = bot_of_cam(conn, cam) if f else None
     if cam['role'] == 'producer' and f:
-        ensure_brain(f)          # #23：子脑真正启动时才给项目建人格与记忆（登记项目、单测都不会动工程文件）
+        ensure_brain(f, my_bot)          # #23：子脑真正启动时才给项目建人格与记忆（登记项目、单测都不会动工程文件）
+        text += bot_roster_text(conn, f, my_bot)       # #58：项目有多个 bot 时才有这一段
     if cam['role'] in ('assistant', 'producer'):     # 主脑和子脑是同一个麻薯，共用守则
-        profile = brain_profile(cam['role'], f)
+        profile = brain_profile(cam['role'], f, my_bot['id'] if my_bot else None)
         text += '\n\n' + profile
         conn.execute('INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)', (f'collab:{cam["id"]}:profile', profile))
         conn.commit()
@@ -4694,7 +5115,7 @@ def channel_of(cam):
     if cam['role'] == 'assistant':
         return 'assistant'
     if cam['role'] == 'producer':
-        return cam['film_id']
+        return bot_channel(cam['film_id'], cam_bot(cam))
     return f'{cam["film_id"]}/{cam["seq_key"]}'
 
 
@@ -4702,16 +5123,17 @@ def target_of(cam):
     if cam['role'] == 'assistant':
         return 'assistant'
     if cam['role'] == 'producer':
-        return f'producer:{cam["film_id"]}'
+        return bot_target(cam['film_id'], cam_bot(cam))
     return f'crew:{cam["film_id"]}/{cam["seq_key"]}'
 
 
-def crash_looping(conn, role, film_id=None, key=None):
+def crash_looping(conn, role, film_id=None, key=None, bot=None):
     """同一位置连续 ≥3 次启动后 2 分钟内就退出、没产出：先别再拉起，免得刷屏。
     返回还要暂停的秒数（0 = 可以拉起）；暂停按连续次数翻倍：5、10、20、40、80 分钟封顶。
     （11-21 风暴：三分之一的秒退活了 30–60 秒，旧的「30 秒内」条件一直被打断，熔断没触发，自迭代 #94）"""
     recent = rows(conn, 'SELECT * FROM cameras WHERE role=? AND IFNULL(film_id,"")=? AND IFNULL(seq_key,"")=? '
-                        'ORDER BY id DESC LIMIT 12', role, film_id or '', key or '')
+                        + (f'AND IFNULL(bot,"{MAIN_BOT}")=? ' if role == 'producer' and bot else '') +
+                        'ORDER BY id DESC LIMIT 12', role, film_id or '', key or '', *([bot] if role == 'producer' and bot else []))
     n = 0
     for c in recent:
         if not (c['ended_reason'] == 'exited' and c['started_at'] and c['updated'] - c['started_at'] < 120
@@ -4807,8 +5229,14 @@ def ensure_memory():
             p.write_text(memory_frontmatter(name) + text)
 
 
-def producer_prompt(f, extra=''):
+def producer_prompt(f, extra='', bot=None):
     d = film_docs(f)
+    if bot and bot['id'] != MAIN_BOT:       # #58 新建的 bot：身份、范围和自己的人格记忆
+        mine = brainmem.paths(f['path'], bot['id'])
+        return (f'你是麻薯在项目 {f["title"]} 的 bot「{bot["name"]}」，现在启动（负责：{bot_scope_text(bot) or "未划范围"}；用途：{bot.get("purpose") or "未写"}）。'
+                f'先读项目入口 {project_entry(f)}、你自己的人格 {mine["soul"]} 和记忆 {mine["memory"]}、'
+                f'用户偏好 {MEMORY / "用户.md"} 和 `mashu status {f["id"]}`（手册 {KMAP / "references" / "roles" / "producer.md"} 按需读），'
+                '再处理下面的事。' + (f'\n\n{extra}' if extra else ''))
     return (f'你是麻薯在项目 {f["title"]} 的子脑，现在启动。先读项目入口 {project_entry(f)}、项目笔记 {d / "producer-notes.md"}、'
             f'用户偏好 {MEMORY / "用户.md"} 和 `mashu status {f["id"]}`（手册 {KMAP / "references" / "roles" / "producer.md"} 按需读），'
             '再处理下面的事。' + (f'\n\n{extra}' if extra else ''))
@@ -5415,8 +5843,7 @@ def triage_reports(conn, notify_remind=True, now=None):
                     m['stale_reminded_at'] = now
                     m['reminded_at'] = m.get('reminded_at') or now
                     conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(m, ensure_ascii=False), r['id']))
-                    target = f'producer:{r["film_id"]}' if r['film_id'] else 'assistant'
-                    channel = r['film_id'] or 'assistant'
+                    channel, target = report_route(conn, r)
                     post(conn, 'system', channel, 'notice',
                          f'[收件箱 · 挂久提醒] #{r["id"]} 发给用户已超 {hours:.1f} 小时且已过时（{sr}）：{r["summary"]}。'
                          f'请用 `mashu inbox` 查看，换发新卡或 `mashu close {r["id"]} --why "过时：{sr}" --confirm` 结案。',
@@ -5467,8 +5894,7 @@ def triage_reports(conn, notify_remind=True, now=None):
                 if not m.get('reminded_at'):
                     m['reminded_at'] = now
                     conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(m, ensure_ascii=False), r['id']))
-                    target = f'producer:{r["film_id"]}' if r['film_id'] else 'assistant'
-                    channel = r['film_id'] or 'assistant'
+                    channel, target = report_route(conn, r)
                     post(conn, 'system', channel, 'notice',
                          f'[收件箱 · 挂久提醒] #{r["id"]} 发给用户已超 {hours:.1f} 小时无人回复：{r["summary"]}。'
                          f'请用 `mashu inbox` 查看，判断能否代答或 `mashu close {r["id"]} --why "过时：…" --confirm` 结案（不再重复推用户）。'
@@ -5636,6 +6062,8 @@ def is_must_user_card(r):
     m = report_meta(r)
     if r.get('gate') or r.get('kind') == 'confirm' or m.get('external') or m.get('human') or m.get('web_only'):
         return True
+    if m.get('terminal_prompt'):          # #36：终端确认卡必须单独出卡，用户要看到完整命令
+        return True
     text = (r.get('summary') or '') + '\n' + ' '.join(report_options(r))
     return bool(_ACCEPT_RX.search(text) or _RELEASE_RX.search(r.get('summary') or ''))
 
@@ -5727,7 +6155,7 @@ def deliver_report(conn, rid):
         return
     if r['holder'] == 'executive':
         where, who = report_origin(conn, r)
-        channel = r['film_id'] or 'assistant'
+        channel = report_route(conn, r)[0]       # 卡出现在所属 bot 的对话里（没建过新 bot 就是项目频道）
         if r['kind'] in NOTIFY_KINDS:
             post(conn, 'assistant', channel, 'card', r['text'], report_id=rid)
             close_report(conn, rid, '', 'executive', status='closed')
@@ -5758,8 +6186,7 @@ def deliver_report(conn, rid):
             meta_set(conn, push_key, time.time())
             mac_notify('麻薯电脑秘书 · 需要您', f'{where}：{r["summary"] or r["text"]}')
         return
-    target = 'assistant' if r['holder'] == 'assistant' else f'producer:{r["film_id"]}'
-    channel = r['film_id'] or 'assistant'
+    channel, target = report_route(conn, r, holder_target=True)
     post(conn, 'system', channel, 'report', report_text_for(conn, r, r['holder']), target=target, report_id=rid)
 
 
@@ -5773,8 +6200,8 @@ def add_route(conn, rid, **step):
 
 def create_report(conn, kind, source, film_id, key, text, summary=None, options=None, gate=None, confirm_stage=None,
                   holder=None, meta=None, need=None, msg_type=None, to_addr=None, supersedes=None, re_id=None,
-                  dedupe_key=None, auto_supersede=True):
-    """source：发起的会话行，None 表示调度器自动生成。holder 可指定首个处理者（'digest' = 直接进简报）。
+                  dedupe_key=None, auto_supersede=True, bot=None):
+    """source：发起的会话行，None 表示调度器自动生成。bot（#58）：这张上报归哪个 bot，不写时：子脑发的 = 它自己，其余看功能挂在谁名下。holder 可指定首个处理者（'digest' = 直接进简报）。
     need='executive' 且没有闸门：只能用户在网页回答（外部卡片用，麻薯不能代答）。"""
     force_need = need
     source_role = source['role'] if source else 'system'
@@ -5826,14 +6253,21 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
             return dup
     if holder == 'executive' and mt in ('fyi', 'done') and kind in NOTIFY_KINDS and not meta.get('external'):
         holder = 'digest'       # #51：通报不占用户的待处理、不在对话里出卡片，记入简报
+    if film_id and bot and not find_bot(conn, film_id, bot):
+        bot = None              # 指的 bot 已被删 / 不存在：落给默认 bot，不产生谁都处理不了的卡（独立评审 #1）
+    if film_id and not bot:
+        bot = cam_bot(source) if source and source.get('role') == 'producer' and source.get('film_id') == film_id \
+            else (seq_bot(conn, film_id, key) if key else default_bot_id(conn, film_id))
+        if not find_bot(conn, film_id, bot):
+            bot = default_bot_id(conn, film_id)
     cur = conn.execute(
         'INSERT INTO reports(kind, film_id, seq_key, source_camera, source_role, source_name, text, summary, options, gate, '
-        'confirm_stage, need, holder, holder_since, route, created_at, meta, msg_type, to_addr, supersedes, re_id, dedupe_key) '
-        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+        'confirm_stage, need, holder, holder_since, route, created_at, meta, msg_type, to_addr, supersedes, re_id, dedupe_key, bot) '
+        'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
         (kind, film_id, key, source['id'] if source else None, source_role, source['name'] if source else '', text, summary,
          json.dumps(options, ensure_ascii=False) if options else None, gate, confirm_stage, need, holder, time.time(),
          json.dumps([dict(ts=now_iso(), action='raise', who=(source or {}).get('name') or '调度器')], ensure_ascii=False),
-         time.time(), json.dumps(meta, ensure_ascii=False), mt, to_addr, supersedes, re_id, dedupe_key))
+         time.time(), json.dumps(meta, ensure_ascii=False), mt, to_addr, supersedes, re_id, dedupe_key, bot))
     conn.commit()
     rid = cur.lastrowid
     superseded_ids = []
@@ -5891,6 +6325,10 @@ def check_holder(conn, r, cam):
              fix='mashu inbox', exit_code=EXIT_RULE)
     if level == 'producer' and r['film_id'] != cam['film_id']:
         fail('wrong_project', f'上报 #{r["id"]} 不属于你的项目',
+             fix='mashu inbox', exit_code=EXIT_RULE)
+    if level == 'producer' and r['holder'] == 'producer' and report_bot(conn, r) != cam_bot(cam):
+        b = find_bot(conn, r['film_id'], report_bot(conn, r))
+        fail('wrong_bot', f'上报 #{r["id"]} 归 bot「{b["name"] if b else report_bot(conn, r)}」处理，不归你',
              fix='mashu inbox', exit_code=EXIT_RULE)
 
 
@@ -6027,8 +6465,10 @@ def user_chat(conn, channel, text, target):
             was_archived = True
             unarchive_feature(conn, f, seq, reason=f'用户发消息：{text.strip()[:80]}', actor='executive', trigger='user_chat')
     role = 'crew' if seq else 'producer'
-    opens =[r for r in open_reports(conn, 'executive') if r['film_id'] == film_id and (r['seq_key'] or None) == (seq or None)
-             and r['source_role'] == role and not json.loads(r['meta'] or '{}').get('external')]
+    chat_bot = channel_bot_id(conn, film_id, parse_channel(channel)[2]) if not seq and film_id else None
+    opens = [r for r in open_reports(conn, 'executive') if r['film_id'] == film_id and (r['seq_key'] or None) == (seq or None)
+             and r['source_role'] == role and not json.loads(r['meta'] or '{}').get('external')
+             and (not chat_bot or (r.get('bot') or default_bot_id(conn, film_id)) == chat_bot)]
     key = _PUNCT.sub('', text)
     hits = [(r, o) for r in opens for o in json.loads(r['options'] or '[]') if key and _PUNCT.sub('', o) == key]
     if len(hits) == 1:
@@ -6281,10 +6721,10 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=Non
             request_crew(conn, f, r['seq_key'], continue_prompt(
                 f, r['seq_key'], f'[系统] {who}已批准开工。需求：\n{data.get("summary") or r["text"]}{kickoff_note_block(note)}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
         else:
-            post(conn, 'system', f['id'], 'report', f'[系统] {who}没有批准 {seq_label(f, r["seq_key"])} 开工：{text}。'
+            post_to_producer(conn, 'system', f['id'], 'report', f'[系统] {who}没有批准 {seq_label(f, r["seq_key"])} 开工：{text}。'
                  f'和用户把需求、技术方案谈清楚后改 docs/plan.md，再 `mashu send user "申请开工 …" --type approve --gate kickoff --ref {f["id"]}/{seq_num(r["seq_key"])}` 重新申请；'
                  '用户在对话里明确说「开工」时也这样重新发卡，让用户点按钮。',
-                 target=f'producer:{f["id"]}', report_id=rid)
+                 key=r['seq_key'], bot=r.get('bot'), report_id=rid)
     if r['kind'] == 'confirm' and approved:
         conn.execute('INSERT INTO approvals(film_id, seq_key, gate, granted_at, expires_at, report_id, granted_by) '
                      'VALUES(?,?,?,?,?,?,?)', (r['film_id'], r['seq_key'], f'stage-{r["confirm_stage"]}', time.time(),
@@ -6315,8 +6755,8 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=Non
             request_crew(conn, f, r['seq_key'], continue_prompt(
                 f, r['seq_key'], f'[系统] {who}已批准进入{stage_text_of(seq_state(f, r["seq_key"]), r["confirm_stage"])}。'))
         elif f:
-            post(conn, 'system', f['id'], 'report', f'[系统] {who}没有批准 {seq_label(f, r["seq_key"])} 进入阶段 '
-                 f'{r["confirm_stage"]}：{text}。这功能停在这里，等你安排。', target=f'producer:{f["id"]}', report_id=rid)
+            post_to_producer(conn, 'system', f['id'], 'report', f'[系统] {who}没有批准 {seq_label(f, r["seq_key"])} 进入阶段 '
+                 f'{r["confirm_stage"]}：{text}。这功能停在这里，等你安排。', key=r['seq_key'], bot=r.get('bot'), report_id=rid)
         _resume_after_user_reply(conn, r, text, already_notified_crew=bool(approved))
         return report(conn, rid)
     notified_crew = False
@@ -6373,7 +6813,24 @@ def record_decision(conn, cam, film_id, key, summary, why='', undo=None, ratify=
     conn.commit()
 
 
-def open_reports(conn, holder=None, film_id=None):
+def report_route(conn, r, holder_target=False):
+    """上报的提醒发到哪个频道、哪个目标：归 bot 的发到它所属 bot；项目外的发给主脑。
+    holder_target=True：持有者是主脑就发给主脑（其余发给 bot）。"""
+    if not r.get('film_id'):
+        return 'assistant', 'assistant'
+    if holder_target and r['holder'] == 'assistant':
+        return r['film_id'], 'assistant'
+    _, ch, tgt = producer_route(conn, r['film_id'], r.get('seq_key'), r.get('bot'))
+    return ch, tgt
+
+
+def report_bot(conn, r):
+    """上报归哪个 bot 处理：自己记的，没记就是项目的默认 bot。"""
+    return r.get('bot') or (default_bot_id(conn, r['film_id']) if r.get('film_id') else None)
+
+
+def open_reports(conn, holder=None, film_id=None, bot=None):
+    """bot（#58）：只看归这个 bot 处理的；不写 = 项目里所有 bot 的。"""
     sql = 'SELECT * FROM reports WHERE status="open"'
     args = []
     if holder:
@@ -6382,7 +6839,11 @@ def open_reports(conn, holder=None, film_id=None):
     if film_id:
         sql += ' AND film_id=?'
         args.append(film_id)
-    return rows(conn, sql + ' ORDER BY id', *args)
+    out = rows(conn, sql + ' ORDER BY id', *args)
+    if bot and film_id:
+        default = default_bot_id(conn, film_id)
+        out = [r for r in out if (r.get('bot') or default) == bot]
+    return out
 
 
 def send_peer_message(conn, cam, f, seq, text, fyi=False):
@@ -6398,7 +6859,7 @@ def send_peer_message(conn, cam, f, seq, text, fyi=False):
         now = time.time()
         body = f'[点对点 {author} → #{seq["num"]}] {text.strip()[:800]}'
         conn.execute('INSERT INTO peer_inbox(camera_id,text) VALUES(?,?)', (peer['id'], body))
-        post(conn, 'system', f['id'], 'notice', body, target=f'producer:{f["id"]}', camera=cam)
+        post_to_producer(conn, 'system', f['id'], 'notice', body, key=cam.get('seq_key') or seq['key'], camera=cam)
         if cam.get('seq_key'):
             conn.execute(
                 'UPDATE peer_waits SET cleared_at=? WHERE film_id=? AND to_seq=? AND cleared_at IS NULL '
@@ -6415,6 +6876,45 @@ def send_peer_message(conn, cam, f, seq, text, fyi=False):
                 (f['id'], cam['id'], seq['key'], now, text.strip()[:120]),
             )
     return dict(sent=True, online=True, target=f'#{seq["num"]}', peer_camera=peer['id'], fyi=bool(fyi), waiting=not fyi)
+
+
+def bot_addr(b):
+    """bot 的 CLI 地址：用名字（名字里有空格 / 斜杠时用 id）。"""
+    n = b['name']
+    return f'bot:{n if n and not re.search(r"[\s/]", n) else b["id"]}'
+
+
+def resolve_bot_address(conn, cam, addr):
+    """bot:<名> / bot:<项目>/<名>：同项目的 bot（#58）。子脑之间可以互发；执行者只能发给自己所属的 bot（和 up 一样）；
+    用户 / 主脑发给 bot 是一条指示。"""
+    role = cam['role'] if cam else 'executive'
+    cur_film = cam['film_id'] if cam else None
+    ref = addr[4:].strip()
+    film_id = cur_film
+    if '/' in ref:
+        film_id, _, ref = ref.partition('/')
+    if not film_id:
+        fail('usage_error', f'{addr} 要写成 bot:<项目>/<bot 名>（你不在某个项目的会话里）',
+             fix='mashu status 查看项目和 bot', exit_code=EXIT_USAGE)
+    f = film(conn, film_id)
+    if not f:
+        fail('not_found', f'找不到项目：{film_id}', fix='mashu status', exit_code=EXIT_NOT_FOUND)
+    b = find_bot(conn, f['id'], ref) if ref else None
+    if not b:
+        names = '、'.join(x['name'] for x in bots_of(conn, f['id']))
+        fail('not_found', f'项目 {f["id"]} 里没有 bot「{ref}」。现有的 bot：{names}',
+             fix=f'mashu bot list {f["id"]}', exit_code=EXIT_NOT_FOUND)
+    if role in ('crew', 'producer') and f['id'] != cur_film:
+        fail('route_denied', f'不能直接发给其他项目的 bot {addr}，跨项目的事请发给上级（up / boss）',
+             fix='mashu send up "你的内容"' if role == 'crew' else 'mashu send boss "你的内容"', exit_code=EXIT_RULE)
+    if role == 'crew':
+        if b['id'] != seq_bot(conn, f['id'], cam.get('seq_key')):
+            fail('route_denied', f'执行者只能发给自己所属的 bot（up），不能直接联系 {addr}',
+                 fix='mashu send up "你的内容"', exit_code=EXIT_RULE)
+        return dict(route='report', addr=bot_addr(b), holder='producer', film_id=f['id'], seq_key=cam.get('seq_key'))
+    if role == 'producer' and b['id'] == cam_bot(cam):
+        fail('route_denied', '你就是这个 bot，无需发给自己', fix='mashu me', exit_code=EXIT_RULE)
+    return dict(route='bot', addr=bot_addr(b), film_id=f['id'], seq_key=None, film=f, bot=b['id'], bot_name=b['name'])
 
 
 def resolve_address(conn, cam, raw_addr):
@@ -6456,6 +6956,8 @@ def resolve_address(conn, cam, raw_addr):
         if role == 'assistant':
             return dict(route='report', addr='up', holder='executive', film_id=None, seq_key=None)
         fail('usage_error', '用户没有上级地址 up，请指定项目或功能地址', fix='mashu me', exit_code=EXIT_USAGE)
+    if addr.startswith('bot:'):
+        return resolve_bot_address(conn, cam, addr)
     if addr == '@crew':
         if not cur_film:
             fail('usage_error', '@crew 只能在项目会话内使用', fix='mashu me', exit_code=EXIT_USAGE)
@@ -6532,6 +7034,7 @@ def remote_addresses(cache, only=None, limit=24):
         out.append(f'{base}/boss')
         for p in d.get('projects') or []:
             out.append(f'{base}/{p.get("id")}')
+            out.extend(f'{base}/{p.get("id")}/{b.get("id")}' for b in (p.get('bots') or []) if b.get('id') != 'main')
             out.extend(f'{base}/{p.get("id")}#{n}' for n in (p.get('sessions') or [])[:3])
     return out[:limit]
 
@@ -6565,6 +7068,10 @@ def resolve_remote_address(addr):
             avail = remote_addresses(cache, only=a['device'])
             fail('not_found', f'设备 {a["device"]} 上没有项目「{a["film"]}」。这台设备能发的地址：' + '、'.join(avail),
                  fix='mashu devices 查看能发的设备和地址', exit_code=EXIT_NOT_FOUND, data=dict(available=avail))
+        if a.get('bot') and p.get('bots') and not any(a['bot'] in (b.get('id'), b.get('name')) for b in p['bots']):
+            names = '、'.join(str(b.get('id')) for b in p['bots'])
+            fail('not_found', f'设备 {a["device"]} 的项目 {a["film"]} 里没有 bot「{a["bot"]}」（有：{names}）',
+                 fix=f'mashu devices 查看能发的设备和地址', exit_code=EXIT_NOT_FOUND)
         if a['num'] is not None and p.get('sessions') and a['num'] not in p['sessions']:
             avail = remote_addresses(cache, only=a['device'])
             fail('not_found', f'设备 {a["device"]} 的项目 {a["film"]} 没有在跑的 #{a["num"]}（在跑的：'
@@ -6581,7 +7088,7 @@ def remote_self_addr(cam, me):
     elif cam['role'] == 'assistant':
         rest = 'boss'
     elif cam['role'] == 'producer':
-        rest = cam['film_id']
+        rest = cam['film_id'] if cam_bot(cam) == MAIN_BOT else f'{cam["film_id"]}/{cam_bot(cam)}'
     elif cam['role'] == 'crew':
         rest = f'{cam["film_id"]}#{seq_num(cam["seq_key"])}'
     else:
@@ -6593,7 +7100,7 @@ def _remote_sender(cam):
     if not cam:
         return dict(role='executive')
     return dict(camera_id=cam['id'], role=cam['role'], film_id=cam.get('film_id'), seq_key=cam.get('seq_key'),
-                name=cam.get('name'))
+                name=cam.get('name'), **({'bot': cam_bot(cam)} if cam['role'] == 'producer' else {}))
 
 
 def remote_enqueue(to_addr, from_addr, mt, body, cam, reply_to=''):
@@ -6691,6 +7198,12 @@ def _remote_dest_local(conn, rm, me, to_addr):
             return dict(mode='crew', film_id=f['id'], seq_key=sq['key']), ''
         except ValueError:
             return dict(mode='report', holder='producer', film_id=f['id'], seq_key=None), f'项目 {f["id"]} 没有 #{a["num"]}，转给子脑'
+    if a['kind'] == 'bot':
+        b = find_bot(conn, f['id'], a.get('bot'))
+        if b:
+            return dict(mode='report', holder='producer', film_id=f['id'], seq_key=None, bot=b['id']), ''
+        return (dict(mode='report', holder='producer', film_id=f['id'], seq_key=None),
+                f'项目 {f["id"]} 里没有 bot「{a.get("bot")}」，转给默认 bot')
     return dict(mode='report', holder='producer', film_id=f['id'], seq_key=None), ''
 
 
@@ -6699,7 +7212,7 @@ def _remote_dest_sender(sender):
     if role == 'crew' and sender.get('film_id') and sender.get('seq_key'):
         return dict(mode='crew', film_id=sender['film_id'], seq_key=sender['seq_key'])
     if role == 'producer' and sender.get('film_id'):
-        return dict(mode='report', holder='producer', film_id=sender['film_id'], seq_key=None)
+        return dict(mode='report', holder='producer', film_id=sender['film_id'], seq_key=None, bot=sender.get('bot'))
     if role == 'assistant':
         return dict(mode='report', holder='assistant', film_id=None, seq_key=None)
     return dict(mode='report', holder='executive', film_id=None, seq_key=None)
@@ -6770,7 +7283,7 @@ def remote_land_one(conn, rm, store, me, row):
                           from_device=st.get('from_device') or '', account=st.get('account') or '', type=typ))
     r = create_report(conn, kind, None, dest['film_id'], dest['seq_key'], text, summary=f'[跨设备·{src}] {label}：{first}'[:80],
                       holder=holder, meta=meta, msg_type=mt, to_addr=row['to_addr'] or None,
-                      dedupe_key=f'xdev:{row["msg_id"]}', auto_supersede=False)
+                      dedupe_key=f'xdev:{row["msg_id"]}', auto_supersede=False, bot=dest.get('bot'))
     return f'r{r["id"]}', why, True
 
 
@@ -6934,10 +7447,21 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
                                       cam=active_crew(conn, nf['id'], nk), was_archived=was_arch)
         return dict(route='note', addr=dest['addr'], film_id=dest['film_id'], seq_key=dest['seq_key'],
                     message_id=mid, msg_type=msg_type or 'fyi')
+    if route == 'bot':
+        _, bch, btgt = producer_route(conn, dest['film_id'], bot=dest['bot'])
+        if cam and cam['role'] == 'producer':
+            me = bot_of_cam(conn, cam) or dict(name=cam['name'])
+            body = f'[来自 bot「{me["name"]}」 · 回复用 mashu send {bot_addr(me)} "…"]\n{text}'
+            sender = 'producer'
+        else:
+            body, sender = text, ('assistant' if cam else 'executive')
+        mid = post(conn, sender, bch, 'memo' if cam else 'chat', body, target=btgt, camera=cam)
+        return dict(route='bot', addr=dest['addr'], film_id=dest['film_id'], film_title=dest['film']['title'],
+                    bot=dest['bot'], bot_name=dest['bot_name'], message_id=mid, msg_type=msg_type or 'fyi')
     if route == 'memo':
         sender = 'assistant' if cam else 'executive'
-        mid = post(conn, sender, dest['film_id'], 'memo' if cam else 'chat', text,
-                   target=f'producer:{dest["film_id"]}', camera=cam)
+        _, mch, mtgt = producer_route(conn, dest['film_id'], bot=dest.get('bot'))
+        mid = post(conn, sender, mch, 'memo' if cam else 'chat', text, target=mtgt, camera=cam)
         return dict(route='memo', addr=dest['addr'], film_id=dest['film_id'], film_title=dest['film']['title'],
                     message_id=mid, msg_type=msg_type or 'fyi')
     # route == 'report'
@@ -7197,7 +7721,7 @@ def collect_inbox(conn, cam, include_all=False, mark_fyi_read=False):
                 and now - (r['holder_since'] or r['created_at'] or now) >= remind_sec)
 
     if role == 'producer':
-        direct = open_reports(conn, 'producer', cam['film_id'])
+        direct = open_reports(conn, 'producer', cam['film_id'], cam_bot(cam))
         for r in direct:
             auto_c = False
             if mark_fyi_read and infer_msg_type(r) in ('fyi', 'done') and r['kind'] not in MUST_PASS:
@@ -7209,7 +7733,7 @@ def collect_inbox(conn, cam, include_all=False, mark_fyi_read=False):
             seen_ids.add(r['id'])
         # 发给用户的挂久卡 / 已过时卡也回到发卡子脑 inbox 提醒处理（只能真人处理的未过时卡不再打扰子脑）
         for r in open_reports(conn, 'executive', cam['film_id']):
-            if r['id'] in seen_ids:
+            if r['id'] in seen_ids or report_bot(conn, r) != cam_bot(cam):
                 continue
             rem = _is_reminded(r) and not is_human_only_card(r)
             sr = evaluate_stale(conn, r)
@@ -7312,11 +7836,24 @@ def me_data(conn, cam):
         can_send = ['user（用户）', 'up（用户）', '<项目id>（任意项目子脑）', '<项目id>#<编号>（任意项目执行者）']
     else:
         can_send = ['<项目id>（任意项目子脑）', '<项目id>#<编号>（任意项目执行者）']
+    bot_info = None
+    if f and role in ('producer', 'crew'):          # #58：项目里有多个 bot 时说清自己属于哪个，能发给哪些
+        bs = bots_of(conn, f['id'])
+        if len(bs) > 1:
+            mine = next((b for b in bs if b['id'] == (cam_bot(cam) if role == 'producer' else seq_bot(conn, f['id'], cam.get('seq_key')))), None)
+            if mine:
+                bot_info = dict(id=mine['id'], name=mine['name'], is_default=mine['is_default'])
+            if role == 'crew':
+                can_send[0] = f'up（所属 bot「{mine["name"]}」）' if mine else can_send[0]
+                can_send[1] = f'lead（所属 bot「{mine["name"]}」）' if mine else can_send[1]
+            else:
+                can_send += [f'{bot_addr(b)}（同项目的 bot）' for b in bs if b['id'] != (mine or {}).get('id')]
     ib = collect_inbox(conn, cam, include_all=False, mark_fyi_read=False)
     open_items = [x for x in ib['items'] if x['status'] == 'open']
     stale_cnt = sum(1 for x in open_items if x['stale_reason'])
     rem_cnt = sum(1 for x in open_items if x['reminded'])
     return dict(
+        bot=bot_info,
         role=role,
         role_label=LEVEL_LABEL.get(role, role),
         name=cam['name'] if cam else '用户',
@@ -7617,7 +8154,7 @@ def notify_post_done_activity(conn, f, key, *, reason='', actor='', cam=None, wa
     ov_desc = '、'.join(f'#{seq_num(ok)}（{ow}）' for ok, ow, _ in overlaps)
     p_msg = (f'[收尾后追加中] {lbl} 原已完成/归档，现{why_txt}，状态已标为「收尾后追加中」。'
              + (f'与在跑功能 {ov_desc} 范围重叠，已同步提醒对方，请核对 .mashu/codex.md 分工避免撞车。' if overlaps else ''))
-    post(conn, 'system', f['id'], 'notice', p_msg, target=f'producer:{f["id"]}')
+    post_to_producer(conn, 'system', f['id'], 'notice', p_msg, key=key)
     if overlaps:
         board_post(f, '调度器', f'#{num} 已完成/归档后进入「收尾后追加中」（{why_txt}），与 {ov_desc} 范围重叠，请注意协调。')
     for ok, ow, oc in overlaps:
@@ -9383,13 +9920,30 @@ TERM_PROMPT_HEADS = ('Do you want to', 'Would you like to', 'Do you trust', 'Tru
                      'Is this a project', 'Do you approve', 'Allow external', 'Allow Claude to')
 _TERM_OPT_RE = re.compile(r'^\s*([❯›>]\s*)?(\d{1,2})[.)]\s+(\S.*?)\s*$')
 _TERM_FOOT_RE = re.compile(r'Esc to (cancel|exit)|Enter to (confirm|select)|arrow keys', re.I)
+_TERM_BOX_EDGE_RE = re.compile(r'^[│┃] ?(.*?) ?[│┃]\s*$')       # 带边框的确认框：第 0 列和行尾都是竖线才去边（命令里的 │ 不动）
+# 工具框的标题行（框上边线的下一行）：只认已知的工具名，认不出的框不给按钮（#36 安全复核第四轮）。新版 CLI 换了标题就加在这里
+_TERM_TOOL_TITLE_RE = re.compile(r'^ ?(Bash command|Edit file|Create file|Write file|Write|Read file|Read|Fetch|Web Search|Tool use|Edit notebook|Notebook edit)\s*$')
+_TERM_BOX_RULE_RE = re.compile(r'^[\s╭╮╰╯┌┐└┘├┤─━┄═]*$')     # 纯边框的横线，不算内容
 _term_seen = {}       # 机位 id -> 已出卡（或已被用户静默）的提示签名：提示没变就不重复出卡
-_term_pending = {}    # 机位 id -> (签名, 时间)：刚替用户按了键，两秒后复查窗格
+_term_pending = {}    # 机位 id -> (签名, 时间, 按键前的屏幕)：刚替用户按了键，两秒后复查窗格
+
+
+def _term_indent(l):
+    return len(l) - len(l.lstrip())
 
 
 def parse_terminal_prompt(text):
-    """在窗格末尾找交互式选择框。返回 None 或 dict(sig, block, options=[{n, label}])。"""
-    lines = [l.rstrip() for l in str(text or '').splitlines() if l.strip()][-30:]
+    """在窗格末尾找交互式选择框。返回 None 或 dict(sig, block, tail, options=[{n, label}], blind)。
+    指纹覆盖整个工具框：从框的上边线（横线，下一行是顶格的工具名「Bash command」）到选项和底部提示，
+    一行不截——换了命令就是另一件事，旧卡不能替它按键（#36 安全评审第 1 条及两轮复核）。
+    找不到框的上边线（命令太长、开头滚出屏幕，或者不是工具框）时 blind=True、options 为空：
+    卡片只提醒去终端看，不给可点的按钮（信任框、导入框例外：它们没有命令，内容全在问句以下）。"""
+    full = [((m.group(1) if (m := _TERM_BOX_EDGE_RE.match(l)) else l)).rstrip() for l in str(text or '').splitlines()]
+    at = [i for i, l in enumerate(full) if l.strip()]          # 非空行在 full 里的位置（指纹要连空行和缩进一起算）
+    raw = [full[i] for i in at]
+    is_rule = [bool(_TERM_BOX_RULE_RE.match(l)) for l in raw]
+    pos = [i for i, r in enumerate(is_rule) if not r]          # 内容行在 raw 里的位置
+    lines = [raw[i] for i in pos]
     end = next((i for i in range(len(lines) - 1, -1, -1) if _TERM_OPT_RE.match(lines[i])), None)
     if end is None:
         return None
@@ -9399,8 +9953,13 @@ def parse_terminal_prompt(text):
     opts = [_TERM_OPT_RE.match(l) for l in lines[start:end + 1]]
     if [int(m.group(2)) for m in opts] != list(range(1, len(opts) + 1)):
         return None
-    # 取离选项最远的标题句：「Allow external CLAUDE.md file imports?」这类总标题在问句上面
-    heads = [i for i in range(start - 1, max(-1, start - 12), -1) if any(h in lines[i] for h in TERM_PROMPT_HEADS)]
+    # 框的上边线：选项上方最近的一条横线，且紧接着的下一行顶格（缩进 ≤1）。命令里的「════」或折行出来的「────」
+    # 下一行是缩进 3 格的命令正文，不算上边线。
+    top = next((r for r in range(pos[start] - 1, -1, -1)
+                if is_rule[r] and r + 1 < len(raw) and _TERM_TOOL_TITLE_RE.match(raw[r + 1])), None)
+    lo = 0 if top is None else next(i for i, p_ in enumerate(pos) if p_ > top)
+    # 标题句只在框内找；取离选项最远的（「Allow external CLAUDE.md file imports?」这类总标题在问句上面）
+    heads = [i for i in range(start - 1, max(lo - 1, start - 12), -1) if any(h in lines[i] for h in TERM_PROMPT_HEADS)]
     if not heads:
         return None
     head = heads[-1]
@@ -9408,11 +9967,20 @@ def parse_terminal_prompt(text):
     selected = any(m.group(1) for m in opts)
     if not (footer or selected):
         return None
-    block = lines[head:end + 3]
-    if len(block) > 10:
-        block = block[:1] + block[-9:]
-    sig = hashlib.sha1('\n'.join(re.sub(r'\s+', ' ', l) for l in block).encode()).hexdigest()[:12]
-    return dict(sig=sig, block=block, options=[dict(n=int(m.group(2)), label=m.group(3)[:60]) for m in opts])
+    last = max([i for i in range(end + 1, min(end + 3, len(lines))) if _TERM_FOOT_RE.search(lines[i])], default=end)
+    tail = lines[head:last + 1]
+    body = lines[lo:last + 1]                                   # 框内全部内容行：卡片正文
+    # 指纹：框内所有原始行（含命令里的横线、空行和缩进），不截、不压空白——Python 缩进不同就是不同的命令
+    span = full[(at[top] + 1 if top is not None else 0):at[pos[last]] + 1]
+    sig = hashlib.sha1('\n'.join(span).encode()).hexdigest()[:12]
+    # 没有上边线时只放行信任框 / 导入框：标题行本身顶格并且就是它们的标记句（命令正文缩进 3 格，冒充不了）
+    known = _term_indent(lines[head]) <= 1 and any(m in lines[head] for m in (*TRUST_MARKERS, IMPORT_PROMPT))
+    blind = (top is None and not known) or len(body) > 40       # 正文放不下就不给按钮：卡上必须看得到全部内容
+    shown = body if len(body) <= 40 else body[:20] + [f'  …（中间省略 {len(body) - 30} 行）'] + body[-10:]
+    if blind:
+        shown = ['（这个确认框没法完整显示在卡片上（开头滚出屏幕或内容太长）。为了不批错命令，这张卡不给按钮，请到终端确认。）'] + shown
+    return dict(sig=sig, block=shown, tail=tail, blind=blind,
+                options=[] if blind else [dict(n=int(m.group(2)), label=m.group(3)[:60]) for m in opts])
 
 
 def terminal_prompts_now(conn, alive):
@@ -9426,7 +9994,7 @@ def terminal_prompts_now(conn, alive):
         if not p:
             continue
         auto_done = (c['pane'], 'trust') in _dialog_done or (c['pane'], 'import') in _dialog_done
-        if auto_done and any(m in '\n'.join(p['block']) for m in (*TRUST_MARKERS, IMPORT_PROMPT)):
+        if auto_done and any(m in '\n'.join(p['tail']) for m in (*TRUST_MARKERS, IMPORT_PROMPT)):
             continue
         found[c['id']] = dict(p, camera=c)
     return found
@@ -9469,12 +10037,13 @@ def terminal_prompt_tick(conn, alive):
     for cid in list(_term_seen):
         if cid not in found or found[cid]['sig'] != _term_seen[cid]:
             _term_seen.pop(cid, None)
-    for cid, (sig, ts) in list(_term_pending.items()):
+    for cid, (sig, ts, before) in list(_term_pending.items()):
         if now - ts < 2:
             continue
         _term_pending.pop(cid, None)
         cur = found.get(cid)
-        if cur and cur['sig'] == sig:
+        # 指纹没变且屏幕也没变，才算「按键未生效」；屏幕变了说明按键已经生效，又冒出来的同样提示是新的一张（#36 安全评审第 3 条）
+        if cur and cur['sig'] == sig and screen(cur['camera']['pane']) == before:
             c = cur['camera']
             _term_seen.pop(cid, None)          # 下一拍按新的一张卡重新提醒
             event(conn, c['film_id'], c['seq_key'], f'warn|「{c["name"]}」终端提示：按键未生效，请到终端看一眼')
@@ -9487,25 +10056,32 @@ def terminal_prompt_tick(conn, alive):
 
 
 def answer_terminal(conn, r, text):
-    """用户在网页点了终端选择框的一个选项：核对窗格还是同一个提示，再把对应数字送进去。"""
+    """用户在网页点了终端选择框的一个选项：先抢占这张卡（按条件更新，只有还开着的那次能拿到），
+    抢到了再核对窗格还是同一个提示（指纹含命令），然后才把对应数字送进去。
+    两个标签页或两个网关用户同时点，只有一个会发键（#36 安全评审第 2 条）。"""
     tp = terminal_card_meta(r)
     want = str(text or '').strip()
     opt = next((o for o in tp.get('options') or [] if o.get('text') == want), None)
     if not opt:
         raise ValueError('这个选项不在终端提示里了，刷新页面看看最新的卡片')
+    won = conn.execute('UPDATE reports SET status="answered", answer=?, answered_by="executive", closed_at=? '
+                       'WHERE id=? AND status="open"', (want, time.time(), r['id'])).rowcount
+    conn.commit()
+    if not won:
+        raise ValueError('这张卡已经有人处理了，刷新页面看看最新的卡片')
     c = camera(conn, tp['camera_id'])
-    cur = None
+    cur, before = None, ''
     if c and c['state'] in LIVE and c['pane'] and c['pane'] in alive_panes():
-        p = parse_terminal_prompt(screen(c['pane']))
+        before = screen(c['pane'])
+        p = parse_terminal_prompt(before)
         cur = p if p and p['sig'] == tp['sig'] else None
     if not cur:
         close_report(conn, r['id'], '终端提示已变化或会话已结束，卡片结案', 'system', status='closed')
         raise ValueError('终端提示已经变了或会话已结束，卡片已结案')
     tmux('send-keys', '-t', c['pane'], opt['key'], check=False)
-    close_report(conn, r['id'], want, 'executive', status='answered')
     add_route(conn, r['id'], action='answer', who='用户', level='executive', note=f'终端：{want}')
     audit(conn, 'executive', 'terminal-answer', r['film_id'], r['seq_key'], f'#{r["id"]} {camera_title(conn, c)}：{want}'[:300])
-    _term_pending[c['id']] = (tp['sig'], time.time())
+    _term_pending[c['id']] = (tp['sig'], time.time(), before)
     return report(conn, r['id'])
 
 
@@ -9580,7 +10156,8 @@ def login_restart(conn, c, title, err_text):
     if c['role'] not in ('crew', 'producer') or not c['film_id']:
         return False
     recent = one(conn, 'SELECT COUNT(*) AS n FROM cameras WHERE ended_reason="login-expired" AND role=? AND film_id=? '
-                       'AND IFNULL(seq_key,"")=? AND updated>?', c['role'], c['film_id'], c['seq_key'] or '', time.time() - 1800)
+                       'AND IFNULL(seq_key,"")=? AND (role<>"producer" OR IFNULL(bot,"main")=?) AND updated>?',
+                 c['role'], c['film_id'], c['seq_key'] or '', cam_bot(c) or MAIN_BOT, time.time() - 1800)
     if recent['n'] >= LOGIN_RESTART_MAX:
         return False
     f = film(conn, c['film_id'])
@@ -9599,8 +10176,8 @@ def login_restart(conn, c, title, err_text):
     if c['role'] == 'crew':
         request_crew(conn, f, key, tip if sid else continue_prompt(f, key, tip), resume_sid=sid, last_from='health')
     else:
-        create_camera(conn, 'producer', c['film_id'], None, tip if sid else producer_prompt(f, tip), resume_sid=sid,
-                      last_from='health')
+        create_camera(conn, 'producer', c['film_id'], None, tip if sid else producer_prompt(f, tip, bot_of_cam(conn, c)),
+                      resume_sid=sid, last_from='health', bot=cam_bot(c))
     event(conn, c['film_id'], key, f'「{title}」登录过期，已自动重开会话（{"接回原对话" if sid else "原对话接不回，重新开始"}）')
     return True
 
@@ -9692,9 +10269,9 @@ def auto_resume_lost(conn, cams):
                 continue
             target = f'crew:{c["film_id"]}/{c["seq_key"]}'
         elif c['role'] == 'producer':
-            if crash_looping(conn, 'producer', c['film_id']):
+            if crash_looping(conn, 'producer', c['film_id'], bot=cam_bot(c)):
                 continue
-            target = f'producer:{c["film_id"]}'
+            target = target_of(c)
         else:
             continue
         post(conn, 'system', channel_of(c), 'notice', '你的会话刚才意外退出（多半是网络或 API 中断），已自动恢复。'
@@ -9756,7 +10333,8 @@ def handle_wrap(conn, c):
     if not ctx_wrap and not parked:
         pending_src = one(conn, 'SELECT id FROM reports WHERE status="open" AND source_camera=? AND kind NOT IN '
                                 '("tell","report","stage-done","sequence-done") LIMIT 1', c['id'])
-        holding = c['role'] in ('producer', 'assistant') and open_reports(conn, c['role'], c['film_id'] if c['role'] == 'producer' else None)
+        holding = c['role'] in ('producer', 'assistant') and open_reports(conn, c['role'], c['film_id'] if c['role'] == 'producer' else None,
+                                                                           cam_bot(c) if c['role'] == 'producer' else None)
         if pending_src or holding:
             return
     reason = c['wrap_reason'] or ''
@@ -10181,7 +10759,7 @@ def delivery_text(conn, m):
     if m['sender'] == 'producer':
         who = '麻薯 · 子脑'
     if m['kind'] == 'memo':
-        return f'[主脑 · 指示] {m["text"]}'
+        return m['text'] if m['sender'] == 'producer' else f'[主脑 · 指示] {m["text"]}'
     if m['kind'] == 'note':
         return f'[{who} · 补充指令] {m["text"]}'
     if m['sender'] == 'executive' and m['target'].startswith('crew:'):
@@ -10260,7 +10838,8 @@ def deliver(conn):
         if t == 'assistant':
             c = active_assistant(conn)
         elif t.startswith('producer:'):
-            c = active_producer(conn, t.split(':', 1)[1])
+            pf, _, pb = t.split(':', 1)[1].partition('@')
+            c = active_producer(conn, pf, channel_bot_id(conn, pf, pb or None))
         else:
             film_id, _, key = t.split(':', 1)[1].partition('/')
             c = active_crew(conn, film_id, key)
@@ -10304,10 +10883,17 @@ def deliver(conn):
         if t == 'assistant':
             continue  # ensure_assistant 负责
         if t.startswith('producer:'):
-            f = film(conn, t.split(':', 1)[1])
+            pf, _, pb = t.split(':', 1)[1].partition('@')
+            f = film(conn, pf)
             if not f:
                 continue
-            create_camera(conn, 'producer', f['id'], None, producer_prompt(f, extra), last_from=last_from)
+            bot = find_bot(conn, f['id'], channel_bot_id(conn, f['id'], pb or None))
+            if not bot:        # 这个 bot 已经被删：消息转给默认 bot，不丢
+                bot = default_bot(conn, f['id'])
+                conn.executemany('UPDATE messages SET target=? WHERE id=?', [(bot_target(f['id'], bot['id']), m['id']) for m in msgs])
+                conn.commit()
+                continue
+            create_camera(conn, 'producer', f['id'], None, producer_prompt(f, extra, bot), last_from=last_from, bot=bot['id'])
         else:
             film_id, _, key = t.split(':', 1)[1].partition('/')
             f = film(conn, film_id)
@@ -10338,9 +10924,12 @@ def offduty_producers(conn, force_one=False):
     for c in rows(conn, 'SELECT * FROM cameras WHERE role="producer" AND state IN ("running","idle")'):
         if c['pane'] not in alive or c['last_stop'] < c['last_active'] or c['wrap_reason']:
             continue
-        if open_reports(conn, 'producer', c['film_id']):
+        if open_reports(conn, 'producer', c['film_id'], cam_bot(c)):
             continue
-        if one(conn, 'SELECT 1 x FROM messages WHERE delivered=0 AND target=?', f'producer:{c["film_id"]}'):
+        targets = {bot_target(c['film_id'], cam_bot(c))}
+        if cam_bot(c) == default_bot_id(conn, c['film_id']):
+            targets.add(f'producer:{c["film_id"]}')          # 没写 bot 的老目标也归默认 bot
+        if one(conn, f'SELECT 1 x FROM messages WHERE delivered=0 AND target IN ({",".join("?" * len(targets))})', *targets):
             continue
         f = film(conn, c['film_id'])
         idle_min = ((f or {}).get('producer') or {}).get('idle_minutes') or cfg('producer_idle_minutes')
@@ -10348,13 +10937,13 @@ def offduty_producers(conn, force_one=False):
         candidates.append((idle, c))
         if idle > idle_min * 60:
             end_camera(conn, c['id'], 'offduty', f'空闲超过 {idle_min:g} 分钟')
-            post(conn, 'system', c['film_id'], 'handover', f'—— 子脑停止 ——')
+            post(conn, 'system', channel_of(c), 'handover', f'—— {"子脑" if cam_bot(c) == MAIN_BOT else "bot"}停止 ——')
             candidates.pop()
     if force_one and candidates:
         idle, c = max(candidates, key=lambda x: x[0])
         if idle > 60:
             end_camera(conn, c['id'], 'offduty', '给其他项目让席位')
-            post(conn, 'system', c['film_id'], 'handover', f'—— 子脑停止（给其他项目让席位）——')
+            post(conn, 'system', channel_of(c), 'handover', f'—— {"子脑" if cam_bot(c) == MAIN_BOT else "bot"}停止（给其他项目让席位）——')
 
 
 
@@ -10867,7 +11456,7 @@ def launch_queue(conn):
             for other, why in confs:
                 text = f'#{seq_num(c["seq_key"])} 与 #{seq_num(other)} 并行，{why}。请子脑更新 .mashu/codex.md 的分工。'
                 board_post(f, '调度器', text)
-                post(conn, 'system', f['id'], 'notice', text, target=f'producer:{f["id"]}')
+                post_to_producer(conn, 'system', f['id'], 'notice', text, key=c['seq_key'])
         elif confs:
             board_post(f, '调度器', _kickoff_overlap_line(f, c['seq_key'], confs))     # #57：只写协作板一行，不发频道、不发子脑
         _launch_guard(conn, c)
@@ -10903,6 +11492,10 @@ def _overlap_pair_text(f, a_lbl, b_lbl, a_ref, b_ref, confs):
     return '\n'.join(lines)
 
 
+def _overlap_backlog_key(film_id, bot_id):
+    return f'overlap_backlog:{film_id}' + ('' if bot_id == MAIN_BOT else f':{bot_id}')
+
+
 def _overlap_notify(conn, f, pair_key, involved, text, files):
     """真冲突提醒：点对点发给当事执行者（peer_inbox）和子脑收件箱，不进项目频道、不弹给用户。"""
     for key in involved:
@@ -10910,18 +11503,21 @@ def _overlap_notify(conn, f, pair_key, involved, text, files):
         if cam:
             conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (cam['id'], text))
     conn.commit()
-    prod = active_producer(conn, f['id'])
-    if prod:
-        conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (prod['id'], text))
-        conn.commit()
-    else:      # 子脑不在线：攒着，下一拍有子脑时补上
-        bk = f'overlap_backlog:{f["id"]}'
-        try:
-            back = json.loads(meta_get(conn, bk) or '[]')
-        except ValueError:
-            back = []
-        back.append(text)
-        meta_set(conn, bk, json.dumps(back[-10:], ensure_ascii=False))
+    # #58：按涉及功能所属的 bot 分发（没有涉及功能 = 默认 bot）
+    bot_ids = list(dict.fromkeys(seq_bot(conn, f['id'], key) for key in involved)) or [default_bot_id(conn, f['id'])]
+    for bid in bot_ids:
+        prod = active_producer(conn, f['id'], bid)
+        if prod:
+            conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (prod['id'], text))
+            conn.commit()
+        else:      # 这个 bot 不在线：攒着，下一拍有它的会话时补上
+            bk = _overlap_backlog_key(f['id'], bid)
+            try:
+                back = json.loads(meta_get(conn, bk) or '[]')
+            except ValueError:
+                back = []
+            back.append(text)
+            meta_set(conn, bk, json.dumps(back[-10:], ensure_ascii=False))
     log_event(conn, 'overlap-conflict', level='warn', film=f['id'], pair=pair_key, involved=[str(k) for k in involved], files=files[:10])
 
 
@@ -10939,18 +11535,19 @@ def overlap_conflict_tick(conn, force=False):
         if not force and now - float(meta_get(conn, ck) or 0) < interval:
             continue
         meta_set(conn, ck, now)
-        bk = f'overlap_backlog:{f["id"]}'
-        prod = active_producer(conn, f['id'])
-        if prod:
-            try:
-                back = json.loads(meta_get(conn, bk) or '[]')
-            except ValueError:
-                back = []
-            if back:
-                for t in back:
-                    conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (prod['id'], t))
-                conn.commit()
-                meta_set(conn, bk, '[]')
+        for ob in bots_of(conn, f['id']):
+            bk = _overlap_backlog_key(f['id'], ob['id'])
+            prod = active_producer(conn, f['id'], ob['id'])
+            if prod:
+                try:
+                    back = json.loads(meta_get(conn, bk) or '[]')
+                except ValueError:
+                    back = []
+                if back:
+                    for t in back:
+                        conn.execute('INSERT INTO peer_inbox(camera_id, text) VALUES(?,?)', (prod['id'], t))
+                    conn.commit()
+                    meta_set(conn, bk, '[]')
         root = f['path']
         try:
             base = wtree.repo_branch(root)
@@ -11965,8 +12562,8 @@ def live_replies(conn):
 def camera_of_channel(conn, channel):
     if channel == 'assistant':
         return active_assistant(conn)
-    film_id, key = split_channel(channel)
-    return active_crew(conn, film_id, key) if key else active_producer(conn, film_id)
+    film_id, key, bot = parse_channel(channel)
+    return active_crew(conn, film_id, key) if key else active_producer(conn, film_id, channel_bot_id(conn, film_id, bot))
 
 
 def interrupt(conn, c, by='用户'):
@@ -12707,8 +13304,9 @@ def code_mode_of(conn, sid):
 def _channel_dummy_cam(channel):
     if channel == 'assistant':
         return dict(id=0, role='assistant', film_id=None, seq_key=None, resume_sid=None, claude_sid=None)
-    fid, key = split_channel(channel)
-    return dict(id=0, role='crew' if key else 'producer', film_id=fid, seq_key=key, resume_sid=None, claude_sid=None)
+    fid, key, bot = parse_channel(channel)
+    return dict(id=0, role='crew' if key else 'producer', film_id=fid, seq_key=key, resume_sid=None, claude_sid=None,
+                bot=bot if not key else None)
 
 
 def set_pref(conn, channel, defer=False, **kw):
@@ -13151,9 +13749,12 @@ def request_handoff(conn, c, by='用户'):
 def fresh_session(conn, channel, by='用户'):
     """直接新开一个会话：不带上一段对话、不读交接（执行者仍会看到功能状态文件）。在原窗格换，没在运行就排队启动。"""
     c = camera_of_channel(conn, channel)
-    film_id, key = split_channel(channel)
+    film_id, key, bot_ref = parse_channel(channel)
     f = require_film(conn, film_id) if film_id else None
     role = 'assistant' if channel == 'assistant' else ('crew' if key else 'producer')
+    bot_id = (c.get('bot') if c else None) or (channel_bot_id(conn, film_id, bot_ref) if role == 'producer' else None)
+    if role == 'producer' and not find_bot(conn, film_id, bot_id):
+        raise ValueError(f'项目 {film_id} 里没有 bot「{bot_id}」（可能已被删除）')
     if c and c['wrap_reason']:
         return f'「{c["name"]}」正在交接，等它换完再开'
     if c:
@@ -13166,10 +13767,11 @@ def fresh_session(conn, channel, by='用户'):
         prompt = (f'{tip}你是麻薯主脑。先读记忆索引 {MEMORY_INDEX}、手册 {KMAP / "references" / "roles" / "assistant.md"} 和 '
                   '`mashu status`，然后用两三句话报到：全局现状和你打算先做什么。')
     elif role == 'producer':
-        prompt = producer_prompt(f, f'{tip}先看本项目的状态总览，简短汇报现状。')
+        prompt = producer_prompt(f, f'{tip}先看本项目的状态总览，简短汇报现状。', find_bot(conn, film_id, bot_id))
     else:
         prompt = continue_prompt(f, key, tip)
-    new = create_camera(conn, role, film_id, key, prompt, name=c['name'] if c else None, quiet=True)
+    new = create_camera(conn, role, film_id, key, prompt, name=c['name'] if c else None, quiet=True,
+                        bot=bot_id if role == 'producer' else None)
     post(conn, 'system', channel, 'handover', f'—— {by}新开了一个会话：「{new["name"]}」从头开始，不带上一段对话 ——', camera=new)
     if c and c['pane'] and c['pane'] in alive_panes():
         launch(conn, new['id'], pane=c['pane'])
@@ -14065,9 +14667,10 @@ def env_camera(conn):
 AGENT_BINS = {'codex', 'agy', 'claude', 'opencode', '.opencode'}
 
 
-def agent_depth():
+def agent_depth(pid=None):
     """hook 进程往上数有几层 agent CLI（按进程名）。执行者在会话里再起 codex exec / agy -p 做实测时，
-    子会话继承了 MASHU_SESSION 和麻薯 hooks，它的 hook 上面就有两层 CLI。"""
+    子会话继承了 MASHU_SESSION 和麻薯 hooks，它的 hook 上面就有两层 CLI。
+    pid：从这个进程（含它自己）往上数；不写 = 从当前进程的父进程数（#58 网页接口按请求方进程查）。"""
     try:
         out = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,comm='], capture_output=True, text=True, timeout=3).stdout
     except Exception:
@@ -14078,7 +14681,7 @@ def agent_depth():
         if len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit():
             parent[int(parts[0])] = int(parts[1])
             name[int(parts[0])] = os.path.basename(parts[2].strip())
-    n, pid, seen = 0, os.getppid(), set()
+    n, pid, seen = 0, os.getppid() if pid is None else pid, set()
     while pid > 1 and pid in parent and pid not in seen:
         seen.add(pid)
         n += name.get(pid) in AGENT_BINS
@@ -14418,12 +15021,14 @@ def _post_camera_reply(conn, c, text, *, turn_source=None):
     # 上级递来的话，回复也送回上级（只往上送一层，不会循环）
     if c['role'] == 'crew' and c['last_from'] in ('producer', 'assistant'):
         f = film(conn, c['film_id'])
-        up = 'assistant' if c['last_from'] == 'assistant' else f'producer:{c["film_id"]}'
-        post(conn, 'crew', c['film_id'], 'forward', f'[{seq_label(f, c["seq_key"])} · {c["crew_role"]}「{c["name"]}」回复]\n{text}',
+        _, up_ch, up_tgt = producer_route(conn, c['film_id'], c['seq_key'])
+        up = 'assistant' if c['last_from'] == 'assistant' else up_tgt
+        post(conn, 'crew', c['film_id'] if c['last_from'] == 'assistant' else up_ch, 'forward', f'[{seq_label(f, c["seq_key"])} · {c["crew_role"]}「{c["name"]}」回复]\n{text}',
              target=up, camera=c)
     elif c['role'] == 'producer' and c['last_from'] == 'assistant':
         f = film(conn, c['film_id'])
-        post(conn, 'producer', c['film_id'], 'forward', f'[{f["title"]} 子脑回复]\n{text}',
+        bn = '' if cam_bot(c) == MAIN_BOT else f' · {(bot_of_cam(conn, c) or {}).get("name") or cam_bot(c)}'
+        post(conn, 'producer', channel_of(c), 'forward', f'[{f["title"]}{bn} 子脑回复]\n{text}',
              target='assistant', camera=c)
 
 
@@ -15003,9 +15608,9 @@ def session_context(conn, c):
     d = film_docs(f)
     if c['role'] == 'producer':
         return (f'[上下文恢复 · 子脑] 项目 {f["title"]}（{f["path"]}）\n项目说明：\n{head(d / "README.md", 5000)}\n\n'
-                f'{brain_profile("producer", f)[:2400]}\n{project_codex(f)[:2200]}\n{parallel_roster(conn, f)}\n'
-                + ('' if brainmem.paths(f['path'])['memory'].is_file() else f'项目笔记（节选）：\n{tail(d / "producer-notes.md", 1500)}\n\n')
-                + f'你手上的上报：{len(open_reports(conn, "producer", f["id"]))} 个（mashu reports）；项目状态：mashu status {f["id"]}'
+                f'{brain_profile("producer", f, cam_bot(c))[:2400]}\n{project_codex(f)[:2200]}\n{parallel_roster(conn, f)}\n'
+                + ('' if brainmem.paths(f['path'], cam_bot(c))['memory'].is_file() else f'项目笔记（节选）：\n{tail(d / "producer-notes.md", 1500)}\n\n')
+                + f'你手上的上报：{len(open_reports(conn, "producer", f["id"], cam_bot(c)))} 个（mashu reports）；项目状态：mashu status {f["id"]}'
                 + docs.routes(f['path']) + handoff_context(conn, c))
     work = set_dir(f, c['seq_key'])
     return ('[上下文恢复 · 执行者]\n' + status_text(f, c['seq_key'])
@@ -15966,7 +16571,7 @@ def status_data(conn, *, background=False):
         for r in rows(conn, 'SELECT channel, text FROM messages WHERE id IN '
                             '(SELECT MAX(id) FROM messages WHERE kind="reply" GROUP BY channel)')
     }
-    all_open_reports = rows(conn, 'SELECT id, film_id, seq_key, holder, kind, gate, confirm_stage, summary, holder_since, created_at '
+    all_open_reports = rows(conn, 'SELECT id, film_id, seq_key, holder, kind, gate, confirm_stage, summary, holder_since, created_at, bot '
                                   'FROM reports WHERE status="open" AND holder!="digest" ORDER BY id')
     all_waits = active_peer_waits(conn)
     waits_by_cam = {}
@@ -15987,6 +16592,8 @@ def status_data(conn, *, background=False):
         seqs = []
         acc = film_accounts(f)
         film_reports = [r for r in all_open_reports if r['film_id'] == f['id']]
+        f_bots = bots_of(conn, f['id'])
+        f_default = next((b['id'] for b in f_bots if b['is_default']), f_bots[0]['id'])
         for s in sequences(conn, f):
             data = seq_state(f, s['key'])
             crew = cam_view_bg(conn, active_crew(conn, f['id'], s['key']), alive)
@@ -16007,6 +16614,7 @@ def status_data(conn, *, background=False):
             cur = current_stage(data)
             seqs.append(dict(
                 key=s['key'], num=s.get('num'), title=(data or {}).get('title') or s.get('title') or s['key'],
+                bot=s.get('bot') or f_default,
                 account=feature_account(f, acc, s['key'], data),
                 stages=[x['status'] for x in (data or {}).get('stages', [])] or [None] * len(STAGES),
                 stage=dict(id=cur['id'], name=stage_def(data, cur['id'])['name'], plain=stage_def(data, cur['id'])['plain'],
@@ -16030,29 +16638,40 @@ def status_data(conn, *, background=False):
                 claims_extra=((data or {}).get('claims') or {}).get('extra') or [],
                 commits=[x[:8] for x in all_feature_commits(f, s['key'], deep=False)[:12]],
                 checks=[dict(stage=x['id'], **x['check_result']) for x in (data or {}).get('stages', []) if isinstance(x.get('check_result'), dict)]))
-        prod = cam_view_bg(conn, active_producer(conn, f['id']), alive)
-        p_waits = waits_by_cam.get(prod['id'], []) if prod else []
-        p_det, p_det_since = brain_detail(
-            'producer', prod,
-            [r for r in film_reports if r['holder'] == 'executive' and not r['seq_key']],
-            [r for r in film_reports if r['holder'] == 'executive'],
-            [r for r in film_reports if r['holder'] == 'producer'],
-            waits=p_waits,
-            qreason=qreasons.get(str(prod['id']), '') if prod else '',
-            live_entry=live_map.get(f['id']),
-            last_reply=last_replies.get(f['id'], ''),
-        )
-        if prod:
-            prod['detail'] = p_det
-            prod['detail_since'] = p_det_since
-            prod['waits'] = p_waits
+        bots_out = []
+        for b in f_bots:
+            bprod = cam_view_bg(conn, active_producer(conn, f['id'], b['id']), alive)
+            b_reports = [r for r in film_reports if (r.get('bot') or f_default) == b['id']]
+            b_chan = bot_channel(f['id'], b['id'])
+            b_waits = waits_by_cam.get(bprod['id'], []) if bprod else []
+            b_det, b_det_since = brain_detail(
+                'producer', bprod,
+                [r for r in b_reports if r['holder'] == 'executive' and not r['seq_key']],
+                [r for r in b_reports if r['holder'] == 'executive'],
+                [r for r in b_reports if r['holder'] == 'producer'],
+                waits=b_waits,
+                qreason=qreasons.get(str(bprod['id']), '') if bprod else '',
+                live_entry=live_map.get(b_chan),
+                last_reply=last_replies.get(b_chan, ''),
+            )
+            if bprod:
+                bprod['detail'] = b_det
+                bprod['detail_since'] = b_det_since
+                bprod['waits'] = b_waits
+            bots_out.append(dict(
+                id=b['id'], name=b['name'], scope_dirs=b['scope_dirs'], scope_text=b['scope_text'], purpose=b['purpose'],
+                is_default=b['is_default'], created_by=b['created_by'], channel=b_chan, producer=bprod,
+                detail=b_det, detail_since=b_det_since, waits=b_waits,
+                seqs=[x['key'] for x in seqs if x['bot'] == b['id']], reports=len(b_reports)))
+        dflt = next(x for x in bots_out if x['is_default'])
+        prod, p_det, p_det_since, p_waits = dflt['producer'], dflt['detail'], dflt['detail_since'], dflt['waits']
         sp = spend.get(f['id']) or {}
         fpb = film_playbook(f)
         out_films.append(dict(id=f['id'], title=f['title'], type=f['type'], path=f['path'], producer_name=f['producer_name'],
                               docs=str(film_docs(f)),
                               playbook=dict(name=fpb.get('name'), version=fpb.get('version'), based_on=fpb.get('based_on'),
                                             stages=[x['name'] for x in fpb.get('stages', [])]),
-                              producer=prod, detail=p_det, detail_since=p_det_since, waits=p_waits,
+                              producer=prod, detail=p_det, detail_since=p_det_since, waits=p_waits, bots=bots_out,
                               sequences=seqs, board=board_page(f)[0], max_stages=f.get('max_stages'),
                               accounts=acc and dict(accounts=[{k: a[k] for k in ('id', 'name', 'account', 'order')} for a in acc['accounts']],
                                                     workflows=acc['workflows'], default=acc['default']),
@@ -17862,7 +18481,7 @@ def _rollback_changes_summary(back_sha, new_sha, repo=None):
 
 def _deliver_release_msg(conn, film_id, text, report_id=None):
     if active_producer(conn, film_id):
-        post(conn, 'system', film_id, 'notice', text, target=f'producer:{film_id}', report_id=report_id)
+        post_to_producer(conn, 'system', film_id, 'notice', text, report_id=report_id)
     else:       # 子脑不在线：只进项目频道，不为一条通知拉起会话
         notice(conn, film_id, text)
 
@@ -18349,7 +18968,8 @@ def cmd_pitch(args):
     try:
         f, key, cam = pitch(conn, args.film, args.slug, args.brief, args.title, by=c, playbook=args.playbook, workflow=args.workflow,
                             touches=args.touches, plan=plan, account=args.account, workdir=args.workdir, exec_cfg=ex or None,
-                            budget=getattr(args, 'budget', None), worktree=getattr(args, 'worktree', False))
+                            budget=getattr(args, 'budget', None), worktree=getattr(args, 'worktree', False),
+                            bot=getattr(args, 'bot', None))
     except ValueError as exc:
         fail('pitch_failed', str(exc), fix='mashu help new-feature', exit_code=EXIT_ERR)
     if c:
@@ -18484,6 +19104,7 @@ def cmd_me(args):
         out_ok(d, as_json=True)
         return
     where = d['film']['title'] + f'[{d["film"]["id"]}]' if d['film'] else '全局'
+    where += f' · bot「{d["bot"]["name"]}」' if d.get('bot') else ''
     feat = f' #{d["feature"]["num"]} {d["feature"]["title"]}' if d['feature'] else ''
     lines = [
         f'你是：{d["role_label"]}「{d["name"]}」（{where}{feat}）',
@@ -18594,6 +19215,8 @@ def cmd_send(args):
         out_ok(payload, '已排入投递（没有在拍的执行者时会自动启动）', as_json=getattr(args, 'json', False))
     elif res['route'] == 'memo':
         out_ok(payload, f'已发给 {res["film_title"]} 子脑（没在运行会自动启动）', as_json=getattr(args, 'json', False))
+    elif res['route'] == 'bot':
+        out_ok(payload, f'已发给 {res["film_title"]} 的 bot「{res["bot_name"]}」（没在运行会自动启动）', as_json=getattr(args, 'json', False))
     else:
         r = res['report']
         sup_note = f'（已自动取代 {", ".join(f"#{i}" for i in res["superseded"])}）' if res.get('superseded') else ''
@@ -19040,6 +19663,126 @@ def cmd_schedule(args):
 SCHEDULE_FIX = 'mashu schedule add --id daily-check --when "weekdays 09:00" --to boss --prompt "…" [--precheck "命令"]'
 
 
+def bots_api(conn, data, peer_pid=None):
+    """网页 /api/bots（用户本人）：action = list | add | edit | remove | set-default。ValueError 的中文原因直接给用户看。
+    peer_pid：请求方进程（服务端按连接查到的）；它上面有 agent CLI 就拒绝改动 —— agent 读到网页令牌也不能用接口建 / 删 bot。"""
+    act = (data.get('action') or 'list').strip()
+    if act != 'list' and peer_pid and agent_depth(peer_pid) > 0:
+        raise ValueError('新建、改动、删除 bot 只能用户本人在网页上做：这个请求来自 agent 会话')
+    fid = data.get('film')
+    f = require_film(conn, fid)
+    ref = data.get('bot')
+    if act == 'add':
+        b = bot_add(conn, f['id'], data.get('name'), data.get('scope_dirs'), data.get('scope_text') or '', data.get('purpose') or '',
+                    by='用户（网页）', make_default=bool(data.get('default')))
+        return dict(bot=bot_view(conn, b, f['id']))
+    if act == 'edit':
+        b = bot_edit(conn, f['id'], ref, name=data.get('name'), scope_dirs=data.get('scope_dirs'), scope_text=data.get('scope_text'),
+                     purpose=data.get('purpose'), by='用户（网页）')
+        return dict(bot=bot_view(conn, b, f['id']))
+    if act == 'set-default':
+        return dict(bot=bot_view(conn, bot_set_default(conn, f['id'], ref, by='用户（网页）'), f['id']))
+    if act == 'remove':
+        return bot_remove(conn, f['id'], ref, to=data.get('to') or None, new_default=data.get('new_default') or None, by='用户（网页）')
+    if act == 'list':
+        return dict(bots=[bot_view(conn, b, f['id']) for b in bots_of(conn, f['id'])])
+    raise ValueError(f'不认识的操作：{act}')
+
+
+BOT_USER_ONLY = ('add', 'rename', 'edit', 'remove', 'set-default', 'migrate')
+
+
+def cmd_bot(args):
+    """#58 mashu bot list|show|propose（谁都能用）；add|rename|edit|remove|set-default|migrate 只有用户本人在终端（不在受管会话里）用，
+    网页走 /api/bots。agent 想加 bot 只能 propose：给用户发一张卡，用户自己去网页「+ 添加 bot」。"""
+    conn = db()
+    cam = caller(conn)
+    act = args.action
+    as_json = getattr(args, 'json', False)
+    if act in BOT_USER_ONLY and not cam and agent_depth() > 0:
+        fail('permission_denied', '新建、改动、删除 bot 只能用户本人做：这条命令是从 agent 会话里（去掉 MASHU_SESSION 也算）发起的',
+             fix='mashu bot propose <名字> --scope "负责范围" --purpose "一句话用途" --why "为什么要加"', exit_code=EXIT_RULE)
+    if act in BOT_USER_ONLY and cam:
+        fail('permission_denied', f'新建、改动、删除 bot 只能用户本人做（网页项目头的「+ 添加 bot」或用户自己在终端运行）；'
+             f'你是{LEVEL_LABEL.get(cam["role"], cam["role"])}，只能提议',
+             fix='mashu bot propose <名字> --scope "负责范围" --purpose "一句话用途" --why "为什么要加"', exit_code=EXIT_RULE)
+    if act == 'migrate':
+        res = migrate_bots(conn, dry=bool(getattr(args, 'dry_run', False)))
+        out_ok(res, ('预览：' if res['dry_run'] else '已迁移：') + f'{len(res["created"])}/{res["films"]} 个项目要新建默认 bot'
+               + (f'（{"、".join(res["created"])}）' if res['created'] else ''), as_json=as_json)
+        return
+    fid = getattr(args, 'film', None) or (cam['film_id'] if cam else None)
+    if not fid:
+        films_ = films(conn)
+        fid = films_[0]['id'] if len(films_) == 1 else None
+    f = film(conn, fid) if fid else None
+    if not f:
+        fail('usage_error', '要指明项目：--film <项目id>（受管会话里默认是自己的项目）', fix='mashu status', exit_code=EXIT_USAGE)
+    name = getattr(args, 'name', None)
+
+    def need_name():
+        if not name:
+            fail('usage_error', f'mashu bot {act} 要写 bot 名字', fix=f'mashu bot {act} <名字> --film {f["id"]}', exit_code=EXIT_USAGE)
+        return name
+
+    try:
+        if act == 'list':
+            views = [bot_view(conn, b, f['id']) for b in bots_of(conn, f['id'])]
+            lines = [f'{f["title"]}[{f["id"]}] 的 bot：'] + [
+                f'- {v["name"]}{"（默认）" if v["is_default"] else ""}  地址 {v["address"]}  功能 {v["features"]} 个  '
+                f'会话 {v["session"] or "休息"}' + (f'\n    范围：{bot_scope_text(find_bot(conn, f["id"], v["id"]))}' if v['scope_text'] or v['scope_dirs'] else '')
+                + (f'\n    用途：{v["purpose"]}' if v['purpose'] else '') for v in views]
+            out_ok(dict(film=f['id'], bots=views), '\n'.join(lines), as_json=as_json)
+        elif act == 'show':
+            b = find_bot(conn, f['id'], name)
+            if not b:
+                fail('not_found', f'项目 {f["id"]} 里没有 bot「{name}」', fix=f'mashu bot list --film {f["id"]}', exit_code=EXIT_NOT_FOUND)
+            v = bot_view(conn, b, f['id'])
+            out_ok(dict(film=f['id'], bot=v),
+                   '\n'.join(f'{k}：{v[k]}' for k in ('name', 'id', 'address', 'is_default', 'scope_dirs', 'scope_text', 'purpose', 'features', 'session', 'channel')),
+                   as_json=as_json)
+        elif act == 'propose':
+            need_name()
+            scope = _clean_bot_text(getattr(args, 'scope', '') or '', 600)
+            dirs = _clean_scope_dirs(getattr(args, 'dirs', '') or '')
+            purpose = _clean_bot_text(getattr(args, 'purpose', '') or '', 200)
+            why = _clean_bot_text(getattr(args, 'why', '') or '', 300)
+            text = (f'建议在 {f["title"]} 里加一个 bot「{_clean_bot_text(name, 40)}」。\n负责范围：{scope or "（未写）"}'
+                    + (f'；目录：{"、".join(dirs)}' if dirs else '') + f'\n用途：{purpose or "（未写）"}'
+                    + (f'\n理由：{why}' if why else '')
+                    + '\n\n新建 bot 只有你本人能做：觉得合适，到网页该项目的「+ 添加 bot」填一下（点下面的选项不会自动新建）。')
+            r = create_report(conn, 'ask', cam, f['id'], None, text, summary=f'提议新建 bot「{_clean_bot_text(name, 40)}」',
+                              options=['我去建', '不需要'], holder='executive', need='executive',
+                              meta=dict(human=True, bot_proposal=dict(name=_clean_bot_text(name, 40), scope_text=scope,
+                                                                     scope_dirs=dirs, purpose=purpose)),
+                              msg_type='ask', dedupe_key=f'bot-propose:{f["id"]}:{_clean_bot_text(name, 40).lower()}')
+            out_ok(dict(report=r['id'], film=f['id']), f'已把提议发给用户（#{r["id"]}）。用户自己在网页「+ 添加 bot」才会建，批准不会自动新建；'
+                   '现在结束本轮，批复会以「[批复 #… ]」发给你。', as_json=as_json)
+        elif act == 'add':
+            b = bot_add(conn, f['id'], need_name(), getattr(args, 'dirs', None), getattr(args, 'scope', '') or '',
+                        getattr(args, 'purpose', '') or '', make_default=bool(getattr(args, 'default', False)))
+            out_ok(dict(film=f['id'], bot=bot_view(conn, b, f['id'])), f'已建 bot「{b["name"]}」（{bot_addr(b)}）；有消息发给它时会自动启动会话', as_json=as_json)
+        elif act == 'rename':
+            new = getattr(args, 'new_name', None)
+            if not new:
+                fail('usage_error', 'mashu bot rename <旧名> <新名>', fix=f'mashu bot rename {name} <新名> --film {f["id"]}', exit_code=EXIT_USAGE)
+            b = bot_edit(conn, f['id'], need_name(), name=new)
+            out_ok(dict(film=f['id'], bot=bot_view(conn, b, f['id'])), f'已改名为「{b["name"]}」', as_json=as_json)
+        elif act == 'edit':
+            b = bot_edit(conn, f['id'], need_name(), name=getattr(args, 'rename', None), scope_dirs=getattr(args, 'dirs', None),
+                         scope_text=getattr(args, 'scope', None), purpose=getattr(args, 'purpose', None))
+            out_ok(dict(film=f['id'], bot=bot_view(conn, b, f['id'])), f'已更新 bot「{b["name"]}」', as_json=as_json)
+        elif act == 'set-default':
+            b = bot_set_default(conn, f['id'], need_name())
+            out_ok(dict(film=f['id'], bot=bot_view(conn, b, f['id'])), f'「{b["name"]}」现在是默认 bot', as_json=as_json)
+        elif act == 'remove':
+            res = bot_remove(conn, f['id'], need_name(), to=getattr(args, 'to', None), new_default=getattr(args, 'new_default', None))
+            out_ok(res, f'已删除 bot；名下功能 {res["moved_features"]} 个（未完成 {res["moved_open_features"]} 个）、待处理上报 {res["moved_reports"]} 张转给了「{res["to"]}」'
+                   + (f'；新的默认 bot：{res["new_default"]}' if res['new_default'] else ''), as_json=as_json)
+    except ValueError as exc:
+        fail('bot_failed', str(exc), fix=f'mashu bot list --film {f["id"]}', exit_code=EXIT_RULE)
+
+
 def cmd_brain(args):
     """#23 子脑的人格与记忆：status（位置、条数、健康检查、复盘任务）/ active（过去 N 小时有没有活动，复盘的 precheck 用）/ init。"""
     conn = db()
@@ -19055,15 +19798,17 @@ def cmd_brain(args):
             fail('no_activity', f'{f["title"]} 过去 {args.hours} 小时没有动静，跳过复盘', exit_code=EXIT_ERR)
         out_ok(dict(film=f['id'], activity=n), f'{f["title"]} 过去 {args.hours} 小时有 {n} 条动静', as_json=as_json)
         return
+    my_bot = bot_of_cam(conn, cam) if cam and cam['film_id'] == f['id'] else None      # #58 bot 会话看自己的人格与记忆
+    bid = my_bot['id'] if my_bot else None
     if args.action == 'init':
-        made = ensure_brain(f)
+        made = ensure_brain(f, my_bot)
         out_ok(dict(film=f['id'], created=[str(x) for x in made]),
                ('已建：' + '、'.join(str(x) for x in made)) if made else '人格和记忆都已存在', as_json=as_json)
         return
-    p = brainmem.paths(f['path'])
+    p = brainmem.paths(f['path'], bid)
     items = [x for x in brainmem.memory_items(p['memory'].read_text(errors='replace')) if '（还没有' not in x] if p['memory'].is_file() else []
-    warns = brainmem.lint(f['path'])
-    sid = brain_schedule_id(f)
+    warns = brainmem.lint(f['path'], bid)
+    sid = brain_schedule_id(f, bid)
     sv = next((schedule_view(conn, x) for x in schedules_all() if x['id'] == sid), None)
     data = dict(film=f['id'], soul=str(p['soul']), memory=str(p['memory']), items=len(items), cap=brainmem.INDEX_CAP,
                 warnings=warns, schedule=sv)
@@ -19125,9 +19870,9 @@ def context_parts(conn, cam):
                 add(key, label, ('\n\n' if first else '') + f'\n\n## {path.stem}（{path}）\n' + strip_frontmatter(path.read_text()), path)
                 first = False
         if cam['role'] == 'producer' and f:
-            mine = brainmem.render(f['path'])
+            mine = brainmem.render(f['path'], bot_id=cam_bot(cam))
             if mine:              # render = 人格段 + '\n\n' + 记忆段（缺哪个就没有哪段）
-                bp = brainmem.paths(f['path'])
+                bp = brainmem.paths(f['path'], cam_bot(cam))
                 cut = mine.find('## 你的记忆（')
                 soul, mem = (mine, '') if cut < 0 else (mine[:cut], mine[cut:])
                 lead = ('\n\n' if first else '') + '\n\n'
@@ -19500,7 +20245,7 @@ def cmd_reports(args):
     items = []
     blocks = []
     for r in open_reports(conn):
-        if level == 'producer' and (r['holder'] != 'producer' or r['film_id'] != c['film_id']):
+        if level == 'producer' and (r['holder'] != 'producer' or r['film_id'] != c['film_id'] or report_bot(conn, r) != cam_bot(c)):
             continue
         if level == 'assistant' and r['holder'] != 'assistant':
             continue
@@ -19982,6 +20727,9 @@ CMD_EXAMPLES = {
     'feature': ['mashu feature status', 'mashu feature set 1 已完成', 'mashu feature block --text "等外部审批"'],
     'handoff': ['mashu handoff --now "完成了什么" --next "下一步或无" --files "改了哪些文件" --docs "无文档变更"'],
     'finish': ['mashu finish --reason "完成"', 'mashu finish --reason "上下文交接"'],
+    'bot': ['mashu bot list', 'mashu bot show 网站 bot', 'mashu bot propose 网站 bot --scope "官网前后端" --purpose "维护官网" --why "官网的活越来越多"',
+            'mashu bot add 网站 bot --film mashu --scope "官网前后端" --dirs web,site（只有用户本人能用）',
+            'mashu bot remove 网站 bot --film mashu --to 默认（删默认 bot 要加 --new-default <名>）'],
     'brain': ['mashu brain status', 'mashu brain status mashu --json', 'mashu brain active mashu --hours 24', 'mashu brain init mashu'],
     'schedule': ['mashu schedule list',
                  'mashu schedule add --id triage --name "工作日早上分拣" --when "weekdays 09:00" --to mashu --prompt "看一遍收件箱和过时卡片" --precheck "git log --since=1.day --oneline | grep -q ."',
@@ -20154,6 +20902,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('--cli-account', help='执行者用模型池里哪个 Codex 号（cx-2…；要配 --cli codex，不写 = 自动选号）')
     s.add_argument('--model', help='执行者的模型（该 CLI 的模型名，mashu platforms 可查；不写 = 默认）')
     s.add_argument('--effort', choices=EFFORTS, help='执行者的思考程度（不写 = 默认）')
+    s.add_argument('--bot', help='挂在哪个 bot 名下（子脑 / 执行者开功能默认挂在自己的 bot 下；网页和终端默认挂默认 bot）')
     s.add_argument('--budget', help='功能合计 token 预算（含缓存读写，支持 4000万 / 40M / 40000000；不写从方案自动解析）')
     s.add_argument('--session-budget', help=argparse.SUPPRESS)   # 已取消单会话预算，参数仅为兼容旧命令，忽略
     s = add('playbook', aliases=['workflow'], help='工作流（可复用流程）')
@@ -20222,6 +20971,20 @@ def build_parser(include_selfiter=True):
     s.add_argument('--reason', help='freeze on：冻结原因；land --force-frozen：强行合回的原因')
     s.add_argument('--allow', nargs='*', help='freeze on：冻结期间放行的功能编号（追加到白名单）')
     s.add_argument('--force-frozen', action='store_true', help='冻结期间仍要合回（只限子脑 / 主脑，记事件）')
+    s = add('bot', help='工作区 bot（#58）：list / show / propose 谁都能用；add / rename / edit / remove / set-default / migrate 只有用户本人能用')
+    s.add_argument('action', choices=['list', 'show', 'propose', 'add', 'rename', 'edit', 'remove', 'set-default', 'migrate'])
+    s.add_argument('name', nargs='?', help='bot 名字（或 id）')
+    s.add_argument('new_name', nargs='?', help='rename 的新名字')
+    s.add_argument('--film', help='项目 id（受管会话里默认是自己的项目）')
+    s.add_argument('--scope', help='负责范围（文字说明）')
+    s.add_argument('--dirs', help='负责的目录，逗号分隔')
+    s.add_argument('--purpose', help='一句话用途')
+    s.add_argument('--why', help='propose：为什么要加这个 bot')
+    s.add_argument('--rename', help='edit：同时改名')
+    s.add_argument('--default', action='store_true', help='add：建好后设为默认 bot')
+    s.add_argument('--to', help='remove：名下功能转给哪个 bot（默认转给默认 bot）')
+    s.add_argument('--new-default', dest='new_default', help='remove：删默认 bot 时指定新的默认 bot')
+    s.add_argument('--dry-run', action='store_true', help='migrate：只预览')
     s = add('brain', help='子脑的人格与记忆：status / active / init（#23）')
     s.add_argument('action', nargs='?', default='status', choices=['status', 'active', 'init'])
     s.add_argument('project', nargs='?'); s.add_argument('--hours', type=int, default=24)
@@ -20434,7 +21197,7 @@ def main(argv=None):
         'stop': cmd_cut, 'restart': cmd_retake, 'note': cmd_note, 'memo': cmd_memo, 'say': cmd_say, 'ask': cmd_ask,
         'tell': cmd_tell, 'report': cmd_report, 'pass': cmd_pass, 'answer': cmd_answer, 'decide': cmd_decide, 'browser': cmd_browser,
         'finish': cmd_finish, 'handoff': cmd_handoff, 'reports': cmd_reports, 'priority': cmd_priority, 'feature': cmd_seq, 'tick': cmd_tick,
-        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'schedule': cmd_schedule, 'brain': cmd_brain, 'context': cmd_context, 'waive': cmd_waive, 'digest': cmd_digest,
+        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'schedule': cmd_schedule, 'brain': cmd_brain, 'bot': cmd_bot, 'context': cmd_context, 'waive': cmd_waive, 'digest': cmd_digest,
         'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills,
         'statusline': cmd_statusline, 'hook-prompt': cmd_hook_prompt, 'hook-stop': cmd_hook_stop, 'hook-notify': cmd_hook_notify,
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,
