@@ -1066,7 +1066,7 @@ def land_feature_worktree(f, key, data, outcome=None):
     except wtree.WorktreeError as e:
         fix = {
             'dirty': f'先在 {w["path"]} 里提交自己的改动（git commit -m "{feature_tag(f, key)} …" -- <文件>），{again}',
-            'conflict': f'在 {w["path"]} 里运行 git rebase {w.get("base") or "main"}，解决冲突（{", ".join(e.files[:8])}）后 git rebase --continue，{again}',
+            'conflict': f'在 {w["path"]} 里运行 git merge {w.get("base") or "main"}（不要 rebase），解决冲突（{", ".join(e.files[:8])}）后提交，{again}',
             'root_dirty': '主检出里有别人的未提交改动挡住了快进合并：mashu send up 请子脑处理',
             'locked': f'别的功能正在合回，稍等一两分钟{again}',
             'ff_failed': f'稍后{again}；连续失败就 mashu send up 请子脑看主检出',
