@@ -11,7 +11,7 @@
 
 > **main 冻结（2026-12-12 星期六 13:00 起，主脑定）：#36 独立安全评审出结论、这批（到 5f84681）发布上线前，只合 #36 安全评审第 1、2 条的修复。其他做完的功能停在自己的 worktree 里，不 land、不 finish 合回。**
 
-**解冻后待办**：①按顺序合回 #58 → #59（#53 的 75398df 已经被自动合进 main）；②把 main 冻结开关交给 #49 原执行者，清单见 `.mashu/features/49-done-land-guard/docs/followup-freeze-switch.md`。
+**解冻后待办**：①按顺序合回 #58 → #59（#53 的 75398df 已经被自动合进 main）；②文案断言改造（344 处，清单 `.mashu/features/59-test-suite-3min/docs/text-asserts.md`）以后按模块逐步做，暂不开功能；③把 main 冻结开关交给 #49 原执行者，清单见 `.mashu/features/49-done-land-guard/docs/followup-freeze-switch.md`。
 
 ## 在跑功能的分工（2026-12-12）
 
