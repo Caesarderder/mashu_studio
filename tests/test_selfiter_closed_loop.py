@@ -665,7 +665,12 @@ class TestRegressionScenes(LoopBase):
 class TestSourcesPlaceholderAndApi(LoopBase):
     def test_sources_placeholder_returns_empty_and_failures_do_not_break_material(self):
         import selfiter_sources
-        self.assertEqual(selfiter_sources.sections(self.conn, 0, ''), [])
+        secs = selfiter_sources.sections(self.conn, 0, '')     # #56 合回后是真实现：返回 [(优先级, 文字, 最大字数)]
+        self.assertIsInstance(secs, list)
+        for pri, txt, cap in secs:
+            self.assertIsInstance(pri, int)
+            self.assertTrue(txt.startswith('## '))
+            self.assertGreater(cap, 0)
         self.seed()
         with mock.patch.object(selfiter_sources, 'sections', side_effect=RuntimeError('boom')):
             text, active = selfiter.collect_material(self.conn)

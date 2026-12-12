@@ -72,6 +72,84 @@ async function api(path, body, timeoutMs = 0) {
     throw e;
   } finally { clearTimeout(timer); }
 }
+
+// ---------- 使用埋点（#56 自迭代覆盖面）：只记操作类型，不记输入框内容、聊天文字 ----------
+// 记什么：面板切换（view）、按钮的动作名（click）、前端报错（error）、超过 2 秒的 /api/*（slow）、同一处短时间连点（repeat）、
+// 搜索框到点开结果的秒数（search）。攒着，每 30 秒或页面隐藏时批量发到 /api/ui-events；发不出去就丢，不重试、不影响页面。
+const uiTrack = (() => {
+  const q = [];
+  const SKIP_DATA = new Set(['go', 'focus', 'path', 'ref', 'text', 'cam', 'id', 'film', 'ch', 'doc', 'sess', 'label', 'dkey', 'reveal', 'copy', 'process-ref', 'kick-note', 'reject-input', 'reply-input']);
+  let burst = { name: '', n: 0, t: 0, sent: false, ev: null }, searchAt = 0, lastInput = 0;
+  const clean = (t) => String(t || '').replace(/[^A-Za-z0-9_:./-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  const page = () => { try { return clean(view).slice(0, 24).toLowerCase(); } catch { return ''; } };
+  const remote = () => { try { return !!REMOTE; } catch { return false; } };
+  function add(type, name, value = 0) {
+    name = type === 'error' ? String(name || '').slice(0, 200) : clean(name);
+    if (!name || q.length >= 200) return;
+    q.push({ type, name, value: Math.round(value) || 0, page: page(), remote: remote() });
+  }
+  function flush() {
+    if (!q.length || typeof TOKEN === 'undefined') return;
+    const events = q.splice(0, 50);
+    try {
+      fetch('/api/ui-events', { method: 'POST', keepalive: true, headers: { 'X-Mashu-Token': TOKEN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ events }) }).catch(() => {});
+    } catch { /* 埋点不影响页面 */ }
+  }
+  function clickName(el) {
+    if (el.id) return `id:${el.id}`;
+    for (const a of el.attributes) {
+      if (!a.name.startsWith('data-')) continue;
+      const k = a.name.slice(5);
+      if (k === 'go') return `go:${a.value === MAIN ? 'main' : a.value.includes('/') ? 'feature' : 'project'}`;
+      return SKIP_DATA.has(k) || !/^[a-z][a-z0-9-]{0,23}$/.test(a.value) ? `data:${k}` : `data:${k}:${a.value}`;
+    }
+    const cls = [...el.classList].find((c) => /^[a-z][a-z0-9-]{0,30}$/.test(c));
+    return cls ? `${el.tagName.toLowerCase()}.${cls}` : el.tagName.toLowerCase();
+  }
+  document.addEventListener('click', (ev) => {
+    const el = ev.target instanceof Element ? ev.target.closest('button, a, [role="button"], summary, [data-go], [data-ch], [data-cam]') : null;
+    if (!el) return;
+    const name = clickName(el);
+    const now = Date.now();
+    if (burst.name === name && now - burst.t < 2000) {
+      burst.n += 1; burst.t = now;
+      if (burst.n === 3 && !burst.sent) { burst.sent = true; add('repeat', name, 3); burst.ev = q[q.length - 1]; }
+      else if (burst.ev) burst.ev.value = burst.n;
+    } else burst = { name, n: 1, t: now, sent: false, ev: null };
+    add('click', name);
+    if (searchAt && el.closest('#sideScroll') && el.closest('[data-go]')) { add('search', 'sidebar', (now - searchAt) / 1000); searchAt = 0; }
+  }, true);
+  document.addEventListener('input', (ev) => {
+    if (ev.target && ev.target.id === 'search') {                     // 只记「开始找」的时刻，不记输入了什么
+      const now = Date.now();
+      if (!searchAt || now - lastInput > 60000) searchAt = now;
+      lastInput = now;
+    }
+  }, true);
+  window.addEventListener('error', (ev) => {
+    const file = String(ev.filename || '').split('/').pop().split('?')[0];
+    add('error', `${ev.message || 'error'} @ ${file}:${ev.lineno || 0}`, 1);
+  });
+  window.addEventListener('unhandledrejection', (ev) => add('error', `unhandledrejection: ${(ev.reason && ev.reason.message) || ev.reason || ''}`, 1));
+  const rawFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const t0 = performance.now();
+    const p = rawFetch(input, init);
+    try {
+      const u = new URL(typeof input === 'string' ? input : input.url, location.href);
+      if (u.pathname.startsWith('/api/') && !['/api/ui-events', '/api/events'].includes(u.pathname)) {
+        p.then(() => { const ms = performance.now() - t0; if (ms >= 2000) add('slow', u.pathname, ms); }, () => {});
+      }
+    } catch { /* 地址解析失败就不记 */ }
+    return p;
+  };
+  setInterval(flush, 30000);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
+  window.addEventListener('pagehide', flush);
+  return (type, name, value) => add(type, name, value);
+})();
+
 function toast(text, action = null, label = '去处理') {
   let el = $('.toast');
   if (!el) { el = document.createElement('div'); el.className = 'toast'; document.body.appendChild(el); }
@@ -975,6 +1053,7 @@ function nextPending(afterId) {
 }
 function setView(v, noHash) {
   if (v === 'mail') v = 'chat';
+  uiTrack('view', v);
   const slot = slotOfView(v);
   layout = layoutActivate(layout, v);
   applyLayout({ noHash, pulseSlot: slot !== 'main' ? slot : null });

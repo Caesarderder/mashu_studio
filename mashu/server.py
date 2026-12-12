@@ -562,6 +562,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if not self.api_ok():
             return self.send_json({'error': 'forbidden'}, 403)
+        if url.path == '/api/ui-events':       # #56 网页使用埋点：只收白名单操作类型，不占全局锁，不进 status_data
+            return self._ui_events()
         if url.path == '/api/notes/file':
             return self._handle_notes_write(url)
         if url.path == '/api/notes/op':
@@ -701,6 +703,23 @@ class Handler(BaseHTTPRequestHandler):
             studio.log_event(studio.db(), 'error', level='error', where=f'POST {self.path.split("?")[0]}', err=f'{type(exc).__name__}: {exc}',
                              tb=traceback.format_exc()[-1500:])
             self.send_json({'error': f'{type(exc).__name__}: {exc}'}, 500)
+
+    def _ui_events(self):
+        import selfiter_sources
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+            if n > selfiter_sources.MAX_BODY:
+                self.close_connection = True
+                return self.send_json({'error': '埋点内容太大'}, 413)
+            payload = json.loads(self.rfile.read(n) or b'{}')
+            res = selfiter_sources.ingest_ui_events(studio.db(), payload, self.headers.get('User-Agent') or '')
+            return self.send_json(res)
+        except selfiter_sources.RateLimited as exc:
+            return self.send_json({'error': str(exc)}, 429)
+        except ValueError as exc:
+            return self.send_json({'error': str(exc)}, 400)
+        except Exception:
+            return self.send_json({'error': '埋点写入失败'}, 500)     # 埋点出什么错都不能影响页面，也不往错误日志里灌
 
     def route(self, conn, path, data):
         if path == '/api/send':
