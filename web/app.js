@@ -1098,7 +1098,7 @@ const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'ans
 let sideFilter = null;   // 只看某类
 function inFilter(k, f = sideFilter) { const x = FILTERS.find((y) => y[0] === f); return !x || !x[2] || x[2].includes(k); }
 // 侧栏功能排序：需要我 → 执行中 → 等后台 / 等会话回复 → 已完成 → 空闲（已归档另收进折叠组）
-const ST_RANK = { approve: 0, answer: 0, blocked: 1, relay: 2, busy: 2, followup: 2, close_pending: 3, queued: 3, waiting: 3, peer: 3, wait: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
+const ST_RANK = { approve: 0, answer: 0, blocked: 1, terminal: 1, relay: 2, busy: 2, followup: 2, close_pending: 3, queued: 3, waiting: 3, peer: 3, wait: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
 const unseenDone = (s) => s.seen === false && SEQ_ST[s.status] === 'done';   // 老服务没有 seen 字段时不显示小点
 function needOf(list) {
   if (!list.length) return null;

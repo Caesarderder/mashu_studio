@@ -82,11 +82,11 @@ AUTH_TIMEOUT = 10.0               # 登记了公钥的设备：连上后这么�
 CAP_MAIL, CAP_SIG = 'mail1', 'sig1'
 TOKEN_RX = re.compile(rb'window\.MASHU_TOKEN\s*=\s*"([A-Za-z0-9_\-]{8,200})"')
 # 与麻薯网页左栏（web/app.js 的 SEQ_ST / needOf / camState）同一套状态键，状态点颜色一致
-SEQ_ST = {'stuck': 'stuck', 'apierr': 'apierr', 'sign': 'answer', 'asking': 'relay', 'queued': 'queued',
+SEQ_ST = {'stuck': 'stuck', 'apierr': 'apierr', 'terminal': 'terminal', 'sign': 'answer', 'asking': 'relay', 'queued': 'queued',
           'shooting': 'busy', 'waiting': 'waiting', 'peer': 'peer', 'followup': 'followup',
           'close_pending': 'close_pending', 'idle': 'idle', 'blocked': 'blocked', 'wait': 'wait',
           'done': 'done', 'closed': 'done', 'archived': 'archived', 'stopped': 'off'}
-ST_RANK = {'approve': 0, 'answer': 0, 'blocked': 1, 'stuck': 1, 'apierr': 1, 'relay': 2, 'busy': 2, 'followup': 2,
+ST_RANK = {'approve': 0, 'answer': 0, 'blocked': 1, 'terminal': 1, 'stuck': 1, 'apierr': 1, 'relay': 2, 'busy': 2, 'followup': 2,
            'close_pending': 3, 'queued': 3, 'waiting': 3, 'peer': 3, 'wait': 3, 'done': 4, 'idle': 5, 'off': 6,
            'rest': 6, 'archived': 7}
 
