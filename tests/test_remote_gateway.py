@@ -738,3 +738,147 @@ class TotpRequiredRolesTest(unittest.TestCase):
         st, js, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'newbie', 'password': 'guest-password-1'})
         self.assertEqual((st, js['must_totp']), (200, True))
         self.assertEqual(c.req(BASE, 'POST', '/api/my/devices', {'name': 'newmac'})[0], 403)
+
+
+class GatewayStopTest(unittest.TestCase):
+    """#46 网关收到 SIGTERM 要及时退出：Python 3.12 起 asyncio 的 wait_closed() 会等所有连接结束，
+    空闲长连接、设备隧道、SSE 不断就一直等，线上 systemd 等满 90 秒才强杀。"""
+
+    def _spawn(self):
+        import json
+        import socket
+        import subprocess
+        import tempfile
+        from test_remote_gateway_harness import ROOT
+        d = tempfile.mkdtemp(prefix='gw46-')
+        s = socket.socket()
+        s.bind(('127.0.0.1', 0))
+        port = s.getsockname()[1]
+        s.close()
+        cfg = os.path.join(d, 'gw.json')
+        with open(cfg, 'w') as f:
+            json.dump({'base_domain': BASE, 'public_scheme': 'http', 'cookie_secure': False,
+                       'db_path': os.path.join(d, 'gw.db'), 'listen_port': port}, f)
+        env = dict(os.environ, PYTHONPATH=str(ROOT), MASHU_GW_PASSWORD=ADMIN_PW)
+        gw = [sys.executable, '-m', 'gateway', '--config', cfg]
+        out = subprocess.run(gw + ['init-admin', 'admin', '--password-env'], env=env, check=True,
+                             capture_output=True, text=True).stdout
+        secret = out.split('手动输入密钥」：')[1].split('\n')[1].replace(' ', '')
+        out = subprocess.run(gw + ['device-add', 'studio'], env=env, check=True, capture_output=True, text=True).stdout
+        code = out.split('register ')[1].split()[0]
+        p = subprocess.Popen(gw + ['serve'], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(lambda: (p.poll() is None and p.kill(), p.wait(), p.stdout.close()))
+        self.assertIn('监听', p.stdout.readline())
+        return p, port, secret, code
+
+    def _term(self, p):
+        import signal
+        import subprocess
+        import time
+        t0 = time.time()
+        p.send_signal(signal.SIGTERM)
+        try:
+            rc = p.wait(15)
+        except subprocess.TimeoutExpired:
+            rc = None
+        return rc, time.time() - t0
+
+    def test_sigterm_without_connections_exits_at_once(self):
+        p, _, _, _ = self._spawn()
+        rc, took = self._term(p)
+        self.assertEqual(rc, 0)
+        self.assertLess(took, 2)
+
+    def test_sigterm_with_tunnel_sse_and_idle_connection_exits_within_5s(self):
+        import http.client
+        from test_remote_gateway_harness import Client, FakeMashu, start_connector
+
+        p, port, secret, code = self._spawn()
+
+        class _Env:                                  # start_connector 只用到 port
+            pass
+        env = _Env()
+        env.port = port
+        c = Client(port)
+        st, js, _, _ = c.req(BASE, 'POST', '/device/register', {'code': code}, origin=False)
+        self.assertEqual(st, 200, js)
+        mashu = FakeMashu('studio')
+        self.addCleanup(mashu.stop)
+        conn, lt, _ = start_connector(env, js['key'], mashu)
+        self.addCleanup(lt.stop)
+        self.addCleanup(lambda: lt.run(conn.stop(), 5))
+        self.assertTrue(lt.run(asyncio.wait_for(conn.connected.wait(), 10)) is True)
+        st, js, _, _ = c.req(BASE, 'POST', '/auth/login', {'username': 'admin', 'password': ADMIN_PW,
+                                                           'totp': sec.totp(secret)})
+        self.assertEqual(st, 200, js)
+        st, js, _, _ = c.req(BASE, 'POST', '/api/devices/studio/open', {})
+        self.assertEqual(st, 200, js)
+        c.req(DEV, 'GET', js['url'].split(DEV, 1)[1])
+        # 挂一条 SSE（经设备隧道）+ 一条空闲 keep-alive 连接
+        r, sse = c.req(DEV, 'GET', '/api/events', raw=True)
+        self.assertEqual(r.status, 200)
+        self.assertIn(b'data:', r.read1(200))
+        idle = http.client.HTTPConnection('127.0.0.1', port, timeout=15)
+        idle.request('GET', '/', headers={'Host': BASE})
+        idle.getresponse().read()
+        rc, took = self._term(p)
+        sse.close()
+        idle.close()
+        self.assertEqual(rc, 0, f'网关没有在 15 秒内退出（{took:.1f}s）')
+        self.assertLess(took, 5)
+
+    def test_close_lets_inflight_request_finish_and_caps_slow_ones(self):
+        import time
+        from test_remote_gateway_harness import LoopThread
+        from gateway.httpd import Server, json_response
+
+        class App:
+            async def handle(self, req):
+                await asyncio.sleep(float(req.query.get('s', '0')))
+                return json_response({'ok': True})
+
+            def body_limit(self, req):
+                return 1024
+
+        lt = LoopThread()
+        self.addCleanup(lt.stop)
+        async def scenario(delay):
+            srv = await Server(App(), '127.0.0.1', 0).start()
+            reader, writer = await asyncio.open_connection('127.0.0.1', srv.port)
+            writer.write(f'GET /?s={delay} HTTP/1.1\r\nHost: x\r\n\r\n'.encode())
+            await writer.drain()
+            await asyncio.sleep(0.1)
+            t0 = time.monotonic()
+            closer = asyncio.ensure_future(srv.close(grace=1.5))
+            data = await asyncio.wait_for(reader.read(), 10)
+            await closer
+            writer.close()
+            return data, time.monotonic() - t0
+
+        # 在途的普通请求（0.5 秒）在收尾时间内正常回完，并告诉客户端不再复用连接
+        data, took = lt.run(scenario(0.5))
+        self.assertIn(b'200 OK', data)
+        self.assertIn(b'Connection: close', data)
+        self.assertLess(took, 1.5)
+        # 卡住的请求（60 秒）到收尾时间就被强断，close 最多 grace + 1.5 秒
+        data, took = lt.run(scenario(60), timeout=15)
+        self.assertNotIn(b'200 OK', data)
+        self.assertLess(took, 3.5)
+
+    def test_connector_reconnects_after_restart(self):
+        from test_remote_gateway_harness import FakeMashu, start_connector
+        from gateway.httpd import Server
+        env = GatewayEnv()
+        self.addCleanup(env.stop)
+        mashu = FakeMashu('studio')
+        self.addCleanup(mashu.stop)
+        d, code = env.add_device('studio')
+        key = env.register(code)
+        conn, lt, _ = start_connector(env, key, mashu)
+        self.addCleanup(lt.stop)
+        self.addCleanup(lambda: lt.run(conn.stop(), 5))
+        self.assertTrue(env.wait(lambda: env.online(d['id'])))
+        env.lt.run(env.srv.close(grace=1, on_close=env.gw.hub.close_all), 5)
+        self.assertFalse(env.online(d['id']))
+        env.srv = env.lt.run(Server(env.gw, '127.0.0.1', env.port).start())   # 同端口起新进程的等价物
+        self.assertTrue(env.wait(lambda: env.online(d['id']), 60))

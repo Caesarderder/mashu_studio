@@ -180,3 +180,19 @@ class Hub:
         t = self.tunnels.pop(did, None)
         if t:
             await t.close()
+
+    async def close_all(self, timeout=2.0):
+        """停服务时用：断开所有设备隧道（设备 connector 会自动重连到新进程）。"""
+        tunnels = list(self.tunnels.values())
+        self.tunnels.clear()
+        if not tunnels:
+            return
+        try:
+            await asyncio.wait_for(asyncio.gather(*(t.close() for t in tunnels), return_exceptions=True), timeout)
+        except asyncio.TimeoutError:
+            pass
+        for t in tunnels:             # 关闭帧没发出去（对端不读）也要断：直接掐掉传输层
+            try:
+                t.ws.writer.transport.abort()
+            except Exception:
+                pass

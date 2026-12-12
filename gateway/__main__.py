@@ -20,6 +20,8 @@ from .app import Gateway
 from .httpd import Server
 from .store import Store, StoreError
 
+STOP_GRACE = 3        # 收到 SIGTERM 后给在途普通请求的收尾秒数；隧道、SSE、空闲连接立刻断（整体 <5 秒退出）
+
 
 def _password(args, prompt='密码'):
     pw = os.environ.get('MASHU_GW_PASSWORD') if getattr(args, 'password_env', False) else None
@@ -46,7 +48,8 @@ async def serve(cfg):
         except NotImplementedError:
             pass
     await stop.wait()
-    await srv.close()
+    print('mashu-gateway 收到停止信号，断开隧道和长连接后退出', flush=True)
+    await srv.close(grace=STOP_GRACE, on_close=gw.hub.close_all)
 
 
 def main(argv=None):

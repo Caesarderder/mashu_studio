@@ -4,6 +4,9 @@
 - 响应体：bytes（带 Content-Length），或异步迭代器（流式；没给 Content-Length 就用 chunked，SSE 走这条）。
 - 流式响应期间客户端断开，会 aclose() 迭代器，让上游（设备）及时收到取消。
 - WebSocket 升级：处理函数返回 UPGRADED，表示连接已被接管。
+- 关闭（close）：Python 3.12 起 asyncio 的 wait_closed() 要等所有连接结束，空闲长连接、设备隧道、SSE 不断就一直等
+  （systemd 90 秒后强杀）。所以 close() 自己记着每条连接：先停止接新连接、立刻断空闲连接、调 on_close（关隧道），
+  在途请求给 grace 秒收尾，到点全部强断。
 """
 import asyncio
 import json
@@ -270,21 +273,56 @@ class Server:
         self.host = host
         self.port = port
         self.server = None
+        self.closing = False
+        self._conns = {}             # 处理任务 → {'writer', 'busy'}；busy=False 表示在等下一个请求头（空闲）
 
     async def start(self):
         self.server = await asyncio.start_server(self._conn, self.host, self.port, limit=HEADER_LIMIT)
         self.port = self.server.sockets[0].getsockname()[1]
         return self
 
-    async def close(self):
-        if self.server:
-            self.server.close()
-            await self.server.wait_closed()
+    async def close(self, grace=3.0, on_close=None):
+        """停服务：不再接新连接 → 断空闲连接 → on_close()（例如关掉所有设备隧道）→ 在途请求最多再等 grace 秒 → 强断剩下的。"""
+        if not self.server:
+            return
+        self.closing = True
+        self.server.close()
+        for st in list(self._conns.values()):
+            if not st['busy']:
+                _abort(st['writer'])
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + grace          # 整个收尾共用一个截止时间：最坏 grace + 1.5 秒
+        if on_close is not None:
+            try:
+                await asyncio.wait_for(on_close(), grace)
+            except Exception:
+                pass
+        pending = list(self._conns)
+        if pending:
+            await asyncio.wait(pending, timeout=max(0.0, deadline - loop.time()))
+        left = list(self._conns.items())
+        for task, st in left:
+            _abort(st['writer'])
+            task.cancel()
+        if left:
+            await asyncio.wait([t for t, _ in left], timeout=1)
+        try:
+            await asyncio.wait_for(self.server.wait_closed(), 0.5)
+        except (asyncio.TimeoutError, Exception):
+            pass
 
     async def _conn(self, reader, writer):
         peer = (writer.get_extra_info('peername') or ('', 0))[0]
+        task = asyncio.current_task()
+        st = {'writer': writer, 'busy': False}
+        self._conns[task] = st
+        if self.closing:
+            _abort(writer)
         try:
             while True:
+                st['busy'] = False
+                if self.closing:
+                    return
                 try:
                     method, target, version, headers = await asyncio.wait_for(_read_head(reader), IDLE_TIMEOUT)
                 except (asyncio.TimeoutError, asyncio.IncompleteReadError, ConnectionError):
@@ -292,6 +330,7 @@ class Server:
                 except HTTPError as exc:
                     await _write_response(writer, None, None, Response(exc.status, str(exc), ctype='text/plain; charset=utf-8'))
                     return
+                st['busy'] = True
                 req = Request(method, target, version, headers, peer)
                 req.reader, req.writer = reader, writer
                 if hasattr(self.app, 'client_ip'):
@@ -310,14 +349,26 @@ class Server:
                     return
                 if resp is UPGRADED:
                     return
+                if self.closing:
+                    req.h['connection'] = 'close'       # 正在停服务：这个响应发完就断，不再复用
                 keep = await _write_response(writer, reader, req, resp)
                 if not keep:
                     return
+        except asyncio.CancelledError:
+            pass
         except Exception:
             import traceback
             traceback.print_exc()
         finally:
+            self._conns.pop(task, None)
             try:
                 writer.close()
             except Exception:
                 pass
+
+
+def _abort(writer):
+    try:
+        writer.transport.abort()
+    except Exception:
+        pass

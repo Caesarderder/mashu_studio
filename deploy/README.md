@@ -95,6 +95,9 @@ $G device-code <设备名>       # 重新生成设备码
 journalctl -u mashu-gateway -f
 ```
 
+重启：`systemctl restart mashu-gateway` 预期 <5 秒（收到 SIGTERM 立即断开设备隧道、SSE 和空闲连接，在途请求最多再等 3 秒；
+日志里能看到「收到停止信号」）。设备 connector 会自动重连，通常几秒内回到在线。单元里 `TimeoutStopSec=15` 只是兜底。
+
 ## 五、回滚
 
 - 网关：`systemctl stop mashu-gateway`（设备子域名全部不可用，Mac 本机麻薯不受影响）。
