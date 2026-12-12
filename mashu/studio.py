@@ -1020,12 +1020,14 @@ def land_feature_worktree(f, key, data):
     w = feature_worktree(data)
     if not w:
         return True, ''
+    last = (data.get('stages') or [{}])[-1].get('id') or 1
+    again = f'再 mashu feature set {last} 已完成 → mashu finish'
     try:
         res = wtree.land(f['path'], w['path'], w['branch'], w.get('base'))
     except wtree.WorktreeError as e:
         fix = {
-            'dirty': f'先在 {w["path"]} 里提交自己的改动（git commit -m "{feature_tag(f, key)} …" -- <文件>），再 mashu finish',
-            'conflict': f'在 {w["path"]} 里运行 git rebase {w.get("base") or "main"}，解决冲突（{", ".join(e.files[:8])}）后 git rebase --continue，再 mashu finish',
+            'dirty': f'先在 {w["path"]} 里提交自己的改动（git commit -m "{feature_tag(f, key)} …" -- <文件>），{again}',
+            'conflict': f'在 {w["path"]} 里运行 git rebase {w.get("base") or "main"}，解决冲突（{", ".join(e.files[:8])}）后 git rebase --continue，{again}',
             'root_dirty': '主检出里有别人的未提交改动挡住了快进合并：mashu send up 请子脑处理',
         }.get(e.code, 'mashu send up 请子脑处理')
         return False, f'合回 {w.get("base") or "main"} 失败：{e.msg}。{fix}'
@@ -1037,11 +1039,92 @@ def land_feature_worktree(f, key, data):
                   if res['landed'] else '')
 
 
+# ---------- #49 完成即合回 ----------
+# 写「已完成」的路径（12-12 列全）：mashu feature set（cmd_seq）、mashu finish（finish_checks）、适配器 done（apply_idle_action）、
+# 调度器自动收工（handle_wrap / crew_linger_guard）。前三条写状态前先合回，后两条收工前再合一次（标完成后又提交的）；
+# 巡检兜底在 worktree_tick，自动归档 / 一键归档跳过没合回的。
+
+def landing_due(data):
+    """#49：功能全部收尾、且不是整单跳过（已关闭）——这时有 worktree 就该把提交合回 base。"""
+    return bool(data) and bool(data.get('stages')) and seq_done(data) and done_label(data) == '已完成'
+
+
+def worktree_unlanded(f, data):
+    """#49：功能 worktree 分支上还没进 base 的提交数（只数提交）；没有 worktree、分支已删返回 0。"""
+    w = feature_worktree(data)
+    if not w:
+        return 0
+    out = git(f['path'], 'rev-list', '--count', f'{w.get("base") or "main"}..{w["branch"]}', check=False)
+    try:
+        return int(out or 0)
+    except ValueError:
+        return 0
+
+
+def done_land_gate(conn, f, key, data, revert=None, source=''):
+    """#49 统一完成入口：data 已写成全部完成（还没保存或刚保存）、有 worktree 时先合回 base。返回 (成功?, 说明)。
+    - 没有 worktree / 没收尾 / 整单跳过 / 已合回且没有新提交：(True, '')，什么都不做。
+    - 合回成功：land_feature_worktree 已写 landed_at 并保存 data。
+    - 合回失败：revert（{阶段号: 状态}，默认最后一个已完成阶段 → 进行中）退回并保存，记事件，给子脑发卡（同一分支 HEAD、
+      同一原因只发一次）；说明里带原因和修法（沿用 land_feature_worktree 的文案）。"""
+    w = feature_worktree(data)
+    if not w or not landing_due(data):
+        return True, ''
+    ahead = worktree_unlanded(f, data)
+    if not ahead and (w.get('landed_at') or not wtree.is_worktree(w['path'])):
+        return True, ''
+    ok, info = land_feature_worktree(f, key, data)
+    if ok:
+        if info:
+            log_event(conn, 'done-land', film=f['id'], seq=key, source=source, msg=info)
+        return True, info
+    if revert is None:
+        last = next((st for st in reversed(data['stages']) if st['status'] == '已完成'), None)
+        revert = {last['id']: '进行中'} if last else {}
+    for st in data['stages']:
+        if st['id'] in revert:
+            st.update(status=revert[st['id']], updated_at=now_iso())
+    save_state(f, key, data)
+    log_event(conn, 'done-land-fail', level='warn', film=f['id'], seq=key, source=source, msg=info[:300])
+    head = git(f['path'], 'rev-parse', w['branch'], check=False)
+    mk, sig = f'done-land-fail:{f["id"]}/{key}', f'{head}|{info[:80]}'
+    if meta_get(conn, mk) != sig:
+        meta_set(conn, mk, sig)
+        label, base = seq_label(f, key), w.get('base') or 'main'
+        create_report(conn, 'tell', None, f['id'], key,
+                      f'{label} 标完成时合回 {base} 失败（{source or "标完成"}），没算完成：状态已退回「进行中」，执行者不会被自动收工，'
+                      f'已把原因和修法发给执行者。\n{info}\n'
+                      f'执行者自己修不了的（比如主检出被别人的未提交改动挡住），请子脑清掉阻挡后 mashu worktree land --feature {key}，'
+                      '再叫执行者重新标完成。',
+                      summary=f'{label} 合回 {base} 失败，未算完成', holder='producer')
+    return False, info
+
+
+def unlanded_alert(conn, f, key, data, ahead):
+    """#49 巡检兜底：已完成（含已归档）的功能分支上还有 ahead 个提交没进 base → 记事件、给子脑发一张卡。同一 HEAD 只发一次。"""
+    w = feature_worktree(data)
+    head = git(f['path'], 'rev-parse', w['branch'], check=False)
+    mk = f'unlanded-alert:{f["id"]}/{key}'
+    if not head or meta_get(conn, mk) == head:
+        return False
+    meta_set(conn, mk, head)
+    label, base = seq_label(f, key), w.get('base') or 'main'
+    log_event(conn, 'unlanded-done', level='warn', film=f['id'], seq=key, ahead=ahead, head=head[:12])
+    create_report(conn, 'tell', None, f['id'], key,
+                  f'{label} 标了完成但有 {ahead} 个提交没合回 {base}（分支 {w["branch"]}，HEAD {head[:8]}，worktree {w["path"]}）。'
+                  f'合回前不会自动归档、不清 worktree。要合回：mashu worktree land --feature {key}（失败按提示处理）；'
+                  '不要这些提交：说明原因后由子脑处理分支。',
+                  summary=f'{label} 标了完成但有 {ahead} 个提交没合回', holder='producer')
+    return True
+
+
 _WT_SWEEP = {'at': 0.0}
 
 
 def worktree_tick(conn, now=None):
-    """每 10 分钟：已合回（或功能已完成且没有多出的提交）、且没有存活执行者的 worktree → 清理（干净才删）。"""
+    """每 10 分钟：已合回（或功能已完成且没有多出的提交）、且没有存活执行者的 worktree → 清理（干净才删）。
+    #49 兜底：已完成（含已归档）但分支上还有没进 base 的提交 → 不清理，给子脑发卡（同一 HEAD 只发一次）；
+    已合回后又有新提交的也不清理。"""
     now = now or time.time()
     if now - _WT_SWEEP['at'] < 600:
         return
@@ -1056,12 +1139,14 @@ def worktree_tick(conn, now=None):
                 continue
             if active_crew(conn, f['id'], s['key']):
                 continue
-            if not w.get('landed_at'):
-                if not seq_done(data):
-                    continue
-                st = wtree.status(f['path'], w['path'], w['branch'], w.get('base') or 'main')
-                if st['ahead'] or st['dirty']:
-                    continue
+            due = landing_due(data)
+            if not w.get('landed_at') and not seq_done(data):
+                continue
+            st = wtree.status(f['path'], w['path'], w['branch'], w.get('base') or 'main')
+            if st['ahead'] and due:
+                unlanded_alert(conn, f, s['key'], data, st['ahead'])
+            if st['ahead'] or (not w.get('landed_at') and st['dirty']):
+                continue
             ok, why = wtree.remove(f['path'], w['path'], w['branch'])
             log_event(conn, 'worktree-sweep', level='info' if ok else 'warn', film=f['id'], seq=s['key'], msg=why)
 
@@ -1877,10 +1962,15 @@ def apply_idle_action(conn, f, c0, act):
     data = seq_state(f, key)
     changed = False
     if data and act['action'] == 'done' and not seq_done(data):
+        prev = {}
         for st in data['stages']:
             if st['status'] not in DONE:
+                prev[st['id']] = st['status']
                 st.update(status='已完成', updated_at=now_iso(), note=note or st.get('note', ''))
         changed = True
+        ok, info = done_land_gate(conn, f, key, data, revert=prev, source='适配器收工')     # #49：合不回去不算完成
+        if not ok:
+            notice(conn, channel, f'「{c["name"]}」收工，但功能没算完成：{info}')
     if data and close_state == 'pending':
         prev_cr = data.get('close_review') if isinstance(data.get('close_review'), dict) else {}
         data['close_review'] = dict(status='pending', note=note[:300], ref=act.get('ref') or prev_cr.get('ref') or '',
@@ -7904,10 +7994,10 @@ def finish_checks(conn, c):
                 if not res['unconfigured'] or res['tail'].strip() != 'MASHU_CHECK_UNCONFIGURED':
                     notes.append(f'自动检查通过（{res["path"]}）')
     save_state(f, key, data)
-    if complete and feature_worktree(data) and not feature_worktree(data).get('landed_at'):
-        ok, info = land_feature_worktree(f, key, data)
+    if complete:      # #49：合不回去本阶段退回「进行中」、子脑收卡，不放行收工；已合回后又提交的再合一次
+        ok, info = done_land_gate(conn, f, key, data, revert={n: '进行中'}, source='mashu finish')
         if not ok:
-            return False, info
+            return False, info + '（本阶段已退回「进行中」）'
         if info:
             notes.append(info)
     if check_failed_res is not None and complete:
@@ -8344,6 +8434,10 @@ def handle_wrap(conn, c):
             notice(conn, channel_of(c), f'「{c["name"]}」收工：功能阻塞「{blocker}」；解除后发消息会拉起新执行者')
             return
         if not f or seq_done(seq_state(f, c['seq_key'])):
+            if f and _wrap_land_blocked(conn, c, f, seq_state(f, c['seq_key']), '收工'):
+                conn.execute('UPDATE cameras SET wrap_reason=NULL WHERE id=?', (c['id'],))     # 不收工也不换会话：原会话接着修
+                conn.commit()
+                return
             if f and not ctx_wrap and (cfg('crew_linger_minutes') or 0) > 0:
                 conn.execute('UPDATE cameras SET wrap_reason=NULL WHERE id=?', (c['id'],))
                 conn.commit()
@@ -8363,6 +8457,18 @@ def handle_wrap(conn, c):
             log_event(conn, 'relaunch-loop', c, level='warn', value=n)
             return
     relaunch(conn, c, forced='强制' in reason)
+
+
+def _wrap_land_blocked(conn, c, f, data, source):
+    """#49：执行者因功能完成要被收工前，先把 worktree 里没合回的提交合回。合不回去返回 True：状态已退回「进行中」、
+    子脑已收卡，这里再把原因和修法发给执行者叫它接着修（调用方别收工）。"""
+    ok, info = done_land_gate(conn, f, c['seq_key'], data, source=source)
+    if ok:
+        return False
+    post(conn, 'system', channel_of(c), 'notice',
+         f'功能标了完成，但合回没成功，所以没算完成（状态已退回「进行中」，子脑也收到了）：{info}',
+         target=f'crew:{f["id"]}/{c["seq_key"]}')
+    return True
 
 
 def crew_linger_guard(conn):
@@ -8388,6 +8494,8 @@ def crew_linger_guard(conn):
                 pass
         yield_ = c['film_id'] in queued   # 本项目有新功能在排队就让位
         if not f or archived or yield_ or limit <= 0 or time.time() - c['last_stop'] > limit:
+            if f and not archived and _wrap_land_blocked(conn, c, f, data, '自动收工'):
+                continue      # #49：状态已退回「进行中」，执行者收到原因接着修
             why = ('功能已归档' if archived else '让位给排队的新功能' if yield_
                    else ('功能已完成，自动收工' if limit <= 0 else f'完成后空闲超过 {limit / 60:g} 分钟'))
             end_camera(conn, c['id'], 'wrap', why)
@@ -13540,6 +13648,24 @@ def auto_archive_eligible(conn, f, key, data, now=None, skip_age=False):
     return now - max(ts_list) >= limit
 
 
+def archive_blocked_unlanded(conn, f, key, data, source):
+    """#49：已完成但 worktree 分支上还有没合回 base 的提交 → 不归档（返回 True），原因写进事件（同一分支 HEAD 只记一次）。
+    只在别的归档条件都满足之后调用（要跑一次 git），所以不会每轮都扫。"""
+    if not landing_due(data) or not feature_worktree(data):
+        return False
+    ahead = worktree_unlanded(f, data)
+    if not ahead:
+        return False
+    w = feature_worktree(data)
+    head = git(f['path'], 'rev-parse', w['branch'], check=False)
+    mk = f'archive-skip-unlanded:{f["id"]}/{key}'
+    if meta_get(conn, mk) != head:
+        meta_set(conn, mk, head)
+        log_event(conn, 'archive-skip-unlanded', level='warn', film=f['id'], seq=key, source=source, ahead=ahead,
+                  msg=f'{seq_label(f, key)} 有 {ahead} 个提交没合回 {w.get("base") or "main"}，跳过归档')
+    return True
+
+
 def auto_archive_tick(conn, now=None):
     """自动归档巡检：满足全部条件的已完成功能自动归档，审计带来源=auto 与批次号（#80）。"""
     now = time.time() if now is None else now
@@ -13551,6 +13677,8 @@ def auto_archive_tick(conn, now=None):
             pend = meta_get(conn, f'rearchive_pending:{f["id"]}/{s["key"]}')
             rearchive = bool(pend) and bool(data and data.get('user_archived'))
             if not auto_archive_eligible(conn, f, s['key'], data, now=now, skip_age=rearchive):
+                continue
+            if archive_blocked_unlanded(conn, f, s['key'], data, 'auto'):
                 continue
             batch = batch or _archive_batch('auto')
             cat = feature_state_cat(conn, f, s['key'], data)
@@ -13586,6 +13714,8 @@ def archive_all_done(conn, film_id):
             continue
         if one(conn, 'SELECT 1 AS x FROM reports WHERE film_id=? AND seq_key=? AND status="open" AND holder!="digest" LIMIT 1',
                f['id'], s['key']):
+            continue
+        if archive_blocked_unlanded(conn, f, s['key'], data, 'bulk'):
             continue
         ok_exit, _ = _ensure_session_exited_before_archive(conn, f, s['key'], force_stop=False)
         if not ok_exit:
@@ -16552,6 +16682,7 @@ def cmd_seq(args):
         out_ok(dict(film=f['id'], key=s['key'], state=seq_state(f, s['key']), text=txt), txt, as_json=as_json)
         return
     data = seq_state(f, s['key']) or new_seq_state(s['key'], s['title'], s.get('brief') or '')
+    land_info = ''
     if args.action == 'set':
         if args.status not in STATUSES:
             fail('usage_error', f'状态只能是：{" / ".join(STATUSES)}',
@@ -16567,7 +16698,15 @@ def cmd_seq(args):
                  f'进入{stage_text_of(data, args.stage)}要{LEVEL_LABEL[need]}批准：'
                  f'先把上一阶段标为已完成并 mashu finish（调度器会自动申请），或 mashu send up --type approve --confirm-stage {args.stage} "…"',
                  fix=f'mashu send up "申请进入阶段 {args.stage}" --type approve --confirm-stage {args.stage}', exit_code=EXIT_RULE)
+        prev_status = st['status']
         st.update(status=args.status, updated_at=now_iso(), note=args.note or st.get('note', ''))
+        if args.status in DONE:     # #49：标完成时先合回 worktree，合不回去不算完成
+            ok, info = done_land_gate(conn, f, s['key'], data, source='mashu feature set',
+                                      revert={args.stage: prev_status if prev_status not in DONE else '进行中'})
+            if not ok:
+                fail('land_failed', f'没标成完成，状态仍是「{st["status"]}」：{info}',
+                     fix='按上面的修法处理后重新标完成；自己修不了就 mashu send up 说明（子脑已收到卡片）', exit_code=EXIT_CONFLICT)
+            land_info = info
     elif args.action == 'handoff':        # 旧写法：同时写状态文件镜像和 handoff.md
         h = data.setdefault('handoff', {})
         for k in ('progress', 'next', 'confirm', 'context', 'risk', 'evidence'):
@@ -16609,8 +16748,8 @@ def cmd_seq(args):
         out_ok(dict(film=f['id'], key=s['key'], text=txt), txt, as_json=as_json)
         return
     save_state(f, s['key'], data)
-    txt = status_text(f, s['key'])
-    out_ok(dict(film=f['id'], key=s['key'], state=data, text=txt), txt, as_json=as_json)
+    txt = (f'{land_info}\n' if land_info else '') + status_text(f, s['key'])
+    out_ok(dict(film=f['id'], key=s['key'], state=data, text=txt, landed=land_info), txt, as_json=as_json)
 
 
 def cmd_gemini_models(args):
