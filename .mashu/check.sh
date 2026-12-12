@@ -126,6 +126,13 @@ if [[ "${MASHU_STATE_PROBE:-}" != skip ]]; then
     echo '状态接口测速：未改 studio.py / server.py，跳过'
   fi
 fi
+# 上下文预算（#52）：改到提示词模板、麻薯记忆 / 守则、法典、项目规则、子脑人格与记忆时跑一次，超标只警告、不拦。
+# 明细（按会话拆分、hook 注入）跑 mashu context。
+ctx_base="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("sha",""))' "${MASHU_HOME:-state}/runtime.json" 2>/dev/null || true)"
+ctx_changed="$( { [[ -n "$ctx_base" ]] && git diff --name-only "$ctx_base" HEAD 2>/dev/null; git diff --name-only HEAD 2>/dev/null; } | sort -u || true)"
+if [[ -z "$ctx_base" ]] || grep -qE '^(mashu/prompts/|docs/memory/|docs/brain/|\.mashu/(codex|rules)\.md$|mashu/context_budget\.py$)' <<<"$ctx_changed"; then
+  python3 mashu/context_budget.py --root . --memory "${MASHU_MEMORY:-docs/memory}" || true
+fi
 if [[ "${MASHU_DOCS_MANAGED:-}" != 1 ]]; then
   python3 skills/caesar-docs/scripts/caesar_docs.py validate
 fi

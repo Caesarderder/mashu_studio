@@ -1,4 +1,4 @@
-"""#47 网关 /app 左侧栏照麻薯网页侧栏重做：
+"""#47 网关 /app 左侧栏照麻薯网页侧栏重做（#48 起左侧改成 麻薯置顶 / Bots / 工作区 三段，见 BotsSidebarTest）：
 - 摘要接口新增字段（detail_since、blocker_kind）仍是白名单；
 - 网关侧栏的状态键 / 文案 / 筛选分组与 web/app.js 一致（防两份实现漂移）；
 - 跨设备状态胶囊合计、「需要我」跨设备平铺并标明设备、搜索 #编号 / 项目名 / 设备名；
@@ -155,36 +155,6 @@ console.log(JSON.stringify({{counts: counts(), html: listHtml()}}));
         # 两台在线设备共 6 个会话；需要我 = 待审批 + 阻塞 + 待回复；离线设备不计
         self.assertEqual(c, {'all': 6, 'need': 3, 'busy': 1, 'idle': 1, 'done': 1})
 
-    def test_grouped_by_device_and_project_with_two_line_cards(self):
-        html = self.render(sel={'dev': 'studio', 'ch': 'mashu/12-b'})['html']
-        self.assertLess(html.index('工作室'), html.index('麻薯电脑管家'))
-        self.assertLess(html.index('分享给我的'), html.index('家里'))
-        self.assertIn('只读', html)                                    # 别人分享来的设备标权限
-        self.assertIn('离线 · 最后在线', html)                          # 离线设备保留分组头
-        self.assertLess(html.index('工作室'), html.index('旧电脑'))       # 排在在线设备后面
-        card = re.search(r'<div class="row seq-row active"[^>]*data-ch="mashu/12-b".*?</div></div></div>', html, re.S).group(0)
-        self.assertIn('<span class="seq-num">12</span>', card)
-        self.assertIn('class="t-line"', card)
-        self.assertIn('class="st-detail', card)
-        self.assertIn('正在改 portal.py', card)
-        self.assertRegex(card, r'class="st-age">\d+天<')               # 持续时长
-        self.assertIn('已完成（1）', html)                              # 已完成收进折叠
-        self.assertIn('class="av"', html)                              # 主脑行照 mashu-box
-        self.assertNotIn('<script', html)
-
-    def test_need_filter_lists_across_devices_with_device_names(self):
-        html = self.render('need')['html']
-        for t in ('多问题选项卡', '等外部', '文档治理'):
-            self.assertIn(t, html)
-        for t in ('侧栏重做', '老功能', '编号一百二十'):
-            self.assertNotIn(t, html)
-        self.assertIn('工作室 · 麻薯电脑管家', html)
-        self.assertIn('家里 · 凯撒文档', html)
-        self.assertIn('家里 · 主脑', html)                               # 主脑有待回复的卡也列出
-        self.assertIn('1 台设备离线', html)
-        # 待审批排在阻塞前面
-        self.assertLess(html.index('多问题选项卡'), html.index('等外部'))
-
     def test_search(self):
         html = self.render(q='#12')['html']
         self.assertIn('侧栏重做', html)
@@ -196,7 +166,7 @@ console.log(JSON.stringify({{counts: counts(), html: listHtml()}}));
         html = self.render(q='家里')['html']                           # 设备名：整台设备列出
         self.assertIn('文档治理', html)
         self.assertIn('编号一百二十', html)
-        self.assertNotIn('麻薯电脑管家', html)
+        self.assertNotIn('侧栏重做', html)
         self.assertIn('没有符合条件', self.render(q='zzz-不存在')['html'])
         full = self.render()['html']
         self.assertIn('侧栏重做', full)
@@ -207,6 +177,258 @@ console.log(JSON.stringify({{counts: counts(), html: listHtml()}}));
           compactDetail('等用户审批 上线', 0, 'approve').text, compactDetail('空闲', 0, 'idle').text,
           ageCompact(5), ageCompact(125), ageCompact(60 * 30)]));""")
         self.assertEqual(out, ['等你登录', '审批 上线', '', '5分', '2h5m', '1天'])
+
+
+DEVS2 = [
+    {'name': 'studio', 'label': '工作室', 'mine': True, 'perm': 'control', 'owner': 'admin', 'status': 'ok', 'online': True,
+     'url': f'http://studio.{BASE}', 'pending': 2,
+     'assistant': {'state': 'idle', 'pending': 0, 'detail': '空闲', 'detail_since': None},
+     'projects': [
+         {'id': 'mashu', 'title': '麻薯电脑管家', 'state': 'busy', 'pending': 0, 'detail': '在等 #37', 'detail_since': 1,
+          'archived': 2, 'sessions': [
+              sess('37-a', 37, '多问题选项卡', 'approve', '等用户审批 上线', pending=1),
+              sess('12-b', 12, '侧栏重做', 'busy', '正在改 portal.py', since=1),
+              sess('8-c', 8, '老功能', 'done', '已完成')]},
+         {'id': 'idlep', 'title': '空项目', 'state': 'rest', 'pending': 0, 'detail': '', 'detail_since': None,
+          'archived': 0, 'sessions': []},
+         {'id': 'relayp', 'title': '中转项目', 'state': 'answer', 'pending': 1, 'detail': '等用户回复 选方案', 'detail_since': None,
+          'archived': 0, 'sessions': [sess('3-r', 3, '闲着的', 'idle', '空闲')]}]},
+    {'name': 'home', 'label': '家中', 'mine': True, 'perm': 'control', 'owner': 'admin', 'status': 'ok', 'online': True,
+     'url': f'http://home.{BASE}', 'pending': 0,
+     'assistant': {'state': 'idle', 'pending': 0, 'detail': '', 'detail_since': None},
+     'projects': [{'id': 'game', 'title': '小游戏', 'state': 'idle', 'pending': 0, 'detail': '', 'detail_since': None,
+                   'archived': 0, 'sessions': [sess('1-g', 1, '关卡编辑器', 'busy', '正在画地图')]}]},
+    {'name': 'old', 'label': '旧电脑', 'mine': True, 'perm': 'control', 'owner': 'admin', 'status': 'offline',
+     'online': False, 'url': f'http://old.{BASE}', 'last_seen': 1},
+    {'name': 'laptop', 'label': '笔记本', 'mine': False, 'perm': 'read', 'owner': 'bob', 'status': 'ok', 'online': True,
+     'url': f'http://laptop.{BASE}', 'pending': 1,
+     'assistant': {'state': 'answer', 'pending': 1, 'detail': '等用户回复', 'detail_since': None},
+     'projects': [{'id': 'caesar', 'title': '凯撒文档', 'state': 'idle', 'pending': 0, 'detail': '', 'detail_since': None,
+                   'archived': 3, 'sessions': [
+                       sess('5-x', 5, '文档治理', 'answer', '等用户回复'),
+                       sess('120-y', 120, '编号一百二十', 'idle', '空闲')]}]},
+]
+
+MEM_STUBS = """
+const document = { addEventListener() {}, querySelector() { return null; }, hidden: false };
+const __mem = {};
+const localStorage = { getItem(k) { return k in __mem ? __mem[k] : null; }, setItem(k, v) { __mem[k] = String(v); } };
+const window = { addEventListener() {} };
+"""
+
+
+class BotSummaryTest(unittest.TestCase):
+    def test_bot_detail_from_producer_and_still_whitelisted(self):
+        st = {'films': [{'id': 'p', 'title': 'P', 'path': '/secret/path', 'token': 'TKN',
+                         'producer': {'alive': True, 'busy': True, 'detail': '等 #3 回复', 'detail_since': 1700000000,
+                                      'session_id': 'SID-SECRET', 'cwd': '/secret/cwd'},
+                         'sequences': []}]}
+        p = gwapp.summarize_state(st)['projects'][0]
+        self.assertEqual((p['detail'], p['detail_since']), ('等 #3 回复', 1700000000))
+        self.assertEqual(set(p), {'id', 'title', 'state', 'pending', 'detail', 'detail_since', 'sessions', 'archived'})
+        text = json.dumps(gwapp.summarize_state(st), ensure_ascii=False)
+        for bad in ('/secret', 'TKN', 'SID-SECRET'):
+            self.assertNotIn(bad, text)
+        # 项目上自己有说明时以项目为准
+        st['films'][0]['detail'] = '项目说明'
+        self.assertEqual(gwapp.summarize_state(st)['projects'][0]['detail'], '项目说明')
+
+
+class BotsSidebarTest(unittest.TestCase):
+    """#48：左侧 麻薯置顶 / Bots（下挂 worker）/ 工作区 三段；设备筛选、状态胶囊、搜索可叠加。"""
+
+    def setUp(self):
+        need_node(self)
+
+    def render(self, filt=None, q='', sel=None, devf=None, mashu=None, ws_open=False, ws_items=(), closed=(), me=None):
+        return run_gateway(f"""
+DEVS = {json.dumps(DEVS2, ensure_ascii=False)};
+FILTER = {json.dumps(filt)}; Q = {json.dumps(q, ensure_ascii=False)}; SEL = {json.dumps(sel)};
+DEVF = {json.dumps(devf)}; MASHU = {json.dumps(mashu)}; WS_OPEN = {json.dumps(ws_open)};
+WS_ITEMS = new Set({json.dumps(list(ws_items))}); for (const k of {json.dumps(list(closed))}) CLOSED_PJ.add(k);
+ME = {json.dumps(me or {'username': 'admin', 'role': 'admin'})};
+console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n]) => [k, n])), html: listHtml(),
+  dev: devBoardHtml(), title: curTitle(), mashu: (mashuDev() || {{}}).name || null}}));
+""")
+
+    @staticmethod
+    def bots(html):
+        """Bots 段里 bot 卡的顺序（data-ch = 项目 id）。"""
+        sec = html[html.index('Bots<b>'):html.index('data-ws-sec')]
+        return re.findall(r'class="bot-head [^"]*" data-dev="([^"]+)" data-ch="([^"]+)"', sec)
+
+    def test_three_sections_order_and_default(self):
+        out = self.render()
+        html = out['html']
+        self.assertLess(html.index('mashu-top'), html.index('Bots<b>'))
+        self.assertLess(html.index('Bots<b>'), html.index('data-ws-sec'))
+        self.assertIn('Bots<b>5</b>', html)
+        # 麻薯置顶卡：没选过就用第一台在线的自己设备；界面叫「麻薯」，下拉只列自己的设备（含离线）
+        self.assertEqual(out['mashu'], 'studio')
+        top = html[:html.index('Bots<b>')]
+        self.assertIn('data-dev="studio" data-ch="assistant" data-mashu="1"', top)
+        self.assertIn('<span class="t">麻薯</span>', top)
+        self.assertNotIn('主脑', re.sub(r'title="[^"]*"', '', top))
+        opts = re.findall(r'<option value="([^"]+)"', top)
+        self.assertEqual(opts, ['studio', 'home', 'old'])
+        self.assertIn('旧电脑（离线）', top)
+        # bot 排序：需要我（worker 待审批 / bot 自己待回复 / 分享设备的待回复 worker）→ 有 worker 在跑 → 空闲
+        self.assertEqual(self.bots(html), [('studio', 'mashu'), ('studio', 'relayp'), ('laptop', 'caesar'),
+                                           ('home', 'game'), ('studio', 'idlep')])
+        # bot 行标「项目 · 设备」，分享来的加标记；worker 卡挂在 bot 下面（两行卡，与 #47 一致）
+        self.assertIn('<span class="bd">笔记本</span><span class="tag" title="来自 bob">分享来的 · 只读</span>', html)
+        self.assertIn('<span class="bt">凯撒文档</span>', html)
+        card = html[html.index('data-ch="mashu"'):html.index('data-ch="relayp"')]
+        for t in ('多问题选项卡', '侧栏重做', 'class="t-line"', 'class="st-detail', '已完成（1）', '3 worker · 1 在跑'):
+            self.assertIn(t, card)
+        idle = html[html.index('data-ch="idlep"'):]
+        self.assertIn('没有 worker', idle[:1500])
+        # 其他设备的主脑归到 Bots 段末尾（标「主脑 · 设备名」），离线设备排在最后
+        self.assertLess(html.index('data-ch="idlep"'), html.index('主脑 · 家中'))
+        self.assertLess(html.index('主脑 · 家中'), html.index('主脑 · 笔记本'))
+        self.assertLess(html.index('主脑 · 笔记本'), html.index('离线 · 最后在线'))
+        self.assertNotIn('主脑 · 工作室', html)
+        # 工作区段默认折叠，只显示标题和数量
+        self.assertIn('工作区<b>5</b>', html)
+        self.assertNotIn('class="ws-row"', html)
+        # 设备筛选：全部 + 每台设备，离线的变灰
+        self.assertIn('全部设备', out['dev'])
+        self.assertRegex(out['dev'], r'class="fcap dcap\s+off" data-dfilter="old"')
+        self.assertNotIn('<script', html)
+
+    def test_mashu_device_pick(self):
+        out = self.render(mashu='home')
+        self.assertEqual(out['mashu'], 'home')
+        self.assertIn('data-dev="home" data-ch="assistant" data-mashu="1"', out['html'])
+        self.assertIn('主脑 · 工作室', out['html'])                    # 原来那台的主脑归到 Bots 段
+        self.assertNotIn('主脑 · 家中', out['html'])
+        self.assertEqual(self.render(mashu='laptop')['mashu'], 'studio')   # 不是自己的设备：不能当麻薯
+        self.assertEqual(self.render(mashu='gone')['mashu'], 'studio')
+        out = self.render(mashu='old')                                    # 选了离线设备：卡片如实显示离线
+        self.assertIn('旧电脑 离线 · 最后在线', out['html'][:out['html'].index('Bots<b>')])
+
+    def test_offline_queued_messages(self):
+        """#50 邮箱：离线且 queued>0 显示「N 条消息在排队」；没有字段 / 0 / 非数字 / 在线时都不显示、不报错。"""
+        def run(extra):
+            devs = json.loads(json.dumps(DEVS2, ensure_ascii=False))
+            for d in devs:
+                if d['name'] == 'old':
+                    d.update(extra)
+                if d['name'] == 'studio':
+                    d['queued'] = 5           # 在线设备不显示
+            return run_gateway(f"DEVS = {json.dumps(devs, ensure_ascii=False)}; ME = {{username: 'a', role: 'admin'}};"
+                               "console.log(JSON.stringify([listHtml(), devBoardHtml()]));")
+        html, board = run({'queued': 3})
+        self.assertIn('离线 · 3 条消息在排队 · 最后在线', html)
+        self.assertIn('离线 · 3 条消息在排队', board)
+        self.assertNotIn('5 条消息', html)
+        for extra in ({}, {'queued': 0}, {'queued': 'x'}, {'queued': None}, {'queued': -2}):
+            html, board = run(extra)
+            self.assertNotIn('条消息在排队', html + board)
+            self.assertIn('离线 · 最后在线', html)
+
+    def test_guest_without_own_device(self):
+        html = run_gateway(f"""
+DEVS = {json.dumps([d for d in DEVS2 if not d['mine']], ensure_ascii=False)}; ME = {{username: 'g', role: 'guest'}};
+console.log(JSON.stringify(listHtml()));""")
+        top = html[:html.index('Bots<b>')]
+        self.assertIn('访客没有自己的麻薯', top)
+        self.assertNotIn('data-ch', top)
+        self.assertIn('主脑 · 笔记本', html)                            # 分享来的主脑仍能点进去
+        self.assertIn('data-ch="caesar"', html)
+
+    def test_device_filter(self):
+        out = self.render(devf='laptop')
+        self.assertEqual(self.bots(out['html']), [('laptop', 'caesar')])
+        self.assertEqual(out['counts'], {'all': 2, 'need': 1, 'busy': 0, 'idle': 1, 'done': 0})
+        self.assertIn('mashu-top', out['html'])                          # 麻薯置顶不受设备筛选影响
+        self.assertIn('工作区<b>1</b>', out['html'])
+        self.assertRegex(out['dev'], r'class="fcap dcap on\s*" data-dfilter="laptop"')
+        out = self.render(devf='old', ws_open=True)
+        self.assertEqual(self.bots(out['html']), [])
+        self.assertIn('离线 · 最后在线', out['html'])
+        self.assertIn('旧电脑 离线，看不到它的工作区', out['html'])
+        self.assertEqual(self.render(devf='gone')['counts']['all'], 7)    # 选过的设备没了：当「全部」
+
+    def test_need_filter_and_stacking(self):
+        out = self.render('need')
+        html = out['html']
+        self.assertEqual(out['counts']['need'], 2)                       # 与各设备网页一致：只数 worker
+        self.assertEqual(self.bots(html), [('studio', 'mashu'), ('studio', 'relayp'), ('laptop', 'caesar')])
+        for t in ('多问题选项卡', '文档治理', '主脑 · 笔记本', '另有 1 台设备离线'):
+            self.assertIn(t, html)
+        for t in ('侧栏重做', '老功能', '闲着的', '编号一百二十', '关卡编辑器', '主脑 · 家中', 'data-ch="idlep"'):
+            self.assertNotIn(t, html)
+        # 筛选时 bot 自动展开（即使用户收起过），不显示折叠箭头
+        self.assertIn('多问题选项卡', self.render('need', closed=['studio|mashu'])['html'])
+        # 叠加设备筛选 / 搜索
+        out = self.render('need', devf='studio')
+        self.assertEqual(self.bots(out['html']), [('studio', 'mashu'), ('studio', 'relayp')])
+        self.assertEqual(out['counts']['need'], 1)
+        self.assertEqual(self.bots(self.render('need', q='#5')['html']), [('laptop', 'caesar')])
+        self.assertEqual(self.bots(self.render('busy', devf='home')['html']), [('home', 'game')])
+
+    def test_search(self):
+        html = self.render(q='凯撒')['html']
+        self.assertEqual(self.bots(html), [('laptop', 'caesar')])
+        self.assertIn('编号一百二十', html)
+        self.assertIn('class="ws-row"', html)                           # 搜到工作区时工作区段自动展开
+        html = self.render(q='#12')['html']
+        self.assertEqual(self.bots(html), [('studio', 'mashu')])
+        self.assertIn('侧栏重做', html)
+        self.assertNotIn('编号一百二十', html)
+        html = self.render(q='家中')['html']                             # 设备名：这台设备的 bot 和主脑全列出
+        self.assertEqual(self.bots(html), [('home', 'game')])
+        self.assertIn('主脑 · 家中', html)
+        self.assertIn('没有符合条件的 bot 或 worker', self.render(q='zzz-不存在')['html'])
+
+    def test_workspaces(self):
+        html = self.render(ws_open=True, ws_items=['laptop|caesar'])['html']
+        ws = html[html.index('data-ws-sec'):]
+        rows = re.findall(r'class="ws-row" data-ws="([^"]+)"', ws)
+        self.assertEqual(rows, ['studio|mashu', 'studio|idlep', 'studio|relayp', 'home|game', 'laptop|caesar'])
+        self.assertEqual(ws.count('+ 添加 bot'), 5)
+        self.assertEqual(ws.count('aria-disabled="true" title="一个工作区多个 bot 在第 2 期支持"'), 5)
+        self.assertNotRegex(ws, r'<button[^>]*data-addbot')
+        self.assertIn('分享来的 · 只读', ws)
+        self.assertIn('旧电脑 离线，看不到它的工作区', ws)
+        # 展开的工作区下面是它的 bot，点了打开子脑
+        self.assertIn('<div class="ws-b"><div class="row " data-dev="laptop" data-ch="caesar"', ws)
+        self.assertEqual(ws.count('class="ws-b"'), 1)
+
+    def test_highlight_and_collapse(self):
+        out = self.render(sel={'dev': 'studio', 'ch': 'assistant'})
+        self.assertIn('class="row main-row active" data-dev="studio" data-ch="assistant" data-mashu="1"', out['html'])
+        self.assertEqual(out['title'], '麻薯 · 工作室')
+        out = self.render(sel={'dev': 'studio', 'ch': 'mashu'})
+        self.assertIn('class="bot-head active" data-dev="studio" data-ch="mashu"', out['html'])
+        self.assertEqual(out['title'], '麻薯电脑管家 · 工作室')
+        out = self.render(sel={'dev': 'studio', 'ch': 'mashu/12-b'})
+        self.assertIn('class="row seq-row active" data-dev="studio" data-ch="mashu/12-b"', out['html'])
+        self.assertIn('class="bot-card cur open"', out['html'])
+        self.assertEqual(out['title'], '#12 侧栏重做 · 麻薯电脑管家 · 工作室')
+        out = self.render(sel={'dev': 'home', 'ch': 'assistant'})
+        self.assertIn('class="row main-row active" data-dev="home" data-ch="assistant"', out['html'])
+        self.assertEqual(out['title'], '主脑 · 家中')
+        # 用户收起 bot：worker 不显示，bot 本身还在
+        html = self.render(closed=['studio|mashu'])['html']
+        self.assertIn('data-ch="mashu"', html)
+        self.assertNotIn('侧栏重做', html)
+
+    def test_prefs_per_user(self):
+        out = node("'use strict';\n" + MEM_STUBS + portal.APP_SCRIPT + f"""
+DEVS = {json.dumps(DEVS2, ensure_ascii=False)};
+ME = {{username: 'alice'}}; loadUserPrefs(); store(ukey('mg_mashu'), 'home'); store(ukey('mg_devf'), 'laptop');
+const r = [];
+ME = {{username: 'bob'}}; loadUserPrefs(); r.push([MASHU, DEVF, mashuDev().name]);
+ME = {{username: 'alice'}}; loadUserPrefs(); r.push([MASHU, DEVF, mashuDev().name]);
+console.log(JSON.stringify(r));""")
+        self.assertEqual(out, [[None, None, 'studio'], ['home', 'laptop', 'home']])
+
+    def test_page_skeleton(self):
+        for el in ('id="q"', 'id="dsel"', 'id="fsel"', 'id="devboard"', 'id="board"', 'id="list"'):
+            self.assertIn(el, portal.APP_PAGE)
+        self.assertIn('搜索 bot、工作区、设备、worker 或 #编号', portal.APP_PAGE)
 
 
 class NavMessageTest(unittest.TestCase):

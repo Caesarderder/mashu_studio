@@ -13,13 +13,15 @@
 
 | 功能 | 隔离 | 负责的范围 | 方案 |
 | --- | --- | --- | --- |
-| #48 网关侧栏两段式（麻薯置顶 + Bots + 工作区） | worktree | `gateway/portal.py`（`APP_*`）、`gateway/app.py` 只改 `summarize_state`、`tests/test_gateway_sidebar.py` | `.mashu/plans/gateway-sidebar-bots.md` |
-| #49 完成即核对合回（执行者「我怀念的」） | worktree | `mashu/studio.py`：所有写「已完成」的路径、`land_feature_worktree` 调用点、`worktree_tick`、`auto_archive_tick`；`mashu/prompts/crew.md`；`tests/test_done_land_guard.py` | `.mashu/plans/done-land-guard.md` |
-| #50 第 1 期底座：网关邮箱 + 设备身份 + 跨设备通信（已批开工） | worktree | `gateway/store.py`、`gateway/tunnel.py`、`gateway/security.py`、`gateway/app.py`（只加邮箱、验签、审计相关）、`bin/mashu-remote`；`mashu/studio.py` 只改 `resolve_address`、`cmd_send`/`cmd_reply` 的跨设备分支、新增 `cmd_devices` 和收件落地；`docs/references/commands.md`；`tests/test_gateway_mailbox.py` | `.mashu/plans/agent-team-phase1-mailbox.md` |
-| #51 卡片减量（待批开工） | worktree | `mashu/studio.py`：`create_report`、`triage_reports`、简报函数、各处发给用户的系统卡；`mashu/prompts/producer.md`、`assistant.md`；`tests/test_user_card_reduction.py`。先交分析报告，子脑认可后再改代码 | `.mashu/plans/user-card-reduction.md` |
-| #52 上下文预算（待批开工） | worktree | `mashu/studio.py` 只新增 `cmd_context` 和估算函数（改 `project_codex` 前先找子脑）；`mashu/selfiter.py` 周报；`.mashu/check.sh`；`docs/references/commands.md`；`tests/test_context_budget.py` | `.mashu/plans/context-budget.md` |
+| #50 第 1 期底座：网关邮箱 + 设备身份 + 跨设备通信（代码已完成，等独立安全审查，未合回） | worktree | `gateway/store.py`、`gateway/tunnel.py`、`gateway/security.py`、`gateway/app.py`（只加邮箱、验签、审计相关）、`bin/mashu-remote`；`mashu/studio.py` 只改 `resolve_address`、`cmd_send`/`cmd_reply` 的跨设备分支、新增 `cmd_devices` 和收件落地；`docs/references/commands.md`；`tests/test_gateway_mailbox.py` | `.mashu/plans/agent-team-phase1-mailbox.md` |
+| #51 卡片减量（已开工） | worktree | `mashu/studio.py`：`create_report`、`triage_reports`、简报函数、各处发给用户的系统卡；`mashu/prompts/producer.md`、`assistant.md`；`tests/test_user_card_reduction.py`。先交分析报告，子脑认可后再改代码 | `.mashu/plans/user-card-reduction.md` |
+| #53 自迭代①稳定性（已开工） | worktree | `mashu/studio.py`：`all_feature_commits`、`cmd_release`、tick 里新增磁盘检查、拉起会话的 tmux 段、`health_guard`；`mashu/release_health.py`；`tests/test_selfiter_stability_1212.py` | `.mashu/plans/selfiter-stability-1212.md` |
+| #54 自迭代②少打扰（已开工） | worktree | `mashu/studio.py`：`kickoff_*`、`kickoff_card_exec`、开工卡创建处、用户消息进频道的处理、英文回复检测；`mashu/server.py` 批量开工接口；`web/app.js`、`web/style.css` 只改开工卡与批量开工那段；`tests/test_selfiter_less_interrupt_1212.py` | `.mashu/plans/selfiter-less-interrupt-1212.md` |
+| #49 跟进修（评审 6 条） | worktree | `mashu/worktrees.py` 合回段；`mashu/studio.py` 只改 #49 动过的函数：`done_land_gate`、`_wrap_land_blocked`、`landing_due`、`worktree_unlanded`、`archive_blocked_unlanded`、`auto_archive_tick`、`crew_linger_guard`、`handle_wrap`、适配器 done 段、`_tick` 中 pane 已死分支；`tests/test_done_land_guard.py` | `.mashu/features/49-done-land-guard/docs/review-followups.md` |
 
 **交叉点**
+- #54 不碰 `create_report`、`triage_reports`、简报函数（归 #51），也不碰 `cmd_send`、`resolve_address`（归 #50）；#53 不碰开工卡和消息处理。`health_guard` 只归 #53。#49 跟进修只碰自己那行列的函数；`_tick` 里 #49 只改 pane 已死分支，#53 只加磁盘检查和 tmux 段。
+- 12-12：#48（c834f88、fec3268）、#49（f6c396b、1cced84）、#52（55b32f4）已由子脑合回 main。#50 合回前必须先 `git merge main`：`gateway/app.py` 以 main 上 #48 的 `summarize_state` 为准；`studio.py` 的 argparse 段保留 #52 的 `context` 子命令。
 - `gateway/app.py`：#48 只改 `summarize_state`，#50 不碰它；#50 新增的路由和帧处理 #48 不碰。
 - `mashu/studio.py`：#49 管完成、归档那几处，#50 管地址和 send / reply，互不改对方的函数。两边都会在 argparse 里加东西时，只暂存自己的 hunk。
 - `mashu/studio.py` 的 argparse 段和 `docs/references/commands.md`：#50（`devices`）、#52（`context`）各加自己的子命令，只暂存自己的 hunk。#51 动 `create_report` 时，#49 发给子脑的卡和 #50 收件落地都会调用它：签名只加参数、不改含义，改前 `mashu send #49 #50`。
