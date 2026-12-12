@@ -75,6 +75,16 @@ class TestRepeatCards(CardBase):
         self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM reports')['n'], 1)
 
 
+    def test_resend_with_human_or_new_options_not_deduped(self):
+        """评审 #51 发现 2：同文改成 --human 或换了选项重发是在纠正上一张，不能被 30 分钟去重吞掉。"""
+        a = self.user_card('测试服用完了吗？')
+        b = self.user_card('测试服用完了吗？', meta={'human': True})
+        self.assertNotEqual(a['id'], b['id'])
+        c = self.user_card('测试服用完了吗？', options=['用完了', '还在用', '不知道'])
+        self.assertNotEqual(a['id'], c['id'])
+        d = self.user_card('测试服用完了吗？', gate='irreversible')
+        self.assertNotEqual(a['id'], d['id'])
+
 class TestNotifyToDigest(CardBase):
     def test_fyi_to_user_goes_to_digest(self):
         r = studio.create_report(self.conn, 'tell', PRODUCER, 'demo', None, '#3 已上线 abc123', holder='executive',
@@ -116,6 +126,19 @@ class TestMergeAndMustKeep(CardBase):
         self.assertIn(f'已并入 #{head["id"]}', studio.digest_text(self.conn, 0))
         studio.answer_report(self.conn, second['id'], None, 'A')
         self.assertEqual(studio.report(self.conn, second['id'])['status'], 'answered')
+
+    def test_late_forwarded_card_not_merged_into_old_head(self):
+        """评审 #51 发现 1：头卡挂了 3 小时，转交来的卡 created_at 也是 3 小时前，不能并进那张旧头卡。"""
+        head = self.user_card('关卡做多大？')
+        old = time.time() - 3 * 3600
+        self.conn.execute('UPDATE reports SET holder_since=?, created_at=? WHERE id=?', (old, old, head['id']))
+        r = studio.create_report(self.conn, 'ask', PRODUCER, 'demo', None, '角色等级加不加属性？', holder='producer',
+                                 options=['A', 'B'])
+        self.conn.execute('UPDATE reports SET created_at=? WHERE id=?', (old + 60, r['id']))
+        self.conn.commit()
+        studio.pass_report(self.conn, r['id'], None, '', to_holder='executive')
+        self.assertIsNone(studio.report_meta(studio.report(self.conn, r['id'])).get('merged_into'))
+        self.assertEqual(len(self.card_msgs(r['id'])), 1)
 
     def test_no_merge_after_head_answered_or_other_project(self):
         head = self.user_card('关卡做多大？')

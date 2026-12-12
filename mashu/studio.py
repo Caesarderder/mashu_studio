@@ -5408,7 +5408,7 @@ def merge_head_for(conn, r):
     """同一项目 10 分钟内已经有一张还没回、本身没被合并的用户卡：返回它作为头卡；r 是必须卡时不合并。"""
     if is_must_user_card(r):
         return None
-    since = (r.get('created_at') or time.time()) - CARD_MERGE_SECONDS
+    since = time.time() - CARD_MERGE_SECONDS     # 按「现在」算窗口：转交来的旧卡 created_at 可能是几小时前，不能并进早就挂着的头卡
     for h in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" AND id<? AND IFNULL(film_id,"")=? '
                         'AND holder_since>=? ORDER BY id', r['id'], r.get('film_id') or '', since):
         if h['kind'] in NOTIFY_KINDS or report_meta(h).get('merged_into'):
@@ -5537,8 +5537,12 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
         # #51：发给用户的卡（外部卡按 ref 去重，不在这里），同一功能、同一来源、内容完全相同、30 分钟内还开着的，直接返回那张，不再多推一张
         dup = one(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" AND IFNULL(film_id,"")=? '
                         'AND IFNULL(seq_key,"")=? AND IFNULL(source_role,"")=? AND kind=? AND summary=? AND text=? AND created_at>? '
+                        'AND IFNULL(options,"")=? AND IFNULL(gate,"")=? AND IFNULL(confirm_stage,"")=? AND IFNULL(msg_type,"")=? '
                         'ORDER BY id DESC LIMIT 1',
-                  film_id or '', key or '', source_role, kind, summary, text, time.time() - DUP_CARD_SECONDS)
+                  film_id or '', key or '', source_role, kind, summary, text, time.time() - DUP_CARD_SECONDS,
+                  json.dumps(options, ensure_ascii=False) if options else '', gate or '', confirm_stage or '', mt or '')
+        if dup and bool(report_meta(dup).get('human')) != bool(meta.get('human')):
+            dup = None          # 同文改成 --human 重发是在纠正上一张，不能吞
         if dup:
             dup['_deduped'] = True
             return dup
