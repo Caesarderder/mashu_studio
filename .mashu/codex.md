@@ -18,8 +18,11 @@
 | #53 自迭代①稳定性（已开工） | worktree | `mashu/studio.py`：`all_feature_commits`、`cmd_release`、tick 里新增磁盘检查、拉起会话的 tmux 段、`health_guard`；`mashu/release_health.py`；`tests/test_selfiter_stability_1212.py` | `.mashu/plans/selfiter-stability-1212.md` |
 | #54 自迭代②少打扰（已开工） | worktree | `mashu/studio.py`：`kickoff_*`、`kickoff_card_exec`、开工卡创建处、用户消息进频道的处理、英文回复检测；`mashu/server.py` 批量开工接口；`web/app.js`、`web/style.css` 只改开工卡与批量开工那段；`tests/test_selfiter_less_interrupt_1212.py` | `.mashu/plans/selfiter-less-interrupt-1212.md` |
 | #49 跟进修（评审 6 条） | worktree | `mashu/worktrees.py` 合回段；`mashu/studio.py` 只改 #49 动过的函数：`done_land_gate`、`_wrap_land_blocked`、`landing_due`、`worktree_unlanded`、`archive_blocked_unlanded`、`auto_archive_tick`、`crew_linger_guard`、`handle_wrap`、适配器 done 段、`_tick` 中 pane 已死分支；`tests/test_done_land_guard.py` | `.mashu/features/49-done-land-guard/docs/review-followups.md` |
+| #55 自迭代闭环（待批开工） | worktree | `mashu/selfiter.py` 全归它；`mashu/prompts/self-iterate.md`；`mashu/studio.py` 只改自迭代 CLI 转发、周卡定时、多题卡创建调用；`web/app.js`、`web/style.css` 只改自迭代页；`mashu/selfiter_sources.py` 只建占位；`tests/regressions/**` | `.mashu/plans/selfiter-closed-loop.md` |
+| #56 自迭代覆盖面（待批开工） | worktree | `mashu/selfiter_sources.py` 的实现；`web/app.js` 只加埋点模块；`mashu/server.py` 的 `/api/ui-events`；`mashu/studio.py` 只改新表迁移、`brain_review_prompt`、`self-iterate propose` 参数；`gateway/portal.py` 埋点、`gateway/app.py` 只新增统计函数；**不改 `mashu/selfiter.py`** | `.mashu/plans/selfiter-coverage.md` |
 
 **交叉点**
+- #55 ↔ #56：接口是 `mashu/selfiter_sources.sections(conn, since, since_iso)`。#55 先建返回空列表的占位并在 `collect_material` 调用；#56 写实现，合回时以 #56 的函数体为准。`self-iterate propose` 的参数解析由 #56 加，条目 `scope` 字段由 #55 加，改前互相 `mashu send`。
 - #54 不碰 `create_report`、`triage_reports`、简报函数（归 #51），也不碰 `cmd_send`、`resolve_address`（归 #50）；#53 不碰开工卡和消息处理。`health_guard` 只归 #53。#49 跟进修只碰自己那行列的函数；`_tick` 里 #49 只改 pane 已死分支，#53 只加磁盘检查和 tmux 段。
 - 12-12：#48（c834f88、fec3268）、#49（f6c396b、1cced84）、#52（55b32f4）已由子脑合回 main。#50 合回前必须先 `git merge main`：`gateway/app.py` 以 main 上 #48 的 `summarize_state` 为准；`studio.py` 的 argparse 段保留 #52 的 `context` 子命令。
 - `gateway/app.py`：#48 只改 `summarize_state`，#50 不碰它；#50 新增的路由和帧处理 #48 不碰。
