@@ -3059,3 +3059,5 @@ html.embedded #side, html.embedded #sideGrip, html.embedded #sideToggle, html.em
 .bot-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); font-weight: 500; }
 .bot-field > span { padding-left: 2px; }
 .bot-field textarea { min-height: 64px; }
+/* #36 终端确认卡：终端原文原样显示（不走 Markdown） */
+.ct pre.term-raw { white-space: pre-wrap; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; margin: 0; }

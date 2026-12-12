@@ -1466,6 +1466,7 @@ def main():
         studio.ensure_film_docs(f)
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     server.daemon_threads = True
+    threading.Thread(target=lambda: studio.prewarm_feature_commits(studio.db()), daemon=True, name='commits-prewarm').start()   # #53 #241：重启后第一次打开网页直接命中提交缓存
     if not args.no_scheduler:
         threading.Thread(target=scheduler, args=(args.interval,), daemon=True).start()
     print(f'麻薯电脑秘书：http://127.0.0.1:{port}/  （调度器{"关闭" if args.no_scheduler else "每 %.0fs 跑一轮" % args.interval}）', flush=True)
