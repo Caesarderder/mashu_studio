@@ -66,10 +66,15 @@ class E2ETest(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_upstream_sees_local_host_and_no_gateway_cookie(self):
+        """经隧道的普通 GET：本机麻薯看到的 Host 是本机地址、拿不到网关 cookie；首页 HTML 原样透传。
+        #59：原 test_index_html_passthrough 同一条转发路径、同一种输入（GET），并入这里省一次网关 + 双 connector 搭建。"""
         st, js, _, _ = self.admin.req(f'studio.{BASE}', 'GET', '/api/state')
         self.assertEqual((st, js['device'], js['cookie']), (200, 'studio', None))
         method, path, headers = self.m1.requests[-1]
         self.assertEqual(headers['Host'], f'127.0.0.1:{self.m1.port}')
+        st, _, data, r = self.admin.req(f'studio.{BASE}', 'GET', '/')
+        self.assertEqual(st, 200)
+        self.assertIn(b'mashu studio', data)
 
     def test_post_and_large_bodies(self):
         payload = os.urandom(3 * 1024 * 1024)
@@ -80,11 +85,6 @@ class E2ETest(unittest.TestCase):
         st, _, data, r = self.admin.req(f'laptop.{BASE}', 'GET', '/big')
         self.assertEqual((st, len(data)), (200, 1024 * 1024))
         self.assertEqual(data, bytes(range(256)) * 4096)
-
-    def test_index_html_passthrough(self):
-        st, _, data, r = self.admin.req(f'studio.{BASE}', 'GET', '/')
-        self.assertEqual(st, 200)
-        self.assertIn(b'mashu studio', data)
 
     def test_sse_streams_live_and_cancels_upstream(self):
         r, conn = self.admin.req(f'studio.{BASE}', 'GET', '/api/events?token=x', raw=True)
