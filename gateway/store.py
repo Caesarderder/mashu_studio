@@ -44,7 +44,24 @@ CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, user TEXT DEFAULT '', ip TEXT DEFAULT '', device TEXT DEFAULT '',
   action TEXT NOT NULL, detail TEXT DEFAULT '', status INTEGER);
 CREATE INDEX IF NOT EXISTS audit_ts ON audit(ts);
+CREATE TABLE IF NOT EXISTS mailbox(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, to_device INTEGER NOT NULL, msg_id TEXT NOT NULL, from_device INTEGER,
+  type TEXT NOT NULL, item TEXT NOT NULL, created REAL NOT NULL, expires REAL NOT NULL, UNIQUE(to_device, msg_id));
+CREATE INDEX IF NOT EXISTS mailbox_to ON mailbox(to_device, seq);
+CREATE INDEX IF NOT EXISTS mailbox_exp ON mailbox(expires);
+CREATE TABLE IF NOT EXISTS mail_threads(
+  msg_id TEXT PRIMARY KEY, from_device INTEGER NOT NULL, to_device INTEGER NOT NULL, type TEXT NOT NULL,
+  from_addr TEXT DEFAULT '', to_addr TEXT DEFAULT '', created REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS mail_threads_created ON mail_threads(created);
+CREATE TABLE IF NOT EXISTS gateway_audit(
+  id INTEGER PRIMARY KEY, at REAL NOT NULL, type TEXT NOT NULL, account TEXT DEFAULT '', from_device TEXT DEFAULT '',
+  to_device TEXT DEFAULT '', caller_kind TEXT DEFAULT '', msg_id TEXT DEFAULT '', purpose TEXT DEFAULT '',
+  decision TEXT NOT NULL, reason TEXT DEFAULT '', body_hash TEXT DEFAULT '');
+CREATE INDEX IF NOT EXISTS gateway_audit_at ON gateway_audit(at);
 """
+
+MAIL_THREAD_DAYS = 7          # 消息记录（去重、回信授权）留 7 天；正文不在这里
+GATEWAY_AUDIT_DAYS = 90
 
 
 class StoreError(ValueError):
@@ -76,6 +93,10 @@ class Store:
             self.x('ALTER TABLE devices ADD COLUMN slot INTEGER')
             for i, r in enumerate(self.q('SELECT id FROM devices ORDER BY id')):
                 self.x('UPDATE devices SET slot=? WHERE id=?', (i, r['id']))
+        if 'pubkey' not in cols:
+            # #50 设备身份：Ed25519 公钥（hex）；登记后 sig_required=1，建隧道必须签名
+            self.x('ALTER TABLE devices ADD COLUMN pubkey TEXT')
+            self.x('ALTER TABLE devices ADD COLUMN sig_required INTEGER NOT NULL DEFAULT 0')
         # 旧数据没有主人：归第一个管理员
         if self.one('SELECT 1 FROM devices WHERE owner_id IS NULL LIMIT 1'):
             admin = self.one("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1")
@@ -261,6 +282,7 @@ class Store:
         self.x('DELETE FROM device_codes WHERE device_id=?', (did,))
         self.x('DELETE FROM sessions WHERE device_id=?', (did,))
         self.x('DELETE FROM tickets WHERE device_id=?', (did,))
+        self.x('DELETE FROM mailbox WHERE to_device=?', (did,))
         self.x('DELETE FROM devices WHERE id=?', (did,))
 
     def new_device_code(self, did, ttl=3600):
@@ -270,8 +292,9 @@ class Store:
                (sec.token_hash(code), did, self.clock() + ttl))
         return code
 
-    def redeem_device_code(self, code):
-        """设备码换设备密钥（一次性）。返回 (device, key)；旧密钥作废。"""
+    def redeem_device_code(self, code, pubkey=None):
+        """设备码换设备密钥（一次性）。返回 (device, key)；旧密钥作废。
+        带公钥（新 connector）就登记并要求以后签名；不带（老 connector 重新注册）就清掉旧公钥，免得再也连不上。"""
         row = self.one('SELECT * FROM device_codes WHERE code_hash=?', (sec.token_hash(code),))
         if not row or row['used'] or row['expires'] < self.clock():
             raise StoreError('设备码无效或已过期')
@@ -281,7 +304,18 @@ class Store:
         key = 'mdk_' + sec.new_token(32)
         self.x('UPDATE device_codes SET used=1 WHERE code_hash=?', (row['code_hash'],))
         self.x('UPDATE devices SET key_hash=? WHERE id=?', (sec.token_hash(key), dev['id']))
-        return dev, key
+        self.set_device_pubkey(dev['id'], pubkey)
+        return self.device(dev['id']), key
+
+    def set_device_pubkey(self, did, pubkey):
+        """登记（或清掉）设备公钥。pubkey 是 64 位 hex；登记后这台设备建隧道必须签名。"""
+        if pubkey:
+            pk = str(pubkey).strip().lower()
+            if len(pk) != 64 or any(c not in '0123456789abcdef' for c in pk):
+                raise StoreError('设备公钥格式不对')
+            self.x('UPDATE devices SET pubkey=?, sig_required=1 WHERE id=?', (pk, did))
+        else:
+            self.x('UPDATE devices SET pubkey=NULL, sig_required=0 WHERE id=?', (did,))
 
     def device_by_key(self, key):
         if not key:
@@ -460,6 +494,8 @@ class Store:
         self.x('DELETE FROM login_failures WHERE ts<?', (now - 86400,))
         self.x('DELETE FROM device_codes WHERE expires<?', (now - 86400,))
         self.x('DELETE FROM audit WHERE ts<?', (now - 90 * 86400,))
+        self.x('DELETE FROM gateway_audit WHERE at<?', (now - GATEWAY_AUDIT_DAYS * 86400,))
+        self.x('DELETE FROM mail_threads WHERE created<?', (now - MAIL_THREAD_DAYS * 86400,))
 
     # ---- 审计 ----
     def audit(self, action, user='', ip='', device='', detail='', status=None):
@@ -470,3 +506,62 @@ class Store:
         if before:
             return self.q('SELECT * FROM audit WHERE id<? ORDER BY id DESC LIMIT ?', (int(before), int(limit)))
         return self.q('SELECT * FROM audit ORDER BY id DESC LIMIT ?', (int(limit),))
+
+
+    # ---- 设备邮箱（#50）：只存、转发，设备确认后删除；正文不进审计 ----
+    def gateway_audit(self, type_, decision, account='', from_device='', to_device='', caller_kind='', msg_id='',
+                      purpose='', reason='', body_hash=''):
+        self.x('INSERT INTO gateway_audit(at, type, account, from_device, to_device, caller_kind, msg_id, purpose, decision, '
+               'reason, body_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+               (self.clock(), type_, account or '', from_device or '', to_device or '', caller_kind or '', msg_id or '',
+                (purpose or '')[:60], decision, (reason or '')[:300], body_hash or ''))
+
+    def gateway_audit_log(self, limit=200):
+        return self.q('SELECT * FROM gateway_audit ORDER BY id DESC LIMIT ?', (int(limit),))
+
+    def mail_thread(self, msg_id):
+        return self.one('SELECT * FROM mail_threads WHERE msg_id=?', (msg_id,))
+
+    def mail_put(self, to_device, from_device, msg_id, type_, item, ttl, audit, thread=None):
+        """存进收件设备的邮箱，同一事务里记审计（审计写不进去就整条不收）和消息记录。返回 seq。"""
+        now = self.clock()
+        c = self.conn
+        c.execute('BEGIN IMMEDIATE')
+        try:
+            cur = c.execute('INSERT INTO mailbox(to_device, msg_id, from_device, type, item, created, expires) '
+                            'VALUES(?,?,?,?,?,?,?)', (to_device, msg_id, from_device, type_,
+                                                      json.dumps(item, ensure_ascii=False), now, now + ttl))
+            if thread:
+                c.execute('INSERT OR IGNORE INTO mail_threads(msg_id, from_device, to_device, type, from_addr, to_addr, '
+                          'created) VALUES(?,?,?,?,?,?,?)', (msg_id, from_device, to_device, type_,
+                                                             thread.get('from_addr', ''), thread.get('to_addr', ''), now))
+            self.gateway_audit(**audit)
+            c.execute('COMMIT')
+        except BaseException:
+            c.execute('ROLLBACK')
+            raise
+        return cur.lastrowid
+
+    def mail_pending(self, did, limit=50, after=0):
+        return self.q('SELECT seq, item, created, expires FROM mailbox WHERE to_device=? AND seq>? AND expires>? '
+                      'ORDER BY seq LIMIT ?', (did, int(after or 0), self.clock(), int(limit)))
+
+    def mail_ack(self, did, seqs):
+        rows = []
+        for s in seqs:
+            r = self.one('SELECT seq, msg_id, from_device, type FROM mailbox WHERE to_device=? AND seq=?', (did, int(s)))
+            if r:
+                self.x('DELETE FROM mailbox WHERE seq=?', (r['seq'],))
+                rows.append(r)
+        return rows
+
+    def mail_counts(self):
+        """device_id → 在排队的条数（网关 /app 设备行显示「离线 · N 条消息在排队」）。"""
+        return {r['to_device']: r['n'] for r in self.q('SELECT to_device, COUNT(*) n FROM mailbox WHERE expires>? '
+                                                        'GROUP BY to_device', (self.clock(),))}
+
+    def mail_expired(self, limit=200):
+        return self.q('SELECT * FROM mailbox WHERE expires<=? ORDER BY seq LIMIT ?', (self.clock(), int(limit)))
+
+    def mail_drop(self, seq):
+        return self.x('DELETE FROM mailbox WHERE seq=?', (int(seq),)).rowcount

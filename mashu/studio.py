@@ -6026,6 +6026,8 @@ def resolve_address(conn, cam, raw_addr):
     addr = (raw_addr or '').strip()
     if not addr:
         fail('usage_error', '缺少发送对象', fix='mashu me 查看可用对象地址', exit_code=EXIT_USAGE)
+    if addr.startswith('dev:'):
+        return resolve_remote_address(addr)
     role = cam['role'] if cam else 'executive'
     cur_film = cam['film_id'] if cam else None
     if addr == 'user':
@@ -6111,6 +6113,345 @@ def resolve_address(conn, cam, raw_addr):
     fail('not_found', f'找不到发送对象「{addr}」', fix='mashu me 查看可用对象地址', exit_code=EXIT_NOT_FOUND)
 
 
+# ---------- #50 跨设备 / 跨账号消息：dev:<设备>/<boss|项目>[#N]，经麻薯网关邮箱收发 ----------
+REMOTE_SEND_WAIT = float(os.environ.get('MASHU_REMOTE_SEND_WAIT') or 5)   # 发完等 connector 交给网关的秒数
+REMOTE_TYPE_LABEL = {'ask': '提问', 'handoff': '派活', 'fyi': '通报', 'done': '完成报告', 'blocked': '卡住了', 'reply': '回信'}
+
+
+def _rmail():
+    """设备侧邮箱模块（connector/mailbox.py）：和 connector 进程共用 ~/.mashu-remote/mail.db。"""
+    if str(CODE) not in sys.path:
+        sys.path.insert(0, str(CODE))
+    from connector import mailbox
+    return mailbox
+
+
+def remote_addresses(cache, only=None, limit=24):
+    """可用的跨设备地址（报错和 mashu devices 用）。"""
+    out = []
+    for d in (cache or {}).get('devices') or []:
+        if only and d.get('name') != only:
+            continue
+        base = f'dev:{d.get("name")}'
+        out.append(f'{base}/boss')
+        for p in d.get('projects') or []:
+            out.append(f'{base}/{p.get("id")}')
+            out.extend(f'{base}/{p.get("id")}#{n}' for n in (p.get('sessions') or [])[:3])
+    return out[:limit]
+
+
+def resolve_remote_address(addr):
+    rm = _rmail()
+    try:
+        a = rm.parse_addr(addr)
+    except ValueError as exc:
+        fail('usage_error', str(exc), fix='mashu devices 查看能发的设备和地址', exit_code=EXIT_USAGE)
+    me = rm.device_info()
+    if not me:
+        fail('remote_unavailable', '本机还没接入麻薯网关，不能发跨设备消息',
+             fix='在网关「我的设备」里生成设备码，再运行 bin/mashu-remote register <设备码> && bin/mashu-remote install',
+             exit_code=EXIT_RULE)
+    st = rm.status()
+    if st.get('connected') and st.get('mail') is False and st.get('mail_note'):
+        fail('gateway_outdated', f'网关还没升级，暂不支持跨设备消息（{st.get("mail_note")}）',
+             fix='请子脑转告主脑：先部署新版网关（#50），再重试', exit_code=EXIT_RULE)
+    cache = rm.devices_cache()
+    devs = {d.get('name'): d for d in cache.get('devices') or [] if isinstance(d, dict)}
+    target = devs.get(a['device'])
+    if devs and not target:
+        avail = remote_addresses(cache)
+        fail('not_found', f'找不到设备「{a["device"]}」（或你的账号没有它的权限）。能发的地址：' + ('、'.join(avail) or '无'),
+             fix='mashu devices 查看能发的设备和地址', exit_code=EXIT_NOT_FOUND, data=dict(available=avail))
+    if target and a['film'] and target.get('projects'):
+        films = {p.get('id'): p for p in target['projects']}
+        p = films.get(a['film'])
+        if not p:
+            avail = remote_addresses(cache, only=a['device'])
+            fail('not_found', f'设备 {a["device"]} 上没有项目「{a["film"]}」。这台设备能发的地址：' + '、'.join(avail),
+                 fix='mashu devices 查看能发的设备和地址', exit_code=EXIT_NOT_FOUND, data=dict(available=avail))
+        if a['num'] is not None and p.get('sessions') and a['num'] not in p['sessions']:
+            avail = remote_addresses(cache, only=a['device'])
+            fail('not_found', f'设备 {a["device"]} 的项目 {a["film"]} 没有在跑的 #{a["num"]}（在跑的：'
+                 + '、'.join(f'#{n}' for n in p['sessions']) + '）',
+                 fix=f'改发给项目子脑：mashu send dev:{a["device"]}/{a["film"]} "…"', exit_code=EXIT_NOT_FOUND,
+                 data=dict(available=avail))
+    return dict(route='remote', addr=addr, parsed=a, me=me['device'], target=target, film_id=None, seq_key=None)
+
+
+def remote_self_addr(cam, me):
+    """发件会话在本设备上的地址：主脑 boss、子脑 <项目>、执行者 <项目>#N、终端里的用户 user。"""
+    if not cam:
+        rest = 'user'
+    elif cam['role'] == 'assistant':
+        rest = 'boss'
+    elif cam['role'] == 'producer':
+        rest = cam['film_id']
+    elif cam['role'] == 'crew':
+        rest = f'{cam["film_id"]}#{seq_num(cam["seq_key"])}'
+    else:
+        rest = 'user'
+    return f'dev:{me}/{rest}'
+
+
+def _remote_sender(cam):
+    if not cam:
+        return dict(role='executive')
+    return dict(camera_id=cam['id'], role=cam['role'], film_id=cam.get('film_id'), seq_key=cam.get('seq_key'),
+                name=cam.get('name'))
+
+
+def remote_enqueue(to_addr, from_addr, mt, body, cam, reply_to=''):
+    """写进本机 outbox，等 connector 交给网关（最多 REMOTE_SEND_WAIT 秒）。返回 (msg_id, state, error)。"""
+    rm = _rmail()
+    store = rm.MailStore()
+    try:
+        msg_id = store.enqueue(to_addr, from_addr, mt, body, reply_to=reply_to, sender=_remote_sender(cam))
+        # connector 明说没连上就不干等：消息已在发件箱，连上后自动重发
+        end = time.time() + (REMOTE_SEND_WAIT if rm.status().get('connected') else 0)
+        row = store.outbox_row(msg_id)
+        while row['state'] == 'pending' and time.time() < end:
+            time.sleep(0.1)
+            row = store.outbox_row(msg_id)
+        if row['state'] == 'failed':
+            n = store.inbox_by_msg('rej-' + msg_id)
+            if n:
+                store.mark_landed(n['id'], '', 'CLI 当场已报错，不再投递', landed=1)
+        return msg_id, row['state'], row.get('error') or ''
+    finally:
+        store.close()
+
+
+def send_remote(conn, cam, dest, text, msg_type=None, options=None, recommend=None):
+    rm = _rmail()
+    mt = msg_type or ('ask' if options else 'fyi')
+    if mt == 'approve':
+        fail('route_denied', '跨设备的审批卡第 2 期才支持（要对方本人点的操作不能跨设备代发）',
+             fix=f'改成提问：mashu send {dest["addr"]} "…" --type ask', exit_code=EXIT_RULE)
+    if mt not in rm.SEND_TYPES:
+        fail('invalid_type', f'跨设备消息类型只能是：{", ".join(rm.SEND_TYPES)}', fix=f'mashu send {dest["addr"]} "…" --type ask',
+             exit_code=EXIT_USAGE)
+    tgt = dest.get('target') or {}
+    if tgt.get('perm') == 'read' and mt not in rm.READ_ONLY_TYPES:
+        fail('route_denied', f'设备 {tgt.get("name")} 是只读分享给你的：只能发提问（--type ask），不能发 {mt}',
+             fix=f'mashu send {dest["addr"]} "…" --type ask', exit_code=EXIT_RULE)
+    body = (text or '').strip()
+    opts = [o.strip() for o in options.split('|') if o.strip()] if isinstance(options, str) else list(options or [])
+    if opts:
+        body += '\n\n选项：' + ' | '.join(f'{chr(65 + i)}. {o}' for i, o in enumerate(opts))
+        if recommend:
+            body += f'（推荐 {recommend}）'
+    from_addr = remote_self_addr(cam, dest['me'])
+    msg_id, state, err = remote_enqueue(dest['addr'], from_addr, mt, body, cam)
+    if state == 'failed':
+        fail('route_denied', f'网关拒收：{err}', fix='mashu devices 查看能发的设备、地址和权限', exit_code=EXIT_RULE,
+             data=dict(msg_id=msg_id))
+    return dict(route='remote', addr=dest['addr'], from_addr=from_addr, msg_id=msg_id, state=state, msg_type=mt,
+                online=bool(tgt.get('online')) if tgt else None)
+
+
+def remote_reply_row(conn, cam, row, text):
+    """沿原路回一条跨设备消息（row 是本机 inbox 里那条）。"""
+    st = row.get('stamp') or {}
+    if st.get('caller_kind') not in ('agent', 'person-web') or row['type'] in ('expired', 'rejected'):
+        fail('route_denied', '这是网关通知，不能回信', fix='mashu inbox', exit_code=EXIT_RULE)
+    to_addr = st.get('from_addr') or ''
+    if not to_addr.startswith('dev:'):
+        fail('route_denied', '这条消息没有可回的来源地址', fix='mashu inbox', exit_code=EXIT_RULE)
+    body = (text or '').strip()
+    if not body:
+        fail('empty_text', '回信不能为空', fix=f'mashu reply x{row["id"]} "回信内容"', exit_code=EXIT_USAGE)
+    msg_id, state, err = remote_enqueue(to_addr, row['to_addr'], 'reply', body, cam, reply_to=row['msg_id'])
+    if state == 'failed':
+        fail('route_denied', f'网关拒收回信：{err}', fix='mashu devices', exit_code=EXIT_RULE, data=dict(msg_id=msg_id))
+    return dict(route='remote', addr=to_addr, msg_id=msg_id, state=state, msg_type='reply', reply_to=row['msg_id'])
+
+
+def remote_send_text(res):
+    if res['state'] == 'sent':
+        tail = '' if res.get('msg_type') == 'reply' else '对方回信会以「[麻薯：来自 …]」发给你；现在可以结束本轮。'
+        return f'已交给网关（消息 {res["msg_id"]}），{"对方设备在线，马上会收到" if res.get("online") else "对方设备上线后取走"}。{tail}'
+    return (f'已写进本机发件箱（消息 {res["msg_id"]}），connector 暂时连不上网关；连上后自动重发，不会丢。'
+            '用 bin/mashu-remote status 查看连接。')
+
+
+def _remote_dest_local(conn, rm, me, to_addr):
+    """收件地址 → 本机投递目标。返回 (dest dict, 说明)。"""
+    try:
+        a = rm.parse_addr(to_addr)
+    except ValueError:
+        return dict(mode='report', holder='assistant', film_id=None, seq_key=None), f'地址 {to_addr} 看不懂，转给主脑'
+    if a['device'] != me:
+        return None, f'不是发给本机（{me}）的消息'
+    if a['kind'] == 'boss':
+        return dict(mode='report', holder='assistant', film_id=None, seq_key=None), ''
+    if a['kind'] == 'user':
+        return dict(mode='report', holder='executive', film_id=None, seq_key=None), ''
+    f = film(conn, a['film'])
+    if not f:
+        return dict(mode='report', holder='assistant', film_id=None, seq_key=None), f'本机没有项目 {a["film"]}，转给主脑'
+    if a['kind'] == 'crew':
+        try:
+            sq = find_seq(conn, f, str(a['num']))
+            return dict(mode='crew', film_id=f['id'], seq_key=sq['key']), ''
+        except ValueError:
+            return dict(mode='report', holder='producer', film_id=f['id'], seq_key=None), f'项目 {f["id"]} 没有 #{a["num"]}，转给子脑'
+    return dict(mode='report', holder='producer', film_id=f['id'], seq_key=None), ''
+
+
+def _remote_dest_sender(sender):
+    role = (sender or {}).get('role')
+    if role == 'crew' and sender.get('film_id') and sender.get('seq_key'):
+        return dict(mode='crew', film_id=sender['film_id'], seq_key=sender['seq_key'])
+    if role == 'producer' and sender.get('film_id'):
+        return dict(mode='report', holder='producer', film_id=sender['film_id'], seq_key=None)
+    if role == 'assistant':
+        return dict(mode='report', holder='assistant', film_id=None, seq_key=None)
+    return dict(mode='report', holder='executive', film_id=None, seq_key=None)
+
+
+def remote_land_one(conn, rm, store, me, row):
+    """一条收进来的跨设备消息 → 本机上报 / 消息。返回 (local_ref, 说明, 是否投递)。来源只信网关的戳。"""
+    st = row.get('stamp') or {}
+    typ = row['type']
+    ck = st.get('caller_kind')
+    orig = None
+    if typ in ('reply', 'expired', 'rejected'):
+        orig = store.outbox_row(row['reply_to']) if row.get('reply_to') else None
+        if typ == 'reply':
+            if ck not in ('agent', 'person-web') or st.get('perm') != 'reply':
+                return '', '回信的戳不对，拒收', False
+            if not orig:
+                return '', '回信对不上本机发出的消息，拒收', False
+            try:
+                if rm.parse_addr(orig['to_addr'])['device'] != st.get('from_device'):
+                    return '', '回信来自别的设备，拒收', False
+            except ValueError:
+                return '', '原消息地址不对，拒收', False
+        elif ck != 'gateway':
+            return '', '系统通知的戳不对，拒收', False
+        if not orig:
+            return '', '找不到对应的已发消息，忽略', False
+        dest, why = _remote_dest_sender(orig['sender']), ''
+    else:
+        if ck not in ('agent', 'person-web'):
+            return '', f'来源类型 {ck} 不收', False
+        if st.get('perm') not in ('control', 'read'):
+            return '', '发件账号对本机没有权限，拒收', False
+        if st.get('perm') == 'read' and typ not in rm.READ_ONLY_TYPES:
+            return '', f'只读分享的账号只能发提问，{typ} 拒收', False
+        if typ not in REMOTE_TYPE_LABEL:
+            return '', f'看不懂的消息类型 {typ}', False
+        dest, why = _remote_dest_local(conn, rm, me, row['to_addr'])
+        if not dest:
+            return '', why, False
+    if ck != 'gateway' and not str(st.get('from_addr') or '').startswith(f'dev:{st.get("from_device")}/'):
+        return '', '戳里的来源地址和来源设备对不上，拒收', False
+    body = (row.get('body') or '').strip()
+    first = body.splitlines()[0][:60] if body else ''
+    lines = [rm.fence(st)]
+    if typ == 'reply':
+        lines.append(f'回信：回复你发给 {orig["to_addr"]} 的「{(orig["body"] or "").strip().splitlines()[0][:40]}」')
+    elif typ in ('expired', 'rejected'):
+        lines.append(f'原消息：「{(orig["body"] or "").strip().splitlines()[0][:60]}」（{orig["msg_id"]}）')
+    else:
+        lines.append(f'{REMOTE_TYPE_LABEL[typ]}，发给 {row["to_addr"]}' + (f'（{why}）' if why else ''))
+    lines += ['', body]
+    if ck != 'gateway':
+        lines += ['', f'（跨设备消息 x{row["id"]}；回信用 mashu reply x{row["id"]} "…"，会沿原路回到 {st.get("from_addr")}）']
+    text = '\n'.join(lines)
+    src = st.get('from_device') or '网关'
+    if dest['mode'] == 'crew':
+        mid = post(conn, 'system', f'{dest["film_id"]}/{dest["seq_key"]}', 'notice', text,
+                   target=f'crew:{dest["film_id"]}/{dest["seq_key"]}')
+        return f'm{mid}', why, True
+    mt = {'ask': 'ask', 'handoff': 'handoff', 'blocked': 'blocked', 'done': 'done'}.get(typ, 'fyi')
+    holder = dest['holder']
+    kind = 'ask' if mt in ('ask', 'handoff', 'blocked') and holder != 'executive' else (
+        'report' if holder == 'assistant' else 'tell')
+    label = REMOTE_TYPE_LABEL.get(typ) or ('网关通知' if ck == 'gateway' else '消息')
+    meta = dict(xdev=dict(inbox_id=row['id'], msg_id=row['msg_id'], from_addr=st.get('from_addr') or '',
+                          from_device=st.get('from_device') or '', account=st.get('account') or '', type=typ))
+    r = create_report(conn, kind, None, dest['film_id'], dest['seq_key'], text, summary=f'[跨设备·{src}] {label}：{first}'[:80],
+                      holder=holder, meta=meta, msg_type=mt, to_addr=row['to_addr'] or None,
+                      dedupe_key=f'xdev:{row["msg_id"]}', auto_supersede=False)
+    return f'r{r["id"]}', why, True
+
+
+def remote_mail_land(conn):
+    """把 connector 收进本机 inbox、还没落地的跨设备消息投递给本机会话（mashu mail-ingest 调）。"""
+    rm = _rmail()
+    info = rm.device_info()
+    if not info:
+        return dict(landed=0, rejected=0, note='本机没有接入网关')
+    store = rm.MailStore()
+    landed = rejected = 0
+    try:
+        for row in store.unlanded():
+            try:
+                ref, note, ok = remote_land_one(conn, rm, store, info['device'], row)
+            except MashuError as exc:
+                ref, note, ok = '', f'落地失败：{exc.message}', False
+            except Exception as exc:          # 本机库忙之类：留着下轮再试，5 次还不行就放弃并记原因
+                if store.bump_attempt(row['id'], f'{type(exc).__name__}: {exc}') >= 5:
+                    store.mark_landed(row['id'], '', f'落地失败：{type(exc).__name__}: {exc}', landed=-1)
+                continue
+            store.mark_landed(row['id'], ref, note, landed=1 if ok else -1)
+            landed += 1 if ok else 0
+            rejected += 0 if ok else 1
+    finally:
+        store.close()
+    return dict(landed=landed, rejected=rejected)
+
+
+def cmd_mail_ingest(args):
+    conn = db()
+    res = remote_mail_land(conn)
+    out_ok(res, f'跨设备消息：投递 {res["landed"]} 条，拒收 {res.get("rejected", 0)} 条', as_json=getattr(args, 'json', False))
+
+
+def cmd_devices(args):
+    rm = _rmail()
+    me = rm.device_info()
+    if not me:
+        fail('remote_unavailable', '本机还没接入麻薯网关', fix='bin/mashu-remote register <设备码> && bin/mashu-remote install',
+             exit_code=EXIT_RULE)
+    st = rm.status()
+    before = (rm.devices_cache() or {}).get('updated') or 0
+    if st.get('connected') and st.get('mail') and not getattr(args, 'cached', False):
+        rm.request_refresh()
+        end = time.time() + float(os.environ.get('MASHU_REMOTE_DEVICES_WAIT') or 4)
+        while time.time() < end and ((rm.devices_cache() or {}).get('updated') or 0) <= before:
+            time.sleep(0.1)
+    cache = rm.devices_cache()
+    mail_ok = bool(st.get('connected') and st.get('mail'))
+    data = dict(device=me['device'], gateway=me.get('gateway'), account=cache.get('account') or st.get('account') or '',
+                connected=bool(st.get('connected')), mail=mail_ok, mail_note=st.get('mail_note') or '',
+                updated=cache.get('updated'), devices=cache.get('devices') or [], addresses=remote_addresses(cache, limit=200))
+    if getattr(args, 'json', False):
+        out_ok(data, as_json=True)
+        return
+    perm_lbl = {'control': '可控制', 'read': '只读（只能发提问）'}
+    lines = [f'本机：{me["device"]}（账号 {data["account"] or "?"}）· 网关 {me.get("gateway") or "?"} · 跨设备消息：'
+             + ('可用' if mail_ok else ('不可用：' + data['mail_note'] if data['mail_note'] else 'connector 未连上网关'))]
+    if data['updated']:
+        lines.append(f'设备列表更新于 {time.strftime("%H:%M:%S", time.localtime(data["updated"]))}' +
+                     ('' if mail_ok else '（connector 不在线，下面是上次的缓存）'))
+    if not data['devices']:
+        lines.append('还没有设备列表：等 connector 连上网关后再试（bin/mashu-remote status）')
+    for d in data['devices']:
+        tags = ['本机' if d.get('self') else ('我的' if d.get('mine') else f'分享来的（{d.get("owner")}，{perm_lbl.get(d.get("perm"), d.get("perm"))}）')]
+        tags.append('在线' if d.get('online') else '离线')
+        if d.get('online') and not d.get('mail'):
+            tags.append('connector 未升级，收不了消息')
+        if d.get('queued'):
+            tags.append(f'{d["queued"]} 条消息在排队')
+        lines.append(f'- {d.get("name")}' + (f'「{d["label"]}」' if d.get('label') else '') + ' · ' + ' · '.join(tags))
+        addrs = remote_addresses(dict(devices=[d]), limit=40)
+        lines.append('  地址：' + '、'.join(addrs))
+    lines.append('发送：mashu send dev:<设备>/<boss|项目>[#N] "…" --type ask|fyi|handoff；回信：mashu reply x<编号> "…"')
+    print('\n'.join(lines))
+
+
 TELL_TODO_RE = re.compile(r'请(你|用户)?(打开|登录|截|充值|付款|发我|提供|扫码|授权)|麻烦(你|用户)|截一张|发我|'
                           r'需要(你|用户)(去|来|帮|提供|登录|截图|充值|付款)')
 
@@ -6168,6 +6509,8 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
     """统一发送内核：send / ask / tell / report / note / memo / peer / sync 全部收敛于此。"""
     dest = resolve_address(conn, cam, to)
     route = dest['route']
+    if route == 'remote':
+        return send_remote(conn, cam, dest, text, msg_type=msg_type, options=options, recommend=recommend)
     if route == 'board':
         author = f'#{seq_num(cam["seq_key"])}' if cam and cam.get('seq_key') else ('子脑' if cam else '用户')
         board_post(dest['film'], author, text, cam['id'] if cam else None)
@@ -16299,7 +16642,9 @@ def cmd_send(args):
         release_sha=getattr(args, 'release_sha', None),
     )
     payload = {k: v for k, v in res.items() if k != 'report'}
-    if res['route'] == 'board':
+    if res['route'] == 'remote':
+        out_ok(payload, remote_send_text(res), as_json=getattr(args, 'json', False))
+    elif res['route'] == 'board':
         out_ok(payload, '已同步到项目协作板', as_json=getattr(args, 'json', False))
     elif res['route'] == 'peer':
         if not res['online']:
@@ -16325,12 +16670,57 @@ def cmd_send(args):
 def cmd_reply(args):
     conn = db()
     c = caller(conn)
+    if str(args.id).strip().lower().startswith('x'):
+        return cmd_reply_remote(args, conn, c)
     if c and c['role'] not in ('producer', 'assistant'):
         fail('permission_denied', '执行者不能批复上报', fix='mashu inbox', exit_code=EXIT_RULE)
     text = read_text_arg(args.text, allow_empty=True, label='回复正文')
     note = read_text_arg(args.note, allow_empty=True, label='开工备注') if getattr(args, 'note', None) else None
     res = reply_report(conn, args.id, c, text=text, choice=getattr(args, 'choice', None), note=note)
+    xdev = report_meta(report(conn, res['id'])).get('xdev')
+    if xdev and xdev.get('inbox_id'):
+        # #50：回答的是跨设备消息，沿原路回信（不用写设备名）
+        row = _rmail_inbox_row(xdev['inbox_id'])
+        if row:
+            body = '\n'.join(x for x in (res['answer'], text if text and text != res['answer'] else '') if x)
+            res['remote'] = remote_reply_row(conn, c, row, body)
+            out_ok(res, f'#{res["id"]} 已批复（{res["answer"]}）并结案；' + remote_send_text(res['remote']),
+                   as_json=getattr(args, 'json', False))
+            return
     out_ok(res, f'#{res["id"]} 已批复（{res["answer"]}）并结案', as_json=getattr(args, 'json', False))
+
+
+def _rmail_inbox_row(iid):
+    rm = _rmail()
+    store = rm.MailStore()
+    try:
+        return store.inbox_row(iid)
+    finally:
+        store.close()
+
+
+def cmd_reply_remote(args, conn, c):
+    """mashu reply x<编号> "…"：回一条跨设备消息（执行者也能用）；落成上报的顺手结案。"""
+    raw = str(args.id).strip().lower()[1:]
+    if not raw.isdigit():
+        fail('usage_error', f'跨设备消息编号写成 x<数字>，例如 x12', fix='mashu inbox', exit_code=EXIT_USAGE)
+    row = _rmail_inbox_row(int(raw))
+    if not row:
+        fail('not_found', f'本机没有跨设备消息 x{raw}', fix='mashu inbox', exit_code=EXIT_NOT_FOUND)
+    text = read_text_arg(args.text, allow_empty=True, label='回信正文')
+    if getattr(args, 'choice', None) and not text.strip():
+        text = str(args.choice)
+    res = remote_reply_row(conn, c, row, text)
+    ref = row.get('local_ref') or ''
+    if ref.startswith('r') and ref[1:].isdigit():
+        r = one(conn, 'SELECT id, status FROM reports WHERE id=?', int(ref[1:]))
+        if r and r['status'] == 'open':
+            try:
+                reply_report(conn, r['id'], c, text=text)
+                res['closed_report'] = r['id']
+            except MashuError:
+                pass             # 卡片不归这个会话处理：回信照发，卡片留给持有人
+    out_ok(res, remote_send_text(res), as_json=getattr(args, 'json', False))
 
 
 def cmd_forward(args):
@@ -17551,9 +17941,12 @@ CMD_EXAMPLES = {
         'mashu send @crew "提交了阶段 1 代码" --type fyi',
         'printf "价格 $100\\n" | mashu send up - --type fyi',
         'mashu send user "申请开工" --type approve --gate kickoff --ref mashu/16 --supersedes 380',
+        'mashu send dev:mbp2/mashu "网关接口改了，你那边要跟着升级吗？" --type ask',
     ],
+    'devices': ['mashu devices', 'mashu devices --json'],
     'reply': [
         'mashu reply 380 --choice A',
+        'mashu reply x12 "接口按方案 A 改好了"',
         'mashu reply 380 --choice A "按方案一继续推进"',
         'mashu reply 380 "放 tests/ 目录下"',
         'mashu reply 380 --choice A --note "先别动预算段，测试只跑 test_ask"',
@@ -17686,7 +18079,7 @@ def build_parser(include_selfiter=True):
     add('me', help='我是谁：角色、项目、功能、可发对象与手头待办')
     s = add('inbox', help='收件箱：发给我的待处理、已过时与挂久提醒')
     s.add_argument('--all', action='store_true', help='包含已结案、被取代和全部上报')
-    s = add('send', help='按对象地址发消息（user/boss/lead/up/#N/<项目>/<项目>#N/@crew）')
+    s = add('send', help='按对象地址发消息（user/boss/lead/up/#N/<项目>/<项目>#N/@crew；跨设备 dev:<设备>/<boss|项目>[#N]）')
     s.add_argument('to', help='发送对象地址')
     s.add_argument('text', help='消息正文（写 - 从标准输入读取）')
     s.add_argument('--type', choices=MSG_TYPES, help='消息类型：ask/approve/fyi/done/blocked/handoff')
@@ -17705,8 +18098,11 @@ def build_parser(include_selfiter=True):
     s.add_argument('--supersedes', help='取代某条旧卡编号并自动将其结案')
     s.add_argument('--key', help='去重键（重试安全，同键不重复建卡）')
     s.add_argument('--release-sha', help='发给主脑的麻薯发布请求目标提交 sha（该提交上线后自动结案）')
-    s = add('reply', help='回答 / 批复一条上报（支持 --choice A）')
-    s.add_argument('id', help='上报编号（如 380 或 #380）')
+    s = add('devices', help='跨设备通信：列出能发的设备、在线状态和 dev:<设备>/… 地址')
+    s.add_argument('--cached', action='store_true', help='只看本机缓存，不向网关刷新')
+    add('mail-ingest', help='（connector 调用）把收到的跨设备消息投递给本机会话')
+    s = add('reply', help='回答 / 批复一条上报（支持 --choice A）；x<编号> 回跨设备消息')
+    s.add_argument('id', help='上报编号（如 380 或 #380）；跨设备消息写 x12')
     s.add_argument('text', nargs='?', default='', help='回复文本或补充说明（写 - 从标准输入读取）')
     s.add_argument('--choice', help='按选项编号作答（A/B/1/2 或选项文本）')
     s.add_argument('--note', help='开工卡专用：给执行者的备注，批准时带进开工提示（≤500 字；写 - 从标准输入读取）')
@@ -17986,6 +18382,7 @@ def main(argv=None):
     args.json = as_json
     handler = {
         'me': cmd_me, 'inbox': cmd_inbox, 'send': cmd_send, 'reply': cmd_reply, 'forward': cmd_forward, 'close': cmd_close,
+        'devices': cmd_devices, 'mail-ingest': cmd_mail_ingest,
         'schema': lambda a: cmd_schema(a, p, sub), 'help': lambda a: cmd_help(a, p, sub),
         'status': cmd_callsheet, 'add-project': cmd_greenlight, 'scan': cmd_scan, 'new-feature': cmd_pitch, 'start': cmd_action,
         'stop': cmd_cut, 'restart': cmd_retake, 'note': cmd_note, 'memo': cmd_memo, 'say': cmd_say, 'ask': cmd_ask,

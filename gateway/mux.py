@@ -8,13 +8,15 @@
   RES_BODY  设备→网关  响应体分块
   RES_END   设备→网关  响应结束
   CANCEL    双向        中止这条流（浏览器断开 / 本机请求失败）
-  HELLO     设备→网关  JSON {version, connector}（连上后的第一帧，可选）
-流号由网关分配；0 号流保留给连接级消息（HELLO）。
+  HELLO     设备→网关  JSON {version, connector, caps}（连上后的第一帧，可选；caps 里有 mail1 / sig1 表示支持邮箱、签名）
+  CTRL      双向        JSON {op, ...}：连接级控制帧（#50 邮箱与设备签名：challenge/auth/hello/put/pull/ack/wake/devices），
+                        只走 0 号流；不认识的一方直接忽略（老网关、老设备互相兼容）
+流号由网关分配；0 号流保留给连接级消息（HELLO / CTRL）。
 """
 import json
 import struct
 
-REQ, REQ_BODY, REQ_END, RES, RES_BODY, RES_END, CANCEL, HELLO = range(1, 9)
+REQ, REQ_BODY, REQ_END, RES, RES_BODY, RES_END, CANCEL, HELLO, CTRL = range(1, 10)
 
 CHUNK = 64 * 1024
 PROTOCOL_VERSION = 1

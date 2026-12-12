@@ -12,8 +12,9 @@ class TunnelError(Exception):
 
 
 class Tunnel:
-    def __init__(self, ws, device, timeout=60, ping_every=20):
+    def __init__(self, ws, device, timeout=60, ping_every=20, on_ctrl=None):
         self.ws = ws
+        self.on_ctrl = on_ctrl       # 0 号流 CTRL 帧（#50 邮箱）：on_ctrl(tunnel, dict)，由网关异步处理
         self.device = device
         self.timeout = timeout
         self.ping_every = ping_every
@@ -51,6 +52,9 @@ class Tunnel:
                     except ValueError:
                         pass
                     continue
+                if kind == mux.CTRL and sid == 0:
+                    self._ctrl(payload)
+                    continue
                 q = self.streams.get(sid)
                 if q is not None:
                     q.put_nowait((kind, payload))
@@ -62,6 +66,30 @@ class Tunnel:
             for q in list(self.streams.values()):
                 q.put_nowait((mux.CANCEL, b'tunnel closed'))
             self.closed.set()
+
+    def _ctrl(self, payload):
+        if not self.on_ctrl:
+            return
+        try:
+            msg = json.loads(payload or b'{}')
+        except ValueError:
+            return
+        if isinstance(msg, dict):
+            self.on_ctrl(self, msg)
+
+    def caps(self):
+        caps = self.hello.get('caps') if isinstance(self.hello, dict) else None
+        return set(caps) if isinstance(caps, list) else set()
+
+    async def send_ctrl(self, msg):
+        """发一帧连接级控制消息；隧道已断返回 False。"""
+        if self.closed.is_set():
+            return False
+        try:
+            await self.ws.send(mux.pack(0, mux.CTRL, msg))
+            return True
+        except WSClosed:
+            return False
 
     async def _pinger(self):
         try:

@@ -7,6 +7,7 @@
 """
 import asyncio
 import json
+import sqlite3
 import posixpath
 import re
 import time
@@ -18,7 +19,7 @@ from . import mux, portal, security as sec
 from .httpd import HTTPError, Response, UPGRADED, html_response, json_response, redirect
 from .store import Store, StoreError
 from .tunnel import Hub, Tunnel, TunnelError
-from .wsproto import WSConn, accept_key
+from .wsproto import WSClosed, WSConn, accept_key
 
 SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
 MAIN_BODY_LIMIT = 1024 * 1024
@@ -63,6 +64,17 @@ def sensitive_device_file(raw):
 OVERVIEW_TTL = 5.0             # 每台设备的摘要缓存秒数：同一账号多标签、多账号看同一台设备都不重复打设备
 OVERVIEW_TIMEOUT = 3.0         # 单台设备取数超时（取令牌 + 取状态合计）
 OVERVIEW_MAX_BYTES = 32 * 1024 * 1024
+# ---- #50 设备邮箱 ----
+MAIL_TYPES = ('ask', 'fyi', 'handoff', 'done', 'blocked', 'reply')   # ask = question；reply 必须对上一条原消息
+MAIL_ID_RX = re.compile(r'^[A-Za-z0-9_.-]{8,80}$')
+MAIL_ADDR_RX = re.compile(r'^dev:([a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?)/([^\s]{1,200})$')
+MAIL_MAX_BODY = 32 * 1024
+MAIL_TTL = 24 * 3600              # handoff / question / reply 都是 24 小时（设计 4.2）
+MAIL_NOTICE_TTL = 7 * 86400       # 网关发的「已过期」通知留 7 天
+MAIL_PULL_LIMIT = 50
+MAIL_MAX_QUEUED = 1000            # 一台设备最多排这么多条没取走的消息，再多就拒收（防刷）
+AUTH_TIMEOUT = 10.0               # 登记了公钥的设备：连上后这么久没答对挑战就断开
+CAP_MAIL, CAP_SIG = 'mail1', 'sig1'
 TOKEN_RX = re.compile(rb'window\.MASHU_TOKEN\s*=\s*"([A-Za-z0-9_\-]{8,200})"')
 # 与麻薯网页左栏（web/app.js 的 SEQ_ST / needOf / camState）同一套状态键，状态点颜色一致
 SEQ_ST = {'stuck': 'stuck', 'apierr': 'apierr', 'sign': 'answer', 'asking': 'relay', 'queued': 'queued',
@@ -164,6 +176,9 @@ class Gateway:
         self._ov_cache = {}        # 设备 id → (monotonic 时刻, 摘要)
         self._ov_inflight = {}     # 设备 id → 正在取的 Future（并发请求合并成一次）
         self._dev_tokens = {}      # 设备 id → (隧道, 设备麻薯网页令牌)：只在内存，换隧道即作废，从不返回给页面
+        self.mail_ttl = float(cfg.mail_ttl_seconds or MAIL_TTL)
+        self.mail_sweep_every = float(cfg.mail_sweep_seconds or 30)
+        self._mail_task = None
         self._routes = self._build_routes()
 
     # ---------- 基础 ----------
@@ -300,7 +315,8 @@ class Gateway:
                 'last_seen': d['last_seen'], 'disabled': bool(d['disabled']), 'registered': bool(d['key_hash']),
                 'perm': perm, 'url': self.cfg.device_origin(d), 'owner': d.get('owner') or '',
                 'owner_id': d['owner_id'],
-                'connector': (t.hello.get('connector') if t else '') or ''}
+                'connector': (t.hello.get('connector') if t else '') or '',
+                'queued': self.mail_queued(d['id'])}
 
     # ---------- 主站 ----------
     def _build_routes(self):
@@ -339,6 +355,7 @@ class Gateway:
         route('POST', r'/api/my/guest-links', self.api_link_create)
         route('POST', r'/api/my/guest-links/(\d+)/revoke', self.api_link_revoke)
         route('GET', r'/api/admin/audit', self.api_audit)
+        route('GET', r'/api/admin/gateway-audit', self.api_gateway_audit)
         route('POST', r'/device/register', self.api_device_register, origin=False)
         return R
 
@@ -892,6 +909,11 @@ class Gateway:
         return json_response({'audit': self.store.audit_log(min(500, _int(req.query.get('limit') or 200)),
                                                             req.query.get('before'))})
 
+    async def api_gateway_audit(self, req):
+        """#50 设备间消息的审计（只有正文哈希）。"""
+        self.require(req, admin=True)
+        return json_response({'audit': self.store.gateway_audit_log(min(500, _int(req.query.get('limit') or 200)))})
+
     # --- 设备注册与接入 ---
     async def api_device_register(self, req):
         ip = req.client_ip
@@ -899,13 +921,15 @@ class Gateway:
         if f['n'] >= int(self.cfg.login_max_ip_failures):
             return json_response({'error': '尝试次数太多，请稍后再试'}, 429)
         try:
-            dev, key = self.store.redeem_device_code(str(req.json().get('code') or ''))
+            data = req.json()
+            pub = data.get('pubkey') if isinstance(data.get('pubkey'), str) else None
+            dev, key = self.store.redeem_device_code(str(data.get('code') or ''), pubkey=pub)
         except StoreError as exc:
             self.store.record_failure('ip:' + ip)
             self.store.audit('device_register_fail', ip=ip, status=400)
             return json_response({'error': str(exc)}, 400)
         await self.hub.drop(dev['id'])       # 旧密钥作废，旧连接一起断
-        self.store.audit('device_register', ip=ip, device=dev['name'])
+        self.store.audit('device_register', ip=ip, device=dev['name'], detail='带公钥' if dev.get('pubkey') else '')
         return json_response({'device': dev['name'], 'key': key, 'gateway': self.cfg.main_origin,
                               'url': self.cfg.device_origin(dev)})
 
@@ -923,10 +947,33 @@ class Gateway:
                           f'Sec-WebSocket-Accept: {accept_key(wskey)}\r\n\r\n').encode())
         await req.writer.drain()
         ws = WSConn(req.reader, req.writer, client=False)
-        tunnel = Tunnel(ws, dev, timeout=float(self.cfg.device_timeout))
+        tunnel = Tunnel(ws, dev, timeout=float(self.cfg.device_timeout), on_ctrl=self._on_ctrl)
+        owner = self.store.user(dev['owner_id']) if dev['owner_id'] else None
+        tunnel.account = owner['username'] if owner else ''
+        tunnel.verified = False
+        tunnel.nonce = sec.new_token(24)          # 一次性：只对这条连接有效
+        tunnel.ip = req.client_ip
+        # 挑战绑定网关地址、账号、设备名和随机数；老 connector 不认识 CTRL 帧，直接忽略
+        await tunnel.send_ctrl({'op': 'challenge', 'alg': 'ed25519', 'nonce': tunnel.nonce, 'gateway': self.cfg.main_origin,
+                                'account': tunnel.account, 'device': dev['name']})
+        if dev.get('sig_required') and dev.get('pubkey'):
+            reason = await self._await_auth(tunnel, dev)
+            if reason:
+                self.store.audit('device_auth_fail', ip=req.client_ip, device=dev['name'], detail=reason, status=401)
+                self.store.gateway_audit('device_auth', 'rejected', account=tunnel.account, from_device=dev['name'],
+                                         caller_kind='device', reason=reason)
+                await ws.close(4401)
+                try:
+                    req.writer.transport.abort()
+                except Exception:
+                    pass
+                return UPGRADED
         await self.hub.attach(dev['id'], tunnel)
         self.store.touch_device(dev['id'])
-        self.store.audit('device_online', ip=req.client_ip, device=dev['name'])
+        self.store.audit('device_online', ip=req.client_ip, device=dev['name'], detail='已签名' if tunnel.verified else '')
+        self._mail_start()
+        if tunnel.verified:
+            await self._mail_hello(tunnel)
         try:
             await tunnel.run()
         finally:
@@ -935,6 +982,269 @@ class Gateway:
                 self.store.touch_device(dev['id'])
             self.store.audit('device_offline', ip=req.client_ip, device=dev['name'])
         return UPGRADED
+
+    # ---------- #50 设备身份（Ed25519 挑战） ----------
+    def _auth_ok(self, tunnel, pub_hex, sig_hex):
+        try:
+            pub, sig = bytes.fromhex(pub_hex or ''), bytes.fromhex(sig_hex or '')
+        except ValueError:
+            return False
+        msg = sec.device_auth_message(self.cfg.main_origin, tunnel.account, tunnel.device['name'], tunnel.nonce)
+        return sec.ed25519_verify(pub, msg, sig)
+
+    async def _await_auth(self, tunnel, dev):
+        """登记了公钥的设备：挂上隧道前先读它的应答帧，签名对了才算这台设备。返回失败原因，成功返回空串。"""
+        ws = tunnel.ws
+        end = time.monotonic() + AUTH_TIMEOUT
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return '没有在时限内回答签名挑战（设备可能还是老版本 connector）'
+            try:
+                raw = await asyncio.wait_for(ws.recv(), left)
+            except asyncio.TimeoutError:
+                continue
+            except WSClosed:
+                return '签名前连接断开'
+            if isinstance(raw, str):
+                continue
+            try:
+                sid, kind, payload = mux.unpack(raw)
+                body = json.loads(payload or b'{}')
+            except ValueError:
+                continue
+            if kind == mux.HELLO and isinstance(body, dict):
+                tunnel.hello = body
+                continue
+            if kind != mux.CTRL or sid != 0 or not isinstance(body, dict) or body.get('op') != 'auth':
+                continue
+            if str(body.get('pub') or '').lower() != dev['pubkey']:
+                return '设备出示的公钥和网关登记的不一致'
+            if not self._auth_ok(tunnel, dev['pubkey'], body.get('sig')):
+                return '签名校验失败'
+            tunnel.verified = True
+            return ''
+
+    def _on_auth_late(self, tunnel, m):
+        """没登记公钥的设备（老设备第一次升级）：连上后用令牌 + 签名把公钥登记上，以后就必须签名。"""
+        if tunnel.verified:
+            return
+        dev = self.store.device(tunnel.device['id'])
+        if not dev or dev.get('pubkey'):
+            return            # 已经登记过：只能走挂隧道前的校验，这里不接受换公钥
+        pub = str(m.get('pub') or '').lower()
+        if not self._auth_ok(tunnel, pub, m.get('sig')):
+            self.store.gateway_audit('device_key_register', 'rejected', account=tunnel.account, from_device=dev['name'],
+                                     caller_kind='device', reason='签名校验失败')
+            return
+        try:
+            self.store.set_device_pubkey(dev['id'], pub)
+        except StoreError as exc:
+            self.store.gateway_audit('device_key_register', 'rejected', account=tunnel.account, from_device=dev['name'],
+                                     caller_kind='device', reason=str(exc))
+            return
+        tunnel.verified = True
+        self.store.audit('device_key_register', ip=getattr(tunnel, 'ip', ''), device=dev['name'])
+        self.store.gateway_audit('device_key_register', 'accepted', account=tunnel.account, from_device=dev['name'],
+                                 caller_kind='device')
+        asyncio.ensure_future(self._mail_hello(tunnel))
+
+    # ---------- #50 设备邮箱 ----------
+    def mail_queued(self, did):
+        r = self.store.one('SELECT COUNT(*) n FROM mailbox WHERE to_device=? AND expires>?', (did, self.clock()))
+        return r['n'] if r else 0
+
+    def _on_ctrl(self, tunnel, m):
+        op = m.get('op')
+        if op == 'auth':
+            self._on_auth_late(tunnel, m)
+            return
+        if op in ('put', 'pull', 'ack', 'devices'):
+            asyncio.ensure_future(self._mail_op(tunnel, op, m))
+
+    async def _mail_hello(self, tunnel):
+        await tunnel.send_ctrl({'op': 'hello', 'caps': [CAP_MAIL], 'account': tunnel.account,
+                                'device': tunnel.device['name'], 'verified': bool(tunnel.verified)})
+        if self.mail_queued(tunnel.device['id']):
+            await tunnel.send_ctrl({'op': 'wake'})
+
+    async def _mail_op(self, tunnel, op, m):
+        rid = m.get('rid')
+        try:
+            if not tunnel.verified:
+                res = {'ok': False, 'code': 'unverified', 'error': '这台设备还没通过签名校验，不能收发消息'}
+            elif op == 'put':
+                res = self.mail_put(tunnel, m.get('msg') if isinstance(m.get('msg'), dict) else {})
+            elif op == 'pull':
+                self.mail_sweep()
+                rows = self.store.mail_pending(tunnel.device['id'], MAIL_PULL_LIMIT, after=_int(m.get('after') or 0))
+                res = {'ok': True, 'items': [dict(json.loads(r['item']), seq=r['seq'], expires=r['expires']) for r in rows]}
+            elif op == 'ack':
+                res = self.mail_ack(tunnel, m.get('seqs') if isinstance(m.get('seqs'), list) else [])
+            else:
+                res = await self.mail_devices(tunnel)
+        except HTTPError as exc:
+            res = {'ok': False, 'code': 'bad_request', 'error': str(exc)}
+        except Exception as exc:          # 网关内部出错：回失败，设备留在 outbox 里稍后重发
+            res = {'ok': False, 'code': 'internal', 'error': f'网关内部错误：{type(exc).__name__}', 'retry': True}
+        res.update(op=op + '.r', rid=rid)
+        await tunnel.send_ctrl(res)
+
+    def mail_put(self, tunnel, msg):
+        dev = self.store.device(tunnel.device['id'])
+        owner = self.store.user(dev['owner_id']) if dev and dev['owner_id'] else None
+        account = owner['username'] if owner else ''
+        msg_id = str(msg.get('msg_id') or '')
+        typ = str(msg.get('type') or '')
+        to = str(msg.get('to') or '')
+        body = msg.get('body') if isinstance(msg.get('body'), str) else ''
+        reply_to = str(msg.get('reply_to') or '')
+        from_addr = str(msg.get('from_addr') or '')
+        audit = dict(type_='mail', account=account, from_device=dev['name'] if dev else '', caller_kind='agent',
+                     msg_id=msg_id[:80], purpose=typ[:20], body_hash=sec.body_hash(body))
+
+        def reject(code, reason, to_device=''):
+            self.store.gateway_audit(decision='rejected', reason=reason, to_device=to_device, **audit)
+            return {'ok': False, 'code': code, 'error': reason}
+
+        if not dev or dev['disabled']:
+            return reject('device', '发件设备已停用或删除')
+        if not owner or not self.store.user_active(owner) or owner['role'] == 'guest':
+            return reject('visitor', '访客账号（或已停用的账号）不能发消息')
+        if not MAIL_ID_RX.match(msg_id):
+            return reject('bad_request', 'msg_id 格式不对')
+        if typ not in MAIL_TYPES:
+            return reject('bad_request', f'消息类型只能是 {"/".join(MAIL_TYPES)}')
+        if len(body.encode()) > MAIL_MAX_BODY:
+            return reject('too_large', f'正文太长（上限 {MAIL_MAX_BODY // 1024} KB）')
+        if not body.strip():
+            return reject('bad_request', '正文不能为空')
+        if not from_addr.startswith(f'dev:{dev["name"]}/'):
+            return reject('bad_request', '发件地址必须是本设备的地址')
+        mt = MAIL_ADDR_RX.match(to)
+        if not mt:
+            return reject('bad_request', '收件地址要写成 dev:<设备名>/<boss|项目>[#N]')
+        target = self.store.device_by_name(mt.group(1))
+        th = self.store.mail_thread(msg_id)
+        if th:                       # 重发（断线后 outbox 再交一次）：同一台设备的同一 msg_id 视为已收
+            if th['from_device'] == dev['id']:
+                return {'ok': True, 'msg_id': msg_id, 'duplicate': True}
+            return reject('conflict', 'msg_id 和别的设备冲突', to_device=mt.group(1))
+        if not target or target['disabled']:
+            return reject('not_found', f'网关上没有设备 {mt.group(1)}（或已停用）', to_device=mt.group(1))
+        if typ == 'reply':
+            orig = self.store.mail_thread(reply_to) if reply_to else None
+            if not orig or orig['from_device'] != target['id'] or orig['to_device'] != dev['id']:
+                return reject('route_denied', '回信对不上原消息（原消息不是这台设备发给你的，或已超过 7 天）',
+                              to_device=target['name'])
+            perm = 'reply'
+        else:
+            perm = self.store.device_perm(owner, target)
+            if not perm:
+                return reject('route_denied', f'账号 {account} 没有设备 {target["name"]} 的权限', to_device=target['name'])
+            if perm == 'read' and typ != 'ask':
+                return reject('route_denied', f'设备 {target["name"]} 只读分享给你：只能发 question（--type ask），不能发 {typ}',
+                              to_device=target['name'])
+        if self.mail_queued(target['id']) >= MAIL_MAX_QUEUED:
+            return reject('mailbox_full', f'设备 {target["name"]} 已有 {MAIL_MAX_QUEUED} 条消息没取走，先别再发',
+                          to_device=target['name'])
+        now = self.clock()
+        item = {'msg_id': msg_id, 'type': typ, 'to': to, 'from_addr': from_addr, 'body': body, 'reply_to': reply_to,
+                'created': now,
+                # 戳：只由网关加，收件设备只信这里的来源，不信正文里的自称
+                'stamp': {'caller_kind': 'agent', 'account': account, 'from_device': dev['name'], 'from_addr': from_addr,
+                          'perm': perm}}
+        try:
+            self.store.mail_put(target['id'], dev['id'], msg_id, typ, item, self.mail_ttl,
+                                audit=dict(decision='accepted', to_device=target['name'], **audit),
+                                thread={'from_addr': from_addr, 'to_addr': to})
+        except sqlite3.IntegrityError:
+            return {'ok': True, 'msg_id': msg_id, 'duplicate': True}
+        self._wake(target['id'])
+        return {'ok': True, 'msg_id': msg_id, 'to_device': target['name'], 'queued': not self.hub.online(target['id'])}
+
+    def mail_ack(self, tunnel, seqs):
+        dev = tunnel.device
+        done = self.store.mail_ack(dev['id'], [s for s in seqs[:500] if isinstance(s, int)])
+        for r in done:
+            self.store.gateway_audit('mail', 'delivered', account=tunnel.account, to_device=dev['name'],
+                                     caller_kind='device', msg_id=r['msg_id'], purpose=r['type'])
+        return {'ok': True, 'acked': [r['seq'] for r in done]}
+
+    def _wake(self, did):
+        t = self.hub.get(did)
+        if t and getattr(t, 'verified', False):
+            asyncio.ensure_future(t.send_ctrl({'op': 'wake'}))   # 不带内容：对方自己来拉
+
+    def mail_sweep(self):
+        """过期的消息删掉，并给发件设备回一条「已过期，对方没收到」（网关通知自己过期就只删）。"""
+        for row in self.store.mail_expired():
+            if not self.store.mail_drop(row['seq']):
+                continue
+            try:
+                item = json.loads(row['item'])
+            except ValueError:
+                item = {}
+            to_dev = self.store.device(row['to_device'])
+            from_dev = self.store.device(row['from_device']) if row['from_device'] else None
+            self.store.gateway_audit('mail', 'expired', account=(item.get('stamp') or {}).get('account', ''),
+                                     from_device=from_dev['name'] if from_dev else '', to_device=to_dev['name'] if to_dev else '',
+                                     caller_kind=(item.get('stamp') or {}).get('caller_kind', ''), msg_id=row['msg_id'],
+                                     purpose=row['type'], reason='收件设备在有效期内没有取走')
+            if row['type'] == 'expired' or not from_dev:
+                continue
+            hours = max(1, round((row['expires'] - row['created']) / 3600))
+            notice = {'msg_id': 'exp-' + row['msg_id'], 'type': 'expired', 'to': item.get('from_addr', ''),
+                      'from_addr': 'gateway', 'reply_to': row['msg_id'], 'created': self.clock(),
+                      'body': f'你发给 {item.get("to", "")} 的消息已过期：{hours} 小时内对方设备没有取走，对方没收到。',
+                      'stamp': {'caller_kind': 'gateway', 'account': '', 'from_device': '', 'from_addr': 'gateway',
+                                'perm': ''}}
+            try:
+                self.store.mail_put(from_dev['id'], None, notice['msg_id'], 'expired', notice, MAIL_NOTICE_TTL,
+                                    audit=dict(type_='mail', decision='accepted', to_device=from_dev['name'],
+                                               caller_kind='gateway', msg_id=notice['msg_id'], purpose='expired',
+                                               reason='过期通知', body_hash=sec.body_hash(notice['body'])))
+            except sqlite3.IntegrityError:
+                continue
+            self._wake(from_dev['id'])
+
+    def _mail_start(self):
+        if self._mail_task is None or self._mail_task.done():
+            self._mail_task = asyncio.ensure_future(self._mail_loop())
+
+    async def _mail_loop(self):
+        while True:
+            await asyncio.sleep(self.mail_sweep_every)
+            try:
+                self.mail_sweep()
+            except Exception:
+                pass
+
+    async def mail_devices(self, tunnel):
+        """这台设备的账号能发的设备：自己的 + 分享来的（只读 / 可控制），带在线状态、排队条数和项目（供写地址）。"""
+        dev = self.store.device(tunnel.device['id'])
+        owner = self.store.user(dev['owner_id']) if dev and dev['owner_id'] else None
+        if not owner or not self.store.user_active(owner) or owner['role'] == 'guest':
+            return {'ok': False, 'code': 'visitor', 'error': '访客账号（或已停用的账号）不能发消息'}
+        vis = []
+        for d in self.store.devices():
+            perm = self.store.device_perm(owner, d)
+            if perm:
+                vis.append((d, perm))
+        sums = await asyncio.gather(*(self.device_summary(d) for d, _ in vis), return_exceptions=True)
+        out = []
+        for (d, perm), summ in zip(vis, sums):
+            t = self.hub.get(d['id'])
+            summ = summ if isinstance(summ, dict) else {}
+            projects = [{'id': p.get('id'), 'title': p.get('title'),
+                         'sessions': [x.get('num') for x in p.get('sessions') or [] if isinstance(x.get('num'), int)]}
+                        for p in summ.get('projects') or [] if isinstance(p, dict)]
+            out.append({'name': d['name'], 'label': d['label'] or '', 'owner': d.get('owner') or '',
+                        'mine': d['owner_id'] == owner['id'], 'self': d['id'] == dev['id'], 'perm': perm,
+                        'online': t is not None, 'mail': bool(t and CAP_MAIL in t.caps() and getattr(t, 'verified', False)),
+                        'last_seen': d['last_seen'], 'queued': self.mail_queued(d['id']), 'projects': projects})
+        out.sort(key=lambda v: (not v['self'], not v['mine'], v['name']))
+        return {'ok': True, 'account': owner['username'], 'device': dev['name'], 'devices': out}
 
     # ---------- 设备子域名 ----------
     def _device_session(self, req, dev):

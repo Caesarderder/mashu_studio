@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import client
+from . import client, mailbox
 
 DEFAULT_GATEWAY = 'https://mashu.geekcaesar.com'
 LABEL = 'com.mashu.remote-connector'
@@ -75,7 +75,9 @@ def out(args, data, text):
 
 def cmd_register(args):
     gw = (args.gateway or DEFAULT_GATEWAY).rstrip('/')
-    req = urllib.request.Request(gw + '/device/register', data=json.dumps({'code': args.code}).encode(),
+    seed = mailbox.load_or_create_key(home())      # #50 设备签名密钥：私钥只在本机，注册时把公钥登记到网关
+    req = urllib.request.Request(gw + '/device/register', data=json.dumps({'code': args.code,
+                                                                           'pubkey': mailbox.public_hex(seed)}).encode(),
                                  headers={'Content-Type': 'application/json', 'User-Agent': client.VERSION}, method='POST')
     try:
         with urllib.request.urlopen(req, timeout=20, context=client.ssl_context(args.cafile)
@@ -165,7 +167,7 @@ def cmd_uninstall(args):
         p.unlink()
     removed = []
     if args.forget:
-        for name in ('device.json', 'status.json'):
+        for name in ('device.json', 'status.json', 'device_key.json', 'devices.json'):
             f = home() / name
             if f.exists():
                 f.unlink()
@@ -196,6 +198,8 @@ def status_data():
         'installed': p.exists(), 'plist': str(p), 'running': running,
         'connected': bool(st.get('connected')) and bool(running), 'since': st.get('since'),
         'last_error': st.get('last_error', ''), 'status_updated': st.get('updated'), 'log': str(home() / 'connector.log'),
+        'mail': bool(st.get('mail')) and bool(st.get('connected')) and bool(running), 'mail_note': st.get('mail_note', ''),
+        'signing_key': mailbox.key_path(home()).exists(),
     }
 
 
@@ -208,6 +212,7 @@ def cmd_status(args):
                  f'，{"运行中" if d["running"] else "未运行"}' if d['installed'] else ''),
              f'连接：{"已连上（" + fmt(d["since"]) + " 起）" if d["connected"] else "未连接"}' + (
                  f'；最近错误：{d["last_error"]}' if d['last_error'] and not d['connected'] else ''),
+             f'跨设备消息：{"可用" if d["mail"] else ("不可用：" + d["mail_note"] if d["mail_note"] else "未连接")}',
              f'日志：{d["log"]}']
     out(args, d, '\n'.join(lines))
 
@@ -222,7 +227,7 @@ def cmd_run(args):
 
     async def main():
         c = client.Connector(dev['gateway'], dev['key'], target=args.target or dev.get('target') or '127.0.0.1:8770',
-                             status_file=home() / 'status.json', cafile=dev.get('cafile'), log=log)
+                             status_file=home() / 'status.json', cafile=dev.get('cafile'), log=log, mail_home=home())
         loop = asyncio.get_running_loop()
         for s in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(s, lambda: asyncio.ensure_future(c.stop()))
