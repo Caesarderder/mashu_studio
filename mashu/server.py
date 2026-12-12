@@ -719,6 +719,11 @@ class Handler(BaseHTTPRequestHandler):
             return {'id': studio.user_chat(conn, channel, text, target)}
         if path == '/api/schedule':          # #23 定时任务：add / rm / enable / disable / run（网页 = 用户本人）
             return studio.schedule_action(conn, data)
+        if path == '/api/self-iterate/overturn':      # #55 自迭代页的「推翻」：把主脑的决定退回待定、改走用户分流（网页 = 用户本人）
+            import selfiter_loop
+            ids = [int(i) for i in (data.get('ids') or [data.get('id')]) if str(i or '').isdigit()]
+            done = selfiter_loop.overturn(conn, ids, '用户', (data.get('note') or '').strip())
+            return {'ok': True, 'overturned': [i for i, _ in done]}
         if path == '/api/mute':        # 静默：不处理这件上报，维持现状
             r = studio.mute_report(conn, int(data['report_id']))
             return {'ok': True, 'status': r['status']}

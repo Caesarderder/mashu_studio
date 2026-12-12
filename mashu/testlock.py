@@ -56,10 +56,22 @@ def _say(text):
     print(text, flush=True)
 
 
+def _mark_started():
+    """告诉外层（发布门禁）「锁拿到了、检查真正开始跑」：门禁的超时从这一刻起算，排队不算。"""
+    mark = os.environ.get('MASHU_CHECK_STARTED_FILE')
+    if mark:
+        try:
+            with open(mark, 'w') as fh:
+                fh.write(str(time.time()))
+        except OSError:
+            pass
+
+
 def acquire(label='', say=_say, lock=None, poll=0.5):
     """拿全机锁，拿不到就排队（打印前面是谁在跑）。已经持有（MASHU_CHECK_LOCKED=1）就直接返回 None。
     返回 fd；调用方一直持有到进程结束。"""
     if os.environ.get('MASHU_CHECK_LOCKED') == '1':
+        _mark_started()
         return None
     lock = lock or lock_path()
     fd = os.open(lock, os.O_CREAT | os.O_RDWR, 0o666)
@@ -91,6 +103,7 @@ def acquire(label='', say=_say, lock=None, poll=0.5):
         pass
     _HELD.append(fd)
     os.environ['MASHU_CHECK_LOCKED'] = '1'
+    _mark_started()
     return fd
 
 

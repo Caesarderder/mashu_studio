@@ -1,0 +1,11 @@
+{
+ "id": "done-not-landed",
+ "title": "标完成但提交没合回 main",
+ "incident": "12-12 #49：功能标完成，分支没合回 main，系统照样归档",
+ "fixed_in": "mashu#49 f6c396b",
+ "tests": [
+  "test_done_land_guard.TestFeatureSetPath.test_dirty_worktree_keeps_in_progress_and_cards_producer_once",
+  "test_done_land_guard.TestFeatureSetPath.test_conflict_keeps_in_progress",
+  "test_done_land_guard.TestPatrolAndArchive.test_auto_archive_skips_unlanded_until_landed"
+ ]
+}

@@ -228,6 +228,68 @@ def unlanded_count(root, branch, base):
     return plus
 
 
+def _conflict_lines(root, tree, path):
+    """合并预演树里 path 的冲突块行号 [(起, 止)]（找 <<<<<<< 到 >>>>>>>）；读不到返回空。"""
+    rc, text, _ = _git(root, 'show', f'{tree}:{path}')
+    if rc:
+        return []
+    spans, start = [], None
+    for i, line in enumerate(text.splitlines(), 1):
+        if line.startswith('<<<<<<< '):
+            start = i
+        elif line.startswith('>>>>>>> ') and start:
+            spans.append((start, i))
+            start = None
+    return spans[:6]
+
+
+def merge_conflicts(root, a, b):
+    """git merge-tree 预演 a 与 b 的三方合并（不动任何检出）。返回冲突文件列表
+    [dict(file, lines=[(起,止)…], a_commit, b_commit)]；没有冲突返回 []；预演本身失败（或 git 太旧）返回 None。
+    a_commit / b_commit 是各自一侧最后改过该文件的短提交号。"""
+    rc, out, _ = _git(root, 'merge-tree', '--write-tree', '--name-only', '--no-messages', a, b)
+    if rc == 0:
+        return []
+    if rc != 1 or not out:
+        return None
+    lines = out.splitlines()
+    tree = lines[0]
+    files = []
+    for ln in lines[1:]:
+        if not ln.strip():
+            break
+        files.append(ln.strip())
+    rc, mb, _ = _git(root, 'merge-base', a, b)
+    res = []
+    for fn in files[:20]:
+        row = dict(file=fn, lines=_conflict_lines(root, tree, fn), a_commit='', b_commit='')
+        if not rc and mb:
+            for side, k in ((a, 'a_commit'), (b, 'b_commit')):
+                r2, sha, _ = _git(root, 'log', '-1', '--format=%h', f'{mb}..{side}', '--', fn)
+                row[k] = sha if not r2 else ''
+        res.append(row)
+    return res
+
+
+def ahead_count(root, branch, base):
+    """分支比 base 多几个提交；出错按 0（当作还没提交）。"""
+    rc, n, _ = _git(root, 'rev-list', '--count', f'{base}..{branch}')
+    try:
+        return int(n) if not rc else 0
+    except ValueError:
+        return 0
+
+
+def dirty_snapshot(root):
+    """主检出里未提交的已跟踪改动，做成一个只读的提交对象（不动工作区和暂存区）。
+    返回 (提交号, 树号)；没有改动或失败返回 (None, None)。"""
+    rc, sha, _ = _git(root, 'stash', 'create')
+    if rc or not sha:
+        return None, None
+    rc, tree, _ = _git(root, 'rev-parse', f'{sha}^{{tree}}')
+    return (sha, tree) if not rc else (None, None)
+
+
 def land(root, wt, branch, base=None, lock_wait=None):
     """把功能分支合回 root 当前分支：worktree 里 rebase，再在 root 里 --ff-only。整段拿仓库合回锁（land_lock）。
     返回 dict(landed=提交数, sha)；失败抛 WorktreeError（code: dirty / conflict / root_dirty / detached / ff_failed / locked）。"""

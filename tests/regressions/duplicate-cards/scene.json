@@ -1,0 +1,10 @@
+{
+ "id": "duplicate-cards",
+ "title": "同一件事反复刷卡给用户",
+ "incident": "12-12 #1277：外部卡来回取代、同内容重复弹",
+ "fixed_in": "mashu#51 f267abf",
+ "tests": [
+  "test_user_card_reduction.TestRepeatCards.test_external_cards_same_feature_do_not_pingpong",
+  "test_user_card_reduction.TestRepeatCards.test_identical_user_card_within_30min_returns_existing"
+ ]
+}
