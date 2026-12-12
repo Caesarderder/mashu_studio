@@ -133,6 +133,23 @@ class TestFreezeSwitch(GuardBase):
         self.assertTrue(self.on_main('src/x.py'))
         self.assertTrue(studio.rows(self.conn, 'SELECT 1 FROM events WHERE kind="freeze-force-land"'))
 
+    def test_background_land_queued_before_freeze_does_not_merge(self):
+        """评审第 3 条：后台合回线程排队等锁期间开了冻结 → 拿到锁后放弃，按冻结记，不退回进行中。"""
+        f, key, cam, wt = self.feature('race')
+        _commit(wt, 'src/r.py', 'r = 1\n', f'{studio.feature_tag(f, key)} r')
+        self.mark_done_raw(f, key)
+        data = studio.seq_state(f, key)
+        with studio.wtree.land_lock(Path(self.repo).resolve()):         # 别的功能正在合回：后台线程排队等锁
+            with mock.patch.object(studio, 'freeze_blocks', return_value=None):
+                self.assertEqual(studio.done_land_gate(self.conn, f, key, data, source='自动收工', background=True), (None, '合回进行中'))
+            self.freeze('on', reason='中途冻结')
+        studio.land_jobs_join(30)
+        ok, info = studio.done_land_gate(self.conn, f, key, studio.seq_state(f, key), source='自动收工', background=True)
+        self.assertTrue(ok, info)
+        self.assertFalse(self.on_main('src/r.py'))
+        self.assertEqual(self.stage_status(f, key), '已完成')
+        self.assertEqual(studio.done_text(studio.seq_state(f, key)), '已完成·等解冻合回')
+
     def test_executor_cannot_toggle_freeze_and_codex_line_generated(self):
         f, key, cam, _ = self.feature('crew')
         with self.assertRaises(studio.MashuError) as cm:
@@ -226,11 +243,25 @@ class TestLingerBusy(GuardBase):
         if env_locked is not None:
             os.environ['MASHU_CHECK_LOCKED'] = env_locked
 
-    def test_pane_process_tree_counts_and_agent_args_do_not(self):
-        self.assertTrue(studio._is_test_cmd('/opt/homebrew/bin/python3 mashu/testlock.py -- python3 -m unittest discover -s tests'))
-        self.assertTrue(studio._is_test_cmd('bash .mashu/check.sh'))
-        self.assertFalse(studio._is_test_cmd('claude --append-system-prompt 跑 python3 -m unittest'))
-        self.assertFalse(studio._is_test_cmd('python3 server.py'))
+    def test_hold_expires_after_cap_and_tells_producer(self):
+        """评审第 2 条：扣留有上限，到点照常收工并告诉子脑；未提交改动也提醒执行者自己。"""
+        f, key, c, wt = self._done_feature()
+        (wt / 'src' / 'left.py').write_text('x = 1\n')
+        studio.crew_linger_guard(self.conn)
+        self.assertNotEqual(studio.camera(self.conn, c['id'])['state'], 'ended')
+        self.assertTrue(studio.rows(self.conn, 'SELECT 1 FROM messages WHERE target=? AND text LIKE "%没提交%"', f'crew:demo/{key}'))
+        studio.meta_set(self.conn, f'linger-hold-since:{c["id"]}', repr(time.time() - studio.LINGER_HOLD_MAX - 60))
+        studio._BUSY_CACHE.clear()
+        studio.crew_linger_guard(self.conn)
+        self.assertEqual(studio.camera(self.conn, c['id'])['state'], 'ended')
+        self.assertEqual(len(self.producer_cards(key, '扣留超时')), 1)
+
+    def test_stale_holder_file_not_counted(self):
+        """评审第 7 条：holder 文件留着、pid 还活着（被复用），但锁没人拿 → 不算在跑测试。"""
+        lock = os.environ['MASHU_CHECK_LOCK']
+        Path(lock).touch()
+        Path(testlock.holder_path(lock)).write_text(json.dumps(dict(pid=os.getpid(), cwd='/', session='1', since=time.time())))
+        self.assertEqual(testlock.waiting_and_running(), [])
 
 
 # ---------------- B 人工卡挂久分流 ----------------
@@ -327,6 +358,15 @@ class TestDevPush(unittest.TestCase):
 
     def remote_main(self):
         return _run(self.origin, 'git', 'rev-parse', 'main')
+
+    def test_server_started_before_release_counts_as_not_serving(self):
+        """评审第 5 条：runtime.sha 读的是磁盘，旧进程也会答新 sha；进程启动早于发布时间就当没在跑这个版本。"""
+        import datetime
+        rel = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
+        (self.home / 'runtime.json').write_text(json.dumps(dict(sha=self.v2, released_at=rel), indent=2))
+        self.assertTrue(devpush.process_older_than_release(dict(server=dict(started=time.time() - 600)), self.home))
+        self.assertFalse(devpush.process_older_than_release(dict(server=dict(started=time.time() + 1)), self.home))
+        self.assertFalse(devpush.process_older_than_release(dict(), self.home))
 
     def test_check_rejects_when_served_sha_differs(self):
         ok, why, _ = devpush.check(self.repo, self.v2, served=self.v3)

@@ -82,12 +82,28 @@ def _alive(pid):
         return False
 
 
+def lock_held(lock=None):
+    """锁现在有没有人拿着（试拿共享锁，拿到就马上放）。holder 文件拿完锁不删，pid 还可能被复用，只看 pid 活着不够。"""
+    try:
+        fd = os.open(lock or lock_path(), os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except BlockingIOError:
+        return True
+    finally:
+        os.close(fd)
+
+
 def waiting_and_running(lock=None):
     """全机测试锁的持有者 + 排队者（进程还活着的）：[dict(pid, cwd, cmd, since, session, state=running|queued)]。
-    死掉的排队登记顺手清掉。"""
+    死掉的排队登记顺手清掉；锁没人拿着时 holder 文件是上一个持有者留下的，不算。"""
     out = []
     holder = read_holder(lock)
-    if holder:
+    if holder and lock_held(lock):
         out.append(dict(holder, state='running'))
     qd = queue_dir(lock)
     try:

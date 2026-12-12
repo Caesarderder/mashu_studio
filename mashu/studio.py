@@ -1135,9 +1135,14 @@ def _land_job(f, key, w):
             return None
         job = dict(out=None, head=head, started=time.time())
 
+        def frozen(f=f, key=key):
+            st = freeze_blocks(f, key)
+            if st:
+                raise wtree.WorktreeError('frozen', f'main 冻结中（{st.get("reason") or "未写原因"}）')
+
         def run(job=job, path=f['path'], wt=w['path'], branch=w['branch'], base=w.get('base')):
             try:
-                job['out'] = wtree.land(path, wt, branch, base)
+                job['out'] = wtree.land(path, wt, branch, base, precheck=frozen)
             except wtree.WorktreeError as e:
                 job['out'] = e
             except Exception as e:
@@ -1253,6 +1258,11 @@ def done_land_gate(conn, f, key, data, revert=None, source='', told=None, backgr
         out = _land_job(f, key, w)
         if out is None:
             return None, '合回进行中'
+        if isinstance(out, wtree.WorktreeError) and out.code == 'frozen':
+            st = freeze_blocks(f, key)
+            if st:
+                return True, _freeze_hold(conn, f, key, data, st, source)    # 排队等锁时开了冻结：线程没合，按冻结记
+            return done_land_gate(conn, f, key, data, revert=revert, source=source, told=told, background=True)   # 又解冻了：重来
         ok, info = land_feature_worktree(f, key, data, outcome=out)
     else:
         ok, info = land_feature_worktree(f, key, data)
@@ -5418,7 +5428,7 @@ def triage_reports(conn, notify_remind=True, now=None):
             elif human_only:
                 # 只能真人处理的卡：不再唤起子脑去「判断能否代答」
                 from_crew = bool(r.get('source_role') == 'crew' or r.get('source_camera') or m.get('external'))
-                if r.get('film_id') and r.get('seq_key') and not m.get('auto_blocked_at'):
+                if r.get('film_id') and r.get('seq_key') and not m.get('auto_blocked_at') and (from_crew or not m.get('idle_wait_logged')):
                     c = active_crew(conn, r['film_id'], r['seq_key'])
                     if c and c['state'] in LIVE and c['last_stop'] >= c['last_active']:
                         try:
@@ -9242,7 +9252,7 @@ def digest_text(conn, since):
         for s in sequences(conn, f):
             data = seq_state(f, s['key'])
             bk = blocker_kind(data)
-            k = done_label(data) if seq_done(data) else ({'user': '阻塞', 'wait': '等待'}.get(bk) or '进行中')
+            k = done_text(data) if seq_done(data) else ({'user': '阻塞', 'wait': '等待'}.get(bk) or '进行中')
             cnt[k] = cnt.get(k, 0) + 1
             if bk == 'user':        # #44：只列要用户动手的阻塞
                 stuck.append(f'{seq_label(f, s["key"])} 阻塞：{data["blocker"]}')
@@ -9770,10 +9780,9 @@ def handle_wrap(conn, c):
                 return
             if f and not ctx_wrap:
                 why, dirty = crew_busy(conn, c, f, seq_state(f, c['seq_key']))
-                if why:            # #60 C：还在跑 / 排队等测试、有没提交的改动：不收工，留给 crew_linger_guard 等它做完
+                if why and _busy_hold(conn, c, f, why, dirty):    # #60 C：还在跑 / 排队等测试、有没提交的改动：不收工，留给 crew_linger_guard
                     conn.execute('UPDATE cameras SET wrap_reason=NULL WHERE id=?', (c['id'],))
                     conn.commit()
-                    _busy_hold(conn, c, f, why, dirty)
                     return
             if f and not ctx_wrap and (cfg('crew_linger_minutes') or 0) > 0:
                 conn.execute('UPDATE cameras SET wrap_reason=NULL WHERE id=?', (c['id'],))
@@ -9846,47 +9855,10 @@ def land_jobs_reap(conn):
 
 # ---------- #60 C 等测试锁 / 有未提交改动的会话不收工 ----------
 # 12-12 #36：执行者改完评审意见在全机测试锁上排队，crew_linger_guard 按「功能已完成」把它当空闲收工，改动留在 worktree 没提交，停了 2 小时没人发现。
-_TEST_CMD_RX = re.compile(r'testlock\.py|mashu-dev\s+test\b|-m\s+unittest\b|check\.sh\b')
-_TEST_BINS = ('python', 'bash', 'sh', 'zsh', 'nice', 'env', 'mashu-dev')    # 只认这些程序起的测试命令：claude / node 的参数里写到 unittest 不算
-
-
-def _is_test_cmd(cmd):
-    argv0 = os.path.basename((cmd or '').split(None, 1)[0]) if (cmd or '').strip() else ''
-    return argv0.startswith(_TEST_BINS) and bool(_TEST_CMD_RX.search(cmd))
-
-
-def _pane_test_procs(pane):
-    """窗格进程树里在跑 / 排队的测试命令（testlock.py、mashu-dev test、unittest、check.sh）：返回命令行列表。查不到返回 []。"""
-    if not pane:
-        return []
-    pid = tmux('display-message', '-p', '-t', pane, '#{pane_pid}', check=False).strip()
-    if not pid.isdigit():
-        return []
-    try:
-        r = subprocess.run(['ps', '-axo', 'pid=,ppid=,command='], capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return []
-    kids, cmd = {}, {}
-    for line in r.stdout.splitlines():
-        parts = line.split(None, 2)
-        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
-            kids.setdefault(int(parts[1]), []).append(int(parts[0]))
-            cmd[int(parts[0])] = parts[2] if len(parts) > 2 else ''
-    out, todo, seen = [], [int(pid)], set()
-    while todo:
-        p_ = todo.pop()
-        if p_ in seen:
-            continue
-        seen.add(p_)
-        if p_ != int(pid) and _is_test_cmd(cmd.get(p_, '')):
-            out.append(cmd[p_][:160])
-        todo.extend(kids.get(p_, []))
-    return out
-
-
 def crew_testing(conn, c, data=None):
     """这个执行者会话是不是正在跑测试或在全机测试锁上排队：返回说明（'在排队等测试锁' / '在跑测试'）或 ''。
-    先看 testlock 的持有者 + 排队登记（按 MASHU_SESSION 认会话，或 cwd 在它的 worktree 里），再看窗格进程树。"""
+    看 testlock 的持有者 + 排队登记（按 MASHU_SESSION 认会话，或 cwd 在它的 worktree 里）。不扫窗格进程树：前台在跑的测试
+    本来就不算空闲，后台任务由 bg_tasks_of 管；进程树扫描要 tmux + ps，且窗格号会撞（测试里的假窗格号撞上正式 tmux 的同号窗格）。"""
     w = feature_worktree(data) if data else None
     wpath = str(Path(w['path']).resolve()) if w and w.get('path') else ''
     try:
@@ -9903,25 +9875,16 @@ def crew_testing(conn, c, data=None):
             mine = bool(cwd) and (cwd == wpath or cwd.startswith(wpath + os.sep))
         if mine:
             return '在排队等测试锁' if info.get('state') == 'queued' else '在跑测试'
-    try:
-        if _pane_test_procs(c.get('pane')):
-            return '在跑测试'
-    except Exception:
-        pass
     return ''
 
 
 def crew_unsaved(f, key, data):
-    """功能还没提交的改动：有 worktree 看 worktree；在主检出里做的只看它声明的改动范围（别人的改动不算）。返回文件列表。"""
+    """功能 worktree 里还没提交的改动（文件列表）。在主检出里做的功能不查：声明范围大量重叠（几乎都写 mashu/studio.py），
+    主检出里的未提交改动分不清是谁的，查了会因为别人的改动把它一直扣着（#60 独立评审第 1 条）。"""
     w = feature_worktree(data)
-    if w:
-        return wtree.dirty_files(w['path']) if wtree.is_worktree(w['path']) else []
-    pats = [p for p in claims_of(f, key, extra=False) if p and not p.startswith('.mashu/')]
-    if not pats:
-        return []
-    r = subprocess.run(['git', '-C', str(f['path']), 'status', '--porcelain', '-uall', '--', *[f':(glob){p}' for p in pats]],
-                       capture_output=True, text=True, timeout=20)
-    return [line[3:].split(' -> ')[-1].strip('"') for line in r.stdout.splitlines() if line[3:].strip()] if r.returncode == 0 else []
+    if w and wtree.is_worktree(w['path']):
+        return wtree.dirty_files(w['path'])
+    return []
 
 
 _BUSY_CACHE = {}          # 会话号 → (时间, 结果)：同一会话 30 秒内不重复查进程树和 git status
@@ -9945,23 +9908,52 @@ def crew_busy(conn, c, f, data):
     return why, dirty
 
 
-def _busy_hold(conn, c, f, why, dirty):
-    """不收工（原因变了才记一条 linger-hold 事件）；有未提交改动的给子脑发一条提示（同一功能只发一次）。"""
+LINGER_HOLD_MAX = 7200    # 最多扣着这么久（测试卡死、排队卡住、忘了的未提交文件）：到点照常收工，并告诉子脑
+
+
+def _busy_hold(conn, c, f, why, dirty, now=None):
+    """#60 C：不收工。返回 True = 继续扣着；False = 已扣满 LINGER_HOLD_MAX，调用方照常收工（已告诉子脑）。
+    原因变了才记一条 linger-hold 事件；有未提交改动的，执行者频道和子脑各一条提示（同一功能一次）。"""
+    now = now or time.time()
+    sk = f'linger-hold-since:{c["id"]}'
+    since = float(meta_get(conn, sk) or 0)
+    if not since:
+        since = now
+        meta_set(conn, sk, repr(now))
+    label = seq_label(f, c['seq_key'])
+    if now - since > LINGER_HOLD_MAX:
+        log_event(conn, 'linger-hold-expire', c, level='warn', film=f['id'], seq=c['seq_key'], why=why, files=len(dirty))
+        create_report(conn, 'tell', None, f['id'], c['seq_key'],
+                      f'{label} 已完成，执行者「{c["name"]}」因「{why}」被扣了 {LINGER_HOLD_MAX // 3600} 小时仍没结束，调度器已照常收工。'
+                      + (f'worktree 里还有 {len(dirty)} 个文件没提交（{"、".join(dirty[:8])}），改动留在 worktree 里，请决定提交还是丢弃。'
+                         if dirty else '请看一下测试是不是卡住了（mashu-dev test 的排队 / 持有者）。'),
+                      summary=f'{label} 收尾扣留超时，已收工', holder='producer')
+        conn.execute('DELETE FROM meta WHERE k=?', (sk,))
+        conn.commit()
+        return False
     hk = f'linger-hold:{c["id"]}'
     if meta_get(conn, hk) != why:
         meta_set(conn, hk, why)
         log_event(conn, 'linger-hold', c, film=f['id'], seq=c['seq_key'], why=why, files=len(dirty))
     if not dirty:
-        return
+        return True
     mk = f'linger-dirty:{f["id"]}/{c["seq_key"]}'
     if meta_get(conn, mk):
-        return
+        return True
     meta_set(conn, mk, now_iso())
-    label = seq_label(f, c['seq_key'])
+    post(conn, 'system', channel_of(c), 'notice',
+         f'[系统] 功能已标完成，但 worktree 里还有 {len(dirty)} 个文件没提交（{"、".join(dirty[:8])}），所以没收工。'
+         f'是要留的改动就提交（git commit -m "{feature_tag(f, c["seq_key"])} …" -- <文件>）后重新标完成；不要的说明原因后清掉。',
+         target=f'crew:{f["id"]}/{c["seq_key"]}')
     create_report(conn, 'tell', None, f['id'], c['seq_key'],
                   f'{label} 已标完成，但执行者「{c["name"]}」手上还有 {len(dirty)} 个文件没提交（{"、".join(dirty[:8])}），'
-                  '调度器没有收工它。请确认：是收尾后追加的修改还没做完（让它提交后重新标完成），还是该丢弃。',
+                  f'调度器没有收工它（已提醒执行者提交；最多扣 {LINGER_HOLD_MAX // 3600} 小时）。请确认是收尾后追加的修改还没做完，还是该丢弃。',
                   summary=f'{label} 已完成但有未提交改动，没收工', holder='producer')
+    return True
+
+
+def _busy_release(conn, c):
+    conn.execute('DELETE FROM meta WHERE k=?', (f'linger-hold-since:{c["id"]}',))
 
 
 def crew_linger_guard(conn):
@@ -9988,15 +9980,15 @@ def crew_linger_guard(conn):
             except Exception:
                 pass
         yield_ = c['film_id'] in queued   # 本项目有新功能在排队就让位
-        due = not f or archived or yield_ or limit <= 0 or time.time() - c['last_stop'] > limit
-        if due and f and not archived:
-            why, dirty = crew_busy(conn, c, f, data)       # #60 C：在等测试锁 / 跑测试、有未提交改动的不收工（让位也不收）
-            if why:
-                _busy_hold(conn, c, f, why, dirty)
-                continue
         if not f or archived or yield_ or limit <= 0 or time.time() - c['last_stop'] > limit:
             if f and not archived and _wrap_land_blocked(conn, c, f, data, '自动收工'):
                 continue      # #49：后台合回中，或状态已退回「进行中」、执行者收到原因接着修
+            if f and not archived:
+                why, dirty = crew_busy(conn, c, f, seq_state(f, c['seq_key']))
+                if why and _busy_hold(conn, c, f, why, dirty):
+                    continue  # #60 C：在等测试锁 / 跑测试、合回后又有未提交改动的不收工（让位也不收，最多扣 2 小时）
+                if not why:
+                    _busy_release(conn, c)
             why = ('功能已归档' if archived else '让位给排队的新功能' if yield_
                    else ('功能已完成，自动收工' if limit <= 0 else f'完成后空闲超过 {limit / 60:g} 分钟'))
             end_camera(conn, c['id'], 'wrap', why)
@@ -15250,7 +15242,7 @@ def seq_status(crew, reports_open, data, executive_open, archived=False, waits=N
     if seq_close_pending(data):
         return 'close_pending', '等结单审核'
     if seq_done(data):
-        return ('closed' if done_label(data) == '已关闭' else 'done'), done_label(data)
+        return ('closed' if done_label(data) == '已关闭' else 'done'), done_text(data)     # 冻结挡住的显示「已完成·等解冻合回」（#60 D）
     if crew and crew['alive']:
         return 'idle', '空闲'
     return 'stopped', '未开始'
@@ -16165,7 +16157,7 @@ def retro_text(conn, film_id=None, days=14):
             for (a, ta, _), (b, tb, _) in zip(stamps, stamps[1:]):
                 spans.append(f'{stage_def(data, a)["name"]} {max(0, (tb - ta) / 3600):.1f}h')
             cams = rows(conn, 'SELECT ended_reason FROM cameras WHERE role="crew" AND film_id=? AND seq_key=?', f['id'], s['key'])
-            state_txt = done_label(data) if seq_done(data) else (f'阶段 {current_stage(data)["id"]}' if current_stage(data) else '?')
+            state_txt = done_text(data) if seq_done(data) else (f'阶段 {current_stage(data)["id"]}' if current_stage(data) else '?')
             out.append(f'  - #{s["num"]} {s["title"]}：{state_txt}；执行者会话 {len(cams)} 个'
                        f'（重启 {sum(1 for c in cams if c["ended_reason"] == "retake")}，意外退出 {sum(1 for c in cams if c["ended_reason"] == "exited")}）'
                        + (f'；阶段耗时：{"、".join(spans)}' if spans else ''))

@@ -71,9 +71,12 @@ def hooks_dir(repo):
         out = str((Path(repo) / out).resolve()) if rc == 0 and out and not Path(out).is_absolute() else out
     if not out:
         return None
-    rc2, hp, _ = _git(repo, 'config', '--get', 'core.hooksPath')
-    if rc2 == 0 and hp:
+    rc2, hp, _ = _git(repo, 'config', '--local', '--get', 'core.hooksPath')
+    if rc2 == 0 and hp:       # 只认仓库自己的 hooksPath：全局 hooksPath 会把钩子装进别的仓库也用的目录，推那些仓库的 main 全被拒
         return Path(hp) if Path(hp).is_absolute() else Path(out).parent / hp
+    rc3, ghp, _ = _git(repo, 'config', '--get', 'core.hooksPath')
+    if rc3 == 0 and ghp:
+        return None           # 全局 hooksPath 生效时 .git/hooks 不会被执行，装了也没用：不装，调用方报 skip
     return Path(out) / 'hooks'
 
 
@@ -114,15 +117,34 @@ def live_sha(home):
         return ''
 
 
-def served_sha(port, token, timeout=20):
-    """本机服务 /api/state 返回的 runtime.sha；连不上返回 ''。"""
+def served_sha(port, token, home=None, timeout=20):
+    """本机服务 /api/state 返回的 runtime.sha；连不上返回 ''。
+    runtime.sha 读的是磁盘上的快照，旧进程也会答新 sha（release_health.is_new_instance 的教训）：
+    服务进程启动时间（server.started）早于这次发布（runtime.json released_at）时返回 ''，当成「服务没在跑这个版本」。"""
     req = urllib.request.Request(f'http://127.0.0.1:{int(port)}/api/state', headers={'X-Mashu-Token': token or ''})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             data = json.loads(r.read().decode('utf-8'))
     except (OSError, ValueError, urllib.error.URLError):
         return ''
-    return str(((data or {}).get('runtime') or {}).get('sha') or '') if isinstance(data, dict) else ''
+    if not isinstance(data, dict):
+        return ''
+    sha = str((data.get('runtime') or {}).get('sha') or '')
+    if sha and home and process_older_than_release(data, home):
+        return ''
+    return sha
+
+
+def process_older_than_release(data, home):
+    """/api/state 的 server.started 早于 runtime.json 的 released_at（留 5 秒余量）→ 进程还是发布前起的。拿不到时间不判。"""
+    import datetime
+    try:
+        started = float((data.get('server') or {}).get('started') or 0)
+        rel = (json.loads((Path(home) / 'runtime.json').read_text()).get('released_at') or '').strip()
+        rel_ts = datetime.datetime.fromisoformat(rel).timestamp() if rel else 0
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return bool(started and rel_ts and started + 5 < rel_ts)
 
 
 def check(repo, sha, served, remote='origin', branch='main', fetch=True):
@@ -184,7 +206,7 @@ def main(argv=None):
         token = studio.cfgfile.ensure_web_token(studio.HOME / 'studio.json')
     except Exception:
         token = ''
-    served = served_sha(int(studio.cfg('port')), token)
+    served = served_sha(int(studio.cfg('port')), token, home=studio.HOME)
     ok, why, rsha = check(repo, sha, served, remote=args.remote)
     if not ok:
         _log('push-guard', level='warn', sha=sha[:12], served=served[:12], remote=f'{args.remote}/main', why=why[:300])

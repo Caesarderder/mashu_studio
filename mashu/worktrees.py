@@ -290,11 +290,14 @@ def dirty_snapshot(root):
     return (sha, tree) if not rc else (None, None)
 
 
-def land(root, wt, branch, base=None, lock_wait=None):
+def land(root, wt, branch, base=None, lock_wait=None, precheck=None):
     """把功能分支合回 root 当前分支：worktree 里 rebase，再在 root 里 --ff-only。整段拿仓库合回锁（land_lock）。
+    precheck：拿到锁后、动手前调用（可抛 WorktreeError 放弃，如 main 冻结 code=frozen，#60 D：排队等锁期间开了冻结也不合）。
     返回 dict(landed=提交数, sha)；失败抛 WorktreeError（code: dirty / conflict / root_dirty / detached / ff_failed / locked）。"""
     root = Path(root).resolve()
     with land_lock(root, lock_wait):
+        if precheck:
+            precheck()
         return _land_locked(root, wt, branch, base)
 
 
