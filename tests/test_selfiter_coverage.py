@@ -143,9 +143,16 @@ class ApiTest(_Fixture):
         self.assertEqual(self.ui_rows(), [])
 
     def test_rate_limit_429_and_oversize_413(self):
-        codes = [self.post({'events': []})[0] for _ in range(ss.MAX_REQ_PER_SEC + 3)]
-        if len(set(int(time.time()) for _ in range(1))) == 1:        # 同一秒内发完：后几次被限流
-            self.assertIn(429, codes)
+        class _SameSecond:            # #59：限流按整秒计数，高负载下这几次请求可能跨秒导致偶发失败；固定在同一秒里发完
+            def __getattr__(self, name):
+                return getattr(time, name)
+
+            @staticmethod
+            def time():
+                return 1_800_000_000.5
+        with mock.patch.object(ss, 'time', _SameSecond()):
+            codes = [self.post({'events': []})[0] for _ in range(ss.MAX_REQ_PER_SEC + 3)]
+        self.assertEqual(codes.count(429), 3)
         ss._RATE.update(sec=0, n=0)
         st, _ = self.post(b'{"events":[' + b'{"type":"click","name":"a"},' * 5000 + b'{"type":"click","name":"a"}]}')
         self.assertEqual(st, 413)
