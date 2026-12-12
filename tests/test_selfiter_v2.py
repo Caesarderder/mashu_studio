@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_selfiter import REPORT, SelfIterBase  # noqa: E402
+from test_selfiter import REPORT, SelfIterBase, head_sha  # noqa: E402
 from test_studio import studio  # noqa: E402
 import selfiter  # noqa: E402
 
@@ -68,25 +68,29 @@ class TestSignal(V2Base):
         for k in range(6):                                       # 采纳前 3 天 6 次（2/天）
             self.event('launch-fail', decided - (k + 1) * 0.4 * DAY, level='warn')
         self.event('launch-fail', decided + 0.5 * DAY, level='warn')   # 采纳后 2 天 1 次（0.5/天）
-        ev = selfiter.evaluate_signal(self.conn, selfiter.parse_signal('event:launch-fail/warn | 下降'), decided, now)
+        ev = selfiter.evaluate_signal(self.conn, selfiter.parse_signal('event:launch-fail/warn | 下降'), decided, now, before_days=3)
         self.assertEqual((ev['before'], ev['after'], ev['verdict']), (6, 1, '生效'))
         self.assertEqual((ev['rate_before'], ev['rate_after']), (2.0, 0.5))
         self.assertEqual(sum(a + b for a, b in ev['daily'].values()), 7)
-        ev = selfiter.evaluate_signal(self.conn, selfiter.parse_signal('event:launch-fail | 降到0'), decided, now)
-        self.assertEqual(ev['verdict'], '复发')                   # 期望降到 0，之后又出现 1 次
+        ev = selfiter.evaluate_signal(self.conn, selfiter.parse_signal('event:launch-fail | 降到0'), decided, now, before_days=3)
+        self.assertEqual(ev['verdict'], '待观察')                 # 期望降到 0，之后出现 1 次：先只记观察（#55，≥2 次才判复发）
+        self.event('launch-fail', decided + 1.0 * DAY, level='warn')
+        ev = selfiter.evaluate_signal(self.conn, selfiter.parse_signal('event:launch-fail | 降到0'), decided, now, before_days=3)
+        self.assertEqual(ev['verdict'], '复发')                   # 第 2 次出现
+        self.conn.execute('DELETE FROM events WHERE ts=(SELECT MAX(ts) FROM events)')
         ev = selfiter.evaluate_signal(self.conn, selfiter.parse_signal('event:launch-fail | 降到0'), now - 2 * 3600, now)
         self.assertEqual(ev['verdict'], '待观察')                 # 落实不到半天
         ev = selfiter.evaluate_signal(self.conn, selfiter.parse_signal('event:launch-fail/error | 降到0'), decided, now)
         self.assertEqual(ev['verdict'], '看不出')                 # 前后都没有
         for k in range(-3, 2):                                   # 每天 1 次，采纳前后一样多
             self.event('steady', decided + (k + 0.5) * DAY)
-        ev = selfiter.evaluate_signal(self.conn, selfiter.parse_signal('event:steady | 下降'), decided, now)
+        ev = selfiter.evaluate_signal(self.conn, selfiter.parse_signal('event:steady | 下降'), decided, now, before_days=3)
         self.assertEqual((ev['before'], ev['after'], ev['verdict']), (3, 2, '未见效'))
 
     def test_effects_flag_recurrence_including_cover_and_auto_item_once(self):
         now = time.time()
         decided = now - 2 * DAY
-        for t in (decided - 0.5 * DAY, decided - 1.5 * DAY, decided + 0.3 * DAY):
+        for t in (decided - 0.5 * DAY, decided - 1.5 * DAY, decided + 0.3 * DAY, decided + 0.6 * DAY):   # 之后出现 2 次才判复发（#55）
             self.audit_at(t, 'restart-server')
         ok_id = self.item('拦住验证码', status='采纳', decided=decided, signal=dict(kind='audit', query='cut', expect='降到0'))
         bad_id = self.item('用户反复点重启', status='已覆盖', decided=decided,
@@ -106,11 +110,13 @@ class TestSignal(V2Base):
         rid = selfiter.claim_run(self.conn, 'manual')
         run = selfiter.run_row(self.conn, rid)
         made = selfiter.recurrence_items(self.conn, run, effs)
-        self.assertEqual(len(made), 1)
-        x = studio.one(self.conn, 'SELECT * FROM self_iterate_items WHERE id=?', made[0])
-        self.assertTrue(x['title'].startswith(f'复发：#{bad_id} '))
-        self.assertEqual((x['priority'], x['source'], x['status']), ('高', '验效', '待定'))
-        self.assertEqual(selfiter.recurrence_items(self.conn, run, effs), [])     # 只补一次
+        self.assertEqual(made, [bad_id])                       # #55：并回原条目，不新建「复发：」条目
+        x = studio.one(self.conn, 'SELECT * FROM self_iterate_items WHERE id=?', bad_id)
+        self.assertTrue(x['title'].startswith('复发 ×1 '))
+        self.assertEqual((x['priority'], x['status'], x['recur_count']), ('高', '待定', 1))
+        self.assertIn('复发 ×1', x['evidence'])
+        self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM self_iterate_items WHERE title LIKE "复发：%"')['n'], 0)
+        self.assertEqual(selfiter.recurrence_items(self.conn, run, effs), [])     # 同一次验效只并一次
 
     def test_effects_pending_feature_and_no_user_activity(self):
         """改法并进还没做完的功能 → 待落实；做完后从完工时刻开始计数。信号靠用户行为、采纳后用户没活动 → 看不出。"""
@@ -124,7 +130,7 @@ class TestSignal(V2Base):
         iid = self.item('自动归档', decided=decided, signal=sig)
         self.conn.execute('UPDATE self_iterate_items SET note=? WHERE id=?', (f'并进麻薯 #{num}（等开工）', iid))
         self.conn.commit()
-        for t in (decided - 0.5 * DAY, decided - 1.5 * DAY):
+        for t in (decided - 0.5 * DAY, decided - 1.5 * DAY, decided - 1.8 * DAY):
             self.audit_at(t, 'archive')
         with mock.patch.dict(selfiter._FEAT_FILM, {'麻薯': 'builda'}):
             by = {e['id']: e for e in selfiter.effects(self.conn, now)}
@@ -150,7 +156,11 @@ class TestSignal(V2Base):
             self.cli(boss, 'self-iterate', 'adopt', str(iid), '--signal', 'sql:SELECT ts FROM nope')
         self.assertIn('查不了', str(cm.exception))
         self.assertEqual(studio.one(self.conn, 'SELECT status FROM self_iterate_items WHERE id=?', iid)['status'], '待定')
-        out = self.cli(boss, 'self-iterate', 'adopt', str(iid), '--signal', 'audit:restart-server@executive | 下降', '--note', '改了')
+        with self.assertRaises(SystemExit) as cm:                           # 采纳必须挂功能号或提交号（#55）
+            self.cli(boss, 'self-iterate', 'adopt', str(iid), '--signal', 'audit:restart-server@executive | 下降', '--note', '改了')
+        self.assertIn('功能号或提交号', str(cm.exception))
+        out = self.cli(boss, 'self-iterate', 'adopt', str(iid), '--signal', 'audit:restart-server@executive | 下降', '--note', '改了',
+                       '--commit', head_sha())
         self.assertIn('信号', out)
         x = studio.one(self.conn, 'SELECT * FROM self_iterate_items WHERE id=?', iid)
         self.assertEqual(x['status'], '采纳')
@@ -161,7 +171,8 @@ class TestSignal(V2Base):
         mem = self.item('记忆候选', status='待定', decided=0, section='memory')
         self.cli(boss, 'self-iterate', 'adopt', str(mem))                       # 记忆 / 工作流候选不要求信号
         cov = self.item('判已覆盖', status='待定', decided=0)
-        self.cli(boss, 'self-iterate', 'cover', str(cov), '--signal', '无', '--note', 'BILLING_RE 覆盖')
+        self.cli(boss, 'self-iterate', 'cover', str(cov), '--signal', '无', '--note', 'BILLING_RE 覆盖',
+                 '--guard-note', '人工看一周内有没有再出现')
         self.assertEqual(json.loads(studio.one(self.conn, 'SELECT signal FROM self_iterate_items WHERE id=?', cov)['signal'])['kind'],
                          'none')
         self.assertIn(f'#{iid}', self.cli(None, 'self-iterate', 'effects'))
