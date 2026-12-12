@@ -1,0 +1,10 @@
+{
+ "id": "release-health-slow",
+ "title": "发布被慢启动 / 负载拦下并回滚",
+ "incident": "12-12 发布检查在高负载下误拦、回滚",
+ "fixed_in": "mashu#71/#97 release_health",
+ "tests": [
+  "test_release_gate.TestReleaseHealth.test_cold_start_gets_wider_limit_than_steady_state",
+  "test_release_gate.TestReleaseHealth.test_slow_new_instance_rolls_back_with_record_and_quarantine"
+ ]
+}

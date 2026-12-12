@@ -21,7 +21,13 @@ from studio import cfg, one, rows
 for _k, _v in dict(self_iterate_enabled=True, self_iterate_time='03:00', self_iterate_model='claude-sonnet-5-5',
                    self_iterate_hours=24, self_iterate_max_chars=80000, self_iterate_budget_usd=1.0,
                    self_iterate_timeout_minutes=15, self_iterate_incident_enabled=True,
-                   self_iterate_incident_max_per_day=4, self_iterate_incident_max_chars=40000).items():
+                   self_iterate_incident_max_per_day=4, self_iterate_incident_max_chars=40000,
+                   # #55 闭环：验效基线 / 样本门槛 / 提示词类生效宽限；独立复核；每周一张多题卡；减法与规则台账；回归场景
+                   self_iterate_baseline_days=7, self_iterate_min_sample=3, self_iterate_prompt_grace_hours=12,
+                   self_iterate_review_enabled=True, self_iterate_review_budget_usd=0.3, self_iterate_review_daily_usd=1.0,
+                   self_iterate_weekly_enabled=True, self_iterate_weekly_day='mon', self_iterate_weekly_time='09:00',
+                   self_iterate_weekly_max_questions=4, self_iterate_subtraction_max=3, self_iterate_rule_stale_days=30,
+                   self_iterate_regress_enabled=True, self_iterate_regress_times=3).items():
     studio.DEFAULTS.setdefault(_k, _v)
 
 TABLES = """
@@ -37,7 +43,12 @@ CREATE TABLE IF NOT EXISTS self_iterate_incidents(
   run_id INTEGER);
 """
 # signal：怎么看出这条改动生效了（JSON：kind/query/expect）；source：日报 / 事故 / 验效（自动补的复发条目）；superseded_by：被哪条新条目接替
-ITEM_COLUMNS = (('signal', 'TEXT'), ('source', 'TEXT'), ('superseded_by', 'INTEGER'))
+# #55 闭环：route 分流（主脑 / 用户）、scope 范围、feature / commit_sha 落实挂号、landed_* 上线时间、guard 守护、
+# recur_count 复发次数、review 独立复核结论、card_id 周卡
+ITEM_COLUMNS = (('signal', 'TEXT'), ('source', 'TEXT'), ('superseded_by', 'INTEGER'),
+                ('route', 'TEXT'), ('scope', 'TEXT'), ('feature', 'TEXT'), ('commit_sha', 'TEXT'), ('landed_at', 'REAL'),
+                ('landed_sha', 'TEXT'), ('guard', 'TEXT'), ('guard_note', 'TEXT'), ('guard_state', 'TEXT'),
+                ('recur_count', 'INTEGER'), ('review', 'TEXT'), ('card_id', 'INTEGER'))
 SECTIONS = {'suggestion': '改进建议', 'memory': '记忆候选', 'workflow': '固定工作流候选'}
 AREAS = ('prompt', 'memory', 'workflow', 'rules', 'harness')
 # 已覆盖：别的改动已经解决了；过时：情况变了，问题不再成立。和「不采纳」分开，采纳率才看得准
@@ -93,6 +104,13 @@ def ensure_tables(conn):
     if added:
         conn.commit()
     migrate_known_items(conn)
+    try:
+        import selfiter_loop
+        import selfiter_ledger
+        conn.executescript(selfiter_ledger.TABLE)
+        selfiter_loop.ensure(conn)
+    except Exception:
+        traceback.print_exc()
 
 
 def clip(text, n):
@@ -136,6 +154,7 @@ def maybe_run(conn):
     try:
         ensure_tables(conn)
         reap_stale(conn)
+        _loop().loop_tick(conn)
         if not cfg('self_iterate_enabled'):
             return None
         since = studio.meta_get(conn, 'self_iterate_since')
@@ -421,10 +440,14 @@ def signal_sql(sig):
     return _expand_signal_query(q), []
 
 
-def signal_times(conn, sig):
+def signal_times(conn, sig, new_after=None):
     """信号命中的时间点（epoch）。sql 用只读连接跑，写不了库。查询出错抛 ValueError。
-    audit:archive 按批次号去重（一键批量归档按 1 次用户操作计，#80）。"""
+    audit:archive 按批次号去重（一键批量归档按 1 次用户操作计，#80）。
+    new_after（#55）：只改了提示词的条目只数落实之后新启动的会话——event 信号里 new_after 之后的命中，只留会话启动时间 >= new_after 的。"""
     sql, a = signal_sql(sig)
+    if new_after is not None and sig['kind'] == 'event':
+        sql += ' AND (ts < ? OR camera_id IS NULL OR camera_id IN (SELECT id FROM cameras WHERE started_at >= ?))'
+        a = list(a) + [new_after, new_after]
     path = studio.HOME / 'studio.db'
     ro = None
     try:
@@ -458,31 +481,71 @@ def signal_times(conn, sig):
     return sorted(t for t in (ts_of(r[0]) for r in got) if t is not None)
 
 
-def evaluate_signal(conn, sig, decided_ts, now=None, before_days=3):
-    """采纳前 3 天（建议针对的是最近的问题，基线拉太长会被稀释）vs 采纳后到现在：次数、日均、每日计数、判定。"""
+def signal_problems(conn, sig):
+    """采纳时校验信号（#55）→ (错误, 警告)。错误：拿自迭代机制自己发的事件当信号（自己给自己判分）。警告：近 30 天从没命中过。"""
+    import selfiter_loop as L
+    errs, warns = [], []
+    k, q = sig['kind'], sig['query']
+    if k == 'event':
+        name = q.partition('@')[0].partition('/')[0].strip()
+        if name in L.SELF_EVENTS:
+            errs.append(f'事件 {name} 是自迭代机制自己发出的，不能当生效信号；换一个反映问题本身的事件 / 审计 / 消息')
+    elif k == 'audit' and q.partition('@')[0].strip().startswith(L.SELF_AUDIT_PREFIX):
+        errs.append('self-iterate-* 审计是自迭代自己写的，不能当生效信号')
+    elif k == 'msg' and '自迭代' in q:
+        errs.append('含「自迭代」的消息是机制自己发的，不能当生效信号')
+    elif k == 'sql' and re.search(r'self_iterate|selfiter', q):
+        errs.append('sql 信号不能查自迭代自己的表')
+    if not errs and k != 'none':
+        try:
+            ts = signal_times(conn, sig)
+            if not [t for t in ts if t >= time.time() - 30 * 86400]:
+                warns.append('这个信号近 30 天一次都没命中过：验效会判「看不出」。确认事件名 / 动作名没拼错，或换一个有数据的信号')
+        except ValueError as exc:
+            errs.append(f'信号查不了：{exc}')
+    return errs, warns
+
+
+def evaluate_signal(conn, sig, decided_ts, now=None, before_days=None, new_sessions_only=False):
+    """落实前 N 天（默认 7，配置 self_iterate_baseline_days）vs 落实后到现在：次数、日均、每日计数、判定。
+    样本门槛（#55）：落实前后都不足 min_sample（默认 3）次判「看不出」；「降到 0」类落实后 1 次、7 天内只算「观察」，≥2 次才判复发。
+    new_sessions_only：只改了提示词 / 规则的，event 信号只数新启动的会话，其余信号落实后留 grace 小时让旧会话退场。"""
     now = now or time.time()
+    before_days = float(before_days or cfg('self_iterate_baseline_days') or 7)
+    min_n = int(cfg('self_iterate_min_sample') or 3)
     start = decided_ts - before_days * 86400
-    ts = [t for t in signal_times(conn, sig) if start <= t <= now]
+    skip = decided_ts + (float(cfg('self_iterate_prompt_grace_hours') or 0) * 3600 if new_sessions_only and sig['kind'] != 'event' else 0)
+    ts = [t for t in signal_times(conn, sig, new_after=decided_ts if new_sessions_only else None) if start <= t <= now]
     before = [t for t in ts if t < decided_ts]
-    after = [t for t in ts if t >= decided_ts]
-    after_days = max(0.0, (now - decided_ts) / 86400)
+    after = [t for t in ts if t >= skip]
+    after_days = max(0.0, (now - skip) / 86400)
     rb, ra = len(before) / before_days, (len(after) / after_days if after_days else 0.0)
     daily = {}
     for t in ts:
+        if decided_ts <= t < skip:
+            continue
         d = datetime.date.fromtimestamp(t).isoformat()
         daily.setdefault(d, [0, 0])[0 if t < decided_ts else 1] += 1
+    note = ''
     if after_days < 0.5:
         verdict = '待观察'
     elif sig['expect'] in ('降到0', '不再出现'):
-        verdict = ('生效' if before else '看不出') if not after else '复发'
-    elif not before and not after:
-        verdict = '看不出'
-    elif not before:
+        if not after:
+            verdict = '生效' if len(before) >= min_n else '看不出'
+            if verdict == '看不出':
+                note = f'落实前只有 {len(before)} 次（不足 {min_n}），说明不了降到 0'
+        elif len(after) == 1 and after_days <= 7:
+            verdict, note = '待观察', '落实后出现 1 次，先只记观察（≥2 次才判复发）'
+        else:
+            verdict = '复发'
+    elif len(before) < min_n and len(after) < min_n:
+        verdict, note = '看不出', f'落实前后都不足 {min_n} 次（{len(before)} / {len(after)}），样本太少'
+    elif len(before) < min_n:
         verdict = '复发'
     else:
         verdict = '生效' if ra <= rb * 0.5 else '未见效'
     return dict(before=len(before), after=len(after), before_days=before_days, after_days=round(after_days, 1),
-                rate_before=round(rb, 2), rate_after=round(ra, 2), daily=daily, verdict=verdict)
+                rate_before=round(rb, 2), rate_after=round(ra, 2), daily=daily, verdict=verdict, note=note)
 
 
 def daily_text(daily, decided_day):
@@ -554,54 +617,102 @@ def _effective_decided(conn, item):
     return decided, decided_at, None
 
 
+def _unmet(base, verdict, reason, **kw):
+    return dict(base, verdict=verdict, reason=reason, **kw)
+
+
 def effects(conn, now=None, days=14):
     """近 N 天采纳 / 已覆盖的建议逐条验效 → [dict]（复发在前）。没写信号的 verdict=无信号。
-    带 superseded_by 的条目从接替条目的落实时间起算（#79）。"""
+    带 superseded_by 的条目从接替条目的落实时间起算（#79）。
+    #55：挂了功能号 / 提交号的条目，从「落实时间 landed_at」（已合 main、线上包含、有守护）起算；没落实不判；
+    没挂号的新采纳判「待挂号」；闭环上线前就采纳的老条目仍按老办法（note 里的「并进 #N」或决定时间）。"""
+    import selfiter_loop as L
+    import selfiter_regress
     ensure_tables(conn)
     now = now or time.time()
+    L.refresh_landing(conn, now)
     day = (datetime.date.fromtimestamp(now) - datetime.timedelta(days=days)).isoformat()
     out = []
-    for x in rows(conn, 'SELECT * FROM self_iterate_items WHERE day>=? AND status IN ("采纳","已覆盖") AND section="suggestion" '
-                        'ORDER BY id', day):
+    for x in rows(conn, 'SELECT * FROM self_iterate_items WHERE status IN ("采纳","已覆盖") AND section="suggestion" AND '
+                        '(day>=? OR (landed_at IS NOT NULL AND landed_at>=?) OR (landed_at IS NULL AND ((feature IS NOT NULL AND feature!="") '
+                        'OR (commit_sha IS NOT NULL AND commit_sha!="")))) ORDER BY id', day, now - days * 86400):
         sig = load_signal(x.get('signal'))
-        sup = _resolve_superseder(conn, x)
-        eff_item = sup or x
-        decided, decided_at, pend = _effective_decided(conn, eff_item)
-        base = dict(id=x['id'], title=x['title'], status=x['status'], decided_at=decided_at, signal=signal_text(sig))
-        if sup:
-            base['superseded_by'] = sup['id']
-        if pend:      # 改法并进的功能还没做完：不判生效 / 复发
-            out.append(dict(base, verdict='待落实', feature=pend['label']))
-            continue
-        if not sig or sig['kind'] == 'none' or not decided:
+        linked = bool((x.get('feature') or '').strip() or (x.get('commit_sha') or '').strip())
+        label = (x.get('feature') or x.get('commit_sha') or '').strip()
+        base = dict(id=x['id'], title=x['title'], status=x['status'], decided_at=x.get('decided_at') or '', signal=signal_text(sig),
+                    scope=x.get('scope') or '', recur_count=int(x.get('recur_count') or 0))
+        if linked:
+            if not x.get('landed_at'):
+                res = L.landing(conn, x, now)
+                out.append(_unmet(base, '待落实', res['reason'], feature=label))
+                continue
+            decided = float(x['landed_at'])
+            base['decided_at'] = iso(decided)
+            if L.gate_applies(conn, x) and not L.guard_ok(x):
+                need = '守护文件（测试 / hook / lint / 检查脚本）' if L.guard_required(x) == 'file' else '守护（文件，或 --guard-note 写人工确认方法）'
+                out.append(_unmet(base, '待守护', f'已上线 {iso(decided)[5:16]}，但还没有{need}：没有守护不算落实，先不验效', feature=label))
+                continue
+            scene_bad = x.get('guard_state') == '失败' or (selfiter_regress.scene_ok(conn, Path(L.guard_path(x)).name) is False
+                                                           if L.guard_path(x).startswith('tests/regressions/') else False)
+            if scene_bad:
+                out.append(_unmet(base, '复发', f'守护 {x.get("guard")} 现在不通过：问题回来了（守护红）', feature=label,
+                                  before=0, after=0, before_days=0, after_days=0, rate_before=0, rate_after=0, daily={}, daily_text=''))
+                continue
+            new_only = x.get('area') != 'harness'
+        else:
+            if L.legacy_item(conn, x) or not x.get('decided_at'):
+                sup = _resolve_superseder(conn, x)
+                eff_item = sup or x
+                decided, decided_at, pend = _effective_decided(conn, eff_item)
+                base['decided_at'] = decided_at
+                if sup:
+                    base['superseded_by'] = sup['id']
+                if pend:      # 改法并进的功能还没做完：不判生效 / 复发
+                    out.append(dict(base, verdict='待落实', feature=pend['label'], reason=f'功能 {pend["label"]} 还没做完'))
+                    continue
+                new_only = x.get('area') != 'harness'
+            else:
+                out.append(_unmet(base, '待挂号', '采纳了但没挂功能号或提交号：没人落实就没法验效', feature=''))
+                continue
+        if not sig or sig['kind'] == 'none' or not (decided if linked else decided):
             out.append(dict(base, verdict='无信号' if not sig else '无法量化'))
             continue
         try:
-            ev = evaluate_signal(conn, sig, decided, now)
+            ev = evaluate_signal(conn, sig, decided, now, new_sessions_only=new_only)
         except ValueError as exc:
             out.append(dict(base, verdict='查询出错', error=str(exc)))
             continue
         if ev['verdict'] in ('生效', '看不出') and not ev['after'] and 'executive' in base['signal'] \
                 and not user_active_since(conn, decided, now):
             ev['verdict'] = '看不出'               # 信号靠用户行为，采纳后用户一条消息、一个操作都没有：0 次说明不了什么
-        out.append(dict(base, **ev, daily_text=daily_text(ev['daily'], (decided_at or '')[:10])))
-    order = {'复发': 0, '未见效': 1, '查询出错': 2, '生效': 3, '待观察': 4, '待落实': 5, '看不出': 6, '无法量化': 7, '无信号': 8}
-    return sorted(out, key=lambda e: (order.get(e['verdict'], 9), e['id']))
+        out.append(dict(base, **ev, daily_text=daily_text(ev['daily'], (base['decided_at'] or '')[:10])))
+    order = {'复发': 0, '未见效': 1, '查询出错': 2, '生效': 3, '待观察': 4, '待守护': 5, '待落实': 5, '待挂号': 5, '看不出': 6, '无法量化': 7, '无信号': 8}
+    res = sorted(out, key=lambda e: (order.get(e['verdict'], 9), e['id']))
+    try:
+        studio.meta_set(conn, 'selfiter_effects_last', json.dumps({str(e['id']): e['verdict'] for e in res}))
+    except Exception:
+        pass
+    return res
 
 
 def effect_line(e):
     sup = f'（由 #{e["superseded_by"]} 接替）' if e.get('superseded_by') else ''
-    head = f'#{e["id"]} [{e["status"]}]{sup} {short(e["title"], 80)}'
+    rc = f'[复发 ×{e["recur_count"]}]' if e.get('recur_count') else ''
+    head = f'#{e["id"]} [{e["status"]}]{rc}{sup} {short(e["title"], 80)}'
     if e['verdict'] in ('无信号', '无法量化'):
         return f'- {head} → {e["verdict"]}'
     if e['verdict'] == '待落实':
-        return f'- {head} → 待落实（改法在 {e["feature"]}，还没做完；做完后才开始计数）'
+        return f'- {head} → 待落实（{e.get("reason") or "改法在 " + str(e.get("feature"))}；落实后才开始计数）'
+    if e['verdict'] in ('待挂号', '待守护'):
+        return f'- {head} → {e["verdict"]}（{e.get("reason")}）'
     if e['verdict'] == '查询出错':
         return f'- {head} · 信号 {e["signal"]} → 查询出错：{short(e.get("error"), 160)}'
+    if not e.get('daily_text') and e.get('reason'):
+        return f'- {head} → **{e["verdict"]}**（{e["reason"]}）'
     cover = '（当时判「已覆盖」，也算复发）' if e['verdict'] in ('复发', '未见效') and e['status'] == '已覆盖' else ''
-    return (f'- {head} · 信号 {short(e["signal"], 200)} · 落实 {e["decided_at"][5:16]}：采纳前 {e["before_days"]} 天 {e["before"]} 次'
+    return (f'- {head} · 信号 {short(e["signal"], 200)} · 落实 {e["decided_at"][5:16]}：落实前 {e["before_days"]:g} 天 {e["before"]} 次'
             f'（{e["rate_before"]}/天）→ 之后 {e["after_days"]} 天 {e["after"]} 次（{e["rate_after"]}/天）；每日 {e["daily_text"]}'
-            f' → **{e["verdict"]}**{cover}')
+            f' → **{e["verdict"]}**{cover}' + (f'（{e["note"]}）' if e.get('note') else ''))
 
 
 def sec_effects(conn, effs=None):
@@ -609,16 +720,18 @@ def sec_effects(conn, effs=None):
     bad = [e for e in effs if e['verdict'] in ('复发', '未见效')]
     nosig = [e for e in effs if e['verdict'] == '无信号']
     out = [f'## 上次采纳的效果（自动验效：近 14 天采纳 / 已覆盖 {len(effs)} 条，复发或未见效 {len(bad)} 条，没写信号 {len(nosig)} 条）',
-           '复发 / 未见效的每条都要出一条「复发：」改进建议（优先级高），写清上次的改法为什么没起作用；判「已覆盖」的复发了同样算。']
+           '复发 / 未见效的条目系统会直接并回原条目（累加次数、追加证据，不新建）；你要在 recurrence_notes 里写清上次的改法为什么没起作用'
+           '（item 写 #编号，why 写原因），判「已覆盖」的复发了同样算。待挂号 / 待落实 / 待守护的还没到验效，不要当生效或复发。']
     out += [effect_line(e) for e in effs if e['verdict'] != '无信号']
     if nosig:
         out.append('- 没写信号、看不出效果：' + '，'.join(f'#{e["id"]}' for e in nosig))
     return '\n'.join(out)
 
 
-def recurrence_items(conn, run, effs):
-    """复发 / 未见效、模型又没出对应「复发：」条目的，自动补一条高优先级待定条目（同一条只补一次）。
-    已被有效接替（superseded_by 在本次验效列表里）的旧条目不重复补。"""
+def recurrence_items(conn, run, effs, notes=None):
+    """复发 / 未见效（#55）：不新建「复发：」条目，并回原条目——累加 recur_count、追加证据（日期 + 数字）、回到待定、优先级升高、
+    标题前缀「复发 ×N」。notes：{条目编号: 模型写的「为什么上次没生效」}。返回被更新的条目编号。"""
+    import selfiter_loop as L
     eff_ids = {e['id'] for e in effs}
     made = []
     for e in effs:
@@ -626,21 +739,12 @@ def recurrence_items(conn, run, effs):
             continue
         if e.get('superseded_by') and e['superseded_by'] in eff_ids:
             continue
-        tag = f'复发：#{e["id"]} '
-        if one(conn, 'SELECT id FROM self_iterate_items WHERE title LIKE ?', tag + '%'):
-            continue
-        ref = re.compile(rf'#{e["id"]}(?!\d)')
-        if any(ref.search((y['title'] or '') + ' ' + (y['evidence'] or '')) for y in
-               rows(conn, 'SELECT title, evidence FROM self_iterate_items WHERE run_id=? AND title LIKE "复发%"', run['id'])):
-            continue
-        x = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', e['id'])
-        cur = conn.execute('INSERT INTO self_iterate_items(run_id, day, section, area, target, title, evidence, change, priority, '
-                           'signal, source) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
-                           (run['id'], run['day'], 'suggestion', x['area'], x['target'], tag + short(x['title'], 100),
-                            effect_line(e)[2:], '查清上次的改法为什么没生效（看信号命中的具体记录），改法落到 harness 或工作流这类调度器能强制的地方；'
-                            f'原改法：{short(x["change"], 300)}', '高', x['signal'], '验效'))
-        made.append(cur.lastrowid)
-    conn.commit()
+        cur = one(conn, 'SELECT status FROM self_iterate_items WHERE id=?', e['id'])
+        if not cur or cur['status'] not in ('采纳', '已覆盖'):
+            continue                                       # 已经并回、回到待定的，同一次验效不重复累加
+        x = L.absorb_recurrence(conn, e['id'], effect_line(e)[2:], (notes or {}).get(e['id'], ''), run['day'])
+        if x:
+            made.append(e['id'])
     return made
 
 
@@ -924,15 +1028,20 @@ def sec_runtime(conn, since):
     return '\n'.join(out)
 
 
+def si_hm(ts):
+    return hm(ts) if ts else '—'
+
+
 def sec_past(conn):
     day = (datetime.date.today() - datetime.timedelta(days=14)).isoformat()
     items = rows(conn, 'SELECT * FROM self_iterate_items WHERE day>=? ORDER BY id', day)
     out = [f'## 9 往期建议（最近 14 天 {len(items)} 条；待定以外的都不要再提，待定的可以合并；复发的写进 followups）']
-    out += [f'- #{x["id"]} [{x["status"]}] {short(x["title"], 120)}' + (f'（主脑：{short(x["note"], 120)}）' if x['note'] else '')
-            for x in items]
+    out += [f'- #{x["id"]} [{x["status"]}]' + (f'[{x["route"]}]' if x.get('route') else '') + f' {short(x["title"], 120)}'
+            + (f'（主脑：{short(x["note"], 120)}）' if x['note'] else '') for x in items]
     done = [x for x in items if x['status'] == '采纳' and x['decided_at']]
-    out.append(f'\n### 9b 已采纳的改动（{len(done)} 条，逐条看落实时间之后的素材：问题还在吗）')
-    out += [f'- #{x["id"]} 落实于 {x["decided_at"][5:16]}：{short(x["title"], 100)}' for x in done]
+    out.append(f'\n### 9b 已采纳的改动（{len(done)} 条，逐条看落实时间之后的素材：问题还在吗；复发的条目标题前有「复发 ×N」，要补「为什么上次没生效」写进 recurrence_notes）')
+    out += [f'- #{x["id"]} ' + (f'落实于 {si_hm(x["landed_at"])}' if x.get('landed_at') else f'决定于 {x["decided_at"][5:16]}，还没落实上线')
+            + f'：{short(x["title"], 100)}' for x in done]
     return '\n'.join(out)
 
 
@@ -1303,6 +1412,27 @@ def assemble(parts, limit):
     return text
 
 
+def extra_sections(conn, since, since_iso):
+    """#55：回归场景、规则台账、selfiter_sources（#56 的各来源，先是空占位）；任何一节出错都只记日志。"""
+    parts = []
+    try:
+        import selfiter_regress
+        parts.append((2, selfiter_regress.section_text(conn), 2500))
+    except Exception:
+        traceback.print_exc()
+    try:
+        import selfiter_ledger
+        parts.append((4, '## 规则台账\n' + selfiter_ledger.ledger_text(conn), 3000))
+    except Exception:
+        traceback.print_exc()
+    try:
+        import selfiter_sources
+        parts += [tuple(x) for x in selfiter_sources.sections(conn, since, since_iso) or []]
+    except Exception:
+        traceback.print_exc()
+    return parts
+
+
 def collect_material(conn, hours=None, governance=None, incident=None, context=None):
     """最近 N 小时的素材 → (文字, 是否有活动)。incident：只复盘这一件事故的小素材。"""
     ensure_tables(conn)
@@ -1337,20 +1467,22 @@ def collect_material(conn, hours=None, governance=None, incident=None, context=N
              (5, s1, 20000), (5, s2, 8000), (5, sec_features(conn, since), 8000), (5, sec_decisions(conn, since_iso), 3000),
              (5, sec_usage(conn, since), 2000), (5, sec_system(conn, since_iso), 3000),
              (6, '## 8 复盘数据（近 7 天）\n' + studio.retro_text(conn, days=7), 5000), (6, sec_files(conn), 4000)]
+    parts += extra_sections(conn, since, since_iso)
     return assemble(parts, cfg('self_iterate_max_chars')), bool(n_cam or n_rep or n_user)
 
 
 # ---------- 调用与解析 ----------
 
-def call_claude(material):
-    """一次性 claude -p。返回 (stdout, stderr, 退出码)；超时抛 TimeoutError，找不到可执行文件抛 FileNotFoundError。"""
+def call_claude(material, system=None, budget=None, timeout_minutes=None):
+    """一次性 claude -p。返回 (stdout, stderr, 退出码)；超时抛 TimeoutError，找不到可执行文件抛 FileNotFoundError。
+    system / budget / timeout_minutes：独立复核（#55）用自己的系统提示和更小的预算。"""
     cmd = [cfg('claude'), '-p', '--model', cfg('self_iterate_model'), '--output-format', 'json', '--tools', '',
-           '--max-budget-usd', str(cfg('self_iterate_budget_usd')), '--no-session-persistence', '--strict-mcp-config',
-           '--system-prompt', (studio.PROMPTS / 'self-iterate.md').read_text()]
+           '--max-budget-usd', str(budget if budget is not None else cfg('self_iterate_budget_usd')), '--no-session-persistence',
+           '--strict-mcp-config', '--system-prompt', system if system is not None else (studio.PROMPTS / 'self-iterate.md').read_text()]
     env = {k: v for k, v in os.environ.items() if not k.startswith('MASHU_') and k != 'CLAUDECODE'}   # 不被 hooks 算进任何会话
     cwd = studio.HOME / 'self-iterate'                                                                  # 中性目录，不读项目的 CLAUDE.md
     cwd.mkdir(parents=True, exist_ok=True)
-    timeout = float(cfg('self_iterate_timeout_minutes')) * 60
+    timeout = float(timeout_minutes or cfg('self_iterate_timeout_minutes')) * 60
     p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=cwd,
                          env=env, start_new_session=True)
     try:
@@ -1391,6 +1523,11 @@ def parse_cli_output(stdout, stderr, code):
     return res, None
 
 
+def _loop():
+    import selfiter_loop
+    return selfiter_loop
+
+
 def _s(v, n=1000):
     return clip(v if isinstance(v, str) else ('' if v is None else json.dumps(v, ensure_ascii=False)), n)
 
@@ -1411,16 +1548,20 @@ def parse_report(text):
     out = dict(summary=_s(d.get('summary'), 600),
                sessions=[pick(x, ('session', 'role', 'project', 'purpose', 'chain', 'effect', 'comment'))
                          for x in _lst(d.get('sessions'))[:40]],
-               suggestions=[pick(x, ('area', 'target', 'title', 'evidence', 'change', 'priority'))
+               suggestions=[pick(x, ('area', 'target', 'title', 'evidence', 'change', 'priority', 'route', 'scope'))
                             for x in _lst(d.get('suggestions'))[:12]],
-               memory_candidates=[pick(x, ('target', 'title', 'evidence', 'change')) for x in _lst(d.get('memory_candidates'))[:8]],
-               workflow_candidates=[pick(x, ('target', 'title', 'evidence', 'change')) for x in _lst(d.get('workflow_candidates'))[:4]],
-               followups=[pick(x, ('item', 'status', 'evidence')) for x in _lst(d.get('followups'))[:20]])
+               memory_candidates=[pick(x, ('target', 'title', 'evidence', 'change', 'scope')) for x in _lst(d.get('memory_candidates'))[:8]],
+               workflow_candidates=[pick(x, ('target', 'title', 'evidence', 'change', 'scope')) for x in _lst(d.get('workflow_candidates'))[:4]],
+               followups=[pick(x, ('item', 'status', 'evidence')) for x in _lst(d.get('followups'))[:20]],
+               recurrence_notes=[pick(x, ('item', 'why')) for x in _lst(d.get('recurrence_notes'))[:20]])
     for k in ('suggestions', 'memory_candidates', 'workflow_candidates'):
         out[k] = [x for x in out[k] if x['title'].strip()]
+        for x in out[k]:
+            x['scope'] = _loop().normalize_scope(x.get('scope'))
     raw = [x for x in _lst(d.get('suggestions'))[:12] if _s(x.get('title')).strip()]
     for x, r in zip(out['suggestions'], raw):
         x['area'] = x['area'] if x['area'] in AREAS else 'other'
+        x['route'] = _loop().normalize_route(x.get('route'))
         sig = load_signal(r.get('signal'))
         x['signal'] = json.dumps(sig, ensure_ascii=False) if sig else ''
         if x['title'].startswith('复发'):
@@ -1429,6 +1570,21 @@ def parse_report(text):
 
 
 # ---------- 运行、入库、存档 ----------
+
+def pre_run(conn):
+    """日报开跑前（#55）：判落实、应用用户已答的周卡、跑回归场景、核对守护。每步出错只记日志，不影响日报。"""
+    L = _loop()
+    steps = [lambda: L.refresh_landing(conn), lambda: L.apply_weekly(conn)]
+    if cfg('self_iterate_regress_enabled'):
+        import selfiter_regress
+        steps.append(lambda: selfiter_regress.run_all(conn))
+    steps.append(lambda: L.check_guards(conn))
+    for fn in steps:
+        try:
+            fn()
+        except Exception:
+            traceback.print_exc()
+
 
 def archive_dir(run):
     d = studio.HOME / 'self-iterate' / f'{run["day"]}-{run["id"]}'
@@ -1494,19 +1650,44 @@ def report_md(run, rep, items):
     return '\n'.join(out) + '\n'
 
 
+_RECUR_TITLE = re.compile(r'^\s*复发[：:]\s*#(\d+)')
+
+
 def store_report(conn, rid, rep, incident=None):
+    L = _loop()
     run = run_row(conn, rid)
     source = '事故' if incident else '日报'
+    effs = rep.get('effects') or []
+    flagged = {e['id'] for e in effs if e['verdict'] in ('复发', '未见效')}
+    notes = {}                                   # 模型对「为什么上次没生效」的说明，按原条目编号
+    for n in rep.get('recurrence_notes') or []:
+        m = re.search(r'#?(\d+)', n.get('item') or '')
+        if m and n.get('why'):
+            notes[int(m.group(1))] = n['why']
+    merged = []
     groups = (('suggestion', rep['suggestions']), ('memory', rep['memory_candidates']), ('workflow', rep['workflow_candidates']))
     for sec, xs in groups:
         for x in xs:
+            m = _RECUR_TITLE.match(x['title']) if sec == 'suggestion' else None
+            tgt = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', int(m.group(1))) if m else None
+            if tgt:                              # 模型自己写的「复发：#N …」：并回 #N，不新建
+                why = f'{x["evidence"]}；改法：{x["change"]}'
+                if tgt['id'] in flagged or tgt['status'] not in ('采纳', '已覆盖'):
+                    notes[tgt['id']] = notes.get(tgt['id']) or why
+                    if tgt['status'] == '待定':
+                        L.absorb_recurrence(conn, tgt['id'], '', why, run['day'], bump=False)
+                else:
+                    L.absorb_recurrence(conn, tgt['id'], f'日报复盘判为复发：{short(x["evidence"], 300)}', x['change'], run['day'])
+                merged.append(tgt['id'])
+                continue
+            route = x.get('route') or L.default_route(dict(x, area=x.get('area') or sec))
             conn.execute('INSERT INTO self_iterate_items(run_id, day, section, area, target, title, evidence, change, priority, '
-                         'signal, source) VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                         'signal, source, route, scope) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                          (rid, run['day'], sec, x.get('area') or sec, x['target'], x['title'], x['evidence'], x['change'],
-                          x.get('priority') or '', x.get('signal') or '', source))
+                          x.get('priority') or '', x.get('signal') or '', source, route if sec == 'suggestion' else '主脑',
+                          x.get('scope') or '麻薯'))
     conn.commit()
-    effs = rep.get('effects') or []
-    auto = recurrence_items(conn, run, effs) if not incident else []
+    auto = recurrence_items(conn, run, effs, notes) if not incident else []
     conn.execute('UPDATE self_iterate_runs SET status="ok", ended_at=?, report=? WHERE id=?',
                  (time.time(), json.dumps(dict(summary=rep['summary'], sessions=rep['sessions'], followups=rep.get('followups') or [],
                                                docs_governance=rep.get('docs_governance', ''), effects=effs,
@@ -1520,22 +1701,24 @@ def store_report(conn, rid, rep, incident=None):
     d = archive_dir(run)
     (d / 'report.json').write_text(json.dumps(rep, ensure_ascii=False, indent=1))
     (d / 'report.md').write_text(report_md(run, rep, items))
-    n = len(rep['suggestions'])
+    n = len([x for x in items if x['section'] == 'suggestion'])
+    brain_n = len([x for x in items if x['section'] == 'suggestion' and x.get('route') == '主脑'])
+    guide = ('分流（用户 12-12 定）：route=主脑 的（低风险、事实明确）你直接处理——adopt 要挂 --feature "#N" 或 --commit <sha>，'
+             '调度器 / 规则类落实时还要 --guard；route=用户 的（方向 / 花钱 / 用户看得见 / 删改守则）不要 adopt，留待定，每周一张多题卡给用户。'
+             '事实可核对的 reject / cover / outdated 照常处理，每周卡末尾会列给用户，可推翻')
     if incident:
-        lines = '\n'.join(f'- #{x["id"]} [{x["priority"] or "-"}] {x["title"]}' for x in items) or '- （没有建议）'
+        lines = '\n'.join(f'- #{x["id"]} [{x["priority"] or "-"}·{x.get("route") or "-"}] {x["title"]}' for x in items) or '- （没有建议）'
         studio.post(conn, 'system', 'assistant', 'report',
-                    f'[系统] 事故小复盘（#{rid}）：{incident["title"]}。\n{clip(rep["summary"], 300)}\n{lines}\n'
-                    f'自动采纳已冻结（用户 12-02 定）：不要自行 adopt，建议全部留待定，等用户每周批；'
-                    f'事实可核对的 reject / cover 仍可当轮处理。看全文：mashu self-iterate list --status 待定；'
-                    f'不用打扰用户，结果会写进下一份简报。报告：{d / "report.md"}', target='assistant')
+                    f'[系统] 事故小复盘（#{rid}）：{incident["title"]}。\n{clip(rep["summary"], 300)}\n{lines}\n{guide}。'
+                    f'看全文：mashu self-iterate list --status 待定；不用打扰用户，结果会写进下一份简报。报告：{d / "report.md"}', target='assistant')
         return items
     bad = [e for e in effs if e['verdict'] in ('复发', '未见效')]
+    unlinked = [e for e in effs if e['verdict'] == '待挂号']
     studio.post(conn, 'system', 'assistant', 'notice',
-                f'自迭代报告（{run["day"]}）好了：{n} 条改进建议、{len(items) - n - len(auto)} 条可沉淀项待定'
-                + (f'；自动验效发现 {len(bad)} 条复发 / 未见效（' + '、'.join(f'#{e["id"]}' for e in bad) + '），已补高优先级条目' if bad else '')
-                + '。自动采纳已冻结（用户 12-02 定）：不要自行 adopt，全部留待定，由用户每周批一次；'
-                '事实明确的 reject / cover / outdated 可照常处理；复发的要查为什么上次没生效',
-                target='web')
+                f'自迭代报告（{run["day"]}）好了：{n} 条改进建议（其中 {brain_n} 条归你处理）、{len(items) - n} 条可沉淀项待定'
+                + (f'；自动验效发现 {len(bad)} 条复发 / 未见效（' + '、'.join(f'#{e["id"]}' for e in bad) + '），已并回原条目、回到待定' if bad else '')
+                + (f'；{len(unlinked)} 条采纳了但没挂功能号（' + '、'.join(f'#{e["id"]}' for e in unlinked[:8]) + '），请 mashu self-iterate link 补上' if unlinked else '')
+                + f'。{guide}', target='web')
     return items
 
 
@@ -1552,6 +1735,7 @@ def execute(rid, incident_id=None):
                 governance, effs, ctx = '', [], ''
                 text, active = collect_material(conn, incident=incident)
             else:
+                pre_run(conn)
                 governance = docs_sections(conn, time.time() - float(cfg('self_iterate_hours')) * 3600)
                 effs = effects(conn)
                 ctx = context_section(conn)
@@ -1584,6 +1768,10 @@ def execute(rid, incident_id=None):
             rep['context_budget'] = ctx
             rep['effects'] = effs
             store_report(conn, rid, rep, incident)
+            try:
+                _loop().review_new_items(conn, rid, text)            # 高优先级新建议：独立复核前提
+            except Exception:
+                traceback.print_exc()
         except Exception as exc:
             traceback.print_exc()
             fail(conn, rid, f'{type(exc).__name__}: {exc}')
@@ -1626,7 +1814,45 @@ def api_data(conn, day=''):
     for x in items + [y for i in incidents for y in i['items']]:
         x['signal_text'] = signal_text(load_signal(x.get('signal'))) if x.get('signal') else ''
     return dict(days=days, day=day, runs=runs, run_id=ok['id'] if ok else None, report=report, items=items,
-                incidents=incidents, pending=pending_count(conn))
+                incidents=incidents, pending=pending_count(conn), **loop_view(conn))
+
+
+def loop_view(conn):
+    """#55 闭环看板：所有待定 + 近 30 天的条目按阶段分栏（阶段现算，验效结论用最近一次日报存下的）、周卡、规则台账、回归场景。"""
+    L = _loop()
+    try:
+        last = json.loads(studio.meta_get(conn, 'selfiter_effects_last') or '{}')
+    except ValueError:
+        last = {}
+    since = (datetime.date.today() - datetime.timedelta(days=30)).isoformat()
+    cols = ('id', 'day', 'section', 'area', 'title', 'status', 'priority', 'scope', 'route', 'source', 'feature', 'commit_sha',
+            'landed_at', 'guard', 'guard_note', 'guard_state', 'recur_count', 'review', 'note', 'decided_by', 'decided_at',
+            'superseded_by', 'card_id', 'target', 'change')
+    board = []
+    for x in rows(conn, f'SELECT {", ".join(cols)}, signal FROM self_iterate_items WHERE (status="待定" OR day>=?) '
+                        'AND superseded_by IS NULL ORDER BY id DESC LIMIT 400', since):
+        x['stage'] = L.item_stage(conn, x, dict(verdict=last[str(x['id'])]) if str(x['id']) in last else None)
+        x['signal_text'] = signal_text(load_signal(x.get('signal'))) if x.get('signal') else ''
+        x.pop('signal', None)
+        board.append(x)
+    counts = {}
+    for x in board:
+        counts[x['stage']] = counts.get(x['stage'], 0) + 1
+    out = dict(board=board, stage_counts=counts, scopes=sorted({x['scope'] or '麻薯' for x in board}))
+    try:
+        card = one(conn, 'SELECT id, status, created_at, summary FROM reports WHERE dedupe_key LIKE "selfiter-weekly-%" ORDER BY id DESC LIMIT 1')
+        out['weekly'] = dict(week=studio.meta_get(conn, 'selfiter_weekly_week') or '', card=card,
+                             next=L.weekly_slot().strftime('%m-%d %H:%M') if cfg('self_iterate_weekly_enabled') else '')
+    except Exception:
+        out['weekly'] = {}
+    try:
+        import selfiter_ledger
+        import selfiter_regress
+        out['ledger'] = selfiter_ledger.summary(conn)
+        out['regress'] = dict(scenes=selfiter_regress.load_scenes(), last=selfiter_regress.last_results(conn))
+    except Exception:
+        out['ledger'], out['regress'] = {}, {}
+    return out
 
 
 # ---------- CLI ----------
@@ -1660,25 +1886,51 @@ def align_signals(conn, mapping=None):
     return done
 
 
+ACTIONS = ['run', 'material', 'show', 'list', 'effects', 'adopt', 'reject', 'cover', 'outdated', 'reset', 'signal', 'supersede',
+           'align-signals', 'link', 'route', 'sync', 'guard-check', 'ledger', 'regress', 'weekly', 'migrate-recur', 'overturn', 'rule']
+
+
 def add_parser(sub):
-    s = sub.add_parser('self-iterate', help='每日自迭代报告')
-    s.add_argument('action', choices=['run', 'material', 'show', 'list', 'effects', 'adopt', 'reject', 'cover', 'outdated', 'reset',
-                                      'signal', 'supersede', 'align-signals'])
-    s.add_argument('ids', nargs='*', help='adopt/reject/cover/outdated/reset/signal/supersede：条目编号；show：日期')
+    s = sub.add_parser('self-iterate', help='每日自迭代报告与闭环')
+    s.add_argument('action', choices=ACTIONS)
+    s.add_argument('ids', nargs='*', help='adopt/reject/cover/outdated/reset/signal/supersede/link/route/overturn/guard-check：条目编号；'
+                                          'show：日期；rule：add / edit / archive；route：编号前不用写，--route 给值')
     s.add_argument('--force', action='store_true'); s.add_argument('--note'); s.add_argument('--status')
     s.add_argument('--signal', help='采纳 / 已覆盖时写明怎么看出生效（signal 动作只改信号不改状态）。' + SIGNAL_HELP
                    + '。例：--signal "audit:restart-server@executive | 下降"')
     s.add_argument('--superseded-by', '--by', dest='superseded_by', help='接替该条目的新条目编号（0 表示清除，#79）')
     s.add_argument('--days', type=int, default=14); s.add_argument('--hours', type=float)
+    # #55 闭环
+    s.add_argument('--feature', help='采纳：改法并进哪个功能，如 "#55" 或 "cysj#7"（采纳必须挂功能号或提交号）')
+    s.add_argument('--commit', help='采纳：主脑直接小修的提交号（在 main 上）')
+    s.add_argument('--guard', help='守护文件路径（仓库内的测试 / hook / lint / 检查脚本，或 tests/regressions/<场景>）；调度器 / 规则类落实时必须有')
+    s.add_argument('--guard-note', dest='guard_note', help='没有文件守护时，写明人工确认的方法（提示词 / 记忆 / 工作流类可用；信号写「无」时必填）')
+    s.add_argument('--red-at', dest='red_at', help='guard-check：修复提交号。守护在它的父提交上必须失败，才算能复现原问题')
+    s.add_argument('--route', help='分流：主脑 | 用户（route 动作；也可在 link 时一并改）')
+    s.add_argument('--scope', help='范围：麻薯 / 网页 / agent team / 网关 / 项目:<id> / bot:<项目>/<bot>；list 时按它筛选')
+    s.add_argument('--replaces', help='规则总量到上限时，新规则要先删哪条旧的（规则编号，mashu self-iterate ledger 里有）')
+    s.add_argument('--stage', help='list：按闭环阶段筛选（待定 / 待挂号 / 待落实 / 待守护 / 已落实 / 生效 / 复发 …）')
+    s.add_argument('--apply', action='store_true', help='migrate-recur：真正执行（默认只预览）')
+    s.add_argument('--dry-run', dest='dry_run', action='store_true', help='weekly：只预览周卡，不发')
+    s.add_argument('--times', type=int, default=None, help='regress：每个场景连跑几次（默认 3，pass^3）')
+    s.add_argument('--file', help='rule：docs/memory 下的规则文件名，如 守则.md')
+    s.add_argument('--text', help='rule add / edit：整行新内容')
+    s.add_argument('--match', help='rule edit / archive：要命中恰好一行的子串')
 
 
 def item_line(x):
     return (f'#{x["id"]} [{x["status"]}][{SECTIONS.get(x["section"], x["section"])}' + (f'·{x["area"]}' if x['section'] == 'suggestion' else '')
-            + (f'·{x["priority"]}' if x['priority'] else '') + f'] {x["title"]}'
+            + (f'·{x["priority"]}' if x['priority'] else '') + (f'·分流{x["route"]}' if x.get('route') else '')
+            + (f'·{x["scope"]}' if x.get('scope') and x['scope'] != '麻薯' else '') + f'] {x["title"]}'
             + (f'\n    位置：{x["target"]}' if x['target'] else '') + (f'\n    依据：{x["evidence"]}' if x['evidence'] else '')
             + (f'\n    改法：{x["change"]}' if x['change'] else '')
             + (f'\n    生效信号：{signal_text(load_signal(x["signal"]))}' if x.get('signal') else '')
             + (f'\n    接替：由 #{x["superseded_by"]} 接替' if x.get('superseded_by') else '')
+            + (f'\n    落实：{x.get("feature") or ""} {(x.get("commit_sha") or "")[:8]}'.rstrip() + (f'，上线 {hm(x["landed_at"])}' if x.get('landed_at') else '，还没落实上线')
+               if (x.get('feature') or x.get('commit_sha')) else '')
+            + (f'\n    守护：{x["guard"]}（{x.get("guard_state") or "未验证"}）' if x.get('guard') else '')
+            + (f'\n    人工确认：{x["guard_note"]}' if x.get('guard_note') else '')
+            + (f'\n    复核：{x["review"]}' if x.get('review') else '')
             + (f'\n    来源：{x["source"]}' if x.get('source') and x['source'] != '日报' else '')
             + (f'\n    备注：{x["note"]}（{x["decided_by"]}）' if x['note'] else ''))
 
@@ -1717,9 +1969,187 @@ def show_text(conn, day=''):
     return '\n'.join(out)
 
 
+def _need_brain(conn):
+    c = studio.env_camera(conn)
+    if c and c['role'] != 'assistant':
+        raise SystemExit('只有主脑能标记自迭代建议（或用户在终端里）')
+    return c
+
+
+def _stage_of(conn, x):
+    try:
+        last = json.loads(studio.meta_get(conn, 'selfiter_effects_last') or '{}')
+    except ValueError:
+        last = {}
+    return _loop().item_stage(conn, x, dict(verdict=last[str(x['id'])]) if str(x['id']) in last else None)
+
+
+ADOPT_HELP = ('采纳必须挂功能号或提交号（没人落实的采纳不算数）：--feature "#N"（改法并进的功能）或 --commit <sha>（主脑直接小修的提交）。'
+              '调度器 / 规则类落实时还要 --guard <守护文件>（修复前必须能复现问题），其余可 --guard-note 写人工确认方法')
+
+
+def _link_args(conn, args, x):
+    """从 --feature / --commit / --guard / --guard-note 解析出要写的列（校验过）。没给的不返回。"""
+    L = _loop()
+    out = {}
+    if getattr(args, 'feature', None):
+        ref = L.parse_feature(args.feature)
+        if not ref:
+            raise SystemExit(f'--feature 看不懂：{args.feature}（写 "#55" 或 "cysj#7"）')
+        try:
+            L.resolve_feature(conn, ref)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        out['feature'] = L.feature_text(*ref)
+    if getattr(args, 'commit', None):
+        full = L.commit_exists(args.commit)
+        if not full:
+            raise SystemExit(f'找不到提交 {args.commit}（要是麻薯仓库里的提交号，至少 7 位）')
+        out['commit_sha'] = full
+    if getattr(args, 'guard', None):
+        gp = args.guard.split('::', 1)[0].strip()
+        if not (L.repo_root() / gp).exists():
+            raise SystemExit(f'守护文件 {gp} 不存在（要在麻薯仓库里：测试、hook、lint 或检查脚本，或 tests/regressions/<场景>）')
+        out['guard'] = args.guard.strip()
+    if getattr(args, 'guard_note', None):
+        out['guard_note'] = args.guard_note.strip()
+    if getattr(args, 'scope', None):
+        out['scope'] = L.normalize_scope(args.scope)
+    if getattr(args, 'route', None):
+        if args.route not in L.ROUTES:
+            raise SystemExit(f'--route 只能是 {" / ".join(L.ROUTES)}')
+        out['route'] = args.route
+    return out
+
+
+def _set_cols(conn, iid, cols):
+    if cols:
+        conn.execute(f'UPDATE self_iterate_items SET {", ".join(f"{k}=?" for k in cols)} WHERE id=?', (*cols.values(), iid))
+        conn.commit()
+
+
+def _get_items(conn, ids):
+    out = []
+    for i in ids:
+        x = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', int(i.lstrip('#'))) if i.lstrip('#').isdigit() else None
+        if not x:
+            raise SystemExit(f'没有条目 {i}')
+        out.append(x)
+    return out
+
+
+def cmd_loop(conn, args):
+    """#55 闭环的子动作。返回 True 表示已处理。"""
+    L = _loop()
+    a = args.action
+    if a == 'sync':
+        landed = L.refresh_landing(conn)
+        done = L.apply_weekly(conn)
+        print('新落实：' + ('、'.join(f'#{i}' for i in landed) or '无') + '；周卡应用：' + ('、'.join(f'#{i} {act}' for i, act in done) or '无'))
+        for x in rows(conn, 'SELECT * FROM self_iterate_items WHERE status IN ("采纳","已覆盖") AND section="suggestion" '
+                            'AND (landed_at IS NULL OR guard IS NULL OR guard="") ORDER BY id DESC LIMIT 30'):
+            print(f'  #{x["id"]} {_stage_of(conn, x)} {short(x["title"], 60)}')
+        return True
+    if a == 'link':
+        who = studio.actor_label(_need_brain(conn))
+        if not args.ids:
+            raise SystemExit('给出条目编号：mashu self-iterate link 12 --feature "#55" [--guard tests/test_x.py]')
+        for x in _get_items(conn, args.ids):
+            if x['status'] not in ('采纳', '已覆盖'):
+                raise SystemExit(f'#{x["id"]} 现在是「{x["status"]}」，只有采纳 / 已覆盖的条目才能挂号')
+            cols = _link_args(conn, args, x)
+            if not cols:
+                raise SystemExit('link 要至少给一个：--feature / --commit / --guard / --guard-note / --scope / --route')
+            if 'feature' in cols or 'commit_sha' in cols:
+                cols.update(landed_at=None, landed_sha='')
+            _set_cols(conn, x['id'], cols)
+            L.refresh_landing(conn, ids={x['id']})
+            x2 = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', x['id'])
+            studio.audit(conn, who, 'self-iterate-link', detail=f'#{x["id"]} ' + ' '.join(f'{k}={v}' for k, v in cols.items() if v not in (None, '')))
+            print(f'#{x["id"]} → {_stage_of(conn, x2)}'
+                  + (f'（{L.landing(conn, x2)["reason"]}）' if _stage_of(conn, x2) == '待落实' else ''))
+        return True
+    if a == 'route':
+        who = studio.actor_label(_need_brain(conn))
+        if args.route not in L.ROUTES:
+            raise SystemExit('route 动作要 --route 主脑|用户')
+        for x in _get_items(conn, args.ids):
+            _set_cols(conn, x['id'], dict(route=args.route))
+            studio.audit(conn, who, 'self-iterate-route', detail=f'#{x["id"]} → {args.route}')
+            print(f'#{x["id"]} 分流 → {args.route}')
+        return True
+    if a == 'guard-check':
+        _need_brain(conn)
+        for x in _get_items(conn, args.ids):
+            state, msg = L.check_guard(conn, x, args.red_at)
+            print(f'#{x["id"]} 守护 {x.get("guard") or "（没有）"} → {state or "无"}：{short(msg, 200)}')
+        return True
+    if a == 'ledger':
+        import selfiter_ledger
+        r = selfiter_ledger.sync_rules(conn)
+        print(f'（台账同步：{r["total"]} 条，新增 {r["new"]}，消失 {r["removed"]}）')
+        print(selfiter_ledger.ledger_text(conn))
+        return True
+    if a == 'regress':
+        import selfiter_regress
+        res = selfiter_regress.run_all(conn, args.times, set(args.ids) or None)
+        for r in res:
+            print(f'{"通过" if r["ok"] else "失败"} {r["id"]}（{r["passed"]}/{r["runs"]} 次，{r["secs"]} 秒）' + (f'\n    {r["out"][-300:]}' if not r['ok'] else ''))
+        if not res:
+            print('tests/regressions 里没有场景' if not args.ids else f'没有场景 {args.ids}')
+        elif not all(r['ok'] for r in res):
+            raise SystemExit(1)
+        return True
+    if a == 'weekly':
+        res = L.make_weekly(conn, dry=args.dry_run)
+        if not res:
+            print('这周没有要问用户的条目')
+            return True
+        print(res['text'])
+        for i, q in enumerate(res['questions'], 1):
+            print(f'\n{i}. {q["header"]}：{q["question"]}\n   选项：' + ' | '.join(o['label'] for o in q['options']) + f'；推荐：{q["recommend"]}（{q.get("reason", "")}）')
+        print('\n（预览，没有发卡）' if args.dry_run else f'\n已发卡 #{res["report"]["id"]}')
+        return True
+    if a == 'migrate-recur':
+        if args.apply:
+            studio_c = studio.env_camera(conn)
+            if studio_c and studio_c['role'] != 'assistant':
+                raise SystemExit('只有主脑能执行复发归并（或用户在终端里）；不带 --apply 可以预览')
+        r = L.migrate_recurrence(conn, apply=args.apply)
+        print('\n'.join(r['lines']) or '没有需要归并的复发链')
+        print(f'{"已归并" if args.apply else "预览"}：{r["groups"]} 条原条目，并入 {r["members"]} 条复发条目'
+              + (f'；{len(r["orphans"])} 条找不到原条目没动：' + '、'.join(f'#{i}' for i in r['orphans'][:20]) if r['orphans'] else '')
+              + ('' if args.apply else '。确认后加 --apply'))
+        return True
+    if a == 'overturn':
+        c = studio.env_camera(conn)
+        who = '用户' if not c else studio.actor_label(c)
+        done = L.overturn(conn, [int(i.lstrip('#')) for i in args.ids if i.lstrip('#').isdigit()], who, args.note or '')
+        print('\n'.join(f'#{i} 原「{st}」→ 待定（走用户分流，进下一张周卡）' for i, st in done) or '没有可推翻的条目（待定的不用推翻）')
+        return True
+    if a == 'rule':
+        import selfiter_ledger
+        _need_brain(conn)
+        op = args.ids[0] if args.ids else ''
+        if op not in ('add', 'edit', 'archive') or not args.file:
+            raise SystemExit('用法：mashu self-iterate rule add --file 守则.md --text "…" | edit --file 守则.md --match "旧行里的一段" --text "新整行" | '
+                             'archive --file 守则.md --match "…"（一次只改一行，由脚本合并，不整份重写）')
+        try:
+            msg = selfiter_ledger.rule_edit(op, args.file, args.text or '', args.match or '')
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        studio.audit(conn, studio.actor_label(studio.env_camera(conn)), f'self-iterate-rule-{op}', detail=f'{args.file} {args.match or ""} {short(args.text, 60)}')
+        print(msg)
+        return True
+    return False
+
+
 def cmd(args):
     conn = studio.db()
     ensure_tables(conn)
+    if args.action in ('sync', 'link', 'route', 'guard-check', 'ledger', 'regress', 'weekly', 'migrate-recur', 'overturn', 'rule'):
+        cmd_loop(conn, args)
+        return
     if args.action == 'material':
         text, active = collect_material(conn, args.hours)
         print(text)
@@ -1751,82 +2181,141 @@ def cmd(args):
         sql, a = 'SELECT * FROM self_iterate_items WHERE day>=?', [day]
         if args.status:
             sql, a = sql + ' AND status=?', a + [args.status]
+        if args.scope:
+            sql, a = sql + ' AND IFNULL(NULLIF(scope,""),"麻薯")=?', a + [_loop().normalize_scope(args.scope)]
+        if args.route:
+            sql, a = sql + ' AND route=?', a + [args.route]
         items = rows(conn, sql + ' ORDER BY id', *a)
+        if args.stage:
+            items = [x for x in items if _stage_of(conn, x) == args.stage]
         print('\n'.join(item_line(x) for x in items) or '没有条目')
     else:
-        c = studio.env_camera(conn)
-        if c and c['role'] != 'assistant':
-            raise SystemExit('只有主脑能标记自迭代建议（或用户在终端里）')
-        if not args.ids:
-            raise SystemExit('给出条目编号，如 mashu self-iterate adopt 12 13')
-        who = studio.actor_label(c)
+        decide(conn, args)
+
+
+def decide(conn, args):
+    """adopt / reject / cover / outdated / reset / signal / supersede。"""
+    L = _loop()
+    c = _need_brain(conn)
+    if not args.ids:
+        raise SystemExit('给出条目编号，如 mashu self-iterate adopt 12 13')
+    who = studio.actor_label(c)
+    try:
+        given = parse_signal(args.signal) if args.signal is not None else None
+    except ValueError as exc:
+        raise SystemExit(f'--signal 不对：{exc}\n{SIGNAL_HELP}')
+    if given and given['kind'] != 'none':
         try:
-            given = parse_signal(args.signal) if args.signal is not None else None
+            signal_times(conn, given)
         except ValueError as exc:
-            raise SystemExit(f'--signal 不对：{exc}\n{SIGNAL_HELP}')
-        if given and given['kind'] != 'none':
-            try:
-                signal_times(conn, given)
-            except ValueError as exc:
-                raise SystemExit(f'--signal 查不了：{exc}')
-        if args.action == 'signal' and not given:
-            raise SystemExit('signal 动作要带 --signal "…"。' + SIGNAL_HELP)
-        sup_raw = getattr(args, 'superseded_by', None)
-        sup_id = None
-        if sup_raw is not None:
-            s_val = str(sup_raw).strip().lstrip('#')
-            if not s_val.isdigit():
-                raise SystemExit(f'--superseded-by 要给条目编号（或 0 清除）：{sup_raw}')
-            sup_id = int(s_val)
-            if sup_id and not one(conn, 'SELECT id FROM self_iterate_items WHERE id=?', sup_id):
-                raise SystemExit(f'找不到接替条目 #{sup_id}')
-        if args.action == 'supersede' and sup_raw is None:
-            raise SystemExit('supersede 动作要带 --by <接替条目编号>（如 mashu self-iterate supersede 40 61 --by 47；0 表示清除）')
-        items = []
-        for i in args.ids:
-            x = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', int(i.lstrip('#'))) if i.lstrip('#').isdigit() else None
-            if not x:
-                raise SystemExit(f'没有条目 {i}')
-            if sup_id and sup_id == x['id']:
-                raise SystemExit(f'#{x["id"]} 不能接替自己')
-            if sup_id:
-                cur = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', sup_id)
-                seen = {x['id']}
-                while cur and cur.get('superseded_by'):
-                    if int(cur['superseded_by']) in seen:
-                        raise SystemExit(f'#{x["id"]} → #{sup_id} 会形成循环接替')
-                    seen.add(int(cur['superseded_by']))
-                    cur = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', int(cur['superseded_by']))
-            sig = given or load_signal(x.get('signal'))
-            if args.action in ('adopt', 'cover') and x['section'] == 'suggestion' and not sig:
-                raise SystemExit(f'#{x["id"]} 没有生效信号，采纳 / 判已覆盖要带 --signal（之后的报告据此自动验效；确实无法量化写 --signal 无）。\n'
-                                 + SIGNAL_HELP)
-            items.append((x, sig))
-        for x, sig in items:
-            sig_json = json.dumps(sig, ensure_ascii=False) if sig else (x.get('signal') or '')
-            if args.action == 'supersede':
-                new_sup = sup_id if sup_id else None
-                conn.execute('UPDATE self_iterate_items SET superseded_by=? WHERE id=?', (new_sup, x['id']))
-                conn.commit()
-                desc = f'由 #{new_sup} 接替' if new_sup else '清除接替'
-                studio.audit(conn, who, 'self-iterate-supersede', detail=f'#{x["id"]} {desc}')
-                print(f'#{x["id"]} → {desc}')
-                continue
-            if args.action == 'signal':
-                conn.execute('UPDATE self_iterate_items SET signal=? WHERE id=?', (sig_json, x['id']))
-                if sup_raw is not None:
-                    conn.execute('UPDATE self_iterate_items SET superseded_by=? WHERE id=?', (sup_id if sup_id else None, x['id']))
-                conn.commit()
-                studio.audit(conn, who, 'self-iterate-signal', detail=f'#{x["id"]} {signal_text(sig)}')
-                print(f'#{x["id"]} 信号 → {signal_text(sig)}')
-                continue
-            status = STATUS_OF[args.action]
-            note = args.note if args.note is not None else ('' if args.action == 'reset' else x['note'])
-            new_sup = (sup_id if sup_id else None) if sup_raw is not None else (None if args.action == 'reset' else x.get('superseded_by'))
-            conn.execute('UPDATE self_iterate_items SET status=?, note=?, decided_by=?, decided_at=?, signal=?, superseded_by=? WHERE id=?',
-                         (status, note, '' if args.action == 'reset' else who,
-                          '' if args.action == 'reset' else studio.now_iso(), sig_json, new_sup, x['id']))
+            raise SystemExit(f'--signal 查不了：{exc}')
+    if args.action == 'signal' and not given:
+        raise SystemExit('signal 动作要带 --signal "…"。' + SIGNAL_HELP)
+    sup_raw = getattr(args, 'superseded_by', None)
+    sup_id = None
+    if sup_raw is not None:
+        s_val = str(sup_raw).strip().lstrip('#')
+        if not s_val.isdigit():
+            raise SystemExit(f'--superseded-by 要给条目编号（或 0 清除）：{sup_raw}')
+        sup_id = int(s_val)
+        if sup_id and not one(conn, 'SELECT id FROM self_iterate_items WHERE id=?', sup_id):
+            raise SystemExit(f'找不到接替条目 #{sup_id}')
+    if args.action == 'supersede' and sup_raw is None:
+        raise SystemExit('supersede 动作要带 --by <接替条目编号>（如 mashu self-iterate supersede 40 61 --by 47；0 表示清除）')
+    items = []
+    for i in args.ids:
+        x = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', int(i.lstrip('#'))) if i.lstrip('#').isdigit() else None
+        if not x:
+            raise SystemExit(f'没有条目 {i}')
+        if sup_id and sup_id == x['id']:
+            raise SystemExit(f'#{x["id"]} 不能接替自己')
+        if sup_id:
+            cur = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', sup_id)
+            seen = {x['id']}
+            while cur and cur.get('superseded_by'):
+                if int(cur['superseded_by']) in seen:
+                    raise SystemExit(f'#{x["id"]} → #{sup_id} 会形成循环接替')
+                seen.add(int(cur['superseded_by']))
+                cur = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', int(cur['superseded_by']))
+        sig = given or load_signal(x.get('signal'))
+        cols = {}
+        if args.action in ('adopt', 'cover') and x['section'] == 'suggestion':
+            if not sig:
+                raise SystemExit(f'#{x["id"]} 没有生效信号，采纳 / 判已覆盖要带 --signal（之后的报告据此自动验效；确实无法量化写 --signal 无，'
+                                 '同时 --guard-note 写人工确认的方法）。\n' + SIGNAL_HELP)
+            cols = _link_args(conn, args, x)
+            feature = cols.get('feature') or (x.get('feature') or '')
+            commit = cols.get('commit_sha') or (x.get('commit_sha') or '')
+            if not feature and not commit and 'feature' not in cols:
+                ref = L.parse_feature(args.note or x.get('note') or '') if '并进' in (args.note or x.get('note') or '') else None
+                if ref:
+                    try:
+                        L.resolve_feature(conn, ref)
+                        feature = cols['feature'] = L.feature_text(*ref)
+                    except ValueError:
+                        pass
+            if args.action == 'adopt' and not (feature or commit):
+                raise SystemExit(f'#{x["id"]} 没挂功能号或提交号，不能采纳。\n{ADOPT_HELP}\n例：mashu self-iterate adopt {x["id"]} --signal "…" --feature "#55"')
+            if args.action == 'cover' and not (feature or commit or (args.note or x.get('note') or '').strip()):
+                raise SystemExit(f'#{x["id"]} 判已覆盖要指出覆盖它的具体机制：--note 写提交 / 函数 / 规则原文，或 --feature / --commit')
+            if c and x.get('route') == '用户' and args.action == 'adopt':
+                raise SystemExit(f'#{x["id"]} 是方向类（route=用户：方向 / 花钱 / 用户看得见 / 删改守则），主脑不能自行采纳，'
+                                 '留待定，每周一张多题卡由用户定；认为分流错了用 mashu self-iterate route {} --route 主脑 改'.format(x['id']))
+            if sig['kind'] == 'none' and not (cols.get('guard_note') or x.get('guard_note') or cols.get('guard') or x.get('guard')):
+                raise SystemExit(f'#{x["id"]} 信号写「无」（无法量化）时必须 --guard-note 写明人工确认的方法（或给 --guard 守护文件）')
+            if given and given['kind'] != 'none':
+                errs, warns = signal_problems(conn, given)
+                if errs:
+                    raise SystemExit(f'#{x["id"]} 信号不合格：' + '；'.join(errs))
+                for w in warns:
+                    print(f'#{x["id"]} 提醒：{w}')
+            if args.action == 'adopt' and x.get('area') == 'rules' and '守则' in (x.get('target') or ''):
+                import selfiter_ledger
+                cap = selfiter_ledger.caps(conn)['rules_items']
+                if cap['over'] and not args.replaces:
+                    raise SystemExit(f'#{x["id"]} 要加守则，但守则已经 {cap["count"]} 条、超过上限 {cap["limit"]}：新规则要先删一条旧的。'
+                                     '加 --replaces <规则编号>（mashu self-iterate ledger 列出 30 天没触发的，rule archive 移入存档）')
+            if 'feature' in cols or 'commit_sha' in cols:
+                cols.update(landed_at=None, landed_sha='', guard_state='')
+        elif args.action == 'reset':
+            cols = dict(feature='', commit_sha='', landed_at=None, landed_sha='', guard_state='')
+        items.append((x, sig, cols))
+    for x, sig, cols in items:
+        sig_json = json.dumps(sig, ensure_ascii=False) if sig else (x.get('signal') or '')
+        if args.action == 'supersede':
+            new_sup = sup_id if sup_id else None
+            conn.execute('UPDATE self_iterate_items SET superseded_by=? WHERE id=?', (new_sup, x['id']))
             conn.commit()
-            studio.audit(conn, who, f'self-iterate-{args.action}', detail=f'#{x["id"]} {x["title"]}' + (f'：{note}' if note else ''))
-            print(f'#{x["id"]} → {status}：{x["title"]}' + (f'（信号 {signal_text(sig)}）' if sig else '')
-                  + (f'（由 #{new_sup} 接替）' if new_sup else ''))
+            desc = f'由 #{new_sup} 接替' if new_sup else '清除接替'
+            studio.audit(conn, who, 'self-iterate-supersede', detail=f'#{x["id"]} {desc}')
+            print(f'#{x["id"]} → {desc}')
+            continue
+        if args.action == 'signal':
+            conn.execute('UPDATE self_iterate_items SET signal=? WHERE id=?', (sig_json, x['id']))
+            if sup_raw is not None:
+                conn.execute('UPDATE self_iterate_items SET superseded_by=? WHERE id=?', (sup_id if sup_id else None, x['id']))
+            conn.commit()
+            studio.audit(conn, who, 'self-iterate-signal', detail=f'#{x["id"]} {signal_text(sig)}')
+            print(f'#{x["id"]} 信号 → {signal_text(sig)}')
+            continue
+        status = STATUS_OF[args.action]
+        note = args.note if args.note is not None else ('' if args.action == 'reset' else x['note'])
+        if args.replaces and args.action == 'adopt':
+            note = (note + f'；替换规则 {args.replaces}').strip('；')
+        new_sup = (sup_id if sup_id else None) if sup_raw is not None else (None if args.action == 'reset' else x.get('superseded_by'))
+        conn.execute('UPDATE self_iterate_items SET status=?, note=?, decided_by=?, decided_at=?, signal=?, superseded_by=? WHERE id=?',
+                     (status, note, '' if args.action == 'reset' else who,
+                      '' if args.action == 'reset' else studio.now_iso(), sig_json, new_sup, x['id']))
+        _set_cols(conn, x['id'], cols)
+        conn.commit()
+        landed = L.refresh_landing(conn, ids={x['id']}) if args.action in ('adopt', 'cover') else []
+        studio.audit(conn, who, f'self-iterate-{args.action}', detail=f'#{x["id"]} {x["title"]}' + (f'：{note}' if note else ''))
+        tail = ''
+        if args.action in ('adopt', 'cover') and x['section'] == 'suggestion':
+            x2 = one(conn, 'SELECT * FROM self_iterate_items WHERE id=?', x['id'])
+            st = _stage_of(conn, x2)
+            tail = f'（{st}' + (f'：{L.landing(conn, x2)["reason"]}' if st == '待落实' else '') + '）'
+            if st in ('待守护',) or (st == '待落实' and L.guard_required(x2) == 'file' and not L.guard_ok(x2)):
+                tail += '；落实时还要 --guard（调度器 / 规则类没有守护不算落实）'
+        print(f'#{x["id"]} → {status}：{x["title"]}' + (f'（信号 {signal_text(sig)}）' if sig else '')
+              + (f'（由 #{new_sup} 接替）' if new_sup else '') + tail)

@@ -12,6 +12,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_studio import Base, studio  # noqa: E402
 import selfiter  # noqa: E402
 
+
+def head_sha():
+    """采纳必须挂提交号（#55）：测试里用麻薯仓库当前 HEAD。"""
+    import subprocess
+    return subprocess.run(['git', '-C', str(studio.CONTENT), 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
+
 # -p 调用走这里；交互式启动（主脑等会话）交给 Base 的假 claude
 FAKE_P = """#!/usr/bin/env bash
 if [ "$1" != "-p" ]; then exec "$FAKE_SI_INTERACTIVE" "$@"; fi
@@ -62,6 +68,9 @@ class SelfIterBase(Base):
             os.environ[k] = v
             self.addCleanup(os.environ.pop, k, None)
         studio.CONFIG_OVERRIDES['claude'] = str(fake)
+        # #55 闭环：复核、周卡、回归场景都会多起一次 claude / 子进程；这些旧用例只管日报本身，关掉，闭环的用例在 test_selfiter_closed_loop.py
+        studio.CONFIG_OVERRIDES.update(self_iterate_review_enabled=False, self_iterate_weekly_enabled=False,
+                                       self_iterate_regress_enabled=False)
         self.set_result(REPORT)
         self.addCleanup(self.join_threads)
 
@@ -352,7 +361,7 @@ class TestReport(SelfIterBase):
         self.assertIn('请示前先查项目说明', self.cli(None, 'self-iterate', 'show', studio.today()))
         # 采纳 / 不采纳 / 撤销
         boss = self.assistant_cam()
-        self.cli(boss, 'self-iterate', 'adopt', str(items[0]['id']), str(items[2]['id']), '--note', '已改 crew.md')
+        self.cli(boss, 'self-iterate', 'adopt', str(items[0]['id']), str(items[2]['id']), '--note', '已改 crew.md', '--commit', head_sha())
         x = studio.one(self.conn, 'SELECT * FROM self_iterate_items WHERE id=?', items[0]['id'])
         self.assertEqual((x['status'], x['note'], x['decided_by']), ('采纳', '已改 crew.md', '麻薯（主脑）'))
         self.cli(None, 'self-iterate', 'reject', f'#{items[1]["id"]}', '--note', '没依据')
@@ -378,7 +387,7 @@ class TestReport(SelfIterBase):
                     self.cli(c, 'self-iterate', 'adopt', str(iid))
                 self.assertIn('只有主脑', str(cm.exception))
         self.assertEqual(studio.one(self.conn, 'SELECT status FROM self_iterate_items WHERE id=?', iid)['status'], '待定')
-        self.cli(self.assistant_cam(), 'self-iterate', 'adopt', str(iid))
+        self.cli(self.assistant_cam(), 'self-iterate', 'adopt', str(iid), '--commit', head_sha())
         self.assertEqual(studio.one(self.conn, 'SELECT status FROM self_iterate_items WHERE id=?', iid)['status'], '采纳')
 
     def test_ac11_api_data(self):

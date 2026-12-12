@@ -343,7 +343,7 @@ class TestSelfIterSupersededBy(SelfIter1130Base):
                 (iid, studio.today(), 'suggestion', 'harness', 'studio.py', title, 'e', 'c', '高', status, _iso_at(dt), sig),
             )
         # 2 天前（#100 之后、#101 之前）出现过 2 次 6 位验证码；#101 之后 0 次；用户有正常活动
-        for t in (now - 2.2 * day, now - 2.0 * day):
+        for t in (now - 2.6 * day, now - 2.2 * day, now - 2.0 * day):          # #55 样本门槛：落实前至少 3 次
             self.conn.execute('INSERT INTO messages(ts, sender, channel, kind, text) VALUES(?,?,?,?,?)',
                               (_iso_at(t), 'executive', 'demo', 'chat', '123456'))
         self.conn.execute('INSERT INTO messages(ts, sender, channel, kind, text) VALUES(?,?,?,?,?)',

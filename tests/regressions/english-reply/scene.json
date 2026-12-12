@@ -1,0 +1,10 @@
+{
+ "id": "english-reply",
+ "title": "执行者回复全是英文，系统反复叫它重发",
+ "incident": "12-12 英文回复被注入「请用中文重发」，空转",
+ "fixed_in": "mashu#54 ce884b4",
+ "tests": [
+  "test_selfiter_less_interrupt_1212.NonChineseReplyTest.test_short_english_annotated_not_resent",
+  "test_selfiter_less_interrupt_1212.NonChineseReplyTest.test_mixed_chinese_english_is_not_flagged"
+ ]
+}

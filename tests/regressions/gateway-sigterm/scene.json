@@ -1,0 +1,9 @@
+{
+ "id": "gateway-sigterm",
+ "title": "网关收到 SIGTERM 迟迟不退出 / 就绪行早于信号处理",
+ "incident": "12-12 a016ea5 发布检查被网关停服时序误拦",
+ "fixed_in": "mashu#46 6f2338c、50baa69",
+ "tests": [
+  "test_remote_gateway.GatewayStopTest.test_sigterm_without_connections_exits_at_once"
+ ]
+}
