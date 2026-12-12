@@ -123,11 +123,65 @@ def resolve_feature(conn, ref):
     return dict(film=f, key=seq['key'], data=studio.seq_state(f, seq['key']), label=f'{film_id} #{num}')
 
 
-def commit_exists(sha):
+# #60 E：跨项目挂号。--commit / --guard 可以写「<项目>:<sha>」「<项目>:<路径>」，项目按 mashu status 的项目 key 解析
+# （也认 _ / - 互换和仓库目录名，如 caesar_games → caesar-games）；不带前缀仍按麻薯仓库。存储时保留前缀（项目 key 规范化）。
+_PROJ_PREFIX = re.compile(r'([A-Za-z0-9][A-Za-z0-9_.-]*):(?!:)(.+)', re.S)
+
+
+def resolve_project(name):
+    """项目名 → films 行（id 精确、_/- 互换、仓库目录名都认）；找不到返回 None。"""
+    name = str(name or '').strip()
+    if not name:
+        return None
+    conn = studio.db()
+    try:
+        fs = rows(conn, 'SELECT * FROM films')
+    finally:
+        conn.close()
+    norm = lambda t: str(t or '').lower().replace('_', '-')
+    for f in fs:
+        if f['id'] == name:
+            return f
+    for f in fs:
+        if norm(f['id']) == norm(name) or norm(Path(f.get('path') or '').name) == norm(name):
+            return f
+    return None
+
+
+def split_project(text):
+    """「项目:其余」→ (films 行 / None, 其余, 前缀原文)。没有项目前缀返回 (None, 原文, '')；
+    前缀像项目名但没登记过抛 ValueError（不当成麻薯仓库里的路径，免得挂到错的仓库）。"""
+    t = str(text or '').strip()
+    m = _PROJ_PREFIX.fullmatch(t)
+    if not m or '/' in m.group(1):
+        return None, t, ''
+    f = resolve_project(m.group(1))
+    if not f:
+        raise ValueError(f'找不到项目 {m.group(1)}（写 mashu status 里的项目 key，如 caesar-games:<sha>）')
+    return f, m.group(2).strip(), m.group(1)
+
+
+def project_root(f):
+    """项目仓库根；麻薯自己（或没给项目）用 repo_root()。"""
+    if not f or _same_repo(f.get('path') or ''):
+        return repo_root()
+    return Path(f['path'])
+
+
+def _commit_in(repo, sha):
     if not re.fullmatch(r'[0-9a-fA-F]{7,40}', str(sha or '')):
         return None
-    rc, out, _ = _git(repo_root(), 'rev-parse', '--verify', '--quiet', f'{sha}^{{commit}}')
+    rc, out, _ = _git(repo, 'rev-parse', '--verify', '--quiet', f'{sha}^{{commit}}')
     return out if rc == 0 and out else None
+
+
+def commit_exists(sha):
+    """提交号 → 完整 sha（不带前缀）或「项目:完整 sha」（跨项目）；找不到返回 None，项目没登记抛 ValueError。"""
+    f, rest, _ = split_project(sha)
+    full = _commit_in(project_root(f), rest)
+    if not full:
+        return None
+    return f'{f["id"]}:{full}' if f and not _same_repo(f.get('path') or '') else full
 
 
 def is_ancestor(sha, tip, repo=None):
@@ -190,9 +244,19 @@ def landing(conn, x, now=None):
         if not _same_repo(f['path']):            # 别的项目：做完即落实，没有线上快照可比
             return dict(landed=True, at=done_ts, sha=sha, reason='')
         return _land_in_main(sha, done_ts, now, f'功能 {r["label"]}')
-    full = commit_exists(commit)
+    try:
+        pf, rest, _ = split_project(commit)
+    except ValueError as exc:
+        return dict(landed=False, at=None, sha='', reason=str(exc))
+    root = project_root(pf)
+    full = _commit_in(root, rest)
     if not full:
         return dict(landed=False, at=None, sha='', reason=f'找不到提交 {commit}')
+    if root != repo_root():                        # #60 E：别的项目的提交——进了那个仓库的 HEAD（主分支）即落实，没有线上快照可比
+        head = _git(root, 'rev-parse', 'HEAD')[1]
+        if head and not is_ancestor(full, head, repo=root):
+            return dict(landed=False, at=None, sha=full, reason=f'提交 {pf["id"]}:{rest[:8]} 还没进 {pf["id"]} 的主分支')
+        return dict(landed=True, at=_commit_time(root, full) or now, sha=full, reason='')
     return _land_in_main(full, _commit_time(repo_root(), full), now, f'提交 {commit[:8]}')
 
 
@@ -245,8 +309,24 @@ def guard_required(x):
 
 
 def guard_path(x):
+    """守护的仓库内相对路径（去掉项目前缀和 ::用例）。"""
     g = (x.get('guard') or '').strip()
-    return g.split('::', 1)[0].strip() if g else ''
+    if not g:
+        return ''
+    try:
+        _, g, _ = split_project(g)
+    except ValueError:
+        pass
+    return g.split('::', 1)[0].strip()
+
+
+def guard_root(x):
+    """守护所在仓库根（#60 E：带「项目:」前缀的到那个项目的仓库查）；项目没登记返回 None。"""
+    try:
+        f, _, _ = split_project((x.get('guard') or '').strip())
+    except ValueError:
+        return None
+    return project_root(f)
 
 
 def gate_applies(conn, x):
@@ -257,22 +337,23 @@ def gate_applies(conn, x):
 
 def guard_ok(x):
     """守护是否到位：文件存在；非调度器 / 规则类还可以写了人工确认方法。"""
-    p = guard_path(x)
-    if p and (repo_root() / p).exists():
+    p, root = guard_path(x), guard_root(x)
+    if p and root and (root / p).exists():
         return True
     if guard_required(x) == 'any' and (x.get('guard_note') or '').strip():
         return True
     return False
 
 
-def _guard_cmd(path):
+def _guard_cmd(path, root=None):
     p = guard_path({'guard': path})
-    full = repo_root() / p
+    root = Path(root) if root else (guard_root({'guard': path}) or repo_root())
+    full = root / p
     if full.is_dir():
         scene = full / 'scene.json'
         if scene.exists():
             return None            # 回归场景目录：交给 selfiter_regress
-        return [sys.executable, '-m', 'unittest', 'discover', '-s', str(full), '-t', str(repo_root() / 'tests')]
+        return [sys.executable, '-m', 'unittest', 'discover', '-s', str(full), '-t', str(root / 'tests')]
     if p.endswith('.py') and (full.parent.name == 'tests' or 'tests/' in p):
         return [sys.executable, '-m', 'unittest', '-q', full.stem]
     if p.endswith('.sh'):
@@ -282,14 +363,16 @@ def _guard_cmd(path):
 
 def run_guard(guard, timeout=180, root=None):
     """跑一次守护，返回 (通过?, 输出末尾)。看不出怎么跑的（hook、lint 配置等）返回 (None, 说明)。"""
-    root = Path(root) if root else repo_root()
+    root = Path(root) if root else guard_root({'guard': guard})
+    if root is None:
+        return None, f'守护 {guard} 的项目没登记'
     p = guard_path({'guard': guard})
     full = root / p
     if (full / 'scene.json').exists():
         import selfiter_regress
         res = selfiter_regress.run_scene(full, times=1, root=root)
         return res['ok'], res['out']
-    cmd = _guard_cmd(guard)
+    cmd = _guard_cmd(guard, root)
     if not cmd:
         return None, f'不知道怎么执行 {guard}（只会跑 tests/ 下的 .py、.sh、回归场景目录）；请人工确认'
     if full.is_file() and p.endswith('.py'):
@@ -307,7 +390,11 @@ def run_guard(guard, timeout=180, root=None):
 
 def verify_guard_red(guard, fix_sha, timeout=180):
     """守护要能复现原问题：把守护文件放进「修复提交的父提交」检出里跑，必须失败。返回 (红?, 说明)。"""
-    root = repo_root()
+    root = guard_root({'guard': guard}) or repo_root()
+    try:
+        _, fix_sha, _ = split_project(fix_sha)
+    except ValueError as exc:
+        return False, str(exc)
     rc, base, err = _git(root, 'rev-parse', f'{fix_sha}^')
     if rc != 0:
         return False, f'找不到 {fix_sha[:8]} 的父提交：{err}'
@@ -349,7 +436,10 @@ def check_guard(conn, x, red_at=None):
     else:
         state, msg = '通过', out
         if red_at:
-            sha = commit_exists(red_at) or red_at
+            try:
+                sha = commit_exists(red_at) or red_at
+            except ValueError:
+                sha = red_at
             red, why = verify_guard_red(g, sha)
             state, msg = ('通过+复现' if red else '通过（没复现原问题）'), why
     conn.execute('UPDATE self_iterate_items SET guard_state=? WHERE id=?', (state, x['id']))

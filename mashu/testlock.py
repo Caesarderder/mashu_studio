@@ -45,6 +45,71 @@ def read_holder(lock=None):
         return None
 
 
+def queue_dir(lock=None):
+    """排队登记目录（#60 C）：每个排队的进程放一个 <pid>.json，拿到锁或退出就删。调度器据此判断「这个会话在等测试锁」，不当空闲收工。"""
+    return (lock or lock_path()) + '.queue'
+
+
+def _whoami():
+    return dict(pid=os.getpid(), cwd=os.getcwd(), cmd=' '.join(sys.argv)[:300], since=time.time(),
+                session=os.environ.get('MASHU_SESSION') or '')
+
+
+def _enqueue(lock):
+    path = os.path.join(queue_dir(lock), f'{os.getpid()}.json')
+    try:
+        os.makedirs(queue_dir(lock), exist_ok=True)
+        with open(path, 'w') as fh:
+            json.dump(_whoami(), fh)
+    except OSError:
+        return None
+    return path
+
+
+def _dequeue(path):
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def _alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def waiting_and_running(lock=None):
+    """全机测试锁的持有者 + 排队者（进程还活着的）：[dict(pid, cwd, cmd, since, session, state=running|queued)]。
+    死掉的排队登记顺手清掉。"""
+    out = []
+    holder = read_holder(lock)
+    if holder:
+        out.append(dict(holder, state='running'))
+    qd = queue_dir(lock)
+    try:
+        names = os.listdir(qd)
+    except OSError:
+        names = []
+    for name in names:
+        if not name.endswith('.json'):
+            continue
+        path = os.path.join(qd, name)
+        try:
+            with open(path) as fh:
+                info = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not _alive(info.get('pid')):
+            _dequeue(path)
+            continue
+        out.append(dict(info, state='queued'))
+    return out
+
+
 def describe(info):
     if not info:
         return '另一份检查'
@@ -84,21 +149,25 @@ def acquire(label='', say=_say, lock=None, poll=0.5):
             if info:
                 break
             time.sleep(0.1)
-        say(f'另一份检查在跑，排队中。前面：{describe(info)}')
+        mine = _enqueue(lock)          # 先登记再打印：调度器看到登记就知道这个会话在等测试，不当空闲收工（#60 C）
         t0, last = time.time(), time.time()
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except BlockingIOError:
-                time.sleep(poll)
-                if time.time() - last >= 60:
-                    last = time.time()
-                    say(f'仍在排队（已等 {int((time.time() - t0) / 60)} 分钟）。前面：{describe(read_holder(lock))}')
+        try:
+            say(f'另一份检查在跑，排队中。前面：{describe(info)}')
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    time.sleep(poll)
+                    if time.time() - last >= 60:
+                        last = time.time()
+                        say(f'仍在排队（已等 {int((time.time() - t0) / 60)} 分钟）。前面：{describe(read_holder(lock))}')
+        finally:
+            _dequeue(mine)
         say(f'排到了（等了 {int(time.time() - t0)} 秒）')
     try:
         with open(holder_path(lock), 'w') as fh:
-            json.dump(dict(pid=os.getpid(), cwd=os.getcwd(), cmd=label or ' '.join(sys.argv), since=time.time()), fh)
+            json.dump(dict(_whoami(), cmd=label or ' '.join(sys.argv)), fh)
     except OSError:
         pass
     _HELD.append(fd)

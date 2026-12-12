@@ -60,6 +60,7 @@ related:
 | `mashu context [项目] [--role crew\|producer\|assistant] [--days 7] [--brief] [--no-hooks] [--json]` | 上下文预算（#52，只读）：用各项目各角色最近的会话算出实际系统提示，按来源拆分字数和估算 token（CLI 路径说明、角色模板、主人格、子脑职责、守则、项目人格 soul、记忆索引、管理准则、工作流 / 适配器段、项目规则、法典、当前并行功能），各段拼起来与 `system_prompt()` 逐字一致；附近 N 天 hook 注入（从 Claude 会话记录的 hook_success 附件统计每轮平均 / 最大、启动注入平均）和平台自动加载的 CLAUDE.md / AGENTS.md（另算）。预算在主配置 `context_budget`（默认常驻 ≤8000 token、soul 正文 ≤40 行、记忆「已验证经验」≤80 条、法典 ≤120 行、守则顶格条目 ≤50 条），超标标红并写原因和文件路径；只报告，不自动删改。token 估算：中日韩字符和全角标点 1 字 1 token，其余 4 字符 1 token（偏保守的下限）。每日自迭代报告带「上下文预算」一节；`.mashu/check.sh` 改到提示词 / 记忆 / 法典 / 规则时跑 `python3 mashu/context_budget.py`，超标只警告 |
 | `mashu invariants [--root <目录>] [--json]` | 核对 `.mashu/invariants.json` 登记的不可回退的用户决定（每条 id、来源、说明、file、contains / not_contains / match / not_match）；有违反返回非 0（`code=invariant_violated`）。合并上游后先跑它再发布；发布门禁换版本时按目标提交自动核对（不看检查开关），`tests/test_invariants.py` 让 `check.sh` 也覆盖 |
 | `bin/mashu-dev <命令>` | 开发入口：固定跑工作区代码（设 `MASHU_DEV=1` 绕过 `state/runtime/` 快照）；手测须配合独立临时 `MASHU_HOME` |
+| `bin/mashu-dev push [--dry-run] [--install-hook]` | 发布后把**线上版本**推到 origin/main（#60 A / 自迭代 #128），固定执行 `git push origin <线上 sha>:refs/heads/main`，不要手写 `git push origin main`。推前核对：线上 sha（`state/runtime` 快照 HEAD，没有快照用 `runtime.json`）等于本机 `/api/state` 的 `runtime.sha`，且是 origin/main 的快进后代（先 fetch）；任一不满足拒绝并记 `push-guard/warn`。同时装 `.git/hooks/pre-push`（服务启动时也会装）：推到 `refs/heads/main` 的 sha 必须等于线上 sha，推分支不受影响；原有的 pre-push 改名 `pre-push.mashu-chained` 链式调用 |
 
 ### 兼容别名（旧通信命令全部保留）
 
@@ -83,7 +84,7 @@ related:
 | `mashu preset list [--json]` | 只读列出模型池预设（id、名字、CLI、模型、思考、账号、备选、哪些角色默认在用）；增删改在网页「模型池」页做 |
 | `mashu config export --out <文件> [--with-secrets]` / `import <文件> [--dry-run] [--yes]` / `migrate` | 主配置文件（`state/studio.json`）导出、差异预览导入与迁移；`--with-secrets` 交互输口令加密，默认省略密钥。详见 [平台说明](platforms.md) |
 | `mashu playbook list / show / check / commit / apply / restore` | 工作流管理；目标写 `film:<项目>`（项目默认工作流）、`template:<项目>/<id>`（项目专用模板，在 `<工程>/.mashu/playbooks/`）或 `template:<id>`（麻薯通用模板）。见 [项目资料制作规范](../workflows/project-assets.md) |
-| `mashu retro [项目]` / `mashu digest` / `mashu self-iterate …` | 复盘数据 / 简报数据 / 每日自迭代（`propose --scope … --title … --evidence … --change … [--signal …]` 是 bot 提建议（#56），每个 scope 每天最多 3 条，条目 `source=bot:<scope>`；`effects` 看采纳后的效果，`adopt/cover --signal` 写生效信号，SQL 信号支持 `{{default_session_budget}}` 动态阈值，`supersede <旧编号…> --by <新编号>` 关联被接替条目从接替条目落实时间起算）；**闭环（#55）**：`adopt` 必须带 `--feature "#N"` 或 `--commit <sha>`（调度器 / 规则类落实时还要 `--guard <守护文件>`，`guard-check <编号> [--red-at <修复提交>]` 验证守护在修复前会失败）；`link <编号> --feature/--commit/--guard/--guard-note/--scope/--route` 补挂号；`route <编号> --route 主脑\|用户` 改分流；`sync` 判落实；`weekly [--dry-run]` 周卡；`overturn <编号>` 推翻主脑的决定；`migrate-recur [--apply]` 把「复发：」链并回原条目；`ledger` 规则台账；`regress [场景] [--times 3]` 回归场景 pass^3；`rule add\|edit\|archive --file 守则.md …` 只能一行一行改规则；`list --scope/--stage/--route` 筛选） |
+| `mashu retro [项目]` / `mashu digest` / `mashu self-iterate …` | 复盘数据 / 简报数据 / 每日自迭代（`propose --scope … --title … --evidence … --change … [--signal …]` 是 bot 提建议（#56），每个 scope 每天最多 3 条，条目 `source=bot:<scope>`；`effects` 看采纳后的效果，`adopt/cover --signal` 写生效信号，SQL 信号支持 `{{default_session_budget}}` 动态阈值，`supersede <旧编号…> --by <新编号>` 关联被接替条目从接替条目落实时间起算）；**闭环（#55）**：`adopt` 必须带 `--feature "#N"` 或 `--commit <sha>`（调度器 / 规则类落实时还要 `--guard <守护文件>`，`guard-check <编号> [--red-at <修复提交>]` 验证守护在修复前会失败）；`link <编号> --feature/--commit/--guard/--guard-note/--scope/--route` 补挂号（#60 E：`--commit <项目>:<sha>`、`--guard <项目>:<路径>` 挂别的项目的提交和守护，项目按 `mashu status` 的项目 key 解析，`_`/`-` 互换和仓库目录名也认；落实和守护核对到那个项目的仓库里查；不带前缀仍是麻薯仓库）；`route <编号> --route 主脑\|用户` 改分流；`sync` 判落实；`weekly [--dry-run]` 周卡；`overturn <编号>` 推翻主脑的决定；`migrate-recur [--apply]` 把「复发：」链并回原条目；`ledger` 规则台账；`regress [场景] [--times 3]` 回归场景 pass^3；`rule add\|edit\|archive --file 守则.md …` 只能一行一行改规则；`list --scope/--stage/--route` 筛选） |
 
 ## 子脑
 
@@ -112,6 +113,10 @@ related:
 见 [功能状态文件](../workflows/feature-state.md)（feature / ac / claim）。
 
 功能 worktree（见 [项目资料制作规范](../workflows/project-assets.md)「功能 worktree」）：子脑决定隔离的功能，执行者在独立 worktree 里做。`mashu worktree status` 查看自己的 worktree（分支、比 main 多 / 落后几个提交、未提交文件）；功能完成时 `mashu finish` 会自动合回，失败时按提示处理后再 finish。执行者不能自己开关，需要隔离就 `mashu send up` 说明理由。
+
+main 冻结开关（#60 D）：`mashu worktree freeze on --reason "…" [--allow <功能编号…>] [--project <项目>]` / `freeze off` / `freeze status`。只有子脑、主脑和终端里的用户能开关（执行者调用被拒，status 可看）；状态存在 `state/freeze/<项目>.json`（开启人、原因、时间、白名单），法典顶部的冻结行由开关自动生成（不写回 codex.md）。冻结时所有标完成即合回的路径（`feature set 已完成`、`finish`、适配器 done、自动收工）只标完成、不合回：worktree 记 `frozen_pending`，状态显示「已完成·等解冻合回」，子脑收一条提示（同一功能一次），不算合回失败；白名单里的功能照常合回；`mashu worktree land` 冻结时拒绝（`code=frozen`），子脑 / 主脑带 `--force-frozen --reason "…"` 才合并记 `freeze-force-land` 事件。`freeze off` 列出等合回的功能（按完成先后）并给子脑一张清单，不自动批量合。
+
+收工保护（#60 C）：功能已完成的执行者在跑测试或在全机测试锁上排队（`mashu/testlock.py` 排队登记 `<锁>.queue/<pid>.json`、持有者文件，按 `MASHU_SESSION` 或 worktree 目录认会话；再看窗格进程树里的 testlock / `mashu-dev test` / unittest / check.sh），或 worktree（主检出看声明范围）有未提交改动时，调度器不收工（`linger-hold` 事件）；有未提交改动的给子脑发一条提示（同一功能一次）。
 
 ## 跨设备通信（#50 第 1 期）
 

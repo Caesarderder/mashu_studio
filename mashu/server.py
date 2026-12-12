@@ -1432,6 +1432,12 @@ def main():
         studio.ensure_commit_trailer_hook()   # 麻薯会话里的提交自动带会话 trailer（#68）
     except Exception:
         pass
+    try:
+        import devpush
+        if studio.is_git(studio.CONTENT):
+            devpush.install_hook(studio.CONTENT)  # 推到 main 的只能是线上版本（#60 A / 自迭代 #128）
+    except Exception:
+        pass
     conn = studio.db()
     studio.ensure_agy_hooks(conn)
     for f in studio.films(conn):

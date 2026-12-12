@@ -55,6 +55,7 @@ import worktrees as wtree  # noqa: E402   执行者按功能开的 git worktree�
 import schedules as sched  # noqa: E402   定时任务（#23）
 import brain_memory as brainmem  # noqa: E402   子脑的人格与记忆（#23）
 import context_budget as ctxbudget  # noqa: E402   上下文预算：token 估算与文件条数检查（#52）
+import testlock  # noqa: E402   全机测试锁：持有者 / 排队登记（#53、#60 C）
 
 CODE = Path(__file__).resolve().parent.parent
 CONTENT = Path(os.environ.get('MASHU_CONTENT') or (
@@ -1084,6 +1085,7 @@ def land_feature_worktree(f, key, data, outcome=None):
         return False, f'合回 {w.get("base") or "main"} 失败：{e.msg}。{fix}'
     w['landed_at'] = now_iso()
     w['landed_sha'] = res['sha']
+    w.pop('frozen_pending', None)
     data['worktree'] = w
     save_state(f, key, data)
     return True, (f'已把 {w["branch"]} 的 {res["landed"]} 个提交合回 {w.get("base")}（{res["sha"][:8]}）'
@@ -1154,6 +1156,83 @@ def land_jobs_join(timeout=30):
         job['thread'].join(max(0.0, deadline - time.time()))
 
 
+# ---------- #60 D main 冻结开关（原 #49 跟进）----------
+# 状态存在 HOME/freeze/<项目>.json（项目级，调度器和 CLI 都读得到）：{on, by, reason, at, allow:[功能编号]}。
+# 冻结时所有「标完成即合回」的路径（都经过 done_land_gate）只标完成、不合回：worktree 记 frozen_pending，状态显示
+# 「已完成·等解冻合回」，子脑收一条提示（同一功能一次）；白名单里的功能照常合回。解冻时列出等合回的功能，由子脑逐个合。
+
+def _freeze_file(fid):
+    return HOME / 'freeze' / f'{fid}.json'
+
+
+def freeze_state(fid):
+    """项目的冻结开关；没冻结返回 None。"""
+    try:
+        st = json.loads(_freeze_file(fid).read_text())
+    except (OSError, ValueError):
+        return None
+    return st if isinstance(st, dict) and st.get('on') else None
+
+
+def freeze_blocks(f, key):
+    """这个功能现在合回会不会被冻结挡住：冻结中且不在白名单 → 返回冻结状态，否则 None。"""
+    st = freeze_state(f['id']) if f else None
+    if not st:
+        return None
+    if seq_num(key) in {int(x) for x in st.get('allow') or [] if str(x).isdigit()}:
+        return None
+    return st
+
+
+def freeze_line(st):
+    """法典顶部的冻结行（由开关生成，不再手写）。"""
+    allow = '、'.join(f'#{n}' for n in st.get('allow') or [])
+    return (f'> **main 冻结（{str(st.get("at") or "")[:16].replace("T", " ")} 起，{st.get("by") or "子脑"}定，开关自动生成）：'
+            f'{st.get("reason") or "未写原因"}。' + (f'冻结期间只合 {allow}。' if allow else '')
+            + '其他功能标完成只记「已完成·等解冻合回」，不合回 main；解冻后由子脑逐个合回。**')
+
+
+def frozen_pending_list(conn, f):
+    """标了完成、因冻结还没合回的功能，按完成先后。"""
+    out = []
+    for s in sequences(conn, f):
+        data = seq_state(f, s['key'])
+        w = feature_worktree(data)
+        if w and w.get('frozen_pending') and not w.get('landed_at') and landing_due(data):
+            out.append(dict(key=s['key'], num=seq_num(s['key']), title=s['title'], at=w['frozen_pending']))
+    return sorted(out, key=lambda x: x['at'])
+
+
+def done_text(data):
+    """收尾功能的显示：冻结挡住没合回的显示「已完成·等解冻合回」。"""
+    w = feature_worktree(data)
+    if w and w.get('frozen_pending') and not w.get('landed_at') and landing_due(data):
+        return '已完成·等解冻合回'
+    return done_label(data)
+
+
+def _freeze_hold(conn, f, key, data, st, source):
+    """冻结挡住合回：worktree 记 frozen_pending、记事件、给子脑发一条提示（同一功能只发一次）。返回说明。"""
+    w = feature_worktree(data)
+    first = not w.get('frozen_pending')
+    if first:
+        w['frozen_pending'] = now_iso()
+        data['worktree'] = w
+        save_state(f, key, data)
+        log_event(conn, 'freeze-hold', film=f['id'], seq=key, source=source, reason=(st.get('reason') or '')[:120])
+    mk = f'freeze-hold:{f["id"]}/{key}'
+    if not meta_get(conn, mk):
+        meta_set(conn, mk, w['frozen_pending'])
+        label, base = seq_label(f, key), w.get('base') or 'main'
+        create_report(conn, 'tell', None, f['id'], key,
+                      f'{label} 标了完成（{source or "标完成"}），但 {base} 冻结中（{st.get("reason") or "未写原因"}），只记「已完成·等解冻合回」，'
+                      f'没合回。解冻（mashu worktree freeze off）时会列出所有等合回的功能，由子脑按顺序 mashu worktree land --feature <key>；'
+                      f'要现在放行：mashu worktree freeze on --allow {seq_num(key)} --reason "…"（白名单追加）。',
+                      summary=f'{label} 已完成·等解冻合回', holder='producer')
+    return (f'{w.get("base") or "main"} 冻结中（{st.get("reason") or "未写原因"}）：功能已标完成，但没合回，'
+            '状态记为「已完成·等解冻合回」，解冻后由子脑合回')
+
+
 def done_land_gate(conn, f, key, data, revert=None, source='', told=None, background=False):
     """#49 统一完成入口：data 已写成全部完成（还没保存或刚保存）、有 worktree 时先合回 base。返回 (成功?, 说明)。
     - 没有 worktree / 没收尾 / 整单跳过 / 已合回且没有新提交：(True, '')，什么都不做。
@@ -1167,6 +1246,9 @@ def done_land_gate(conn, f, key, data, revert=None, source='', told=None, backgr
     ahead = worktree_unlanded(f, data)
     if not ahead and (w.get('landed_at') or not wtree.is_worktree(w['path']) or not wtree.dirty_files(w['path'])):
         return True, ''           # 没有要合的提交；从没合回过且 worktree 有未提交改动的，照样走合回报 dirty
+    fz = freeze_blocks(f, key)
+    if fz and not (wtree.is_worktree(w['path']) and wtree.dirty_files(w['path'])):
+        return True, _freeze_hold(conn, f, key, data, fz, source)     # #60 D：冻结只标完成不合回（有未提交改动的照常走合回报 dirty）
     if background:
         out = _land_job(f, key, w)
         if out is None:
@@ -1244,7 +1326,7 @@ def worktree_tick(conn, now=None):
                 continue
             st = wtree.status(f['path'], w['path'], w['branch'], w.get('base') or 'main')
             ahead = worktree_unlanded(f, data) if st['ahead'] else 0      # 按内容算：squash / cherry-pick 合入的不算没合回
-            if ahead and due:
+            if ahead and due and not (w.get('frozen_pending') and freeze_blocks(f, s['key'])):     # 冻结挡住的：解冻时统一列
                 unlanded_alert(conn, f, s['key'], data, ahead)
             if ahead or (not w.get('landed_at') and st['dirty']):
                 continue
@@ -3286,7 +3368,7 @@ def auto_handoff(conn, c, why):
                 data = seq_state(f, s['key'])
                 cur = current_stage(data)
                 out.append(f'- {seq_label(f, s["key"])} {s["title"]}：' +
-                           (done_label(data) if seq_done(data) else f'{cur["name"]} · {cur["status"]}' if cur else '没有状态文件'))
+                           (done_text(data) if seq_done(data) else f'{cur["name"]} · {cur["status"]}' if cur else '没有状态文件'))
             return '\n'.join(out)
         now_ = safe(feats)
         nxt = f'先 `mashu reports` 处理手上的上报，再看 `mashu status {f["id"]}`'
@@ -5335,14 +5417,23 @@ def triage_reports(conn, notify_remind=True, now=None):
                                   report=r['id'], to='producer', via='stale-remind')
             elif human_only:
                 # 只能真人处理的卡：不再唤起子脑去「判断能否代答」
-                if (r.get('source_role') == 'crew' or r.get('source_camera') or m.get('external')) and r.get('film_id') and r.get('seq_key') and not m.get('auto_blocked_at'):
+                from_crew = bool(r.get('source_role') == 'crew' or r.get('source_camera') or m.get('external'))
+                if r.get('film_id') and r.get('seq_key') and not m.get('auto_blocked_at'):
                     c = active_crew(conn, r['film_id'], r['seq_key'])
                     if c and c['state'] in LIVE and c['last_stop'] >= c['last_active']:
                         try:
                             has_bg = bool(bg_tasks_of(conn, c))
                         except Exception:
                             has_bg = False
-                        if not has_bg:
+                        if (has_bg or not from_crew) and not m.get('idle_wait_logged'):
+                            # #60 B：#141 真正要压下去的问题信号——人工卡挂久、功能执行者空着却没被停（有后台任务 / 卡不是它发的）。
+                            # card-human-autostop 是改法自己的动作，改法生效它反而会出现，不能当「下降」信号（见 why-141-recurred.md）。
+                            m['idle_wait_logged'] = now
+                            conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(m, ensure_ascii=False), r['id']))
+                            changed += 1
+                            log_event(conn, 'human-card-crew-idle', c, level='warn', report=r['id'], hours=round(hours, 1),
+                                      why='有后台任务在跑' if has_bg else '卡不是执行者发的')
+                        if from_crew and not has_bg:
                             f = film(conn, r['film_id'])
                             data = seq_state(f, r['seq_key']) if f else None
                             if f and data is not None:
@@ -7406,7 +7497,12 @@ def board_page(f, offset=None, limit=12):
 
 def project_codex(f):
     path = film_docs(f) / 'codex.md'
-    return path.read_text() if path.is_file() else CODEX_TEMPLATE
+    text = path.read_text() if path.is_file() else CODEX_TEMPLATE
+    st = freeze_state(f['id'])
+    if st:            # #60 D：冻结行由开关生成，插在标题下面（不写回文件，免得主检出出现未提交改动挡住合回）
+        head, nl, rest = text.partition('\n')
+        text = f'{head}\n\n{freeze_line(st)}\n{nl}{rest}' if head.startswith('#') else f'{freeze_line(st)}\n\n{text}'
+    return text
 
 
 def parallel_roster(conn, f):
@@ -9672,6 +9768,13 @@ def handle_wrap(conn, c):
                 end_camera(conn, c['id'], 'wrap', reason or '上下文交接')
                 notice(conn, channel_of(c), f'「{c["name"]}」收工（{reason or "上下文交接"}）；合回没成功，功能退回「进行中」，由新会话接着修')
                 return
+            if f and not ctx_wrap:
+                why, dirty = crew_busy(conn, c, f, seq_state(f, c['seq_key']))
+                if why:            # #60 C：还在跑 / 排队等测试、有没提交的改动：不收工，留给 crew_linger_guard 等它做完
+                    conn.execute('UPDATE cameras SET wrap_reason=NULL WHERE id=?', (c['id'],))
+                    conn.commit()
+                    _busy_hold(conn, c, f, why, dirty)
+                    return
             if f and not ctx_wrap and (cfg('crew_linger_minutes') or 0) > 0:
                 conn.execute('UPDATE cameras SET wrap_reason=NULL WHERE id=?', (c['id'],))
                 conn.commit()
@@ -9741,6 +9844,126 @@ def land_jobs_reap(conn):
                  target=f'crew:{fid}/{key}')
 
 
+# ---------- #60 C 等测试锁 / 有未提交改动的会话不收工 ----------
+# 12-12 #36：执行者改完评审意见在全机测试锁上排队，crew_linger_guard 按「功能已完成」把它当空闲收工，改动留在 worktree 没提交，停了 2 小时没人发现。
+_TEST_CMD_RX = re.compile(r'testlock\.py|mashu-dev\s+test\b|-m\s+unittest\b|check\.sh\b')
+_TEST_BINS = ('python', 'bash', 'sh', 'zsh', 'nice', 'env', 'mashu-dev')    # 只认这些程序起的测试命令：claude / node 的参数里写到 unittest 不算
+
+
+def _is_test_cmd(cmd):
+    argv0 = os.path.basename((cmd or '').split(None, 1)[0]) if (cmd or '').strip() else ''
+    return argv0.startswith(_TEST_BINS) and bool(_TEST_CMD_RX.search(cmd))
+
+
+def _pane_test_procs(pane):
+    """窗格进程树里在跑 / 排队的测试命令（testlock.py、mashu-dev test、unittest、check.sh）：返回命令行列表。查不到返回 []。"""
+    if not pane:
+        return []
+    pid = tmux('display-message', '-p', '-t', pane, '#{pane_pid}', check=False).strip()
+    if not pid.isdigit():
+        return []
+    try:
+        r = subprocess.run(['ps', '-axo', 'pid=,ppid=,command='], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    kids, cmd = {}, {}
+    for line in r.stdout.splitlines():
+        parts = line.split(None, 2)
+        if len(parts) >= 2 and parts[0].isdigit() and parts[1].isdigit():
+            kids.setdefault(int(parts[1]), []).append(int(parts[0]))
+            cmd[int(parts[0])] = parts[2] if len(parts) > 2 else ''
+    out, todo, seen = [], [int(pid)], set()
+    while todo:
+        p_ = todo.pop()
+        if p_ in seen:
+            continue
+        seen.add(p_)
+        if p_ != int(pid) and _is_test_cmd(cmd.get(p_, '')):
+            out.append(cmd[p_][:160])
+        todo.extend(kids.get(p_, []))
+    return out
+
+
+def crew_testing(conn, c, data=None):
+    """这个执行者会话是不是正在跑测试或在全机测试锁上排队：返回说明（'在排队等测试锁' / '在跑测试'）或 ''。
+    先看 testlock 的持有者 + 排队登记（按 MASHU_SESSION 认会话，或 cwd 在它的 worktree 里），再看窗格进程树。"""
+    w = feature_worktree(data) if data else None
+    wpath = str(Path(w['path']).resolve()) if w and w.get('path') else ''
+    try:
+        infos = testlock.waiting_and_running()
+    except Exception:
+        infos = []
+    for info in infos:
+        mine = str(info.get('session') or '') == str(c['id'])
+        if not mine and wpath:
+            try:
+                cwd = str(Path(info.get('cwd') or '').resolve())
+            except OSError:
+                cwd = ''
+            mine = bool(cwd) and (cwd == wpath or cwd.startswith(wpath + os.sep))
+        if mine:
+            return '在排队等测试锁' if info.get('state') == 'queued' else '在跑测试'
+    try:
+        if _pane_test_procs(c.get('pane')):
+            return '在跑测试'
+    except Exception:
+        pass
+    return ''
+
+
+def crew_unsaved(f, key, data):
+    """功能还没提交的改动：有 worktree 看 worktree；在主检出里做的只看它声明的改动范围（别人的改动不算）。返回文件列表。"""
+    w = feature_worktree(data)
+    if w:
+        return wtree.dirty_files(w['path']) if wtree.is_worktree(w['path']) else []
+    pats = [p for p in claims_of(f, key, extra=False) if p and not p.startswith('.mashu/')]
+    if not pats:
+        return []
+    r = subprocess.run(['git', '-C', str(f['path']), 'status', '--porcelain', '-uall', '--', *[f':(glob){p}' for p in pats]],
+                       capture_output=True, text=True, timeout=20)
+    return [line[3:].split(' -> ')[-1].strip('"') for line in r.stdout.splitlines() if line[3:].strip()] if r.returncode == 0 else []
+
+
+_BUSY_CACHE = {}          # 会话号 → (时间, 结果)：同一会话 30 秒内不重复查进程树和 git status
+BUSY_CACHE_SEC = 30
+
+
+def crew_busy(conn, c, f, data):
+    """#60 C：功能已完成、准备收工的执行者还不能收：在跑 / 排队等测试，或有没提交的改动。返回 (原因, 未提交文件) 或 ('', [])。"""
+    hit = _BUSY_CACHE.get(c['id'])
+    if hit and time.time() - hit[0] < BUSY_CACHE_SEC:
+        return hit[1]
+    why = crew_testing(conn, c, data)
+    dirty = []
+    if not why:
+        try:
+            dirty = crew_unsaved(f, c['seq_key'], data)
+        except Exception:
+            dirty = []
+        why = '有未提交的改动' if dirty else ''
+    _BUSY_CACHE[c['id']] = (time.time(), (why, dirty))
+    return why, dirty
+
+
+def _busy_hold(conn, c, f, why, dirty):
+    """不收工（原因变了才记一条 linger-hold 事件）；有未提交改动的给子脑发一条提示（同一功能只发一次）。"""
+    hk = f'linger-hold:{c["id"]}'
+    if meta_get(conn, hk) != why:
+        meta_set(conn, hk, why)
+        log_event(conn, 'linger-hold', c, film=f['id'], seq=c['seq_key'], why=why, files=len(dirty))
+    if not dirty:
+        return
+    mk = f'linger-dirty:{f["id"]}/{c["seq_key"]}'
+    if meta_get(conn, mk):
+        return
+    meta_set(conn, mk, now_iso())
+    label = seq_label(f, c['seq_key'])
+    create_report(conn, 'tell', None, f['id'], c['seq_key'],
+                  f'{label} 已标完成，但执行者「{c["name"]}」手上还有 {len(dirty)} 个文件没提交（{"、".join(dirty[:8])}），'
+                  '调度器没有收工它。请确认：是收尾后追加的修改还没做完（让它提交后重新标完成），还是该丢弃。',
+                  summary=f'{label} 已完成但有未提交改动，没收工', holder='producer')
+
+
 def crew_linger_guard(conn):
     """功能全部完成后留着的执行者：空闲超过 crew_linger_minutes，或功能已归档，就收工（释放并发槽和改动范围）。"""
     limit = (cfg('crew_linger_minutes') or 0) * 60
@@ -9765,6 +9988,12 @@ def crew_linger_guard(conn):
             except Exception:
                 pass
         yield_ = c['film_id'] in queued   # 本项目有新功能在排队就让位
+        due = not f or archived or yield_ or limit <= 0 or time.time() - c['last_stop'] > limit
+        if due and f and not archived:
+            why, dirty = crew_busy(conn, c, f, data)       # #60 C：在等测试锁 / 跑测试、有未提交改动的不收工（让位也不收）
+            if why:
+                _busy_hold(conn, c, f, why, dirty)
+                continue
         if not f or archived or yield_ or limit <= 0 or time.time() - c['last_stop'] > limit:
             if f and not archived and _wrap_land_blocked(conn, c, f, data, '自动收工'):
                 continue      # #49：后台合回中，或状态已退回「进行中」、执行者收到原因接着修
@@ -18668,6 +18897,8 @@ def cmd_worktree(args):
     c = caller(conn)
     as_json = getattr(args, 'json', False)
     key = getattr(args, 'feature', None)
+    if args.action == 'freeze':
+        return worktree_freeze_cmd(conn, c, args, as_json)
     if c and c['role'] == 'crew':
         if key and key != c['seq_key']:
             fail('permission_denied', '执行者只能操作自己功能的 worktree', fix='mashu worktree status', exit_code=EXIT_RULE)
@@ -18702,6 +18933,17 @@ def cmd_worktree(args):
                as_json=as_json)
         return
     if args.action == 'land':
+        fz = freeze_blocks(f, key)
+        if fz and not getattr(args, 'force_frozen', False):
+            fail('frozen', f'{f["id"]} 的 main 冻结中（{fz.get("reason") or "未写原因"}，{fz.get("by") or "?"} {str(fz.get("at") or "")[:16]}），'
+                           f'{seq_label(f, key)} 不在放行名单里，不合回',
+                 fix=f'等解冻（mashu worktree freeze off），或放行：mashu worktree freeze on --allow {seq_num(key)} --reason "…"；'
+                     f'确需现在合：mashu worktree land --feature {key} --force-frozen --reason "…"', exit_code=EXIT_RULE)
+        if fz:
+            if c and c['role'] == 'crew':
+                fail('permission_denied', '冻结期间强行合回只能由子脑或主脑做', fix='mashu send up "…"', exit_code=EXIT_RULE)
+            log_event(conn, 'freeze-force-land', level='warn', film=f['id'], seq=key, by=actor_label(c) if c else '终端',
+                      why=(getattr(args, 'reason', None) or '')[:200])
         ok, info = land_feature_worktree(f, key, data)
         if not ok:
             fail('land_failed', info, exit_code=EXIT_CONFLICT)
@@ -18716,6 +18958,63 @@ def cmd_worktree(args):
             + (f'\n已合回（{(w.get("landed_sha") or "")[:8]}，{w.get("landed_at")}）' if w.get('landed_at') else '')
             + ('' if st['exists'] else '\n目录已清理'))
     out_ok(dict(feature=key, worktree=st), text, as_json=as_json)
+
+
+def worktree_freeze_cmd(conn, c, args, as_json=False):
+    """#60 D：mashu worktree freeze on|off|status --reason "…" [--allow 36 37]。只有子脑、主脑（和终端里的用户）能开关。"""
+    op = (getattr(args, 'op', None) or 'status').lower()
+    if op not in ('on', 'off', 'status'):
+        fail('usage_error', f'freeze 只认 on / off / status，收到 {op}', fix='mashu worktree freeze status', exit_code=EXIT_USAGE)
+    if op != 'status' and c and c['role'] not in ('producer', 'assistant'):
+        fail('permission_denied', 'main 冻结开关只有子脑和主脑能用；执行者要放行自己的功能请 mashu send up 说明',
+             fix='mashu send up "…" --type ask', exit_code=EXIT_RULE)
+    fid = getattr(args, 'project', None) or (c['film_id'] if c else None)
+    f = film(conn, fid) if fid else None
+    if not f:
+        fail('usage_error', '要指明项目：mashu worktree freeze status --project mashu', fix='mashu worktree freeze status --project mashu',
+             exit_code=EXIT_USAGE)
+    cur = freeze_state(f['id'])
+    if op == 'status':
+        pend = frozen_pending_list(conn, f)
+        text = ((freeze_line(cur)[2:].strip('*') if cur else f'{f["id"]} 没有冻结')
+                + ('\n等解冻合回：' + '、'.join(f'#{x["num"]} {x["title"]}' for x in pend) if pend else ''))
+        out_ok(dict(project=f['id'], freeze=cur, pending=pend), text, as_json=as_json)
+        return
+    who = actor_label(c) if c else '用户'
+    path = _freeze_file(f['id'])
+    if op == 'on':
+        reason = (getattr(args, 'reason', None) or '').strip() or (cur or {}).get('reason') or ''
+        if not reason:
+            fail('usage_error', '开冻结要写原因：--reason "等 #36 安全评审和这批发布"', fix='mashu worktree freeze on --reason "…"',
+                 exit_code=EXIT_USAGE)
+        allow = sorted({int(str(x).lstrip('#')) for x in (cur or {}).get('allow') or []}
+                       | {int(str(x).lstrip('#')) for x in getattr(args, 'allow', None) or [] if str(x).lstrip('#').isdigit()})
+        st = dict(on=True, by=(cur or {}).get('by') or who, reason=reason, at=(cur or {}).get('at') or now_iso(), allow=allow)
+        if cur:
+            st['updated_by'], st['updated_at'] = who, now_iso()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(st, ensure_ascii=False, indent=1))
+        log_event(conn, 'freeze-on', film=f['id'], by=who, reason=reason[:200], allow=allow)
+        audit(conn, who, 'worktree-freeze-on', f['id'], None, f'{reason}；放行 {allow or "无"}')
+        out_ok(dict(project=f['id'], freeze=st), ('已更新冻结：' if cur else '已冻结：') + freeze_line(st)[2:].strip('*'), as_json=as_json)
+        return
+    if not cur:
+        out_ok(dict(project=f['id'], freeze=None, pending=[]), f'{f["id"]} 本来就没冻结', as_json=as_json)
+        return
+    path.unlink(missing_ok=True)
+    pend = frozen_pending_list(conn, f)
+    for x in pend:
+        conn.execute('DELETE FROM meta WHERE k=?', (f'freeze-hold:{f["id"]}/{x["key"]}',))
+    conn.commit()
+    log_event(conn, 'freeze-off', film=f['id'], by=who, pending=[x['num'] for x in pend])
+    audit(conn, who, 'worktree-freeze-off', f['id'], None, f'解冻；等合回 {len(pend)} 个')
+    lines = [f'{i}. #{x["num"]} {x["title"]}（{str(x["at"])[:16].replace("T", " ")} 标完成）：mashu worktree land --feature {x["key"]}'
+             for i, x in enumerate(pend, 1)]
+    text = f'{f["id"]} 已解冻。' + (f'等解冻合回的功能（按完成先后，不自动批量合，由子脑决定顺序逐个合回）：\n' + '\n'.join(lines)
+                                    if pend else '没有等合回的功能。')
+    if pend:
+        create_report(conn, 'tell', None, f['id'], None, text, summary=f'{f["id"]} 已解冻，{len(pend)} 个功能等合回', holder='producer')
+    out_ok(dict(project=f['id'], freeze=None, pending=pend), text, as_json=as_json)
 
 
 def cmd_schedule(args):
@@ -19924,9 +20223,13 @@ def build_parser(include_selfiter=True):
     s.add_argument('--remaining', help='剩余工作量（第 2 次起追加必填，#98）')
     s = add('ac', help='验收标准'); s.add_argument('action', choices=['add', 'pass', 'fail', 'list'])
     s.add_argument('arg', nargs='?', help='add：内容；pass/fail：AC 编号'); s.add_argument('--evidence'); s.add_argument('--ref')
-    s = add('worktree', help='功能的隔离 worktree：子脑决定 on / off，查看 status，手动合回 land（#23）')
-    s.add_argument('action', nargs='?', default='status', choices=['status', 'land', 'on', 'off'])
+    s = add('worktree', help='功能的隔离 worktree：子脑决定 on / off，查看 status，手动合回 land（#23）；main 冻结开关 freeze on|off|status（#60）')
+    s.add_argument('action', nargs='?', default='status', choices=['status', 'land', 'on', 'off', 'freeze'])
+    s.add_argument('op', nargs='?', help='freeze：on / off / status')
     s.add_argument('--feature'); s.add_argument('--project')
+    s.add_argument('--reason', help='freeze on：冻结原因；land --force-frozen：强行合回的原因')
+    s.add_argument('--allow', nargs='*', help='freeze on：冻结期间放行的功能编号（追加到白名单）')
+    s.add_argument('--force-frozen', action='store_true', help='冻结期间仍要合回（只限子脑 / 主脑，记事件）')
     s = add('brain', help='子脑的人格与记忆：status / active / init（#23）')
     s.add_argument('action', nargs='?', default='status', choices=['status', 'active', 'init'])
     s.add_argument('project', nargs='?'); s.add_argument('--hours', type=int, default=24)

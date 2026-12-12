@@ -20,4 +20,9 @@ export MASHU_DEV=1
 export MASHU_HOME="${MASHU_HOME:-$ROOT/state}"
 export MASHU_CONTENT="${MASHU_CONTENT:-$ROOT}"
 export MASHU_MEMORY="${MASHU_MEMORY:-$ROOT/docs/memory}"
+# mashu-dev push [--dry-run]：只把线上版本推到 origin/main（#60 A），顺带装 pre-push 钩子；不要手写 git push origin main。
+if [[ "${1:-}" == push ]]; then
+  shift
+  exec python3 "$ROOT/mashu/devpush.py" "$@"
+fi
 exec python3 "$ROOT/mashu/studio.py" "$@"
