@@ -127,12 +127,13 @@ def check_challenge(ch, device, origins, pin_file=None):
     pinned = (load_json(pin_file) or {}).get('origin') if pin_file else ''
     if pinned:
         allowed.add(pinned)
-    if got in allowed:
-        return ''
-    if pin_file and not pinned and len(allowed) <= 1:
-        _write_private(Path(pin_file), {'origin': got, 'at': time.time()})   # 老注册：首次见到就记住
-        return ''
-    return f'挑战里的网关地址 {got} 不是本机认的网关（{", ".join(sorted(allowed))}）'
+    first = bool(pin_file) and not pinned
+    if got not in allowed and not first:
+        return f'挑战里的网关地址 {got} 不是本机认的网关（{", ".join(sorted(allowed))}）'
+    if first:
+        # 老注册：第一次核对通过就记住（哪怕就是实际连接地址），以后只认它和实际连接地址（#50 复审）
+        _write_private(Path(pin_file), {'origin': got, 'at': time.time()})
+    return ''
 
 
 def sign_challenge(seed, ch):

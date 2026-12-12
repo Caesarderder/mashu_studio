@@ -746,6 +746,12 @@ class SecurityReviewTest(MailTestBase):
             self.assertEqual(json.loads(pin.read_text())['origin'], 'https://gw.example')
             self.assertIn('网关地址', mailbox.check_challenge(dict(ch, gateway='https://evil.example'), 'mbp',
                                                           ['http://10.0.0.2:8080', None], pin))
+            # 复审回归：老注册且实际连接地址就是网关地址时，首次通过也要记下；之后陌生地址的挑战必须拒
+            pin2 = Path(h) / 'gateway_pin2.json'
+            self.assertEqual(mailbox.check_challenge(ch, 'mbp', ['https://gw.example', None], pin2), '')
+            self.assertIn('网关地址', mailbox.check_challenge(dict(ch, gateway='https://evil.example'), 'mbp',
+                                                          ['https://gw.example', None], pin2))
+            self.assertEqual(json.loads(pin2.read_text())['origin'], 'https://gw.example')
         # 真 connector：注册信息里的网关地址和挑战对不上，就不签，网关那边连不上
         d = self.dev('d5', self.env.admin)
         d.start(wait=False, gateway_origin='https://not-this-gateway.example')
