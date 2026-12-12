@@ -360,8 +360,11 @@ class RoundTripTest(MailTestBase):
         d1.send(d1.producer, 'dev:d2/proj', '自动投递到本机麻薯', 'fyi')
         self.assertTrue(self.env.wait(lambda: len(d2.reports(film_id='proj')) == 1, 30))
         s = d2.mailstore()
-        self.assertEqual(s.unlanded_count(), 0)
-        s.close()
+        try:
+            # 上报先落库、connector 随后才把这条标成已落地：负载高时两步之间有间隔，等标记完成再断言（12-12 全量偶发 1 != 0）
+            self.assertTrue(self.env.wait(lambda: s.unlanded_count() == 0, 30))
+        finally:
+            s.close()
 
     def test_boss_address_lands_on_assistant(self):
         d1, d2 = self.two_accounts()
