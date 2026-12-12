@@ -711,9 +711,15 @@ class Handler(BaseHTTPRequestHandler):
             if channel == 'assistant':
                 target = 'assistant'
             else:
-                film_id, seq = studio.split_channel(channel)
+                film_id, seq, bot_ref = studio.parse_channel(channel)
                 f = studio.require_film(conn, film_id)
-                target = f'crew:{f["id"]}/{studio.find_seq(conn, f, seq)["key"]}' if seq else f'producer:{f["id"]}'
+                if seq:
+                    target = f'crew:{f["id"]}/{studio.find_seq(conn, f, seq)["key"]}'
+                else:
+                    bid = studio.channel_bot_id(conn, f['id'], bot_ref)
+                    if not studio.find_bot(conn, f['id'], bid):
+                        raise ValueError(f'项目 {f["id"]} 里没有 bot「{bid}」')
+                    target = studio.bot_target(f['id'], bid)
             if channel == 'assistant':
                 return {'id': studio.post(conn, 'executive', channel, 'chat', text, target=target)}
             return {'id': studio.user_chat(conn, channel, text, target)}
@@ -776,8 +782,10 @@ class Handler(BaseHTTPRequestHandler):
                 aid = (data.get('cli_account') or '').strip()
                 ex = studio.check_exec({'cli': 'codex', 'account': aid}) if aid else None
             f, key, cam = studio.pitch(conn, data['film'], data['slug'], data['brief'], data.get('title') or None,
-                                          workflow=bool(data.get('workflow')), exec_cfg=ex)
+                                          workflow=bool(data.get('workflow')), exec_cfg=ex, bot=data.get('bot') or None)
             return {'key': key, 'crew': cam['name']}
+        if path == '/api/bots':        # #58 工作区 bot：新建 / 改 / 删只给网页上的用户本人
+            return studio.bots_api(conn, data)
         if path == '/api/reveal':      # 聊天里的文件 / 文件夹：在访达里打开（文件选中显示，文件夹直接打开）
             import subprocess
             p = Path(str(data.get('path') or '')).expanduser().resolve()
@@ -878,16 +886,20 @@ class Handler(BaseHTTPRequestHandler):
             return studio.archive_all_done(conn, data['film'])
         if action in ('producer-call', 'producer-off'):
             f = studio.require_film(conn, data['film'])
-            p = studio.active_producer(conn, f['id'])
+            bot = studio.find_bot(conn, f['id'], data.get('bot'))
+            if not bot:
+                raise ValueError(f'项目 {f["id"]} 里没有 bot「{data.get("bot")}」')
+            p = studio.active_producer(conn, f['id'], bot['id'])
             if action == 'producer-off':
                 if p:
                     studio.end_camera(conn, p['id'], 'offduty', '用户在网页停止子脑')
-                    studio.post(conn, 'system', f['id'], 'handover', f'—— 负责人「{p["name"]}」被用户叫停止 ——')
+                    studio.post(conn, 'system', studio.channel_of(p), 'handover', f'—— 负责人「{p["name"]}」被用户叫停止 ——')
                 return '已停止'
             if p:
                 return f'负责人「{p["name"]}」已运行中'
-            studio.create_camera(conn, 'producer', f['id'], None, studio.producer_prompt(f, '[用户] 叫你启动，先看看本项目的状态总览，简短汇报现状。'))
-            return f'负责人「{f["producer_name"]}」启动中'
+            studio.create_camera(conn, 'producer', f['id'], None,
+                                 studio.producer_prompt(f, '[用户] 叫你启动，先看看本项目的状态总览，简短汇报现状。', bot), bot=bot['id'])
+            return f'负责人「{bot["name"] if bot["id"] != studio.MAIN_BOT else f["producer_name"]}」启动中'
         f, s = studio.resolve_ref(conn, data['ref'])
         key = s['key']
         if action == 'action':

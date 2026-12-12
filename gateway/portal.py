@@ -519,8 +519,10 @@ background:color-mix(in srgb,var(--c,var(--accent)) 15%,var(--card));color:color
 .ws-sub{display:flex;align-items:center;gap:6px;margin-top:2px;min-width:0;font-size:11.5px;color:var(--muted)}
 .ws-sub .wd{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ws-sub .wn{flex:none;margin-left:auto;font-size:11px;color:var(--faint);white-space:nowrap}
-.add-bot{flex:none;font-size:11px;line-height:17px;padding:0 6px;border:1px dashed var(--line-strong);border-radius:6px;color:var(--faint);
-cursor:not-allowed;white-space:nowrap}
+.add-bot{flex:none;font-size:11px;line-height:17px;padding:0 6px;border:1px dashed var(--line-strong);border-radius:6px;color:var(--muted);
+cursor:pointer;white-space:nowrap}
+.add-bot:hover{border-color:var(--accent);color:var(--accent);border-style:solid}
+.bot-tag{flex:none;font-size:10.5px;line-height:15px;padding:0 5px;margin-left:4px;border-radius:5px;background:var(--accent-soft);color:var(--accent);font-weight:500}
 .ws-b{padding:0 0 4px 20px}
 .ws-b .row{padding:5px 8px}.ws-b .row .t{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:10px;cursor:pointer;min-width:0;position:relative}
@@ -728,22 +730,47 @@ function mashuHtml() {
 const RUN = ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'];
 const NEED = FILTERS.find(f => f[0] === 'need')[2];
 // bot 排序：有「需要我」的（bot 自己或它的 worker）在前，然后是有 worker 在跑的，最后是空闲的
-function botRank(p) {
-  const ks = [p.state, ...(p.sessions || []).map(s => s.state)];
+function botRank(b, sessions) {
+  const ks = [b.state, ...(sessions || []).map(s => s.state)];
   return ks.some(k => NEED.includes(k)) ? 0 : ks.some(k => RUN.includes(k)) ? 1 : 2;
 }
+// 工作区的 bot 列表（#58）：设备摘要里的 bots；老版本设备没有这个字段时当成一个默认 bot（频道就是项目 id）
+function projBots(p) {
+  if (p.bots && p.bots.length) return p.bots;
+  return [{id: 'main', name: p.title, is_default: true, channel: p.id, state: p.state, pending: p.pending, detail: p.detail, detail_since: p.detail_since}];
+}
+const defBotOf = p => { const bs = projBots(p); return bs.find(b => b.is_default) || bs[0]; };
+// 一个 bot 名下的 worker：只有一个 bot 时就是全部
+function botSessions(p, b) {
+  const bs = projBots(p);
+  if (bs.length < 2) return p.sessions || [];
+  const dflt = defBotOf(p).id;
+  return (p.sessions || []).filter(s => (s.bot || dflt) === b.id);
+}
+// 选中的频道属于哪个 bot 的折叠键（设备名|bot 频道）
+function pjKey(d, ch) {
+  const [pid0, key] = String(ch || '').split(/\/(.*)/s);
+  const p = (d.projects || []).find(x => x.id === pid0.split('@')[0]);
+  if (!p) return d.name + '|' + pid0;
+  if (key) { const s = (p.sessions || []).find(x => x.key === key); const bs = projBots(p); const b = bs.find(x => x.id === ((s && s.bot) || defBotOf(p).id)) || defBotOf(p); return d.name + '|' + b.channel; }
+  return d.name + '|' + pid0;
+}
 // bot 卡：头（方形头像 + 项目名 · 设备名 + 状态 + 待处理）+ 状态说明 + worker 数；展开是它的 worker
-function botHtml(d, p, seqs, showing, label) {
-  const all = p.sessions || [], pk = d.name + '|' + p.id, k = p.state, det = compactDetail(p.detail, p.detail_since, k);
+function botHtml(d, p, b, seqs, showing) {
+  const multi = projBots(p).length > 1;
+  const all = botSessions(p, b), pk = d.name + '|' + b.channel, k = b.state, det = compactDetail(b.detail, b.detail_since, k);
   const open = seqs.length > 0 && (showing || !CLOSED_PJ.has(pk));
   const nRun = all.filter(s => RUN.includes(s.state)).length;
-  const inBot = !!(SEL && SEL.dev === d.name && (SEL.ch === p.id || SEL.ch.startsWith(p.id + '/')));
+  const inBot = !!(SEL && SEL.dev === d.name && (multi
+    ? (SEL.ch === b.channel || all.some(s => SEL.ch === p.id + '/' + s.key))
+    : (SEL.ch === p.id || SEL.ch.startsWith(p.id + '/'))));
   const caret = seqs.length && !showing ? `<span class="caret ${open ? 'open' : ''}" data-pj="${esc(pk)}" title="${open ? '收起' : '展开'} worker">▶</span>` : '<span class="caret"></span>';
+  const label = multi ? b.name : p.title;
   let h = `<div class="bot-card ${inBot ? 'cur' : ''} ${open ? 'open' : ''}">
-    <div class="bot-head ${isSel(d, p.id) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(p.id)}" title="${esc(`${p.title} · ${devName(d)} 的 bot（子脑）${det.full ? '\n' + det.full : ''}`)}">
-    <div class="bh-top">${caret}<span class="bav st-${esc(k)}">${esc(Array.from(p.title || p.id)[0] || 'b')}${sdot(k)}</span>
-      <span class="bt">${esc(label || p.title)}</span>${badge(p.pending)}${pill(k)}</div>
-    <div class="bh-sub"><span class="bd">${esc(devName(d))}</span>${shareTag(d)}<span class="wk">${all.length ? `${all.length} worker${nRun ? ` · ${nRun} 在跑` : ''}` : '没有 worker'}</span></div>
+    <div class="bot-head ${isSel(d, b.channel) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(b.channel)}" title="${esc(`${label}${multi ? ' · ' + p.title : ''} · ${devName(d)} 的 bot${multi ? '' : '（子脑）'}${det.full ? '\n' + det.full : ''}`)}">
+    <div class="bh-top">${caret}<span class="bav st-${esc(k)}">${esc(Array.from(label || p.id)[0] || 'b')}${sdot(k)}</span>
+      <span class="bt">${esc(label)}</span>${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${badge(b.pending)}${pill(k)}</div>
+    <div class="bh-sub"><span class="bd">${esc(multi ? p.title + ' · ' + devName(d) : devName(d))}</span>${shareTag(d)}<span class="wk">${all.length ? `${all.length} worker${nRun ? ` · ${nRun} 在跑` : ''}` : '没有 worker'}</span></div>
     ${det.text ? `<div class="bh-detail ${detailTone(k)}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div>` : ''}</div>`;
   if (open) {
     // 和麻薯侧栏一样：已完成的收进折叠（当前选中的除外），筛选 / 搜索时全部平铺
@@ -771,25 +798,28 @@ function botsHtml(m) {
       if (!showing || (byState && (!mm || hitText(mm, '主脑', '麻薯')))) mains.push(mainHtml(d));
     }
     for (const p of d.projects || []) {
-      const seqs = (p.sessions || []).filter(s => inFilter(s.state) && hitSeq(mm, p, s))
-        .sort((x, y) => (ST_RANK[x.state] ?? 9) - (ST_RANK[y.state] ?? 9));
-      // 状态胶囊作用在 worker 上；「需要我」也算 bot 自己的待处理（子脑等你回）
-      const selfHit = (!FILTER || (FILTER === 'need' && inFilter(p.state))) && (!mm || (mm.num == null && hitText(mm, p.title, p.id)));
-      if (showing && !seqs.length && !selfHit) continue;
-      items.push({d, p, seqs, rank: botRank(p), di});
+      for (const b of projBots(p)) {
+        const mine = botSessions(p, b);
+        const seqs = mine.filter(s => inFilter(s.state) && hitSeq(mm, p, s))
+          .sort((x, y) => (ST_RANK[x.state] ?? 9) - (ST_RANK[y.state] ?? 9));
+        // 状态胶囊作用在 worker 上；「需要我」也算 bot 自己的待处理（bot 等你回）
+        const selfHit = (!FILTER || (FILTER === 'need' && inFilter(b.state))) && (!mm || (mm.num == null && hitText(mm, p.title, p.id, b.name)));
+        if (showing && !seqs.length && !selfHit) continue;
+        items.push({d, p, b, seqs, rank: botRank(b, mine), di});
+      }
     }
   });
   items.sort((x, y) => x.rank - y.rank || x.di - y.di);
   const n = items.length;
-  let body = items.map(x => botHtml(x.d, x.p, x.seqs, showing)).join('') + mains.join('') + offs.join('');
+  let body = items.map(x => botHtml(x.d, x.p, x.b, x.seqs, showing)).join('') + mains.join('') + offs.join('');
   if (!body) body = `<div class="empty">${showing ? '没有符合条件的 bot 或 worker' : (devF() ? '这台设备还没有项目' : '还没有 bot：在设备的麻薯里建项目后，这里会出现它的子脑')}</div>`;
   const offN = DEVS.filter(d => inScope(d) && d.status === 'offline').length;
   if (FILTER && offN) body += `<div class="dv-sub" style="padding-left:8px">另有 ${offN} 台设备离线，未计入</div>`;
   return `<div class="sec-h">Bots<b>${n}</b></div>` + body;
 }
 
-// 工作区段：每台设备上的项目（分享来的标记权限），默认整段折叠；本期一个工作区一个 bot，「添加 bot」先占位
-const ADD_BOT_TIP = '一个工作区多个 bot 在第 2 期支持';
+// 工作区段：每台设备上的项目（分享来的标记权限），默认整段折叠；展开是它的 bots，「+ 添加 bot」跳到那台设备的麻薯网页添加框
+const ADD_BOT_TIP = '在这台设备的麻薯里添加 bot（新建和删除 bot 只有你本人能在麻薯网页上做）';
 function wsHtml(m) {
   const rows = [], offs = [];
   for (const d of DEVS.filter(inScope)) {
@@ -800,12 +830,13 @@ function wsHtml(m) {
     }
     for (const p of d.projects || []) {
       if (m && !devHit && !(m.num == null && hitText(m, p.title, p.id))) continue;
-      const wk = d.name + '|' + p.id, open = WS_ITEMS.has(wk);
+      const wk = d.name + '|' + p.id, open = WS_ITEMS.has(wk), pbs = projBots(p), multi = pbs.length > 1;
+      const addTip = d.perm === 'read' ? '只读设备：不能添加 bot' : ADD_BOT_TIP;
       rows.push(`<div class="ws"><div class="ws-row" data-ws="${esc(wk)}" title="${esc(p.title + ' · ' + devName(d))}"><span class="car ${open ? 'open' : ''}">▶</span>
-        <div class="meta"><div class="t-line"><span class="wt">${esc(p.title)}</span><span class="add-bot" data-addbot aria-disabled="true" title="${ADD_BOT_TIP}">+ 添加 bot</span></div>
-        <div class="ws-sub"><span class="wd">${esc(devName(d))}</span>${shareTag(d)}<span class="wn">1 bot</span></div></div></div>
-        ${open ? `<div class="ws-b"><div class="row ${isSel(d, p.id) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(p.id)}" title="打开 bot（子脑）">
-          ${sdot(p.state)}<div class="meta"><span class="t">${esc(p.title)} · ${esc(devName(d))}</span></div>${badge(p.pending)}${pill(p.state)}</div></div>` : ''}</div>`);
+        <div class="meta"><div class="t-line"><span class="wt">${esc(p.title)}</span><span class="add-bot" data-addbot="${esc(wk)}" title="${esc(addTip)}">+ 添加 bot</span></div>
+        <div class="ws-sub"><span class="wd">${esc(devName(d))}</span>${shareTag(d)}<span class="wn">${pbs.length} bot</span></div></div></div>
+        ${open ? `<div class="ws-b">${pbs.map(b => `<div class="row ${isSel(d, b.channel) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(b.channel)}" title="打开 bot${multi ? '' : '（子脑）'}">
+          ${sdot(b.state)}<div class="meta"><span class="t">${esc(multi ? b.name : p.title + ' · ' + devName(d))}</span></div>${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${badge(b.pending)}${pill(b.state)}</div>`).join('')}</div>` : ''}</div>`);
     }
   }
   const n = rows.length, open = WS_OPEN || !!(m && n);
@@ -844,10 +875,12 @@ function curTitle() {
   if (!SEL) return '';
   const d = DEVS.find(x => x.name === SEL.dev); if (!d) return '';
   if (!SEL.ch || SEL.ch === MAIN) return d === mashuDev() ? `麻薯 · ${devName(d)}` : `主脑 · ${devName(d)}`;
-  const [pid, key] = SEL.ch.split(/\/(.*)/s);
+  const [pid0, key] = SEL.ch.split(/\/(.*)/s);
+  const [pid, bid] = pid0.split('@');
   const p = (d.projects || []).find(x => x.id === pid);
   const s = p && key ? p.sessions.find(x => x.key === key) : null;
   if (!p) return `${devName(d)} · ${SEL.ch}`;
+  if (!s && bid && projBots(p).length > 1) { const b = projBots(p).find(x => x.id === bid); if (b) return `${b.name} · ${p.title} · ${devName(d)}`; }
   return s ? `${s.num != null ? '#' + s.num + ' ' : ''}${s.title || s.key} · ${p.title} · ${devName(d)}` : `${p.title} · ${devName(d)}`;
 }
 
@@ -874,10 +907,10 @@ function note(html) {
   n.innerHTML = html; n.hidden = !html;
 }
 
-async function select(name, ch, fromClick) {
+async function select(name, ch, fromClick, focus) {
   const d = DEVS.find(x => x.name === name); if (!d) return;
   SEL = {dev: name, ch: ch || MAIN}; store('mg_sel', SEL);
-  if (SEL.ch !== MAIN) { CLOSED_PJ.delete(name + '|' + SEL.ch.split('/')[0]); saveSets(); }
+  if (SEL.ch !== MAIN) { CLOSED_PJ.delete(pjKey(d, SEL.ch)); saveSets(); }
   document.body.classList.remove('drawer');
   renderTree(); $('#cur').textContent = curTitle();
   for (const [n, f] of Object.entries(FRAMES)) f.hidden = n !== name;
@@ -888,7 +921,7 @@ async function select(name, ch, fromClick) {
     return;
   }
   note('');
-  const hash = '#/chat/' + encodeURIComponent(SEL.ch);
+  const hash = '#/chat/' + encodeURIComponent(SEL.ch) + (focus ? '/' + focus : '');
   let f = FRAMES[name];
   if (f && !fromClick && f.dataset.ready) return;
   if (f && f.dataset.ready) { f.src = d.url + '/' + hash; f.hidden = false; return; }   // 同一文档只改 hash：不刷新、不重新登录
@@ -902,7 +935,7 @@ async function select(name, ch, fromClick) {
     const r = await api(`/api/devices/${encodeURIComponent(name)}/open`, {});
     if (FRAMES[name] !== f) return;                                       // 期间被移除（权限收回 / 重新进入）
     const want = SEL && SEL.dev === name ? SEL.ch : (ch || MAIN);           // 按换票据期间最新的选中项深链
-    f.src = r.url + (r.url.includes('?') ? '&' : '?') + 'embed=1' + '#/chat/' + encodeURIComponent(want);   // embed=1：设备页隐藏自己的侧栏（#47）
+    f.src = r.url + (r.url.includes('?') ? '&' : '?') + 'embed=1' + '#/chat/' + encodeURIComponent(want) + (focus ? '/' + focus : '');   // embed=1：设备页隐藏自己的侧栏（#47）
     f.dataset.ready = '1';
     f.hidden = !(SEL && SEL.dev === name);
   } catch (e) {
@@ -969,7 +1002,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const df = ev.target.closest('[data-dfilter]');
     if (df) return setDevF(df.dataset.dfilter);
     if (ev.target.closest('[data-mashu-pick]')) return;               // 麻薯卡上的设备下拉：只换设备，不当成点卡片
-    if (ev.target.closest('[data-addbot]')) { ev.stopPropagation(); return toast(ADD_BOT_TIP); }
+    const ab = ev.target.closest('[data-addbot]');
+    if (ab) {            // 「+ 添加 bot」：打开那台设备的麻薯网页，直接弹出添加框（新建 bot 只有用户本人在麻薯网页上做）
+      ev.stopPropagation();
+      const [dn, pid] = String(ab.dataset.addbot || '').split('|');
+      const dv = DEVS.find(x => x.name === dn), pr = dv && (dv.projects || []).find(x => x.id === pid);
+      if (!dv || !pr) return toast(ADD_BOT_TIP);
+      if (dv.perm === 'read') return toast('这台设备是只读分享的，不能添加 bot');
+      return select(dn, defBotOf(pr).channel, true, 'addbot');
+    }
     if (ev.target.closest('[data-ws-sec]')) { WS_OPEN = !WS_OPEN; store(ukey('mg_ws_open'), WS_OPEN); return renderTree(); }
     if (ev.target.closest('.side-done > summary')) {
       const k = ev.target.closest('.side-done').dataset.done;
