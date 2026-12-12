@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / 'mashu'))
 import studio  # noqa: E402
 import server  # noqa: E402
+from tmux_isolation import isolate_tmux  # noqa: E402
 
 
 def _git(repo, *args):
@@ -110,6 +111,7 @@ class StableRuntimeBase(unittest.TestCase):
         # 发布门禁的状态接口测速：单测按模块并行时机器忙，小数据也可能超过默认 5s；要测超限的用例自己 patch 成更小的值
         studio.CONFIG_OVERRIDES['release_status_max_seconds'] = 60
         self.addCleanup(studio.CONFIG_OVERRIDES.pop, 'release_status_max_seconds', None)
+        isolate_tmux(self)     # #36：进程内调度器也只用测试专用 tmux，不碰正式 mashu-studio
         prev_no_bg = os.environ.get('MASHU_NO_BG_REFRESH')
         os.environ['MASHU_NO_BG_REFRESH'] = '1'
         self.addCleanup(

@@ -6531,6 +6531,8 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=Non
             fail('note_too_long', f'开工备注最多 {KICKOFF_NOTE_MAX} 字（这条 {len(note)} 字）', fix=f'mashu reply {rid} --choice A --note "…（精简些）"',
                  exit_code=EXIT_USAGE)
     check_holder(conn, r, cam)
+    if cam is None and terminal_card_meta(r):
+        return answer_terminal(conn, r, text)      # #36：终端选择框的卡，点选项即按键，不转给 agent
     if json.loads(r.get('meta') or '{}').get('external'):
         return answer_external(conn, r, cam, text)
     level = actor_level(cam)
@@ -9650,6 +9652,139 @@ def auto_confirm_dialogs(conn):
                 tmux('send-keys', '-t', c['pane'], 'Enter', check=False)
 
 
+# ---------- 终端确认框（#36）：执行者卡在 Claude Code 的选择框里，网页提示并可点选项 ----------
+# 只认交互式选择框：选项上方有标题句、选项从 1 连续编号、并且有选中标记（❯）或底部操作提示。
+# 普通回复里的编号列表没有这些标记，不算。提示文案随 CLI 版本变：新句式只改这里。
+TERM_PROMPT_HEADS = ('Do you want to', 'Would you like to', 'Do you trust', 'Trust this folder', 'Yes, I trust',
+                     'Is this a project', 'Do you approve', 'Allow external', 'Allow Claude to')
+_TERM_OPT_RE = re.compile(r'^\s*([❯›>]\s*)?(\d{1,2})[.)]\s+(\S.*?)\s*$')
+_TERM_FOOT_RE = re.compile(r'Esc to (cancel|exit)|Enter to (confirm|select)|arrow keys', re.I)
+_term_seen = {}       # 机位 id -> 已出卡（或已被用户静默）的提示签名：提示没变就不重复出卡
+_term_pending = {}    # 机位 id -> (签名, 时间)：刚替用户按了键，两秒后复查窗格
+
+
+def parse_terminal_prompt(text):
+    """在窗格末尾找交互式选择框。返回 None 或 dict(sig, block, options=[{n, label}])。"""
+    lines = [l.rstrip() for l in str(text or '').splitlines() if l.strip()][-30:]
+    end = next((i for i in range(len(lines) - 1, -1, -1) if _TERM_OPT_RE.match(lines[i])), None)
+    if end is None:
+        return None
+    start = end
+    while start > 0 and _TERM_OPT_RE.match(lines[start - 1]):
+        start -= 1
+    opts = [_TERM_OPT_RE.match(l) for l in lines[start:end + 1]]
+    if [int(m.group(2)) for m in opts] != list(range(1, len(opts) + 1)):
+        return None
+    # 取离选项最远的标题句：「Allow external CLAUDE.md file imports?」这类总标题在问句上面
+    heads = [i for i in range(start - 1, max(-1, start - 12), -1) if any(h in lines[i] for h in TERM_PROMPT_HEADS)]
+    if not heads:
+        return None
+    head = heads[-1]
+    footer = any(_TERM_FOOT_RE.search(l) for l in lines[end + 1:end + 3])
+    selected = any(m.group(1) for m in opts)
+    if not (footer or selected):
+        return None
+    block = lines[head:end + 3]
+    if len(block) > 10:
+        block = block[:1] + block[-9:]
+    sig = hashlib.sha1('\n'.join(re.sub(r'\s+', ' ', l) for l in block).encode()).hexdigest()[:12]
+    return dict(sig=sig, block=block, options=[dict(n=int(m.group(2)), label=m.group(3)[:60]) for m in opts])
+
+
+def terminal_prompts_now(conn, alive):
+    """{机位 id: 提示 + camera}：只看 running / idle 且窗格还活着的机位，只读。
+    信任框 / 导入框若已被 auto_confirm_dialogs 自动确认过，这里不再出卡（它们在屏幕上只是残影）。"""
+    found = {}
+    for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("running","idle")'):
+        if not c['pane'] or c['pane'] not in alive:
+            continue
+        p = parse_terminal_prompt(screen(c['pane']))
+        if not p:
+            continue
+        auto_done = (c['pane'], 'trust') in _dialog_done or (c['pane'], 'import') in _dialog_done
+        if auto_done and any(m in '\n'.join(p['block']) for m in (*TRUST_MARKERS, IMPORT_PROMPT)):
+            continue
+        found[c['id']] = dict(p, camera=c)
+    return found
+
+
+def terminal_card_meta(r):
+    return report_meta(r).get('terminal_prompt') or None
+
+
+def raise_terminal_card(conn, p):
+    """为一个终端选择框出一张「待你处理」卡：选项做成按钮，点哪个就把对应数字按进那个窗格。"""
+    c = p['camera']
+    title = camera_title(conn, c)
+    location = f'tmux 会话 {session_name()} · 窗口 {window_name(c)} · 窗格 {c["pane"]}'
+    text = (f'{title} 停在终端的选择框里，麻薯不替你选。点下面一个选项，麻薯会把对应的数字送进终端；'
+            f'也可以直接去终端按。\n\n' + '\n'.join(p['block']) + f'\n\n（{location}）')
+    options = [dict(text=f'{o["n"]}. {o["label"]}', key=str(o['n'])) for o in p['options']]
+    meta = dict(terminal_prompt=dict(camera_id=c['id'], pane=c['pane'], sig=p['sig'], location=location, options=options))
+    create_report(conn, 'ask', None, c['film_id'], c['seq_key'], text, summary=f'{title} 等终端确认',
+                  options=[o['text'] for o in options], holder='executive', need='executive', meta=meta,
+                  auto_supersede=False)
+    event(conn, c['film_id'], c['seq_key'], f'warn|「{c["name"]}」停在终端的选择框里，已在网页提醒')
+
+
+def terminal_prompt_tick(conn, alive):
+    """每拍看一次执行者 / 主脑的窗格：出现选择框就出一张卡（同一提示只出一次，静默后也不再出）；
+    提示没了或变了，旧卡自动结案；网页点了选项后两秒复查，没生效就提示并重新出卡。"""
+    now = time.time()
+    found = terminal_prompts_now(conn, alive)
+    held = set()
+    for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND meta LIKE "%terminal_prompt%"'):
+        tp = terminal_card_meta(r)
+        if not tp:
+            continue
+        cur = found.get(tp.get('camera_id'))
+        if cur and cur['sig'] == tp.get('sig') and (tp['camera_id'], tp['sig']) not in held:
+            held.add((tp['camera_id'], tp['sig']))
+            continue
+        close_report(conn, r['id'], '终端提示已消失（已在终端处理）' if not cur else '终端提示已变化，旧卡结案', 'system', status='closed')
+    for cid in list(_term_seen):
+        if cid not in found or found[cid]['sig'] != _term_seen[cid]:
+            _term_seen.pop(cid, None)
+    for cid, (sig, ts) in list(_term_pending.items()):
+        if now - ts < 2:
+            continue
+        _term_pending.pop(cid, None)
+        cur = found.get(cid)
+        if cur and cur['sig'] == sig:
+            c = cur['camera']
+            _term_seen.pop(cid, None)          # 下一拍按新的一张卡重新提醒
+            event(conn, c['film_id'], c['seq_key'], f'warn|「{c["name"]}」终端提示：按键未生效，请到终端看一眼')
+    for cid, p in found.items():
+        if _term_seen.get(cid) == p['sig'] or (cid, p['sig']) in held:
+            _term_seen[cid] = p['sig']
+            continue
+        _term_seen[cid] = p['sig']
+        raise_terminal_card(conn, p)
+
+
+def answer_terminal(conn, r, text):
+    """用户在网页点了终端选择框的一个选项：核对窗格还是同一个提示，再把对应数字送进去。"""
+    tp = terminal_card_meta(r)
+    want = str(text or '').strip()
+    opt = next((o for o in tp.get('options') or [] if o.get('text') == want), None)
+    if not opt:
+        raise ValueError('这个选项不在终端提示里了，刷新页面看看最新的卡片')
+    c = camera(conn, tp['camera_id'])
+    cur = None
+    if c and c['state'] in LIVE and c['pane'] and c['pane'] in alive_panes():
+        p = parse_terminal_prompt(screen(c['pane']))
+        cur = p if p and p['sig'] == tp['sig'] else None
+    if not cur:
+        close_report(conn, r['id'], '终端提示已变化或会话已结束，卡片结案', 'system', status='closed')
+        raise ValueError('终端提示已经变了或会话已结束，卡片已结案')
+    tmux('send-keys', '-t', c['pane'], opt['key'], check=False)
+    close_report(conn, r['id'], want, 'executive', status='answered')
+    add_route(conn, r['id'], action='answer', who='用户', level='executive', note=f'终端：{want}')
+    audit(conn, 'executive', 'terminal-answer', r['film_id'], r['seq_key'], f'#{r["id"]} {camera_title(conn, c)}：{want}'[:300])
+    _term_pending[c['id']] = (tp['sig'], time.time())
+    return report(conn, r['id'])
+
+
 OPENCODE_READY = ('ctrl+p commands', 'ctrl+p')
 
 
@@ -11178,6 +11313,7 @@ def _tick(conn, steps=None):
         steps['reap_lost'] = time.time() - s_cam
     _run('ensure_assistant', ensure_assistant, conn)
     _run('auto_confirm', auto_confirm_dialogs, conn)
+    _run('terminal_prompts', terminal_prompt_tick, conn, alive)     # #36：终端选择框 → 网页卡片
     _run('resume_prompts', resume_prompts, conn)
     _run('health_guard', health_guard, conn)
     _run('watch_stages', watch_stages, conn)
@@ -15261,6 +15397,8 @@ def cam_view_bg(conn, c, alive):
 
 def seq_status(crew, reports_open, data, executive_open, archived=False, waits=None):
     """(状态键, 直白说明)。会话状态：空闲 / 执行中 / 收尾后追加中 / 等结单审核 / 阻塞 / 待回复 / 待审批 / 等待后台任务 / 等会话回复 / 已完成 / 已归档。"""
+    if any(terminal_card_meta(r) for r in (reports_open or [])):
+        return 'terminal', '等终端确认'      # #36：终端选择框的卡优先于一般请示
     if executive_open:
         return 'sign', '等用户审批'
     if reports_open:
@@ -15415,6 +15553,9 @@ def seq_detail(status_key, status_label, crew, last, ro, exec_ro, data, waits=No
     detail, since = '', None
     if status_key == 'sign':
         detail, since = _report_detail(exec_ro, for_executive=True)
+    elif status_key == 'terminal':
+        tr = next((r for r in ro if terminal_card_meta(r)), None) or {}
+        detail, since = '终端卡在选择框里，点网页上的选项或去终端按', tr.get('created_at')
     elif status_key == 'asking':
         detail, since = _report_detail(ro, for_executive=False)
     elif status_key == 'queued':
@@ -16714,11 +16855,13 @@ def _record_state_probe(home, sha, run, limit, *, verdict=None, baseline=None, r
     return hist_baseline, warn
 
 
-def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None, baseline_sha=None, record=True):
+def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None, baseline_sha=None, record=True, warm=False):
     """状态接口测速（#69/#74/#75，发布门禁、mashu state-probe、check.sh 共用）：用 code_dir 的代码、真实数据的只读副本跑一次 status_data。
     副本只含 studio.db 的只读备份和几份小配置，放在 0700 临时目录，用完就删；项目工程按真实路径只读扫描。
     #74：超限时记 load average 和分段耗时，用同一份数据测线上版本作基线再复测一次，产出 verdict（新版独慢 / 新旧都慢），5s 线不放宽。
-    #75：每次测速记 sha、耗时、负载到 events(state-probe)，只在负载 < 核数、耗时 > 2s 且 > 基线 2 倍时打 WARN。"""
+    #75：每次测速记 sha、耗时、负载到 events(state-probe)，只在负载 < 核数、耗时 > 2s 且 > 基线 2 倍时打 WARN。
+    #53：新旧对照不能有冷缓存偏差——线上基线正式计时前先预热一次；warm=True（门禁复测）时目标版本也先预热一次再计时。
+    12-12 73ce6c5 误拦：首测拿到冷的 commit 缓存 6.5s，基线 1.5s，复测回落后门禁又整个重测一遍，那次又是冷缓存。"""
     import tempfile
     home = Path(home or HOME)
     code_dir = Path(code_dir)
@@ -16762,7 +16905,13 @@ def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None
             shutil.copy2(cache_src, ph / 'cache' / 'feature-git.json')
         copy_s = round(time.time() - t_copy, 3)
 
-        r1 = _run_probe_once(code_dir, ph, limit)
+        r1 = None
+        if warm:
+            wu = _run_probe_once(code_dir, ph, limit)       # 预热：只为让副本里的 git 缓存变热，耗时不计
+            if wu['status'] == 'error':
+                r1 = wu
+        if r1 is None:
+            r1 = _run_probe_once(code_dir, ph, limit)
         r1['phases']['copy'] = copy_s
         res.update(status=r1['status'], seconds=r1['seconds'], error=r1['error'],
                    load=r1['load'], load1=r1['load1'], ncpu=r1['ncpu'], phases=r1['phases'])
@@ -16777,6 +16926,7 @@ def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None
                 pass
             if not same_dir and (b_code / 'mashu' / 'studio.py').is_file():
                 b_sha = baseline_sha or git_head(b_code) or (read_runtime_meta().get('sha') or '')
+                _run_probe_once(b_code, ph, limit)           # 基线预热（不计时）；目标版本的首测已经把缓存写热了，对照两边才同在热缓存上
                 b1 = _run_probe_once(b_code, ph, limit)
                 r2 = _run_probe_once(code_dir, ph, limit)
                 res['baseline'] = dict(sha=b_sha[:12], status=b1['status'], seconds=b1['seconds'],
@@ -16898,13 +17048,22 @@ def _probe_gate(code_dir, target_sha, cur_sha=None):
     b_code = runtime_dir() if (cur_sha != target_sha and (runtime_dir() / 'mashu' / 'studio.py').is_file()) else None
     r = state_probe(code_dir, sha=target_sha, baseline_code=b_code, baseline_sha=cur_sha)
     auto_retest = None
-    if (r['status'] == 'slow' and str(r.get('verdict') or '').startswith('新旧都慢')
-            and (r.get('retest') or {}).get('status') == 'pass' and _release_load_enabled()):
-        w = release_load_wait()
-        if not w['ok']:
-            _release_defer(target_sha, w, '发布前测速（新旧都慢、复测已回落，等负载降下来）')
-        auto_retest = dict(first_seconds=r['seconds'], first_verdict=r.get('verdict'), waited=w['waited'])
-        r = dict(state_probe(code_dir, sha=target_sha, baseline_code=b_code, baseline_sha=cur_sha), auto_retest=auto_retest)
+    verdict = str(r.get('verdict') or '')
+    if r['status'] == 'slow' and verdict.startswith('新旧都慢') and (r.get('retest') or {}).get('status') == 'pass':
+        # 线上基线复测已回落（偶发波动）：基线自己是正常的，不看 load 阈值，直接复测一次新代码；
+        # 基线本身也慢（机器真忙）：先等负载降下来，等满了还高就推迟。
+        recovered = '复测已回落' in verdict
+        if not recovered and _release_load_enabled():
+            w = release_load_wait()
+            if not w['ok']:
+                _release_defer(target_sha, w, '发布前测速（新旧都慢、复测已回落，等负载降下来）')
+            waited = w['waited']
+        else:
+            waited = 0
+        auto_retest = dict(first_seconds=r['seconds'], first_verdict=verdict, waited=waited)
+        # 复测只一次，以它为准；warm=True 先预热再计时，避免又拿到冷的 commit 缓存（12-12 73ce6c5 误拦）
+        r = dict(state_probe(code_dir, sha=target_sha, baseline_code=b_code, baseline_sha=cur_sha, warm=True),
+                 auto_retest=auto_retest)
     if r['status'] in ('slow', 'error'):
         fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data {_probe_text(r)}'
              + (f'（已等负载降下来自动复测一次，首次 {auto_retest["first_seconds"]}s，复测仍超限）' if auto_retest else ''),

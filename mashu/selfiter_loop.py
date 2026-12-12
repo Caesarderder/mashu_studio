@@ -671,8 +671,19 @@ def fill_missing_routes(conn):
     return n
 
 
-def handled_by_brain(conn, since_ts):
-    """近一周主脑（不是用户）决定的条目：周卡末尾列给用户看，可推翻。"""
+USER_CARD_RE = re.compile(r'#\d{4,}')            # 卡号目前四位数；条目号、功能号都小于 1000
+USER_CARD_NEAR_RE = re.compile(r'用户[^#]{0,12}#\d{3,}|#\d{3,}[^#]{0,12}用户')
+
+
+def approved_by_user(x):
+    """这条是用户批了、主脑只是执行：note 里带用户卡号（#2571 这类），或决定人记录里带「用户」（不是用户自己点的那种）。"""
+    note = x.get('note') or ''
+    by = x.get('decided_by') or ''
+    return bool(USER_CARD_RE.search(note) or USER_CARD_NEAR_RE.search(note) or '用户' in by)
+
+
+def week_decided_by_others(conn, since_ts):
+    """近一周非用户本人点的、已结案的条目（不含并入别的条目的）。"""
     out = []
     for x in rows(conn, 'SELECT * FROM self_iterate_items WHERE status IN ("采纳","不采纳","已覆盖","过时") AND decided_by!="" '
                         'AND decided_by NOT LIKE "用户%" AND superseded_by IS NULL ORDER BY id'):     # 并入别的条目的不算「主脑处理」
@@ -680,6 +691,16 @@ def handled_by_brain(conn, since_ts):
         if t and t >= since_ts:
             out.append(x)
     return out
+
+
+def handled_by_brain(conn, since_ts):
+    """近一周主脑自己拍板的条目：周卡末尾列给用户看，可推翻。用户已批、主脑只是执行的不在这里，见 executed_for_user。"""
+    return [x for x in week_decided_by_others(conn, since_ts) if not approved_by_user(x)]
+
+
+def executed_for_user(conn, since_ts):
+    """近一周用户已批、主脑执行的条目：单独一类，不算主脑自己处理，也不进「可推翻」那一题。"""
+    return [x for x in week_decided_by_others(conn, since_ts) if approved_by_user(x)]
 
 
 def recommend_action(x):
@@ -716,8 +737,9 @@ def build_questions(conn, pending, handled, limit):
     return qs, ids
 
 
-def weekly_text(week, pending_n, shown, handled, backlog, subtraction_n):
-    lines = [f'本周自迭代（{week}）：{shown} 条要你定，每条已带推荐；主脑本周自己处理了 {len(handled)} 条。']
+def weekly_text(week, pending_n, shown, handled, backlog, subtraction_n, executed=()):
+    lines = [f'本周自迭代（{week}）：{shown} 条要你定，每条已带推荐；主脑本周自己处理了 {len(handled)} 条'
+             + (f'，另有 {len(executed)} 条是你批过、主脑照办的。' if executed else '。')]
     if backlog:
         lines.append(f'另有 {backlog} 条留在待定里，按「复发 > 优先级 > 先来先到」排队，下周接着问。')
     if subtraction_n:
@@ -729,6 +751,13 @@ def weekly_text(week, pending_n, shown, handled, backlog, subtraction_n):
                          + (f'（{si().short(x["note"], 40)}）' if x.get('note') else ''))
         if len(handled) > 15:
             lines.append(f'- …另 {len(handled) - 15} 条')
+    if executed:
+        lines.append('\n用户已批，主脑执行（不算主脑自己拍板，不用复核）：')
+        for x in executed[:15]:
+            lines.append(f'- #{x["id"]} {x["status"]}：{si().short(strip_recur_prefix(x["title"]), 50)}'
+                         + (f'（{si().short(x["note"], 40)}）' if x.get('note') else ''))
+        if len(executed) > 15:
+            lines.append(f'- …另 {len(executed) - 15} 条')
     return '\n'.join(lines)
 
 
@@ -748,17 +777,18 @@ def make_weekly(conn, now=None, force=False, dry=False):
                          'AND (card_id IS NULL OR card_id=0) ORDER BY id')
     pending.sort(key=lambda x: (-int(x.get('recur_count') or 0), _prio_rank(x.get('priority')), x['id']))
     handled = handled_by_brain(conn, now.timestamp() - 7 * 86400)
+    executed = executed_for_user(conn, now.timestamp() - 7 * 86400)
     limit = max(2, int(cfg('self_iterate_weekly_max_questions') or 4))
     qs, ids = build_questions(conn, pending, handled, limit)
     if not qs:
         return None
     shown = [i for i in ids if i]
     backlog = len(pending) - len(shown)
-    text = weekly_text(week, len(pending), len(shown), handled, backlog, len([i for i in shown if (one(conn, 'SELECT source FROM self_iterate_items WHERE id=?', i) or {}).get('source') == '减法']))
+    text = weekly_text(week, len(pending), len(shown), handled, backlog, len([i for i in shown if (one(conn, 'SELECT source FROM self_iterate_items WHERE id=?', i) or {}).get('source') == '减法']), executed)
     recs = {str(i): q['recommend'] for i, q in zip(ids, qs) if i}
-    meta = dict(selfiter_weekly=dict(week=week, items=ids, handled=[x['id'] for x in handled], recs=recs, applied=False))
+    meta = dict(selfiter_weekly=dict(week=week, items=ids, handled=[x['id'] for x in handled], executed=[x['id'] for x in executed], recs=recs, applied=False))
     if dry:
-        return dict(report=None, text=text, questions=qs, items=shown, handled=[x['id'] for x in handled], week=week)
+        return dict(report=None, text=text, questions=qs, items=shown, handled=[x['id'] for x in handled], executed=[x['id'] for x in executed], week=week)
     multi = hasattr(studio, 'check_questions')
     if multi:
         meta['questions'] = [dict(header=q['header'], question=q['question'], options=q['options'], recommend=q['recommend']) for q in qs]
@@ -776,8 +806,8 @@ def make_weekly(conn, now=None, force=False, dry=False):
         conn.execute('UPDATE self_iterate_items SET card_id=? WHERE id=?', (r['id'], i))
     conn.commit()
     studio.meta_set(conn, 'selfiter_weekly_week', week)
-    studio.log_event(conn, 'selfiter-weekly', week=week, report=r['id'], items=shown, handled=len(handled))
-    return dict(report=r, text=text, questions=qs, items=shown, handled=[x['id'] for x in handled], week=week)
+    studio.log_event(conn, 'selfiter-weekly', week=week, report=r['id'], items=shown, handled=len(handled), executed=len(executed))
+    return dict(report=r, text=text, questions=qs, items=shown, handled=[x['id'] for x in handled], executed=[x['id'] for x in executed], week=week)
 
 
 def weekly_tick(conn, now=None):
