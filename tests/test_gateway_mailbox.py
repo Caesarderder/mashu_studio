@@ -611,11 +611,15 @@ class SecurityReviewTest(MailTestBase):
             self.assertFalse(res['ok'], m['msg_id'])
             self.assertEqual(res['code'], 'bad_request')
         self.assertEqual(self.env.lt.call(self.env.gw.mail_queued, d3.id), 0)
-        # 正文和地址都在上限内，整条也不能超 MAIL_MAX_ITEM；拉取按总字节分批
+        # 整条也不能超 MAIL_MAX_ITEM（正文在上限内、地址合法）
+        big = {'msg_id': 'mtest-big-0005', 'type': 'ask', 'to': 'dev:d3/ro', 'from_addr': 'dev:d1/alpha',
+               'body': '\x01' * (gwapp.MAIL_MAX_BODY - 10)}          # 控制字符转义后约 6 倍
+        self.assertEqual(self.env.lt.call(self.env.gw.mail_put, t, big)['code'], 'too_large')
+        # 拉取按总字节分批：把每批上限调到约 10 条的量，20 条要分批、每批不超上限
         self.env.gw.mail_rate = 10_000
         d3.stop()
         body = 'x' * (gwapp.MAIL_MAX_BODY - 10)
-        n = 80                                   # 80 × 32KB ≈ 2.5MB > 一批 2MB
+        n = 20
         for i in range(n):
             res = self.env.lt.call(self.env.gw.mail_put, t, {'msg_id': f'mtest-bulk-{i:04d}', 'type': 'ask',
                                                               'to': 'dev:d3/ro', 'from_addr': 'dev:d1/alpha', 'body': body})
@@ -623,14 +627,39 @@ class SecurityReviewTest(MailTestBase):
 
         class T:
             device = {'id': d3.id}
-        first = self.env.lt.call(self.env.gw.mail_pull, T, 0)
-        size = len(json.dumps(first, ensure_ascii=False).encode())
-        self.assertTrue(first.get('more'))
-        self.assertLessEqual(size, gwapp.MAIL_PULL_MAX_BYTES + 64 * 1024)
-        self.assertLess(len(first['items']), n)
-        d3.start()                               # connector 按 more 接着拉，全部收到
-        self.wait_inbox(d3, n, timeout=30)
-        self.assertEqual(self.env.lt.call(self.env.gw.mail_queued, d3.id), 0)
+        cap = 10 * (gwapp.MAIL_MAX_BODY + 1024)
+        with mock.patch.object(gwapp, 'MAIL_PULL_MAX_BYTES', cap):
+            first = self.env.lt.call(self.env.gw.mail_pull, T, 0)
+            self.assertTrue(first.get('more'))
+            self.assertLess(len(first['items']), gwapp.MAIL_PULL_LIMIT)       # 是字节上限截的，不是条数上限
+            self.assertLessEqual(sum(len(json.dumps({k: v for k, v in it.items() if k not in ('seq', 'expires')},
+                                                    ensure_ascii=False).encode()) for it in first['items']), cap)
+            d3.start()                           # connector 按 more 接着拉，全部收到
+            self.wait_inbox(d3, n, timeout=30)
+            # 收件箱存好后 connector 才发 ack：等网关处理完最后一批 ack，不能收齐就立刻断言（整套跑时的竞态）
+            self.assertTrue(self.env.wait(lambda: self.env.lt.call(self.env.gw.mail_queued, d3.id) == 0, 15),
+                            self.env.lt.call(self.env.gw.mail_queued, d3.id))
+
+    def test_1b_rate_limit_state_is_per_gateway_instance(self):
+        """限速计数只挂在网关实例上：新网关（每个用例 setUp 新建、或网关重启）从零开始，不跨用例累加。"""
+        from gateway import app as gwapp
+        self.assertEqual(self.env.gw._mail_rate, {})
+        self.assertEqual(self.env.gw.mail_rate, gwapp.MAIL_RATE)
+        d1, d2 = self.two_accounts()
+        d2.stop()
+        t1 = self.env.tunnel(d1)
+
+        def put(gw, i):
+            return self.env.lt.call(gw.mail_put, t1, {'msg_id': f'mtest-iso-{i:04d}', 'type': 'ask', 'to': 'dev:d2/proj',
+                                                      'from_addr': 'dev:d1/alpha', 'body': 'hi'})
+        res = [put(self.env.gw, i) for i in range(gwapp.MAIL_RATE + 1)]
+        self.assertTrue(all(r['ok'] for r in res[:-1]))
+        self.assertEqual(res[-1]['code'], 'rate_limited')
+        # 同一个库上新建一个网关实例（相当于下一个用例 / 重启）：计数从零开始
+        fresh = self.env.lt.call(Gateway, self.env.cfg, store=self.env.store, clock=self.env.clock)
+        self.assertEqual(fresh._mail_rate, {})
+        self.assertTrue(put(fresh, 999)['ok'])
+        self.assertIsNot(fresh._mail_rate, self.env.gw._mail_rate)
 
     def test_2_fence_end_marker_escape_and_self_claimed_role(self):
         tag = mailbox.fence_tag()
