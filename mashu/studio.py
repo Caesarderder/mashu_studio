@@ -32,6 +32,7 @@ import random
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -39,6 +40,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import uuid
 
 sys.modules.setdefault('studio', sys.modules[__name__])   # 以脚本运行时，让 selfiter 里的 import studio 拿到同一个模块
@@ -129,7 +131,7 @@ DEFAULTS = dict(
     disk_warn_gb=15,               # 低于它：给主脑发一条通报（每档每天一次），列出可清理目录
     disk_critical_gb=5,            # 低于它：暂停拉起新会话、提醒在跑的执行者别写大文件、清理白名单目录
     disk_cleanup_whitelist=['browser/*-shots'],   # 相对 state/ 的 glob；命中的目录/文件超过 disk_frames_max_days 天才删（录屏帧、截图）。不在白名单里的一律不删
-    disk_temp_prefixes=['mashu-state-probe-', 'mashu-release-check-', 'mashu-check-gemini.', 'mashu-rt-test-'],   # 系统临时目录里麻薯自己建的目录前缀，超过 1 小时才删
+    disk_temp_prefixes=['mashu-state-probe-', 'mashu-release-check-', 'mashu-check-gemini.', 'mashu-rt-test-'],   # 系统临时目录里麻薯自己建的目录前缀，整棵树最新的文件放了 3 小时才删
     disk_frames_max_days=7,
     launch_fail_incident_ticks=3,  # #53 拉起会话时同一个错误（如 tmux「no space for new pane」）连续这么多拍，声明事故通知主脑
     digest_times=['09:00', '18:00'],
@@ -9767,7 +9769,7 @@ _acct_full_noted = set()
 #   < disk_critical_gb（5）：暂停拉起新会话（已在跑的不受影响）、提醒在跑的执行者别写大文件、自动清理白名单目录；
 #   回到 warn 线以上：自动放开拉起。
 # 清理只碰白名单：disk_cleanup_whitelist（state/ 下的 glob，超过 disk_frames_max_days 天）、系统临时目录里麻薯自己建的
-# disk_temp_prefixes 目录（超过 1 小时）、已结单且已合回的功能 worktree（交给 worktree_tick，只删干净的）。不在白名单里的不删。
+# disk_temp_prefixes 目录（整棵树最新的文件放了 3 小时）、已结单且已合回的功能 worktree（交给 worktree_tick，只删干净的）。不在白名单里的不删。
 _DISK = dict(at=0.0)
 _DISK_HOOKS = dict(usage=None, tmpdirs=None)          # 测试注入：假 disk_usage、假临时目录
 GIB = 1024 ** 3
@@ -9801,46 +9803,78 @@ def disk_launch_paused(conn):
     return meta_get(conn, 'disk:tier') == 'critical'
 
 
-def _tree_bytes(path):
-    total = 0
+DISK_SCAN_BUDGET = 3.0          # 秒：磁盘检查里统计目录大小的总预算（调度 tick 里跑，不能陪整个 state/ 遍历）
+
+
+def _tree_stats(path, deadline=None):
+    """(总字节, 树里最新的 mtime, 是否统计完)。超过 deadline（time.time() 刻度）就停，返回已统计的部分和 False。"""
+    total, newest, done = 0, 0.0, True
     try:
         st = os.lstat(path)
+        newest = st.st_mtime
         if not stat.S_ISDIR(st.st_mode):
-            return st.st_size
+            return st.st_size, newest, True
         for root, dirs, files in os.walk(path, followlinks=False):
+            if deadline is not None and time.time() > deadline:
+                return total, newest, False
             for n in files + dirs:
                 try:
-                    total += os.lstat(os.path.join(root, n)).st_size
+                    ls = os.lstat(os.path.join(root, n))
+                    total += ls.st_size
+                    newest = max(newest, ls.st_mtime)
                 except OSError:
                     pass
     except OSError:
         pass
-    return total
+    return total, newest, done
+
+
+def _tree_bytes(path, deadline=None):
+    return _tree_stats(path, deadline)[0]
 
 
 def _fmt_bytes(n):
     return f'{n / GIB:.1f} GB' if n >= GIB else f'{n / 1024 ** 2:.0f} MB'
 
 
-def disk_cleanup_candidates(now=None):
-    """白名单里可以清理的东西：[{path, bytes, kind, age_days}]。只列不删。"""
+DISK_PROTECTED_TOP = ('worktrees', 'runtime', 'films', 'accounts', 'backup', 'handoff', 'plans', 'self-iterate', 'uploads',
+                      'codex-home', 'skill-host')       # 白名单再怎么写也不许碰的 state/ 一级目录
+DISK_TEMP_MIN_AGE = 3 * 3600                             # 临时目录整棵树最新的文件也要放了这么久才删（门禁排队等锁时 worktree 可能一直没写）
+
+
+def _whitelist_pattern_ok(pat):
+    """state/ 下的相对 glob，必须是「<确定的一级目录>/<…>」：不许绝对路径、.. 、**、一级目录带通配（*、worktrees/* 这类
+    写法一删就是整个 state）、碰受保护的一级目录，也不许最后一段是裸的 *。"""
+    pat = str(pat or '').strip()
+    if not pat or pat.startswith('/') or '..' in Path(pat).parts or '**' in pat:
+        return False
+    parts = Path(pat).parts
+    if len(parts) < 2 or any(ch in parts[0] for ch in '*?['):
+        return False
+    if parts[0] in DISK_PROTECTED_TOP or parts[-1] in ('*', '?'):
+        return False
+    return True
+
+
+def disk_cleanup_candidates(now=None, deadline=None):
+    """白名单里可以清理的东西：[{path, bytes, kind, age_days}]。只列不删。deadline 内统计不完的大小按已统计的算。"""
     now = now or time.time()
     out = []
     home = HOME.resolve()
     max_age = float(cfg('disk_frames_max_days') or 7) * 86400
     for pat in cfg('disk_cleanup_whitelist') or []:
-        pat = str(pat).strip()
-        if not pat or pat.startswith('/') or '..' in Path(pat).parts:
-            continue                                       # 只认 state/ 下的相对 glob，不许跳出去
-        for p in sorted(home.glob(pat)):
+        if not _whitelist_pattern_ok(pat):
+            continue                                       # 只认 state/ 下「一级目录/…」的相对 glob，不许跳出去、不许通配整个目录
+        for p in sorted(home.glob(str(pat).strip())):
             try:
-                if p.is_symlink() or home not in p.resolve().parents:
+                rp = p.resolve()
+                if p.is_symlink() or home not in rp.parents or rp.parent == home or rp.parts[len(home.parts)] in DISK_PROTECTED_TOP:
                     continue
                 age = now - p.lstat().st_mtime
             except OSError:
                 continue
             if age >= max_age:
-                out.append(dict(path=str(p), bytes=_tree_bytes(p), kind='白名单目录', age_days=round(age / 86400, 1)))
+                out.append(dict(path=str(p), bytes=_tree_bytes(p, deadline), kind='白名单目录', age_days=round(age / 86400, 1)))
     tmpdirs = _DISK_HOOKS['tmpdirs'] or sorted({str(Path(tempfile.gettempdir()).resolve()), '/tmp', '/private/tmp'})
     seen = set()
     for d in tmpdirs:
@@ -9852,12 +9886,15 @@ def disk_cleanup_candidates(now=None):
                     rp = p.resolve()
                     if p.is_symlink() or not p.is_dir() or str(rp) in seen:
                         continue
-                    age = now - p.lstat().st_mtime
                 except OSError:
                     continue
-                if age >= 3600:
+                size, newest, done = _tree_stats(p, deadline)
+                if not done:
+                    continue                               # 统计预算用完、没看全：宁可不删
+                age = now - newest                         # 按整棵树里最新的文件算，顶层目录的 mtime 不代表里面没人在写
+                if age >= DISK_TEMP_MIN_AGE:
                     seen.add(str(rp))
-                    out.append(dict(path=str(p), bytes=_tree_bytes(p), kind='麻薯临时目录', age_days=round(age / 86400, 2)))
+                    out.append(dict(path=str(p), bytes=size, kind='麻薯临时目录', age_days=round(age / 86400, 2)))
     return out
 
 
@@ -9883,14 +9920,26 @@ def disk_cleanup(conn, candidates=None):
     return dict(freed=freed, removed=removed, errors=errors)
 
 
-def _disk_big_dirs(top=5):
-    items = []
+def _disk_big_dirs(top=5, timeout=DISK_SCAN_BUDGET):
+    """state/ 下最大的几个一级目录。用 du（在调度 tick 的锁里跑，不能用 Python 遍历整个 state/）：
+    限时 timeout 秒，超时就杀 du，用已经出来的部分，返回 [(字节, 名字)]。"""
     try:
-        for p in HOME.iterdir():
-            if p.is_dir() and not p.is_symlink():
-                items.append((_tree_bytes(p), p.name))
+        names = [p.name for p in HOME.iterdir() if p.is_dir() and not p.is_symlink()]
     except OSError:
-        pass
+        return []
+    if not names:
+        return []
+    proc = subprocess.Popen(['du', '-sk', *names], cwd=str(HOME), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        out, _ = proc.communicate()
+    items = []
+    for line in (out or '').splitlines():
+        kb, _, name = line.partition('\t')
+        if kb.strip().isdigit() and name:
+            items.append((int(kb) * 1024, name.strip()))
     return sorted(items, reverse=True)[:top]
 
 
@@ -9914,7 +9963,7 @@ def disk_guard_tick(conn, now=None):
                      f'[系统] 磁盘余量恢复到 {free:.1f} GB（高于 {cfg("disk_warn_gb")} GB），已放开拉起新会话。', target='assistant')
         return tier
     today = datetime.date.today().isoformat()
-    cands = disk_cleanup_candidates(now)
+    cands = disk_cleanup_candidates(now, deadline=time.time() + DISK_SCAN_BUDGET)
     first_today = meta_get(conn, f'disk:warned:{tier}') != today
     cleaned = None
     if tier == 'critical':
@@ -9963,23 +10012,48 @@ _LAUNCH_FAIL = dict(sig='', streak=0, last_tick=-10, declared=False, names=[])
 _SHELLS = ('zsh', 'bash', 'sh', 'fish', 'dash')
 
 
+def _proc_children():
+    """{父进程号: [子进程号]}，一次 ps 看全机。查不到返回 None（调用方按「不确定 = 有子进程」处理，宁可不杀）。"""
+    try:
+        r = subprocess.run(['ps', '-axo', 'pid=,ppid='], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if r.returncode != 0:
+        return None
+    kids = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            kids.setdefault(int(parts[1]), []).append(int(parts[0]))
+    return kids
+
+
 def orphan_panes_scan(conn):
-    """每拍扫一次，更新孤儿计数；返回本拍的孤儿窗格号列表。查不到 tmux 返回 []（不动计数）。"""
+    """每拍扫一次，更新孤儿计数；返回本拍的孤儿窗格号列表。查不到 tmux 返回 []（不动计数）。
+    孤儿要同时满足：调度器自己建的窗格（带 @mashu_title 标记，用户手开的不算）、没有会话认领、
+    已死，或者窗格进程下面确实没有任何子进程（只看 pane_pid 的进程树：claude 都挂在 /bin/sh launch 脚本下面，
+    pane_current_command 看到的永远是 shell，不能当依据）。"""
     if not tmux_alive():
         return []
     out = tmux('list-panes', '-s', '-t', session_name(), '-F',
-               '#{pane_id}\t#{pane_dead}\t#{pane_current_command}\t#{window_name}', check=False)
+               '#{pane_id}\t#{pane_dead}\t#{pane_current_command}\t#{window_name}\t#{pane_pid}\t#{@mashu_title}', check=False)
     owned = {r['pane'] for r in rows(conn, 'SELECT pane FROM cameras WHERE state IN ("queued","running","idle") AND pane IS NOT NULL')}
+    kids = None
     now_orphans = []
     for line in out.splitlines():
         parts = line.split('\t')
-        if len(parts) != 4:
+        if len(parts) != 6:
             continue
-        pid, dead, cmd, wname = parts
-        if pid in owned or wname in ('office', 'desk'):
+        pid, dead, cmd, wname, ppid, title = parts
+        if pid in owned or wname in ('office', 'desk') or not title.strip():
             continue
-        if dead == '1' or cmd in _SHELLS:
+        if dead == '1':
             now_orphans.append(pid)
+        elif cmd in _SHELLS and ppid.isdigit():
+            if kids is None:
+                kids = _proc_children()
+            if kids is not None and not kids.get(int(ppid)):
+                now_orphans.append(pid)
     for pid in list(_ORPHAN_SEEN):
         if pid not in now_orphans:
             del _ORPHAN_SEEN[pid]
@@ -9991,7 +10065,11 @@ def orphan_panes_scan(conn):
 def reap_confirmed_orphans(conn):
     """回收连续 ≥2 拍确认过的孤儿窗格，返回回收的窗格号。"""
     done = []
+    owned = {r['pane'] for r in rows(conn, 'SELECT pane FROM cameras WHERE state IN ("queued","running","idle") AND pane IS NOT NULL')}
     for pid, n in list(_ORPHAN_SEEN.items()):
+        if pid in owned:                                  # 两拍之间被认领了（刚交接 / 刚拉起）：不杀，计数作废
+            _ORPHAN_SEEN.pop(pid, None)
+            continue
         if n >= 2:
             tmux('kill-pane', '-t', pid, check=False)
             done.append(pid)
@@ -16231,6 +16309,68 @@ def _temp_worktree(repo, target_sha):
         _git_output(repo, 'worktree', 'prune')
 
 
+CHECK_QUEUE_MAX_SECONDS = 3600     # 排队等全机测试锁最多等这么久，再久就当「检查没排上」报失败（不算检查超时）
+
+
+class CheckScriptTimeout(Exception):
+    def __init__(self, kind, seconds, stdout='', stderr=''):
+        super().__init__(kind)
+        self.kind, self.seconds, self.stdout, self.stderr = kind, seconds, stdout, stderr
+
+
+def _kill_group(proc):
+    """整个进程组一起杀（check.sh → testlock → nice → bash → python 单测子进程都在这个组里）：先 TERM，5 秒后 KILL。"""
+    for sig, wait in ((signal.SIGTERM, 5), (signal.SIGKILL, 5)):
+        try:
+            os.killpg(proc.pid, sig)
+        except (ProcessLookupError, PermissionError, OSError):
+            break
+        try:
+            proc.wait(wait)
+            break
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def run_check_script(check_sh, cwd, env, timeout_s, queue_max_s=CHECK_QUEUE_MAX_SECONDS, started_file=None):
+    """跑 check.sh：超时只从拿到全机测试锁之后开始算（testlock.acquire 拿到锁、或锁已由上层持有时写 MASHU_CHECK_STARTED_FILE），
+    排队等别人的全量不算检查慢；排队超过 queue_max_s 单独报「没排上」。超时杀整个进程组，不留还在跑的单测。
+    返回 (returncode, stdout, stderr)；超时抛 CheckScriptTimeout(kind='run'|'queue')。"""
+    started_file = Path(started_file or (Path(cwd).parent / f'check-started-{os.getpid()}'))
+    try:
+        started_file.unlink()
+    except OSError:
+        pass
+    env = dict(env, MASHU_CHECK_STARTED_FILE=str(started_file))
+    t0 = time.time()
+    proc = subprocess.Popen(['bash', str(check_sh)], cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    run_from = None
+    try:
+        while True:
+            now = time.time()
+            if run_from is None and started_file.exists():
+                run_from = now
+            limit = (run_from + timeout_s) if run_from else (t0 + queue_max_s)
+            left = limit - now
+            if left <= 0:
+                _kill_group(proc)
+                out, err = proc.communicate()
+                raise CheckScriptTimeout('run' if run_from else 'queue', timeout_s if run_from else queue_max_s, out or '', err or '')
+            try:
+                out, err = proc.communicate(timeout=min(1.0, left))
+                return proc.returncode, out or '', err or ''
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if proc.poll() is None:
+            _kill_group(proc)
+        try:
+            started_file.unlink()
+        except OSError:
+            pass
+
+
 def _run_release_check(repo, target_sha, cur_sha=None):
     """完整检查（mashu release）：目标提交的 .mashu/check.sh（单测 + 知识地图）+ 状态接口测速。"""
     with _temp_worktree(repo, target_sha) as wt:
@@ -16245,14 +16385,15 @@ def _run_release_check(repo, target_sha, cur_sha=None):
             env['MASHU_GEMINI_HOME'] = str(wt.parent / 'gemini-cli')
             timeout_s = max(60, int(cfg('check_timeout_minutes') * 60))
             try:
-                proc = subprocess.run(['bash', str(check_sh)], cwd=str(wt), env=env,
-                                      capture_output=True, text=True, timeout=timeout_s)
-            except subprocess.TimeoutExpired as exc:
-                out = '\n'.join(x if isinstance(x, str) else (x or b'').decode('utf-8', 'replace')
-                                for x in (exc.stdout, exc.stderr)).strip()
-                msg, fails, log, tail = release_fail_detail(target_sha, out, f'发布前检查超时（{target_sha[:7]}，超过 {timeout_s}s）')
-                fail('check_failed', msg, fix='修复耗时或卡住的检查项并提交后再试', exit_code=EXIT_RULE,
-                     data={'sha': target_sha, 'check_output': tail, 'failures': fails, 'log_path': log, 'returncode': -1})
+                rc, c_out, c_err = run_check_script(check_sh, wt, env, timeout_s, started_file=wt.parent / 'check-started')
+            except CheckScriptTimeout as exc:
+                out = '\n'.join(x for x in (exc.stdout, exc.stderr) if x).strip()
+                what = (f'发布前检查超时（{target_sha[:7]}，拿到测试锁后超过 {timeout_s}s）' if exc.kind == 'run'
+                        else f'发布前检查没排上（{target_sha[:7]}，排队等全机测试锁超过 {int(exc.seconds)}s，前面有人在跑全量）')
+                msg, fails, log, tail = release_fail_detail(target_sha, out, what)
+                fail('check_failed', msg, fix='修复耗时或卡住的检查项并提交后再试' if exc.kind == 'run' else '等前面的全量跑完再重试（bin/mashu-dev test 排队时会打印前面是谁）',
+                     exit_code=EXIT_RULE, data={'sha': target_sha, 'check_output': tail, 'failures': fails, 'log_path': log, 'returncode': -1})
+            proc = types.SimpleNamespace(returncode=rc, stdout=c_out, stderr=c_err)
             combined = '\n'.join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x).strip()
             if proc.returncode != 0:
                 msg, fails, log, tail = release_fail_detail(target_sha, combined or f'退出码 {proc.returncode}',
@@ -16613,20 +16754,30 @@ REPEAT_SAME_RESTART_SECONDS = 600     # #110：同版本 10 分钟内重复重�
 INTENT_HEAD_KEY = 'intent_head'       # #110 第 1 条：已经请主脑发布过的 main HEAD（同一个 HEAD 只请一次）
 
 
-def _set_runtime_meta(**kv):
-    """只改 runtime.json 里的几个字段（不影响快照、健康版本和隔离清单）；和发布共用 .release.lock 做读改写。"""
+def _runtime_meta_update(kv, block=True):
+    """读改写 runtime.json 的几个字段，和发布共用 .release.lock。block=False 时拿不到锁立刻返回 False（调度 tick 用，
+    发布门禁一跑几十分钟都握着这把锁，tick 不能陪它等）。"""
     try:
         HOME.mkdir(parents=True, exist_ok=True)
         with open(HOME / '.release.lock', 'a') as lf:
-            fcntl.flock(lf, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(lf, fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))
+            except BlockingIOError:
+                return False
             try:
                 meta = dict(read_runtime_meta())
                 meta.update(kv)
                 write_runtime_meta(meta)
             finally:
                 fcntl.flock(lf, fcntl.LOCK_UN)
+        return True
     except OSError:
-        pass
+        return False
+
+
+def _set_runtime_meta(**kv):
+    """只改 runtime.json 里的几个字段（不影响快照、健康版本和隔离清单）；和发布共用 .release.lock 做读改写。"""
+    _runtime_meta_update(kv, block=True)
 
 
 def live_sessions(conn):
@@ -17091,23 +17242,29 @@ RELEASE_DEFERRED_TTL = 3 * 3600                # 推迟的请求超过这么久�
 
 
 def _note_release_deferred(conn, exc, kw):
-    """负载高推迟发布：记 release-deferred（info），把请求（目标 sha、发起人、原因）存进 runtime.json，
-    已经自动重试过一次的不再安排（retried 沿用），发布请求卡原样保留。"""
+    """负载高推迟发布：记 release-deferred（info），把请求（目标 sha、发起人、原因）存进 runtime.json，发布请求卡原样保留。
+    同一个 sha 已经自动重试过（且记录没过期）的，retried 和原始时间沿用：重试进程再次被推迟也不会再安排第二次重试。"""
     d = exc.data if isinstance(exc.data, dict) else {}
     sha = d.get('sha') or ''
     prev = read_runtime_meta().get(RELEASE_DEFERRED_KEY) or {}
-    retried = bool(prev.get('retried')) and prev.get('sha') == sha
+    same = isinstance(prev, dict) and prev.get('sha') == sha and time.time() - float(prev.get('at') or 0) <= RELEASE_DEFERRED_TTL
+    retried = bool(same and prev.get('retried'))
     log_event(conn, 'release-deferred', level='info', sha=sha, step=d.get('step'), load=d.get('load'), ncpu=d.get('ncpu'),
               limit=d.get('limit'), waited=d.get('waited'), retried=retried, actor=kw.get('actor'))
     if sha:
-        _set_runtime_meta(**{RELEASE_DEFERRED_KEY: dict(
-            sha=sha, at=time.time(), actor=kw.get('actor') or '', reason=kw.get('reason') or '', retried=retried)})
+        rec = dict(sha=sha, at=float(prev['at']) if retried else time.time(), actor=kw.get('actor') or '',
+                   reason=kw.get('reason') or '', retried=retried)
+        if retried and prev.get('retry_at'):
+            rec['retry_at'] = prev['retry_at']
+        _set_runtime_meta(**{RELEASE_DEFERRED_KEY: rec})
 
 
 def release_deferred_tick(conn, now=None):
     """#53：因负载高推迟的发布，负载降下来（不超过 核数 × release_load_factor）后自动重试**一次**：
     用同一个目标 sha 起一个脱离的 `release` 进程（走完整门禁，失败照常记；再次推迟不会再自动重试）。
-    请求超过 3 小时、线上已是该版本、该版本已被隔离，都直接作废。返回 'retry' / 'dropped' / None。"""
+    请求超过 3 小时、线上已是该版本、该版本已被隔离，才作废记录；已重试过的记录一直保留到那时（这样重试再被推迟时
+    retried 不会被重置成 False）。tick 只用非阻塞方式写 runtime.json：重试进程在整个门禁期间都握着 .release.lock，
+    拿不到就留到下一拍，绝不让调度陪着等。返回 'retry' / 'dropped' / None。"""
     now = now or time.time()
     meta = read_runtime_meta()
     dfr = meta.get(RELEASE_DEFERRED_KEY)
@@ -17115,16 +17272,20 @@ def release_deferred_tick(conn, now=None):
         return None
     sha = dfr['sha']
     live = _live_runtime_sha()
-    if (now - float(dfr.get('at') or 0) > RELEASE_DEFERRED_TTL or dfr.get('retried')
+    if (now - float(dfr.get('at') or 0) > RELEASE_DEFERRED_TTL
             or (live and _sha_matches_target(sha, live)) or quarantined(sha, meta)):
-        _set_runtime_meta(**{RELEASE_DEFERRED_KEY: None})
+        if not _runtime_meta_update({RELEASE_DEFERRED_KEY: None}, block=False):
+            return None
         log_event(conn, 'release-deferred-drop', level='info', sha=sha, retried=bool(dfr.get('retried')))
         return 'dropped'
+    if dfr.get('retried'):
+        return None
     l1, _, _, ncpu = (_RELEASE_HOOKS['load'] or _system_load)()
     factor = float(cfg('release_load_factor') or 0)
     if l1 is not None and factor > 0 and l1 > (ncpu or 1) * factor:
         return None
-    _set_runtime_meta(**{RELEASE_DEFERRED_KEY: dict(dfr, retried=True, retry_at=now)})     # 先记再起：只会重试一次
+    if not _runtime_meta_update({RELEASE_DEFERRED_KEY: dict(dfr, retried=True, retry_at=now)}, block=False):   # 先记再起：只会重试一次
+        return None
     reason = f'负载降下来后自动重试（{sha[:7]} 因负载高推迟，发起人 {dfr.get("actor") or "未知"}）'
     spawn = _RELEASE_HOOKS['spawn'] or _spawn_release_retry
     spawn(sha, reason)

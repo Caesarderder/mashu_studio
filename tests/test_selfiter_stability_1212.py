@@ -5,10 +5,12 @@
 """
 import collections
 import datetime
+import fcntl
 import json
 import os
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -194,10 +196,10 @@ class ReleaseDeferTest(StableRuntimeBase, HooksMixin):
         self.assertEqual(studio.release_deferred_tick(self.conn), 'retry')
         self.assertEqual(spawned[0][0], v2)
         self.assertIn('负载降下来后自动重试', spawned[0][1])
-        # 不会第二次重试
-        self.assertEqual(studio.release_deferred_tick(self.conn), 'dropped')
+        # 不会第二次重试；记录保留（retried=True），好让重试再被推迟时不被重置
+        self.assertIsNone(studio.release_deferred_tick(self.conn))
         self.assertEqual(len(spawned), 1)
-        self.assertNotIn(studio.RELEASE_DEFERRED_KEY, {k for k, v in studio.read_runtime_meta().items() if v})
+        self.assertTrue(studio.read_runtime_meta()[studio.RELEASE_DEFERRED_KEY]['retried'])
 
     def test_deferred_again_after_retry_is_not_retried_again(self):
         v2 = self._new_commit()
@@ -211,8 +213,64 @@ class ReleaseDeferTest(StableRuntimeBase, HooksMixin):
         with self.assertRaises(studio.MashuError):                 # 重试时又碰上高负载
             studio.release_logged(self.conn, actor='executive', entry='cli', sha=v2, restart=False)
         self.assertTrue(studio.read_runtime_meta()[studio.RELEASE_DEFERRED_KEY]['retried'])
-        self._hooks(load=load_seq([3]))
-        self.assertEqual(studio.release_deferred_tick(self.conn), 'dropped')
+        self._hooks(load=load_seq([3]), spawn=lambda *a: self.fail('已重试过一次，不该再重试'))
+        self.assertIsNone(studio.release_deferred_tick(self.conn))
+
+    def test_repeated_defer_and_tick_cycles_spawn_exactly_once(self):
+        """评审第 1 条（无限重试）：推迟 → tick 重试 → 重试又被推迟 → tick …… 反复跑多轮，只能起一次。"""
+        v2 = self._new_commit()
+        spawned = []
+        fc = FakeClock()
+        self._hooks(load=load_seq([40]), sleep=fc.sleep, clock=fc.clock)
+        with self.assertRaises(studio.MashuError):
+            studio.release_logged(self.conn, actor='executive', entry='cli', sha=v2, restart=False)
+        for _ in range(5):
+            self._hooks(load=load_seq([3]), spawn=lambda sha, why: spawned.append(sha))
+            studio.release_deferred_tick(self.conn)             # 真实 tick 的一拍
+            self._hooks(load=load_seq([40]), sleep=fc.sleep, clock=fc.clock)
+            with self.assertRaises(studio.MashuError):          # 重试进程又被推迟，重新写记录
+                studio.release_logged(self.conn, actor='executive', entry='cli', sha=v2, restart=False)
+        self.assertEqual(spawned, [v2])
+        self.assertTrue(studio.read_runtime_meta()[studio.RELEASE_DEFERRED_KEY]['retried'])
+
+    def _tick_with_lock_held(self):
+        """另一个进程（这里用另一个 fd）握着 .release.lock 时，tick 要在 3 秒内返回。返回 (tick 结果, 是否卡住)。"""
+        out = []
+        lf = open(self.home / '.release.lock', 'a')
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            t = threading.Thread(target=lambda: out.append(studio.release_deferred_tick(self.conn)), daemon=True)
+            t.start()
+            t.join(3)
+            stuck = t.is_alive()
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
+            lf.close()
+        if stuck:
+            t.join(10)
+        return (out[0] if out else None), stuck
+
+    def test_tick_does_not_block_while_retry_holds_release_lock(self):
+        """评审第 1 条（tick 被卡住）：重试进程整个门禁期间握着 .release.lock，tick 不能等它。"""
+        v2 = self._new_commit()
+        studio._set_runtime_meta(**{studio.RELEASE_DEFERRED_KEY: dict(sha=v2, at=time.time(), retried=True, retry_at=time.time())})
+        self._hooks(load=load_seq([3]), spawn=lambda *a: self.fail('不该重试'))
+        res, stuck = self._tick_with_lock_held()
+        self.assertFalse(stuck, 'tick 被 .release.lock 卡住了')
+        self.assertIsNone(res)
+        self.assertTrue(studio.read_runtime_meta()[studio.RELEASE_DEFERRED_KEY]['retried'])     # 记录没丢
+
+    def test_tick_does_not_block_when_marking_retry_and_retries_next_beat(self):
+        v2 = self._new_commit()
+        studio._set_runtime_meta(**{studio.RELEASE_DEFERRED_KEY: dict(sha=v2, at=time.time(), retried=False)})
+        spawned = []
+        self._hooks(load=load_seq([3]), spawn=lambda sha, why: spawned.append(sha))
+        res, stuck = self._tick_with_lock_held()
+        self.assertFalse(stuck, 'tick 被 .release.lock 卡住了')
+        self.assertIsNone(res)
+        self.assertEqual(spawned, [])                            # 没拿到锁就不起进程（否则会先起后记）
+        self.assertEqual(studio.release_deferred_tick(self.conn), 'retry')    # 锁空出来下一拍照常
+        self.assertEqual(spawned, [v2])
 
     def test_dry_run_never_waits_for_load(self):
         v2 = self._new_commit()
@@ -385,8 +443,9 @@ class DiskGuardTest(StableRuntimeBase):
         self.tmp_old = self.tmp / 'systmp' / 'mashu-state-probe-abc'
         self.tmp_old.mkdir()
         (self.tmp_old / 'z').write_text('z')
-        os.utime(self.tmp_old, (time.time() - 7200, time.time() - 7200))
-        self.tmp_fresh = self.tmp / 'systmp' / 'mashu-release-check-xyz'      # 才建不到一小时：可能正在用
+        for q in (self.tmp_old / 'z', self.tmp_old):                          # 整棵树都放了 4 小时
+            os.utime(q, (time.time() - 4 * 3600, time.time() - 4 * 3600))
+        self.tmp_fresh = self.tmp / 'systmp' / 'mashu-release-check-xyz'      # 才建不久：可能正在用
         self.tmp_fresh.mkdir()
         self.tmp_other = self.tmp / 'systmp' / 'someone-elses-dir'
         self.tmp_other.mkdir()
@@ -473,6 +532,46 @@ class DiskGuardTest(StableRuntimeBase):
         self.assertNotIn(str(victim), paths)
         self.assertIn(str(self.old_shots), paths)
 
+    def test_temp_dir_with_recent_file_inside_is_not_a_candidate(self):
+        """评审第 4 条：顶层目录 mtime 老不代表里面没人在写（检查 worktree 里 unittest 一直在写文件）。"""
+        busy = self.tmp / 'systmp' / 'mashu-release-check-busy'
+        (busy / 'wt' / 'tests').mkdir(parents=True)
+        (busy / 'wt' / 'tests' / 'out.log').write_text('still running')
+        for d in (busy, busy / 'wt', busy / 'wt' / 'tests'):
+            os.utime(d, (time.time() - 9 * 3600,) * 2)                         # 目录本身很老，文件刚写过
+        paths = [c['path'] for c in studio.disk_cleanup_candidates()]
+        self.assertNotIn(str(busy), paths)
+        self.assertIn(str(self.tmp_old), paths)
+        studio.disk_cleanup(self.conn)
+        self.assertTrue((busy / 'wt' / 'tests' / 'out.log').exists())
+
+    def test_overbroad_whitelist_patterns_are_rejected(self):
+        """评审第 4 条：* 、worktrees/*、**、一级目录带通配、最后一段裸 * 都不认。"""
+        old = time.time() - 99 * 86400
+        for d in (self.home / 'worktrees' / 'mashu' / 'x', self.home / 'films' / 'f1', self.home / 'cache' / 'a'):
+            d.mkdir(parents=True)
+            os.utime(d, (old, old))
+        os.utime(self.home / 'worktrees', (old, old))
+        for bad in ('*', 'worktrees/*', 'worktrees/mashu/x', '**', '*/*-shots', 'browser/*', 'browser/**/x', 'films/*', '.', 'cache'):
+            self.assertFalse(studio._whitelist_pattern_ok(bad), bad)
+        self.assertTrue(studio._whitelist_pattern_ok('browser/*-shots'))
+        with mock.patch.dict(studio.CONFIG_OVERRIDES, {'disk_cleanup_whitelist': ['*', 'worktrees/*', 'films/*', '*/*', 'browser/*-shots']}):
+            paths = [c['path'] for c in studio.disk_cleanup_candidates()]
+            studio.disk_cleanup(self.conn, studio.disk_cleanup_candidates())
+        self.assertEqual(paths, [str(self.old_shots), str(self.tmp_old)])
+        self.assertTrue((self.home / 'worktrees' / 'mashu' / 'x').exists())
+        self.assertTrue((self.home / 'films' / 'f1').exists())
+
+    def test_big_dirs_does_not_walk_state_in_python(self):
+        """评审第 4 条：_disk_big_dirs 在 tick 锁里跑，不能 Python 遍历整个 state/（用限时的 du）。"""
+        with mock.patch('os.walk', side_effect=AssertionError('不该遍历')):
+            big = studio._disk_big_dirs()
+        self.assertIn('uploads', [n for _, n in big])
+
+    def test_tree_scan_respects_deadline(self):
+        total, newest, done = studio._tree_stats(self.home / 'browser', deadline=time.time() - 1)
+        self.assertFalse(done)
+
     def test_symlinks_are_never_followed(self):
         target = self.tmp / 'precious'
         target.mkdir()
@@ -493,7 +592,7 @@ class FakeTmux:
     """假 tmux：不碰任何真实 socket。"""
 
     def __init__(self):
-        self.panes = {}                    # pane_id -> (dead, command, window)
+        self.panes = {}                    # pane_id -> (dead, command, window[, pane_pid[, 调度器标记 @mashu_title]])
         self.calls = []
         self.full = True                   # True：split-window 放不下
         self.killed = []
@@ -508,7 +607,13 @@ class FakeTmux:
         if op == 'list-panes':
             fmt = args[args.index('-F') + 1]
             if 'pane_dead' in fmt:
-                return '\n'.join(f'{pid}\t{d}\t{cmd}\t{w}' for pid, (d, cmd, w) in self.panes.items())
+                lines = []
+                for pid, v in self.panes.items():
+                    d, cmd, w = v[:3]
+                    ppid = v[3] if len(v) > 3 else 5000 + int(pid[1:])
+                    title = v[4] if len(v) > 4 else 't'            # 默认都是调度器自己建的窗格
+                    lines.append(f'{pid}\t{d}\t{cmd}\t{w}\t{ppid}\t{title}')
+                return '\n'.join(lines)
             return '\n'.join(self.panes)
         if op == 'list-windows':
             return '@1\n@2'
@@ -542,6 +647,10 @@ class TmuxHealTest(StableRuntimeBase):
         studio._ORPHAN_SEEN.clear()
         studio._LAUNCH_FAIL.update(sig='', streak=0, last_tick=-10, declared=False, names=[])
         studio._TICK_NO[0] = 100
+        self.kids = {}                                                        # 假进程树：父进程号 -> 子进程号列表（默认谁都没有子进程）
+        p = mock.patch.object(studio, '_proc_children', lambda: self.kids)
+        p.start()
+        self.addCleanup(p.stop)
         self.cam = self.conn.execute(
             'INSERT INTO cameras(role, film_id, seq_key, name, state, pane, updated) VALUES("crew","mashu","s1","甲","running","%1",?)',
             (time.time(),)).lastrowid
@@ -562,6 +671,37 @@ class TmuxHealTest(StableRuntimeBase):
         self.assertEqual(sorted(done), ['%7', '%8'])
         self.assertNotIn('%1', self.tm.killed)                                # 有主的不动
         self.assertNotIn('%9', self.tm.killed)                                # office 窗口不动
+
+    def test_live_agent_under_launch_script_is_never_reaped(self):
+        """评审第 2 条：pane_current_command 永远是 shell（claude 挂在 /bin/sh launch 脚本下面），
+        所以「没有会话认领 + 命令是 shell」不能当孤儿；只有 pane_pid 下确实没有子进程才算。"""
+        self.tm.panes['%20'] = ('0', 'sh', 'film-mashu', 7777)               # 库里误判成 ended / 交接空档，没有认领
+        self.kids[7777] = [7778]                                              # 但进程树里 claude 还活着
+        for _ in range(3):
+            studio.orphan_panes_scan(self.conn)
+        self.assertNotIn('%20', studio.reap_confirmed_orphans(self.conn))
+        self.assertNotIn('%20', self.tm.killed)
+
+    def test_user_made_pane_is_never_reaped(self):
+        """评审第 2 条：用户在 mashu-studio 会话里自己开的 pane（没有调度器的 @mashu_title 标记）退回 shell 也不回收。"""
+        self.tm.panes['%2327'] = ('0', 'zsh', 'film-mashu', 8888, '')
+        for _ in range(3):
+            studio.orphan_panes_scan(self.conn)
+        self.assertNotIn('%2327', studio.reap_confirmed_orphans(self.conn))
+        self.assertNotIn('%2327', self.tm.killed)
+
+    def test_process_tree_unknown_is_not_orphan(self):
+        with mock.patch.object(studio, '_proc_children', lambda: None):       # ps 失败：宁可不杀
+            for _ in range(3):
+                studio.orphan_panes_scan(self.conn)
+        self.assertEqual(sorted(studio.reap_confirmed_orphans(self.conn)), ['%7'])   # 只剩已死的窗格
+
+    def test_pane_claimed_just_before_kill_is_spared(self):
+        studio.orphan_panes_scan(self.conn)
+        studio.orphan_panes_scan(self.conn)
+        self.conn.execute('UPDATE cameras SET pane="%8", state="running" WHERE id=?', (self.cam2,))
+        self.conn.commit()
+        self.assertEqual(studio.reap_confirmed_orphans(self.conn), ['%7'])
 
     def test_pane_that_gets_owner_between_ticks_is_not_killed(self):
         studio.orphan_panes_scan(self.conn)
@@ -710,6 +850,82 @@ class TestLockTest(unittest.TestCase):
         self.assertFalse(full('discover', '-s', 'tests', '--pattern', 'test_x*.py'))
         self.assertFalse(full('test_x'))
         self.assertFalse(full('test_x.TestY.test_z'))
+
+
+
+# ---------- 6. 评审第 3 条：check.sh 超时只从拿到测试锁之后算，超时杀整个进程组 ----------
+
+class CheckScriptTimeoutTest(unittest.TestCase):
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.tmp = Path(tempfile.mkdtemp(prefix='mashu-53-chk-')).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.wt = self.tmp / 'wt'
+        self.wt.mkdir()
+        self.env = {k: v for k, v in os.environ.items() if k not in ('MASHU_CHECK_LOCKED', 'MASHU_CHECK_LOCK')}
+
+    def _script(self, body):
+        p = self.wt / 'check.sh'
+        p.write_text('#!/usr/bin/env bash\n' + body)
+        return p
+
+    def test_queue_wait_does_not_count_toward_timeout(self):
+        # 排了 2.5 秒队才「拿到锁」（写标记），之后只跑 1 秒；超时 2 秒：总时长 3.5 秒 > 2 秒，但不能算超时
+        sh = self._script('sleep 2.5; touch "$MASHU_CHECK_STARTED_FILE"; sleep 1; echo done\n')
+        rc, out, err = studio.run_check_script(sh, self.wt, self.env, timeout_s=2, queue_max_s=30)
+        self.assertEqual((rc, out.strip()), (0, 'done'))
+
+    def test_timeout_counts_from_lock_acquired(self):
+        sh = self._script('touch "$MASHU_CHECK_STARTED_FILE"; sleep 30\n')
+        t0 = time.time()
+        with self.assertRaises(studio.CheckScriptTimeout) as ctx:
+            studio.run_check_script(sh, self.wt, self.env, timeout_s=1.5, queue_max_s=30)
+        self.assertEqual(ctx.exception.kind, 'run')
+        self.assertLess(time.time() - t0, 15)
+
+    def test_queue_forever_reports_queue_not_timeout(self):
+        sh = self._script('sleep 30\n')                         # 一直拿不到锁
+        with self.assertRaises(studio.CheckScriptTimeout) as ctx:
+            studio.run_check_script(sh, self.wt, self.env, timeout_s=600, queue_max_s=1.5)
+        self.assertEqual(ctx.exception.kind, 'queue')
+
+    def test_timeout_kills_whole_process_group(self):
+        """评审第 3 条：超时只杀到 bash 本身时，它起的孙进程（单测子进程）还在跑。"""
+        pidfile = self.tmp / 'grandchild.pid'
+        sh = self._script(f'touch "$MASHU_CHECK_STARTED_FILE"; (sleep 120 & echo $! > {pidfile}; wait) & wait\n')
+        with self.assertRaises(studio.CheckScriptTimeout):
+            studio.run_check_script(sh, self.wt, self.env, timeout_s=1.5, queue_max_s=30)
+        pid = int(pidfile.read_text())
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.2)
+        else:
+            os.kill(pid, 9)
+            self.fail('超时后孙进程还活着')
+
+    def test_testlock_writes_started_marker_after_acquire(self):
+        mark, lock = self.tmp / 'started', self.tmp / 'lock'
+        env = dict(self.env, MASHU_CHECK_STARTED_FILE=str(mark), MASHU_CHECK_LOCK=str(lock))
+        r = subprocess.run([sys.executable, str(ROOT / 'mashu' / 'testlock.py'), '--', 'true'], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(mark.exists())
+        mark.unlink()
+        env['MASHU_CHECK_LOCKED'] = '1'                          # 锁已由上层持有：也要立刻写标记，否则门禁一直当作在排队
+        subprocess.run([sys.executable, str(ROOT / 'mashu' / 'testlock.py'), '--', 'true'], env=env, capture_output=True, timeout=30)
+        self.assertTrue(mark.exists())
+
+    def test_gate_reports_timeout_and_queue_separately(self):
+        from unittest import mock as _m
+        for kind, needle in (('run', '拿到测试锁后超过'), ('queue', '没排上')):
+            exc = studio.CheckScriptTimeout(kind, 77, 'out', '')
+            with _m.patch.object(studio, 'run_check_script', side_effect=exc):
+                with self.assertRaises(studio.MashuError) as ctx:
+                    studio._run_release_check(ROOT, studio.git_head(ROOT))
+            self.assertIn(needle, str(ctx.exception))
 
 
 if __name__ == '__main__':
