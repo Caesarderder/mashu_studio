@@ -109,6 +109,33 @@ class WorktreeModuleTest(unittest.TestCase):
         self.assertEqual((self.repo / 'app.txt').read_text(), 'theirs\n')
         self.assertEqual(_run(self.wt, 'git', 'status', '--porcelain', '-uno'), '')     # rebase 已中止，worktree 干净
 
+    def test_land_branch_that_already_merged_main_does_not_replay_conflicts(self):
+        """12-12 #36/#37/#56：执行者已 merge main 解过冲突，main 之后又前进（别的文件），合回不能再 rebase 重放冲突。"""
+        wtree.ensure(self.repo, self.wt, '1-a', {})
+        _commit(self.wt, 'app.txt', 'mine\n', '[demo#1] mine')
+        _commit(self.repo, 'app.txt', 'theirs\n', 'theirs on main')
+        rc = subprocess.run(['git', 'merge', '--no-edit', 'main'], cwd=self.wt, capture_output=True, text=True).returncode
+        self.assertNotEqual(rc, 0)                                         # 真冲突：执行者手工解
+        (self.wt / 'app.txt').write_text('mine+theirs\n')
+        _run(self.wt, 'git', 'commit', '-am', '[demo#1] merge main')
+        _commit(self.repo, 'other.txt', 'o\n', 'main moves on')           # main 又前进了一步（不相干的文件）
+        res = wtree.land(self.repo, self.wt, 'mashu/1-a', 'main')
+        self.assertGreaterEqual(res['landed'], 1)
+        self.assertEqual((self.repo / 'app.txt').read_text(), 'mine+theirs\n')
+        self.assertTrue((self.repo / 'other.txt').exists())
+
+    def test_land_rebase_conflict_falls_back_to_merge(self):
+        """rebase 一个个重放提交时冲突、但整体合并干净（改回原样）：退回 merge 成功合回。"""
+        wtree.ensure(self.repo, self.wt, '1-a', {})
+        _commit(self.wt, 'app.txt', 'tmp\n', '[demo#1] step 1')
+        _commit(self.wt, 'app.txt', (self.repo / 'app.txt').read_text(), '[demo#1] step 2 revert')
+        _commit(self.wt, 'feature.txt', 'f\n', '[demo#1] feat')
+        _commit(self.repo, 'app.txt', 'theirs\n', 'theirs on main')
+        res = wtree.land(self.repo, self.wt, 'mashu/1-a', 'main')
+        self.assertGreaterEqual(res['landed'], 1)
+        self.assertEqual((self.repo / 'app.txt').read_text(), 'theirs\n')
+        self.assertTrue((self.repo / 'feature.txt').exists())
+
     def test_land_refuses_root_dirty_overlap(self):
         wtree.ensure(self.repo, self.wt, '1-a', {})
         _commit(self.wt, 'app.txt', 'mine\n', '[demo#1] mine')
@@ -230,7 +257,7 @@ class WorktreeStudioTest(unittest.TestCase):
         studio.save_state(f, key, st)
         ok, msg = studio.finish_checks(self.conn, studio.camera(self.conn, cam['id']))
         self.assertFalse(ok)
-        self.assertIn('git rebase main', msg)
+        self.assertIn('git merge main', msg)
         self.assertIn('README.md', msg)
         self.assertFalse(studio.feature_worktree(studio.seq_state(f, key)).get('landed_at'))
 

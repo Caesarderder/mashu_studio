@@ -6,7 +6,7 @@
 
 会话内常用命令（由环境变量 MASHU_SESSION 识别自己）：
   mashu status [project]                         状态总览
-  mashu ask "…" [--options "A|B"] [--confirm-stage N] [--gate prod] [--recommend A --why "…"]
+  mashu ask "…" [--options "A|B"] [--questions q.json] [--confirm-stage N] [--gate prod] [--recommend A --why "…"]
   mashu tell "…"                                 通报（不需要回答）
   mashu pass <id> "一句意见" / answer <id> "…"     子脑、麻薯处理上报
   mashu handoff --now "…" --next "…"            写交接文档（上下文到 75% 时）
@@ -395,6 +395,7 @@ def db():
                  "WHEN kind IN ('stage-done','sequence-done') THEN 'done' "
                  "ELSE 'fyi' END WHERE msg_type IS NULL OR msg_type=''")
     conn.executescript(EVENTS_SCHEMA)
+    conn.executescript(UI_EVENTS_SCHEMA)
     conn.commit()
     return conn
 
@@ -417,6 +418,14 @@ CREATE TABLE IF NOT EXISTS events(
   role TEXT, value REAL, detail TEXT);
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS events_kind ON events(kind, ts);
+'''
+
+# 网页使用埋点（#56）：只记操作类型，不记输入内容；保留 30 天。写入和校验在 mashu/selfiter_sources.py
+UI_EVENTS_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS ui_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, type TEXT, name TEXT, page TEXT, value REAL, ua TEXT);
+CREATE INDEX IF NOT EXISTS ui_events_ts ON ui_events(ts);
+CREATE INDEX IF NOT EXISTS ui_events_type ON ui_events(type, name, ts);
 '''
 
 
@@ -1066,7 +1075,7 @@ def land_feature_worktree(f, key, data, outcome=None):
     except wtree.WorktreeError as e:
         fix = {
             'dirty': f'先在 {w["path"]} 里提交自己的改动（git commit -m "{feature_tag(f, key)} …" -- <文件>），{again}',
-            'conflict': f'在 {w["path"]} 里运行 git rebase {w.get("base") or "main"}，解决冲突（{", ".join(e.files[:8])}）后 git rebase --continue，{again}',
+            'conflict': f'在 {w["path"]} 里运行 git merge {w.get("base") or "main"}（不要 rebase），解决冲突（{", ".join(e.files[:8])}）后提交，{again}',
             'root_dirty': '主检出里有别人的未提交改动挡住了快进合并：mashu send up 请子脑处理',
             'locked': f'别的功能正在合回，稍等一两分钟{again}',
             'ff_failed': f'稍后{again}；连续失败就 mashu send up 请子脑看主检出',
@@ -1465,7 +1474,12 @@ def brain_review_prompt(f):
     return (f'【每日记忆复盘】按 {KMAP / "workflows" / "brain-memory.md"} 复盘这个项目过去 24 小时：从用户的话、批复、交接、'
             f'执行者的上报里提炼用户的偏好、定下的决定、踩过的坑，用 caesar-docs 的做法更新你的人格 {p["soul"]} 和记忆 {p["memory"]}'
             f'（每条带日期和来源，索引最多 {brainmem.INDEX_CAP} 条，细节放 memory/<主题>.md，旧的移到 archive.md）。'
-            '改完跑 mashu brain status 自查，再按项目规则提交这几个文件。没什么可记的就只回一句「今天没有要记的」。')
+            '改完跑 mashu brain status 自查，再按项目规则提交这几个文件。'
+            f'然后再做一件事（自迭代提建议）：针对你自己负责的范围（这个项目的流程、提示词、规则、执行者的做法），看过去 24 小时有没有「反复出现、有证据」的问题，'
+            f'有就用 mashu self-iterate propose --scope "bot:{f["id"]}" --title "一句话" --evidence "编号 / 日期 / 原话" '
+            '--change "改哪里怎么改" --signal "怎么看出改好了（写不出就写 无）" 提，最多 3 条；没有证据的不提，没有问题就不提。'
+            f'只提自己范围内的；跨项目或涉及麻薯本身的，用 --scope 麻薯。提了的在回复里列出编号。'
+            '没什么可记也没什么可提的，就只回一句「今天没有要记的」。')
 
 
 def brain_active(conn, film_id, hours=24):
@@ -1485,6 +1499,15 @@ def ensure_brain_schedules(conn, now=None):
         return
     _BRAIN_SCHED['at'] = now
     have = {x['id'] for x in schedules_all()}
+    stale = {brain_schedule_id(f): brain_review_prompt(f) for f in films(conn)}
+    old_ids = {x['id'] for x in schedules_all() if x['id'] in stale and x['prompt'].startswith('【每日记忆复盘】') and 'self-iterate propose' not in x['prompt']}
+    if old_ids:         # #56：早先建的复盘任务补上「提自迭代建议」那一步（只改还是原样模板的）
+        def refresh(lst):
+            for x in lst:
+                if isinstance(x, dict) and x.get('id') in old_ids:
+                    x['prompt'] = stale[x['id']]
+            return lst
+        schedules_save(refresh)
     for f in films(conn):
         if meta_get(conn, f'brain-schedule:{f["id"]}'):
             continue
@@ -5920,7 +5943,9 @@ def user_chat(conn, channel, text, target):
         notify_post_done_activity(conn, f, seq, reason=f'用户发消息：{text.strip()[:80]}', actor='executive',
                                   cam=active_crew(conn, f['id'], seq), was_archived=was_archived)
     # 刚弹出不到 60 秒的卡不收：用户多半还在说上一件事（11-27 #302 推送卡弹出 13 秒就被一句题材讨论收掉）
-    plain = [r for r in opens if r['kind'] == 'ask' and not r['gate'] and time.time() - (r['created_at'] or 0) >= 60]
+    # 多问题请示只能用选项作答（网页提交或 --answers）：闲聊一句不算回答
+    plain = [r for r in opens if r['kind'] == 'ask' and not r['gate'] and time.time() - (r['created_at'] or 0) >= 60
+             and not report_meta(r).get('questions')]
     if len(plain) == 1:
         r = plain[0]
         close_report(conn, r['id'], text, 'executive')
@@ -5935,11 +5960,127 @@ def is_approval(r, text):
     return bool(opts) and text.strip() == opts[0]
 
 
-def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=None):
+QUESTIONS_MAX = 4          # 多问题请示（像 Claude 的提问）：一张卡最多 4 题
+QUESTION_OPTS_MIN, QUESTION_OPTS_MAX = 2, 4
+
+
+def check_questions(data):
+    """多问题请示的结构校验，返回规范化列表（写进 meta.questions）。非法直接 fail，错误信息可读。
+    结构：[{"header": "测试环境", "question": "…", "options": [{"label": "…", "description": "…"}], "recommend": "label"}]"""
+    if isinstance(data, dict) and isinstance(data.get('questions'), list):
+        data = data['questions']
+    fix = 'mashu ask "一句摘要" --questions q.json   （q.json 见 mashu help ask）'
+    if not isinstance(data, list) or not 1 <= len(data) <= QUESTIONS_MAX:
+        fail('invalid_questions', f'问题数要在 1–{QUESTIONS_MAX} 之间（收到 {len(data) if isinstance(data, list) else "非列表"}）',
+             fix=fix, exit_code=EXIT_USAGE)
+    out = []
+    for i, q in enumerate(data, 1):
+        if not isinstance(q, dict):
+            fail('invalid_questions', f'第 {i} 题要是对象：{{"question": "…", "options": [...]}}', fix=fix, exit_code=EXIT_USAGE)
+        question = str(q.get('question') or '').strip()
+        if not question:
+            fail('invalid_questions', f'第 {i} 题缺 question（题目文字）', fix=fix, exit_code=EXIT_USAGE)
+        raw_opts = q.get('options')
+        if not isinstance(raw_opts, list) or not QUESTION_OPTS_MIN <= len(raw_opts) <= QUESTION_OPTS_MAX:
+            fail('invalid_questions', f'第 {i} 题「{question[:20]}」的选项要 {QUESTION_OPTS_MIN}–{QUESTION_OPTS_MAX} 个',
+                 fix=fix, exit_code=EXIT_USAGE)
+        opts = []
+        for o in raw_opts:
+            if isinstance(o, str):
+                o = {'label': o}
+            if not isinstance(o, dict) or not str(o.get('label') or '').strip():
+                fail('invalid_questions', f'第 {i} 题的选项要有 label（选项文字）', fix=fix, exit_code=EXIT_USAGE)
+            label = str(o['label']).strip()
+            if label in [x['label'] for x in opts]:
+                fail('invalid_questions', f'第 {i} 题的选项「{label}」重复', fix=fix, exit_code=EXIT_USAGE)
+            item = dict(label=label)
+            if str(o.get('description') or '').strip():
+                item['description'] = str(o['description']).strip()
+            opts.append(item)
+        item = dict(question=question, options=opts)
+        if str(q.get('header') or '').strip():
+            item['header'] = str(q['header']).strip()
+        rec = str(q.get('recommend') or '').strip()
+        if rec:
+            if rec not in [x['label'] for x in opts]:
+                fail('invalid_questions', f'第 {i} 题的 recommend「{rec}」不在它的选项里', fix=fix, exit_code=EXIT_USAGE)
+            item['recommend'] = rec
+        out.append(item)
+    return out
+
+
+def parse_questions(raw):
+    """--questions：JSON 文本，或 JSON 文件路径。没给返回 None。"""
+    if raw is None:
+        return None
+    src = str(raw).strip()
+    text = src
+    if src[:1] not in ('[', '{'):
+        p = Path(src).expanduser()
+        if not p.is_file():
+            fail('invalid_questions', f'--questions 要么是 JSON，要么是存在的文件：{src[:60]}',
+                 fix='mashu ask "…" --questions q.json', exit_code=EXIT_USAGE)
+        text = p.read_text(encoding='utf-8')
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        fail('invalid_questions', f'--questions 不是合法 JSON：{exc}', fix='mashu ask "…" --questions q.json', exit_code=EXIT_USAGE)
+    return check_questions(data)
+
+
+def compose_answers(r, answers):
+    """多问题卡的作答 {题号: 选项 label 或「其他」文字} → (回复文本, 结构化结果)。
+    缺题直接报错、卡不结案；题号 1 起。文字能对上选项就记为选了它，对不上记为「其他」。"""
+    m = report_meta(r)
+    qs = m.get('questions') or []
+    if not qs:
+        fail('no_questions', f'#{r["id"]} 不是多问题请示，直接回复文本：mashu reply {r["id"]} "…"',
+             fix=f'mashu reply {r["id"]} "…"', exit_code=EXIT_USAGE)
+    if not isinstance(answers, dict):
+        fail('invalid_answers', '--answers 要是 JSON 对象，形如 {"1":"选项文字","2":"其他的话"}',
+             fix=f'mashu reply {r["id"]} --answers \'{{"1":"…","2":"…"}}\'', exit_code=EXIT_USAGE)
+    got = {}
+    for k, v in answers.items():
+        try:
+            n = int(str(k).strip())
+        except ValueError:
+            fail('invalid_answers', f'题号要是数字：{k}', fix=f'mashu reply {r["id"]} --answers \'{{"1":"…"}}\'', exit_code=EXIT_USAGE)
+        if not 1 <= n <= len(qs):
+            fail('invalid_answers', f'题号 {n} 超出范围（本卡共 {len(qs)} 题）', exit_code=EXIT_USAGE)
+        val = '' if v is None else str(v).strip()
+        if val:
+            got[n] = val
+    missing = [i for i in range(1, len(qs) + 1) if i not in got]
+    if missing:
+        fail('missing_answers', f'还差第 {"、".join(map(str, missing))} 题没答（每题选一个选项，或写「其他」的内容）',
+             fix=f'mashu reply {r["id"]} --answers \'…\'  （题号 1–{len(qs)} 都要有）', exit_code=EXIT_USAGE,
+             data=dict(missing=missing, total=len(qs)))
+    lines, structured = [], {}
+    for i, q in enumerate(qs, 1):
+        labels = [o['label'] for o in q.get('options') or []]
+        val = got[i]
+        key = _PUNCT.sub('', val)
+        picked = next((l for l in labels if l == val or (key and _PUNCT.sub('', l) == key)), None)
+        if picked is None and len(val) == 1 and val.isalpha() and ord(val.upper()) - 65 < len(labels):
+            picked = labels[ord(val.upper()) - 65]          # 允许按字母作答（同 --choice A）
+        name = q.get('header') or q['question'][:24]
+        if picked is not None:
+            lines.append(f'{i}. {name}：{picked}')
+        else:
+            lines.append(f'{i}. {name}：其他（{val}）')
+        structured[str(i)] = dict(question=q['question'], answer=picked or val, by_option=picked is not None)
+    return '\n'.join(lines), structured
+
+
+def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=None, answers=None):
     """批复上报：cam 为 None 表示用户（只能来自网页）。
     exec_cfg：开工审批卡上改过的执行配置（CLI / 模型 / 思考程度）。
-    note：开工审批卡上用户写的备注（给执行者的话，≤500 字）；批准时带进执行者的开工提示，空备注照常批准。"""
+    note：开工审批卡上用户写的备注（给执行者的话，≤500 字）；批准时带进执行者的开工提示，空备注照常批准。
+    answers：多问题卡的作答 {题号: 选项或其他文字}，给了就由它拼出回复文本（text 忽略）。"""
     r = report(conn, rid)
+    structured = None
+    if answers is not None:
+        text, structured = compose_answers(r, answers)
     if exec_cfg:
         if r['gate'] != 'kickoff':
             fail('invalid_exec_cfg', '只有开工审批能带执行配置', fix=f'mashu reply {rid} "…"', exit_code=EXIT_USAGE)
@@ -5963,6 +6104,9 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=Non
              fix=f'mashu forward {rid} user "你的意见"', exit_code=EXIT_RULE)
     who = actor_label(cam)
     m = json.loads(r.get('meta') or '{}')
+    if structured is not None:                       # 多问题卡：结构化作答留在 meta.answers，子脑读这里不用解析文本
+        m['answers'] = structured
+        conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(m, ensure_ascii=False), rid))
     approved = is_approval(r, text)
     # 自动检查失败的复核卡：子脑放行必须写一句原因，并记入状态文件
     if m.get('check_review') and r.get('film_id') and r.get('seq_key'):
@@ -6656,8 +6800,10 @@ def _extract_release_sha(text, summary='', repo=None):
 
 def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=None, why=None, summary=None,
                  gate=None, confirm_stage=None, impact=None, reversible=None, human=False, urgent=False,
-                 ref=None, re_id=None, supersedes=None, dedupe_key=None, legacy_kind=None, release_sha=None):
-    """统一发送内核：send / ask / tell / report / note / memo / peer / sync 全部收敛于此。"""
+                 ref=None, re_id=None, supersedes=None, dedupe_key=None, legacy_kind=None, release_sha=None,
+                 questions=None):
+    """统一发送内核：send / ask / tell / report / note / memo / peer / sync 全部收敛于此。
+    questions：多问题请示（已经 parse_questions 校验过的列表），与 options / recommend / 闸门互斥。"""
     dest = resolve_address(conn, cam, to)
     route = dest['route']
     if route == 'remote':
@@ -6703,12 +6849,19 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
         fail('invalid_type', f'消息类型只能是：{", ".join(MSG_TYPES)}',
              fix=f'mashu send {to} "…" --type ask', exit_code=EXIT_USAGE)
     opts = [o.strip() for o in options.split('|') if o.strip()] if isinstance(options, str) else (list(options) if options else None)
+    if questions:
+        if opts or recommend or gate or confirm_stage or legacy_kind not in (None, 'ask'):
+            fail('usage_error', '多问题请示不能和 --options / --recommend / --gate / --confirm-stage 同用：每题的选项和推荐写在 --questions 里',
+                 fix=f'mashu send {to} "一句摘要" --type ask --questions q.json', exit_code=EXIT_USAGE)
+        if msg_type not in (None, 'ask'):
+            fail('usage_error', '多问题请示只能是 --type ask', fix=f'mashu send {to} "一句摘要" --type ask --questions q.json',
+                 exit_code=EXIT_USAGE)
     # 推断 msg_type 与旧 kind 的映射，保证与调度器 / 网页 / 审批机制完全一致
     mt = msg_type
     if not mt:
         if gate or confirm_stage:
             mt = 'approve'
-        elif opts:
+        elif opts or questions:
             mt = 'ask'
         elif legacy_kind in ('tell', 'report'):
             mt = 'fyi'
@@ -6763,6 +6916,8 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
     ).items() if v is not None}
     if meta.get('recommend'):
         meta['recommend_by'] = actor_label(cam)
+    if questions:
+        meta['questions'] = questions
     rsha = ''
     if release_sha:
         rsha = _normalize_release_sha(release_sha, strict=True)
@@ -6809,13 +6964,22 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
                 superseded=r.get('_superseded') or [])
 
 
-def reply_report(conn, rid, cam, text='', choice=None, note=None):
+def reply_report(conn, rid, cam, text='', choice=None, answers=None, note=None):
     rid = int(str(rid).lstrip('#'))
     r = report(conn, rid)
+    if answers is not None:                 # 多问题请示：整套作答一次提交（网页的「提交」与 CLI --answers 走这里）
+        if choice not in (None, ''):
+            fail('usage_error', '--answers 和 --choice 只能用一个', fix=f'mashu reply {rid} --answers \'{{"1":"…"}}\'',
+                 exit_code=EXIT_USAGE)
+        updated = answer_report(conn, rid, cam, '', answers=answers)
+        return dict(id=updated['id'], status=updated['status'], answer=updated['answer'], extra='',
+                    answered_by=updated['answered_by'], msg_type=infer_msg_type(updated))
     ans, extra = resolve_choice(r, choice, text or '')
     if not (ans or '').strip():
         opts = json.loads(r.get('options') or '[]')
         fix = f'mashu reply {rid} --choice A' if opts else f'mashu reply {rid} "批复内容"'
+        if report_meta(r).get('questions'):
+            fix = f'mashu reply {rid} --answers \'{{"1":"…","2":"…"}}\''
         fail('empty_text', '回复内容不能为空（传文本或 --choice）', fix=fix, exit_code=EXIT_USAGE)
     updated = answer_report(conn, rid, cam, ans, extra_note=extra or None, note=note)
     return dict(id=updated['id'], status=updated['status'], answer=updated['answer'],
@@ -6896,7 +7060,10 @@ def _format_inbox_report(conn, r, role, reminded=False, auto_closed=False):
     elif mt in ('fyi', 'done') and r['kind'] not in MUST_PASS:
         suggested = '已阅自动结案'
     elif can_answer(r, role):
-        suggested = f'mashu reply {r["id"]} --choice A' if opts else f'mashu reply {r["id"]} "批复内容"'
+        if m.get('questions'):
+            suggested = f'mashu reply {r["id"]} --answers \'{{"1":"选项或其他文字", …}}\'（共 {len(m["questions"])} 题）'
+        else:
+            suggested = f'mashu reply {r["id"]} --choice A' if opts else f'mashu reply {r["id"]} "批复内容"'
     else:
         suggested = f'mashu forward {r["id"]} user "一句意见"'
     return dict(
@@ -6906,7 +7073,7 @@ def _format_inbox_report(conn, r, role, reminded=False, auto_closed=False):
         age_minutes=age_min, stale_reason=sr, superseded_by=sb, reminded=bool(reminded),
         auto_closed=bool(auto_closed), summary=r['summary'] or '', text=r['text'] or '',
         options=opts, recommend=m.get('recommend') or '', gate=r['gate'] or '',
-        suggested_action=suggested,
+        questions=m.get('questions') or [], suggested_action=suggested,
     )
 
 
@@ -17887,6 +18054,12 @@ def cmd_inbox(args):
         lines.append(f'  {it["summary"]}')
         if it['options']:
             lines.append('  选项：' + ' | '.join(f'{chr(65 + i)}. {o}' for i, o in enumerate(it['options'])))
+        for qi, q in enumerate(it.get('questions') or [], 1):
+            lines.append(f'  问题 {qi}：{q["question"]}')
+            for oi, o in enumerate(q.get('options') or []):
+                star = ' ★推荐' if o['label'] == q.get('recommend') else ''
+                desc = f'（{o["description"]}）' if o.get('description') else ''
+                lines.append(f'    {chr(65 + oi)}. {o["label"]}{desc}{star}')
         if it['suggested_action']:
             lines.append(f'  建议：{it["suggested_action"]}')
     for pm in d['peer_messages']:
@@ -17894,6 +18067,20 @@ def cmd_inbox(args):
     for pw in d['peer_waits']:
         lines.append(f'[点对点等待] {pw["from_label"]} 在等你回复：{pw["why"]}')
     print('\n'.join(lines))
+
+
+def parse_answers_arg(raw):
+    """--answers：JSON 对象文本。没给返回 None。"""
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError as exc:
+        fail('invalid_answers', f'--answers 不是合法 JSON：{exc}', fix='mashu reply <编号> --answers \'{"1":"…","2":"…"}\'',
+             exit_code=EXIT_USAGE)
+    if not isinstance(data, dict):
+        fail('invalid_answers', '--answers 要是 JSON 对象，形如 {"1":"选项文字","2":"其他的话"}', exit_code=EXIT_USAGE)
+    return data
 
 
 def cmd_send(args):
@@ -17918,6 +18105,7 @@ def cmd_send(args):
         supersedes=getattr(args, 'supersedes', None),
         dedupe_key=getattr(args, 'key', None),
         release_sha=getattr(args, 'release_sha', None),
+        questions=parse_questions(getattr(args, 'questions', None)),
     )
     payload = {k: v for k, v in res.items() if k != 'report'}
     if res['route'] == 'remote':
@@ -17954,7 +18142,8 @@ def cmd_reply(args):
         fail('permission_denied', '执行者不能批复上报', fix='mashu inbox', exit_code=EXIT_RULE)
     text = read_text_arg(args.text, allow_empty=True, label='回复正文')
     note = read_text_arg(args.note, allow_empty=True, label='开工备注') if getattr(args, 'note', None) else None
-    res = reply_report(conn, args.id, c, text=text, choice=getattr(args, 'choice', None), note=note)
+    answers = parse_answers_arg(getattr(args, 'answers', None))
+    res = reply_report(conn, args.id, c, text=text, choice=getattr(args, 'choice', None), answers=answers, note=note)
     xdev = report_meta(report(conn, res['id'])).get('xdev')
     if xdev and xdev.get('inbox_id'):
         # #50：回答的是跨设备消息，沿原路回信（不用写设备名）
@@ -18069,6 +18258,7 @@ def cmd_ask(args):
         re_id=getattr(args, 're', None), supersedes=getattr(args, 'supersedes', None),
         dedupe_key=getattr(args, 'key', None),
         legacy_kind='gate' if args.gate else ('confirm' if args.confirm_stage else 'ask'),
+        questions=parse_questions(getattr(args, 'questions', None)),
     )
     r = res['report']
     payload = {k: v for k, v in res.items() if k != 'report'}
@@ -19228,6 +19418,7 @@ CMD_EXAMPLES = {
         'mashu reply 380 --choice A "按方案一继续推进"',
         'mashu reply 380 "放 tests/ 目录下"',
         'mashu reply 380 --choice A --note "先别动预算段，测试只跑 test_ask"',
+        'mashu reply 381 --answers \'{"1":"现在收尾","2":"先保留"}\'',
     ],
     'forward': [
         'mashu forward 380 user "涉及对外接口，建议方案 A" --recommend A --why "改动小"',
@@ -19362,6 +19553,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('text', help='消息正文（写 - 从标准输入读取）')
     s.add_argument('--type', choices=MSG_TYPES, help='消息类型：ask/approve/fyi/done/blocked/handoff')
     s.add_argument('--options', help='选项列表，用 | 分隔，如 "A 方案|B 方案"')
+    s.add_argument('--questions', help='多问题请示（JSON 或文件路径，1–4 题，每题 2–4 个选项，网页一次提交）')
     s.add_argument('--recommend', help='推荐选项（可写选项全文或字母 A/B）')
     s.add_argument('--why', help='推荐理由（一句话）')
     s.add_argument('--summary', help='一句话摘要')
@@ -19379,10 +19571,11 @@ def build_parser(include_selfiter=True):
     s = add('devices', help='跨设备通信：列出能发的设备、在线状态和 dev:<设备>/… 地址')
     s.add_argument('--cached', action='store_true', help='只看本机缓存，不向网关刷新')
     add('mail-ingest', help='（connector 调用）把收到的跨设备消息投递给本机会话')
-    s = add('reply', help='回答 / 批复一条上报（支持 --choice A）；x<编号> 回跨设备消息')
+    s = add('reply', help='回答 / 批复一条上报（支持 --choice A）；x<编号> 回跨设备消息；多问题请示用 --answers')
     s.add_argument('id', help='上报编号（如 380 或 #380）；跨设备消息写 x12')
     s.add_argument('text', nargs='?', default='', help='回复文本或补充说明（写 - 从标准输入读取）')
     s.add_argument('--choice', help='按选项编号作答（A/B/1/2 或选项文本）')
+    s.add_argument('--answers', help='多问题请示的整套作答，JSON 对象 {"1":"选项或其他文字","2":"…"}，缺题报错')
     s.add_argument('--note', help='开工卡专用：给执行者的备注，批准时带进开工提示（≤500 字；写 - 从标准输入读取）')
     reply_parser = s
     s = add('forward', help='转交上报给上级或主脑（原 pass）')
@@ -19441,6 +19634,7 @@ def build_parser(include_selfiter=True):
     s = add('memo', help='主脑给子脑的指示（兼容别名，等价于 send <项目>）'); s.add_argument('film'); s.add_argument('text')
     s = add('say', help='麻薯在主对话里说话'); s.add_argument('text')
     s = add('ask', help='请示（兼容别名，等价于 send up --type ask）'); s.add_argument('question'); s.add_argument('--summary'); s.add_argument('--options')
+    s.add_argument('--questions', help='多问题请示（JSON 或文件路径，1–4 题，每题 2–4 个选项，网页一次提交）')
     s.add_argument('--confirm-stage', type=int); s.add_argument('--gate'); s.add_argument('--recommend', help='你推荐的选项')
     s.add_argument('--why', help='推荐理由（一句话）'); s.add_argument('--impact', help='影响范围'); s.add_argument('--reversible', choices=['yes', 'no'])
     s.add_argument('--human', action='store_true', help='需要真人帮忙（登录、密钥、付款、线下操作），网页上归到「要你帮忙」')
@@ -19566,7 +19760,35 @@ def build_parser(include_selfiter=True):
         si = sub.choices.get('self-iterate')
         if si and not any('--json' in a.option_strings for a in si._actions):
             si.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='以单行 JSON 输出')
+        if si:       # #56：bot 每日复盘提建议。selfiter.py 归 #55，这里只在解析器上补 propose 动作和它的参数
+            act = next((a for a in si._actions if a.dest == 'action'), None)
+            if act is not None and act.choices is not None and 'propose' not in act.choices:
+                act.choices = list(act.choices) + ['propose']
+            have = {o for a in si._actions for o in a.option_strings}
+            for flag, hlp in (('--scope', 'propose：建议范围，bot:<项目>/<bot>；涉及麻薯本身写「麻薯」（子脑默认 bot:<项目>）'),
+                              ('--title', 'propose：一句话标题'), ('--evidence', 'propose：证据（编号、日期、原话）'),
+                              ('--change', 'propose：改哪里、怎么改'), ('--area', 'propose：prompt / memory / workflow / rules / harness / other'),
+                              ('--priority', 'propose：高 / 中 / 低')):
+                if flag not in have:
+                    si.add_argument(flag, help=hlp)
     return p, sub, reply_parser, forward_parser
+
+
+def cmd_self_iterate(args):
+    """mashu self-iterate：propose（#56，bot 提建议）在这里处理，其余动作交给 mashu/selfiter.py。"""
+    if args.action != 'propose':
+        return __import__('selfiter').cmd(args)
+    import selfiter_sources
+    conn = db()
+    cam = env_camera(conn)
+    try:
+        item = selfiter_sources.propose(conn, cam, getattr(args, 'scope', None), getattr(args, 'title', None),
+                                        getattr(args, 'evidence', None), getattr(args, 'change', None),
+                                        getattr(args, 'area', None) or 'other', getattr(args, 'priority', None) or '',
+                                        getattr(args, 'signal', None))
+    except ValueError as exc:
+        raise SystemExit(f'propose 失败：{exc}')
+    print(f'#{item["id"]} 已记入自迭代（待主脑决定）：[{item["scope"]}] {item["title"]}')
 
 
 def cmd_schema(args, p=None, sub=None):
@@ -19672,7 +19894,7 @@ def main(argv=None):
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,
         'release': cmd_release, 'restart-server': cmd_restart_server, 'state-probe': cmd_state_probe, 'invariants': cmd_invariants, 'gemini-models': cmd_gemini_models, 'platforms': cmd_platforms,
         'opencode-models': cmd_opencode_models, 'init': cmd_init, 'account': cmd_account, 'preset': cmd_preset, 'config': cmd_config,
-        'self-iterate': lambda a: __import__('selfiter').cmd(a)}[cmd]
+        'self-iterate': cmd_self_iterate}[cmd]
     try:
         if cmd == 'self-iterate' and as_json:
             import contextlib, io

@@ -363,6 +363,8 @@ class Gateway:
         route('POST', r'/api/my/guest-links/(\d+)/revoke', self.api_link_revoke)
         route('GET', r'/api/admin/audit', self.api_audit)
         route('GET', r'/api/admin/gateway-audit', self.api_gateway_audit)
+        route('GET', r'/device/stats', self.api_device_stats, origin=False)       # #56：设备用自己的密钥取汇总数字（自迭代素材）
+        route('POST', r'/auth/ui-events', self.api_ui_events)                     # #56：网关页面埋点（只记操作类型）
         route('POST', r'/device/register', self.api_device_register, origin=False)
         return R
 
@@ -913,8 +915,67 @@ class Gateway:
 
     async def api_audit(self, req):
         self.require(req, admin=True)
-        return json_response({'audit': self.store.audit_log(min(500, _int(req.query.get('limit') or 200)),
-                                                            req.query.get('before'))})
+        rows_ = self.store.audit_log(min(500, _int(req.query.get('limit') or 200)), req.query.get('before'))
+        return json_response({'audit': [r for r in rows_ if r.get('action') != 'ui']})     # 埋点行（#56）不进审计页
+
+    # --- #56 自迭代素材：只给汇总数字，不给任何正文、账号名、IP ---
+    DENY_ACTIONS = ('login_fail', 'login_locked', 'login_totp_fail', 'login_inactive', 'device_connect_fail', 'device_register_fail',
+                    'proxy_denied', 'proxy_blocked', 'open_denied', 'register_fail', 'register_locked')
+    UI_EVENT_TYPES = ('view', 'click', 'error')
+    UI_NAME_RX = re.compile(r'^[A-Za-z0-9_:./\-]{1,60}$')
+
+    def gateway_stats(self, dev, since):
+        counts = {r['action']: r['n'] for r in self.store.q('SELECT action, COUNT(*) n FROM audit WHERE ts>=? GROUP BY action', (since,))}
+        mine = {r['action']: r['n'] for r in self.store.q(
+            'SELECT action, COUNT(*) n FROM audit WHERE ts>=? AND device=? AND action IN ("device_online","device_offline") GROUP BY action',
+            (since, dev['name']))}
+        devs = self.store.devices()
+        out = {k: counts.get(k, 0) for k in self.DENY_ACTIONS}
+        out.update(since=since, devices_total=len(devs), devices_online_now=sum(1 for d in devs if self.hub.online(d['id'])),
+                   device={'name': dev['name'], 'online_events': mine.get('device_online', 0), 'offline_events': mine.get('device_offline', 0)},
+                   denied_top=sorted(([k, counts[k]] for k in self.DENY_ACTIONS if counts.get(k)), key=lambda x: -x[1])[:8],
+                   ui={r['detail']: r['n'] for r in self.store.q(
+                       'SELECT detail, COUNT(*) n FROM audit WHERE action="ui" AND ts>=? GROUP BY detail ORDER BY n DESC LIMIT 12', (since,))})
+        mb = getattr(self.store, 'mailbox_stats', None)       # #50 上线后才有
+        if callable(mb):
+            try:
+                out['mailbox'] = mb(since)
+            except Exception:
+                pass
+        return out
+
+    async def api_device_stats(self, req):
+        auth = req.h.get('authorization') or ''
+        dev = self.store.device_by_key(auth[7:].strip() if auth.lower().startswith('bearer ') else '')
+        if not dev:
+            self.store.audit('device_stats_fail', ip=req.client_ip, status=401)
+            return json_response({'error': '设备密钥无效'}, 401)
+        now = self.clock()
+        try:
+            since = float(req.query.get('since') or now - 86400)
+        except (TypeError, ValueError):
+            since = now - 86400
+        return json_response(self.gateway_stats(dev, min(now, max(since, now - 30 * 86400))))
+
+    async def api_ui_events(self, req):
+        s, u = self.require(req)
+        now = self.clock()
+        hits = self.__dict__.setdefault('_ui_hits', {})
+        key = u['id']
+        hits[key] = [t for t in hits.get(key, []) if now - t < 60]
+        if len(hits[key]) >= 6 or len(hits) > 5000:
+            return json_response({'error': '太频繁'}, 429)
+        hits[key].append(now)
+        events = req.json().get('events')
+        if not isinstance(events, list):
+            return json_response({'error': 'events 要是数组'}, 400)
+        n = 0
+        for e in events[:20]:
+            if isinstance(e, dict) and e.get('type') in self.UI_EVENT_TYPES and isinstance(e.get('name'), str) \
+                    and self.UI_NAME_RX.match(e['name']):
+                self.store.audit('ui', detail=f"{e['type']}:{e['name']}")       # 不带账号、IP、设备，只记「哪类操作发生了几次」
+                n += 1
+        return json_response({'accepted': n})
 
     async def api_gateway_audit(self, req):
         """#50 设备间消息的审计（只有正文哈希）。"""

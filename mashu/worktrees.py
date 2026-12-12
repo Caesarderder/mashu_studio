@@ -319,15 +319,29 @@ def _land_locked(root, wt, branch, base):
             return dict(landed=0, sha=sha)
         rc, behind, _ = _git(root, 'rev-list', '--count', f'{branch}..{base}')
         if int(behind or 0) and is_worktree(wt):
-            rc, _, rerr = _git(wt, 'rebase', base, timeout=300)
+            # 分支里已经有合并 base 的提交（执行者按要求 merge main 解过冲突），rebase 会把那些冲突重放一遍：
+            # 这种分支直接在 worktree 里 merge base；没有合并提交的照旧先 rebase，rebase 冲突时再退回 merge 试一次（12-12 #36/#37/#56）。
+            _, merges, _ = _git(wt, 'rev-list', '--merges', '--count', f'{base}..{branch}')
+            rc, rerr = 1, ''
+            if not int(merges or 0):
+                rc, _, rerr = _git(wt, 'rebase', base, timeout=300)
+                if rc:
+                    _git(wt, 'rebase', '--abort')
+                    if 'index.lock' in rerr and attempt < LAND_RETRIES - 1:
+                        err = rerr
+                        time.sleep(LAND_BACKOFF[min(attempt, len(LAND_BACKOFF) - 1)])
+                        continue
             if rc:
-                _, files, _ = _git(wt, 'diff', '--name-only', '--diff-filter=U')
-                _git(wt, 'rebase', '--abort')
-                if 'index.lock' in rerr and attempt < LAND_RETRIES - 1:
-                    err = rerr
-                    time.sleep(LAND_BACKOFF[min(attempt, len(LAND_BACKOFF) - 1)])
-                    continue
-                raise WorktreeError('conflict', f'把 {branch} rebase 到 {base} 时有冲突', files.splitlines())
+                rc, _, merr = _git(wt, 'merge', '--no-edit', base, timeout=120)
+                if rc:
+                    _, files, _ = _git(wt, 'diff', '--name-only', '--diff-filter=U')
+                    _git(wt, 'merge', '--abort')
+                    if 'index.lock' in merr and attempt < LAND_RETRIES - 1:
+                        err = merr
+                        time.sleep(LAND_BACKOFF[min(attempt, len(LAND_BACKOFF) - 1)])
+                        continue
+                    raise WorktreeError('conflict', f'把 {base} 合进 {branch} 时有冲突（rebase 和 merge 都试过）',
+                                        files.splitlines())
         rc, _, err = _git(root, 'merge', '--ff-only', branch)
         if rc == 0:
             _, sha, _ = _git(root, 'rev-parse', 'HEAD')
