@@ -97,3 +97,59 @@
 - `#47`（网关侧栏照麻薯侧栏重做，worktree，待用户批准开工）：`gateway/app.py`（`summarize_state`、`/app`）、`gateway/portal.py`（`APP_*`）；在 `web/app.js` / `web/style.css` **只加**内嵌模式（`html.embedded` 隐藏侧栏）与 `postMessage` 导航通知，不改侧栏渲染与开工卡。
 - 交叉点：#38 已在 main，#47 合回前 `git merge main` 时以 main 上 #38 的开工卡段落为准，#47 只保留自己的内嵌模式和 postMessage 改动。进度走 `mashu send #38` / `mashu send #47`。
 
+
+
+## 2026-12-12 下午移出（8d0c620 已上线的 #48–#54、#57 分工）
+
+| #50 第 1 期底座：网关邮箱 + 设备身份 + 跨设备通信（代码已完成，等独立安全审查，未合回） | worktree | `gateway/store.py`、`gateway/tunnel.py`、`gateway/security.py`、`gateway/app.py`（只加邮箱、验签、审计相关）、`bin/mashu-remote`；`mashu/studio.py` 只改 `resolve_address`、`cmd_send`/`cmd_reply` 的跨设备分支、新增 `cmd_devices` 和收件落地；`docs/references/commands.md`；`tests/test_gateway_mailbox.py` | `.mashu/plans/agent-team-phase1-mailbox.md` |
+| #51 卡片减量（已开工） | worktree | `mashu/studio.py`：`create_report`、`triage_reports`、简报函数、各处发给用户的系统卡；`mashu/prompts/producer.md`、`assistant.md`；`tests/test_user_card_reduction.py`。先交分析报告，子脑认可后再改代码 | `.mashu/plans/user-card-reduction.md` |
+| #53 自迭代①稳定性（已开工） | worktree | `mashu/studio.py`：`all_feature_commits`、`cmd_release`、tick 里新增磁盘检查、拉起会话的 tmux 段、`health_guard`；`mashu/release_health.py`；`tests/test_selfiter_stability_1212.py` | `.mashu/plans/selfiter-stability-1212.md` |
+| #54 自迭代②少打扰（已开工） | worktree | `mashu/studio.py`：`kickoff_*`、`kickoff_card_exec`、开工卡创建处、用户消息进频道的处理、英文回复检测；`mashu/server.py` 批量开工接口；`web/app.js`、`web/style.css` 只改开工卡与批量开工那段；`tests/test_selfiter_less_interrupt_1212.py` | `.mashu/plans/selfiter-less-interrupt-1212.md` |
+| #49 跟进修（评审 6 条） | worktree | `mashu/worktrees.py` 合回段；`mashu/studio.py` 只改 #49 动过的函数：`done_land_gate`、`_wrap_land_blocked`、`landing_due`、`worktree_unlanded`、`archive_blocked_unlanded`、`auto_archive_tick`、`crew_linger_guard`、`handle_wrap`、适配器 done 段、`_tick` 中 pane 已死分支；`tests/test_done_land_guard.py` | `.mashu/features/49-done-land-guard/docs/review-followups.md` |
+| #57 重叠提醒去噪（已开工） | worktree | `mashu/studio.py`：`scope_conflicts`、启动排队循环里发重叠消息的那几行、收尾后追加中提醒、`edit_guard` 写入提醒、tick 新增真冲突检查（只在 tick 调用列表加一行）；`mashu/worktrees.py` 加 merge-tree 封装；`tests/test_overlap_alert_denoise.py` | `.mashu/plans/overlap-alert-denoise.md` |
+- #54 不碰 `create_report`、`triage_reports`、简报函数（归 #51），也不碰 `cmd_send`、`resolve_address`（归 #50）；#53 不碰开工卡和消息处理。`health_guard` 只归 #53。#49 跟进修只碰自己那行列的函数；`_tick` 里 #49 只改 pane 已死分支，#53 只加磁盘检查和 tmux 段。
+- 12-12：#48（c834f88、fec3268）、#49（f6c396b、1cced84）、#52（55b32f4）已由子脑合回 main。#50 合回前必须先 `git merge main`：`gateway/app.py` 以 main 上 #48 的 `summarize_state` 为准；`studio.py` 的 argparse 段保留 #52 的 `context` 子命令。
+- `mashu/studio.py`：#49 管完成、归档那几处，#50 管地址和 send / reply，互不改对方的函数。两边都会在 argparse 里加东西时，只暂存自己的 hunk。
+- `mashu/studio.py` 的 argparse 段和 `docs/references/commands.md`：#50（`devices`）、#52（`context`）各加自己的子命令，只暂存自己的 hunk。#51 动 `create_report` 时，#49 发给子脑的卡和 #50 收件落地都会调用它：签名只加参数、不改含义，改前 `mashu send #49 #50`。
+
+
+## 2026-12-12 下午移出：旧的模块分工表、接口变更记录
+
+## 模块分工与接口
+
+### 区域
+
+| 区域 | 说明 | 默认主人 |
+| --- | --- | --- |
+| `mashu/studio.py` | 调度器核心（8000+ 行），几乎每个功能都会改 | 按函数分：开工时用 `mashu sync` 写清要改哪些函数，别人正在改的函数不碰 |
+| `mashu/accounts.py`、`mashu/config_file.py` | 账号池、主配置 `state/studio.json` 的读写与迁移 | 当前无人 |
+| `mashu/prompts/**` | 主脑 / 子脑 / 执行者提示词模板 | 当前无人；改了要在 sync 里写清影响哪些角色 |
+| `server.py` | 网页后端 / API | 当前无人 |
+| `web/**`（app.js、style.css、index.html） | 网页前端，静态文件刷新即生效 | 当前无人 |
+| `docs/**` | 麻薯文档；`docs/memory/**` 只由主脑改 | 改哪一篇在 sync 里说一句 |
+| `tests/**` | 每个功能只加自己的测试文件或测试类，不改别人的用例 | 各功能自己 |
+| `state/**` | 正式运行状态 | **所有人都不改** |
+
+### 接口约定
+- 新的 CLI 子命令、hook 注入段、`/api/*` 接口：在下面「接口变更记录」写一行（调用方、参数、返回、验证命令）。
+- 改了数据库表结构或 `state/studio.json` 格式，要写迁移，并在 sync 里说明。
+- `collaboration_context` / `project_codex` / `parallel_roster` 由 #11 定义，别的功能要改先 `mashu peer` #11（#11 已结单，现归子脑）。
+
+## 共享文件
+
+编辑前重读，只改约定区域。共享文件用 `git add -p` 暂存自己的改动，提交前看 `git diff --cached`，提交标题带功能标签，比如 `[mashu#12]`。子脑直接小修时标题写清改了什么，同样只提交自己的 hunk。
+- 同一工作目录、同一条 main 分支，**git 暂存区是共用的**：暂存和提交连着做；整文件提交优先用 `git commit -- <路径>`；不用 `git add -A`、`git commit -a`；不 `stash`、`checkout`、`reset`、`rebase`。
+- 推送 origin 前由子脑扫一遍要推的改动有没有真实密钥。
+- 热点被占用时先做其他部分，用 `mashu peer` 协商，谈不拢 `mashu tell` 交子脑裁决。
+
+## 接口变更记录
+
+| 时间 | 功能 | 变更 |
+| --- | --- | --- |
+| 2026-11-27 | #11 | 新增 `mashu sync "…"`（写协作板 `.mashu/board.jsonl`，其他会话下一轮注入）、`mashu peer <编号> "…"`（点对点，子脑抄送）、`mashu codex [note]`（查看 / 记录法典）；启动不再因范围重叠排队，热点改为写入时短租约（6e00cb8） |
+| 2026-11-27 | #13 | `mashu skills status [--json]`：列出 caesar-docs 各安装位置的版本和指纹；`mashu skills sync [--apply]`：默认只预览，`--apply` 才写（用户级、麻薯级做成软链接，工程副本按锁文件同步）。`mashu handoff --docs "…"` 写入 `handoff.docs`，结单时核验 docs 回写。SessionStart 只注入 docs 入口和索引的路径。实现在 `mashu/skill_sync.py`、`mashu/docs_governance.py`（d2a859a） |
+| 2026-11-27 | #15 | 新表 `peer_waits`、配置 `peer_wait_minutes=30`；`mashu peer <编号> "…" [--fyi]`（默认记为等待对方回复）；`/api/state` 每个 sequence 加 `detail`/`detail_since`/`waits`/`waited_by` 和 `peer` 状态，子脑 / 主脑加 `detail`/`detail_since`（`assistant_detail`），`cam_view_bg` 加 `bg_tasks`（保留 `bg`）（2e81a8b） |
+| 2026-12-02 | 预算 | 取消单会话 token 预算（用户 12-02 定）：`budget_guard` 只看功能合计 80%/超额；`_pretool` 不再因会话预算拦工具调用；`pitch`/`set_feature_budget`/`normalize_budget` 不再有 session 字段；`--session-budget` 保留忽略（f6ff0ae） |
+| 2026-11-27 | 子脑 | `hook_camera(conn, fmt)`：prompt / stop / session / notify 这几个 hook 改用它，嵌套子会话（平台和 camprov 不一致，或进程链上有两层以上 agent CLI）不认机位；pretool 安全拦截仍用 `env_camera`（2f15519） |
+
+
