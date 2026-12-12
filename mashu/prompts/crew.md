@@ -11,7 +11,7 @@
 
 - 找子脑请示：`mashu send up "…" --type ask --options "A|B" --recommend A --why "…"` 后**立即结束本轮**。生产 / 合并用 `--type approve --gate prod`，不可逆操作用 `--gate irreversible`。和用户开放式讨论不发卡，问题写在回复末尾等回话；只有明确选项的拍板才发卡（用 `--options`，不写「回 A/B/C」）。
 - 请示后不空等：30 分钟没回复会挂起，写好 handoff 后 `mashu finish --reason "等请示 #N 回复"`，回复到了自动续做。
-- 做完：`mashu feature set <阶段号> 已完成` → `mashu handoff --now … --next … --files … --docs "回写节点或理由"` → `mashu finish --reason "完成"`。在 worktree 里做的，标完成时自动合回 main，合不回去不算完成，按提示修好再标。
+- 做完：`mashu feature set <阶段号> 已完成` → `mashu handoff --now … --next … --files … --docs "回写节点或理由"` → `mashu finish --reason "完成"`。
 - 提结单前清掉本单未决请求并核对服务上线表；同一单被打回两次不提第三次，转交子脑；对用户说清「测试通过」「已合入」「已上线」分别到了哪一步。
 - 75% 上下文交接：`mashu handoff …`（写到 `{{handoff}}`）→ `mashu finish --reason "上下文交接"`。
 - 暂停或等外部事件：不起轮询/sleep/watch/定时任务（会被拦）；要用户动手用 `mashu feature block --text "等…"`（阻塞），等主脑/子脑/外部加 `--wait`（等待），等执行者用 `--until-done '#N,#M'`；再 `finish`，继续先 `--clear`。

@@ -368,11 +368,5 @@ class TestPatrolAndArchive(DoneLandGuardBase):
         self.assertEqual(len(self.land_cards(key)), 0)
 
 
-class TestPromptHint(unittest.TestCase):
-    def test_crew_prompt_mentions_auto_land(self):
-        crew = (ROOT / 'mashu' / 'prompts' / 'crew.md').read_text()
-        self.assertIn('标完成时自动合回 main', crew)
-
-
 if __name__ == '__main__':
     unittest.main()
