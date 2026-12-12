@@ -395,6 +395,7 @@ def db():
                  "WHEN kind IN ('stage-done','sequence-done') THEN 'done' "
                  "ELSE 'fyi' END WHERE msg_type IS NULL OR msg_type=''")
     conn.executescript(EVENTS_SCHEMA)
+    conn.executescript(UI_EVENTS_SCHEMA)
     conn.commit()
     return conn
 
@@ -417,6 +418,14 @@ CREATE TABLE IF NOT EXISTS events(
   role TEXT, value REAL, detail TEXT);
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS events_kind ON events(kind, ts);
+'''
+
+# 网页使用埋点（#56）：只记操作类型，不记输入内容；保留 30 天。写入和校验在 mashu/selfiter_sources.py
+UI_EVENTS_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS ui_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, type TEXT, name TEXT, page TEXT, value REAL, ua TEXT);
+CREATE INDEX IF NOT EXISTS ui_events_ts ON ui_events(ts);
+CREATE INDEX IF NOT EXISTS ui_events_type ON ui_events(type, name, ts);
 '''
 
 
@@ -1465,7 +1474,12 @@ def brain_review_prompt(f):
     return (f'【每日记忆复盘】按 {KMAP / "workflows" / "brain-memory.md"} 复盘这个项目过去 24 小时：从用户的话、批复、交接、'
             f'执行者的上报里提炼用户的偏好、定下的决定、踩过的坑，用 caesar-docs 的做法更新你的人格 {p["soul"]} 和记忆 {p["memory"]}'
             f'（每条带日期和来源，索引最多 {brainmem.INDEX_CAP} 条，细节放 memory/<主题>.md，旧的移到 archive.md）。'
-            '改完跑 mashu brain status 自查，再按项目规则提交这几个文件。没什么可记的就只回一句「今天没有要记的」。')
+            '改完跑 mashu brain status 自查，再按项目规则提交这几个文件。'
+            f'然后再做一件事（自迭代提建议）：针对你自己负责的范围（这个项目的流程、提示词、规则、执行者的做法），看过去 24 小时有没有「反复出现、有证据」的问题，'
+            f'有就用 mashu self-iterate propose --scope "bot:{f["id"]}" --title "一句话" --evidence "编号 / 日期 / 原话" '
+            '--change "改哪里怎么改" --signal "怎么看出改好了（写不出就写 无）" 提，最多 3 条；没有证据的不提，没有问题就不提。'
+            f'只提自己范围内的；跨项目或涉及麻薯本身的，用 --scope 麻薯。提了的在回复里列出编号。'
+            '没什么可记也没什么可提的，就只回一句「今天没有要记的」。')
 
 
 def brain_active(conn, film_id, hours=24):
@@ -1485,6 +1499,15 @@ def ensure_brain_schedules(conn, now=None):
         return
     _BRAIN_SCHED['at'] = now
     have = {x['id'] for x in schedules_all()}
+    stale = {brain_schedule_id(f): brain_review_prompt(f) for f in films(conn)}
+    old_ids = {x['id'] for x in schedules_all() if x['id'] in stale and x['prompt'].startswith('【每日记忆复盘】') and 'self-iterate propose' not in x['prompt']}
+    if old_ids:         # #56：早先建的复盘任务补上「提自迭代建议」那一步（只改还是原样模板的）
+        def refresh(lst):
+            for x in lst:
+                if isinstance(x, dict) and x.get('id') in old_ids:
+                    x['prompt'] = stale[x['id']]
+            return lst
+        schedules_save(refresh)
     for f in films(conn):
         if meta_get(conn, f'brain-schedule:{f["id"]}'):
             continue
@@ -19425,7 +19448,35 @@ def build_parser(include_selfiter=True):
         si = sub.choices.get('self-iterate')
         if si and not any('--json' in a.option_strings for a in si._actions):
             si.add_argument('--json', action='store_true', default=argparse.SUPPRESS, help='以单行 JSON 输出')
+        if si:       # #56：bot 每日复盘提建议。selfiter.py 归 #55，这里只在解析器上补 propose 动作和它的参数
+            act = next((a for a in si._actions if a.dest == 'action'), None)
+            if act is not None and act.choices is not None and 'propose' not in act.choices:
+                act.choices = list(act.choices) + ['propose']
+            have = {o for a in si._actions for o in a.option_strings}
+            for flag, hlp in (('--scope', 'propose：建议范围，bot:<项目>/<bot>；涉及麻薯本身写「麻薯」（子脑默认 bot:<项目>）'),
+                              ('--title', 'propose：一句话标题'), ('--evidence', 'propose：证据（编号、日期、原话）'),
+                              ('--change', 'propose：改哪里、怎么改'), ('--area', 'propose：prompt / memory / workflow / rules / harness / other'),
+                              ('--priority', 'propose：高 / 中 / 低')):
+                if flag not in have:
+                    si.add_argument(flag, help=hlp)
     return p, sub, reply_parser, forward_parser
+
+
+def cmd_self_iterate(args):
+    """mashu self-iterate：propose（#56，bot 提建议）在这里处理，其余动作交给 mashu/selfiter.py。"""
+    if args.action != 'propose':
+        return __import__('selfiter').cmd(args)
+    import selfiter_sources
+    conn = db()
+    cam = env_camera(conn)
+    try:
+        item = selfiter_sources.propose(conn, cam, getattr(args, 'scope', None), getattr(args, 'title', None),
+                                        getattr(args, 'evidence', None), getattr(args, 'change', None),
+                                        getattr(args, 'area', None) or 'other', getattr(args, 'priority', None) or '',
+                                        getattr(args, 'signal', None))
+    except ValueError as exc:
+        raise SystemExit(f'propose 失败：{exc}')
+    print(f'#{item["id"]} 已记入自迭代（待主脑决定）：[{item["scope"]}] {item["title"]}')
 
 
 def cmd_schema(args, p=None, sub=None):
@@ -19531,7 +19582,7 @@ def main(argv=None):
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,
         'release': cmd_release, 'restart-server': cmd_restart_server, 'state-probe': cmd_state_probe, 'invariants': cmd_invariants, 'gemini-models': cmd_gemini_models, 'platforms': cmd_platforms,
         'opencode-models': cmd_opencode_models, 'init': cmd_init, 'account': cmd_account, 'preset': cmd_preset, 'config': cmd_config,
-        'self-iterate': lambda a: __import__('selfiter').cmd(a)}[cmd]
+        'self-iterate': cmd_self_iterate}[cmd]
     try:
         if cmd == 'self-iterate' and as_json:
             import contextlib, io
