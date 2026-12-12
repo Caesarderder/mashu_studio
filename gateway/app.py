@@ -78,6 +78,11 @@ def _s(v, n=120):
     return str(v if v is not None else '')[:n]
 
 
+def _since(v):
+    """状态说明的起始时间（秒级时间戳，侧栏算「已持续多久」）；旧版设备没有或格式不对时给 None。"""
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < 1e11 else None
+
+
 def _need(reports):
     if not reports:
         return None
@@ -117,7 +122,9 @@ def summarize_state(st):
             num = s.get('num')
             sessions.append({'key': _s(s.get('key'), 200), 'num': num if isinstance(num, int) else None,
                              'title': _s(s.get('title')), 'state': _need(sin) or SEQ_ST.get(s.get('status'), 'off'),
-                             'pending': len(sin), 'detail': _s(s.get('detail'))})
+                             'pending': len(sin), 'detail': _s(s.get('detail')),
+                             'detail_since': _since(s.get('detail_since')),
+                             'blocker_kind': s.get('blocker_kind') if s.get('blocker_kind') in ('user', 'wait') else None})
         sessions.sort(key=lambda x: (ST_RANK.get(x['state'], 9), -(x['num'] or 0)))
         prod = f.get('producer')
         state = _need(fin) or ('relay' if f.get('reports') else None)
@@ -125,11 +132,14 @@ def summarize_state(st):
             state = _cam_state(prod)
             if state == 'idle' and f.get('waits'):
                 state = 'peer'
+        prod_since = prod.get('detail_since') if isinstance(prod, dict) else None
         projects.append({'id': _s(fid, 200), 'title': _s(f.get('title') or fid), 'state': state, 'pending': len(fin),
-                         'detail': _s(f.get('detail')), 'sessions': sessions, 'archived': archived})
+                         'detail': _s(f.get('detail')), 'detail_since': _since(f.get('detail_since') or prod_since),
+                         'sessions': sessions, 'archived': archived})
     main_in = [r for r in inbox if not r.get('film_id')]
     return {'assistant': {'state': _need(main_in) or _cam_state(st.get('assistant')), 'pending': len(main_in),
-                          'detail': _s(st.get('assistant_detail'))},
+                          'detail': _s(st.get('assistant_detail')),
+                          'detail_since': _since(st.get('assistant_detail_since'))},
             'projects': projects, 'pending': len(inbox)}
 
 
@@ -1043,7 +1053,7 @@ class Gateway:
         self.store.audit('device_enter', user=u['username'], ip=req.client_ip, device=dev['name'])
         # 不用 302：从主站跳过来的重定向链里，浏览器可能不带刚设的 SameSite=Strict cookie（跨站发起）。
         # 回一个同源小页面，由本页脚本跳到 /，这次导航由设备子域名自己发起，cookie 一定带上。
-        return html_response(portal.ENTER_PAGE, headers=[self.set_cookie('device', tok, ttl, dev)]
+        return html_response(portal.enter_page(self.cfg.main_origin), headers=[self.set_cookie('device', tok, ttl, dev)]
                              + portal.framed_headers(self.cfg.main_origin, referrer='no-referrer'))
 
     def _forward_headers(self, req, dev=None):

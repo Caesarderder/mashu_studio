@@ -184,6 +184,22 @@ const MASHU_NAME = (() => {
   const m = (n) => (typeof document === 'undefined' ? '' : document.querySelector(`meta[name="${n}"]`)?.content || '');
   return m('mashu-remote') === '1' && m('mashu-device').trim() ? m('mashu-device').trim() : '';
 })();
+// 被网关统一界面 /app 嵌入（#47）：网关进入页（/__gw/enter?…&embed=1 且确在框架里）把主站 origin 记进本标签页的 sessionStorage。
+// 内嵌时隐藏自己的侧栏（网关左侧已有跨设备侧栏），切会话时只向这个 origin 发 {type:'mashu:nav', ch}；新标签直接打开照常显示侧栏。
+const GW_EMBED = (() => {
+  try {
+    if (typeof window === 'undefined' || window.top === window.self) return '';
+    const v = JSON.parse(sessionStorage.getItem('mashu.gwEmbed') || 'null');
+    return v && typeof v.origin === 'string' && /^https?:\/\/[^/?#\s]+$/.test(v.origin) ? v.origin : '';
+  } catch (e) { return ''; }
+})();
+if (GW_EMBED) document.documentElement.classList.add('embedded');
+let gwNavSent = '';
+function gwNavNotify() {
+  if (!GW_EMBED || typeof current !== 'string' || current === gwNavSent) return;
+  gwNavSent = current;
+  try { window.parent.postMessage({ type: 'mashu:nav', ch: current }, GW_EMBED); } catch (e) { /* 外壳已离开 */ }
+}
 let GW_ME;          // 经远程网关访问时的当前网关账号（/__gw/me，由网关回答；本机访问为 undefined）
 let gwMeRequest;
 function loadGwMe() {
@@ -926,6 +942,7 @@ function go(ch, focus, fromHash) {
   renderAll(!focus);
   refreshReports();
   if (!fromHash) pushHash();
+  gwNavNotify();
   if (focus) flashTo(focus);
   else if (!isMobile()) $('#input').focus();   // 手机上切会话不自动弹键盘
 }
@@ -946,7 +963,7 @@ function readHash() {
 window.addEventListener('popstate', () => {
   const h = readHash();
   if (!h) return;
-  if (h.view !== 'chat') { current = h.channel; setView(h.view, true); renderAll(); return; }
+  if (h.view !== 'chat') { current = h.channel; setView(h.view, true); renderAll(); gwNavNotify(); return; }
   go(h.channel, h.focus, true);
 });
 function nextPending(afterId) {
@@ -7541,6 +7558,7 @@ let chatCache;
 try { chatCache = JSON.parse(sessionStorage.getItem(CHAT_CACHE_KEY)); } catch { /* 隐私模式或缓存损坏 */ }
 applyLayout({ noHash: true });
 history.replaceState(null, '', hashOf());
+gwNavNotify();
 $('#input').value = drafts[current] || ''; autosize();
 if (!REMOTE) restoreChatCache('local', chatCache);
 const gatewayIdentity = REMOTE ? loadGwMe().then(() => {

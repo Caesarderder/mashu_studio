@@ -143,7 +143,7 @@ class OverviewTest(unittest.TestCase):
             self.assertEqual(d['perm'], 'control')
             self.assertTrue(d['mine'])
             self.assertEqual(d['pending'], 3)
-            self.assertEqual(d['assistant'], {'state': 'answer', 'pending': 1, 'detail': f'{tag} 主脑空闲'})
+            self.assertEqual(d['assistant'], {'state': 'answer', 'pending': 1, 'detail': f'{tag} 主脑空闲', 'detail_since': None})
             p = d['projects'][0]
             self.assertEqual((p['id'], p['title'], p['pending'], p['archived']), ('proj', f'{tag} 项目', 2, 1))
             self.assertEqual(p['state'], 'approve', '项目下有闸门卡 → 待审批')
@@ -334,7 +334,7 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual(out['projects'][0]['sessions'][0]['state'], 'off')
         self.assertEqual(out['assistant']['state'], 'rest')
         self.assertEqual(gwapp.summarize_state(None)['projects'], [])
-        self.assertEqual(set(out['projects'][0]), {'id', 'title', 'state', 'pending', 'detail', 'sessions', 'archived'})
+        self.assertEqual(set(out['projects'][0]), {'id', 'title', 'state', 'pending', 'detail', 'detail_since', 'sessions', 'archived'})
 
 
 if __name__ == '__main__':

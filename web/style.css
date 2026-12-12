@@ -3000,3 +3000,6 @@ body[data-chat-display="landscape"] .view h3 { margin: 9px 0 6px; }
 body[data-chat-display="landscape"] .notes-bar { min-height: 32px; padding: 3px 7px; gap: 4px; }
 body[data-chat-display="landscape"] .notes-preview-pane { padding: 10px 14px 42px; }
 body[data-chat-display="landscape"] :is(.wall, .vd-grid, .wf-kpis) { gap: 6px; }
+
+/* ---------- 被网关统一界面 /app 嵌入（#47）：网关左侧已有跨设备侧栏，这里隐藏自己的侧栏、拖拽条、收起按钮和手机抽屉入口，对话区占满 ---------- */
+html.embedded #side, html.embedded #sideGrip, html.embedded #sideToggle, html.embedded #mMenu, html.embedded #drawerMask { display: none !important; }
