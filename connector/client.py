@@ -46,8 +46,12 @@ class _Stream:
 
 class Connector:
     def __init__(self, gateway, key, target='127.0.0.1:8770', status_file=None, cafile=None, ping_every=20,
-                 timeout=60, log=print, host_header=None, mail_home=None, ingest_cmd=None, mail_fallback=MAIL_FALLBACK):
+                 timeout=60, log=print, host_header=None, mail_home=None, ingest_cmd=None, mail_fallback=MAIL_FALLBACK,
+                 device=None, gateway_origin=None):
         self.gateway = gateway.rstrip('/')
+        # #50 签名前核对挑战用：本机注册的设备名、注册时网关自报的地址（老注册信息没有就首次见到时记住）
+        self.device_name = device
+        self.gateway_origin = gateway_origin
         self.key = key
         host, _, port = target.rpartition(':')
         self.target_host, self.target_port = host or '127.0.0.1', int(port or 8770)
@@ -221,6 +225,13 @@ class Connector:
         op = m.get('op')
         if op == 'challenge':
             if self.seed:
+                device = self.device_name or (mailbox.device_info(self.mail_home) or {}).get('device')
+                why = mailbox.check_challenge(m, device, [self.gateway, self.gateway_origin],
+                                              pin_file=self.mail_home / 'gateway_pin.json' if not self.gateway_origin else None)
+                if why:
+                    self.log(f'[connector] 不签这次挑战：{why}')
+                    self._status(last_error=f'不签网关挑战：{why}')
+                    return
                 reply = {'op': 'auth', 'alg': 'ed25519', 'pub': mailbox.public_hex(self.seed),
                          'sig': mailbox.sign_challenge(self.seed, m)}
                 asyncio.ensure_future(self._send_ctrl(ws, reply))
@@ -331,7 +342,7 @@ class Connector:
                 return
             self.mail.store_items(items)          # 先落本地（按 msg_id 去重），再 ack：中途崩了下次还能拉到
             await self._req(ws, 'ack', seqs=[it['seq'] for it in items if isinstance(it.get('seq'), int)])
-            if len(items) < 50:
+            if len(items) < 50 and not res.get('more'):    # more：网关按总字节分批，还没取完
                 return
 
     async def _refresh_devices(self, ws):

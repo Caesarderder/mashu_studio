@@ -6346,16 +6346,17 @@ def remote_land_one(conn, rm, store, me, row):
             return '', why, False
     if ck != 'gateway' and not str(st.get('from_addr') or '').startswith(f'dev:{st.get("from_device")}/'):
         return '', '戳里的来源地址和来源设备对不上，拒收', False
-    body = (row.get('body') or '').strip()
+    body = rm.escape_body((row.get('body') or '').strip())
     first = body.splitlines()[0][:60] if body else ''
-    lines = [rm.fence(st)]
+    tag = rm.fence_tag()
+    lines = [rm.fence(st, tag)]
     if typ == 'reply':
         lines.append(f'回信：回复你发给 {orig["to_addr"]} 的「{(orig["body"] or "").strip().splitlines()[0][:40]}」')
     elif typ in ('expired', 'rejected'):
         lines.append(f'原消息：「{(orig["body"] or "").strip().splitlines()[0][:60]}」（{orig["msg_id"]}）')
     else:
         lines.append(f'{REMOTE_TYPE_LABEL[typ]}，发给 {row["to_addr"]}' + (f'（{why}）' if why else ''))
-    lines += ['', body]
+    lines += ['', body, rm.fence_end(tag)]
     if ck != 'gateway':
         lines += ['', f'（跨设备消息 x{row["id"]}；回信用 mashu reply x{row["id"]} "…"，会沿原路回到 {st.get("from_addr")}）']
     text = '\n'.join(lines)

@@ -202,14 +202,33 @@ def ed25519_sign(seed, msg):
     return rs + int.to_bytes(s, 32, 'little')
 
 
+_IDENTITY = (0, 1, 1, 0)
+
+
+def _small_order(pt):
+    """8·P 是单位元：P 落在 8 阶小子群里（含单位元本身）。这种公钥配 R=单位元、S=0 的签名能对任意内容验过。"""
+    return _peq(_pmul(8, pt), _IDENTITY)
+
+
+def ed25519_pub_ok(pub):
+    """能当设备公钥：32 字节、能解成曲线上的点、不是小阶点（#50 安全审查第 4 条）。"""
+    try:
+        if len(pub) != 32:
+            return False
+        A = _decompress(pub)
+        return A is not None and not _small_order(A)
+    except (TypeError, ValueError):
+        return False
+
+
 def ed25519_verify(pub, msg, sig):
-    """验签；任何格式问题都返回 False，不抛异常。"""
+    """验签；任何格式问题都返回 False，不抛异常。小阶公钥一律不认。"""
     try:
         if len(pub) != 32 or len(sig) != 64:
             return False
         A = _decompress(pub)
         R = _decompress(sig[:32])
-        if A is None or R is None:
+        if A is None or R is None or _small_order(A):
             return False
         s = int.from_bytes(sig[32:], 'little')
         if s >= _Q:

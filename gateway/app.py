@@ -73,6 +73,11 @@ MAIL_TTL = 24 * 3600              # handoff / question / reply 都是 24 小时�
 MAIL_NOTICE_TTL = 7 * 86400       # 网关发的「已过期」通知留 7 天
 MAIL_PULL_LIMIT = 50
 MAIL_MAX_QUEUED = 1000            # 一台设备最多排这么多条没取走的消息，再多就拒收（防刷）
+MAIL_MAX_PER_SENDER = 200         # 其中同一台发件设备最多占这么多条：一个发件方占不满对方的邮箱
+MAIL_MAX_ITEM = MAIL_MAX_BODY + 4 * 1024   # 整条消息（含地址、戳）序列化后的字节上限
+MAIL_PULL_MAX_BYTES = 2 * 1024 * 1024      # 一次拉取的总字节上限（connector 单帧上限 16MB，留足余量）
+MAIL_RATE = 30                    # 每台发件设备每 MAIL_RATE_WINDOW 秒最多交这么多次 put（含被拒的）
+MAIL_RATE_WINDOW = 60
 AUTH_TIMEOUT = 10.0               # 登记了公钥的设备：连上后这么久没答对挑战就断开
 CAP_MAIL, CAP_SIG = 'mail1', 'sig1'
 TOKEN_RX = re.compile(rb'window\.MASHU_TOKEN\s*=\s*"([A-Za-z0-9_\-]{8,200})"')
@@ -179,6 +184,8 @@ class Gateway:
         self.mail_ttl = float(cfg.mail_ttl_seconds or MAIL_TTL)
         self.mail_sweep_every = float(cfg.mail_sweep_seconds or 30)
         self._mail_task = None
+        self.mail_rate = MAIL_RATE
+        self._mail_rate = {}
         self._routes = self._build_routes()
 
     # ---------- 基础 ----------
@@ -1077,8 +1084,7 @@ class Gateway:
                 res = self.mail_put(tunnel, m.get('msg') if isinstance(m.get('msg'), dict) else {})
             elif op == 'pull':
                 self.mail_sweep()
-                rows = self.store.mail_pending(tunnel.device['id'], MAIL_PULL_LIMIT, after=_int(m.get('after') or 0))
-                res = {'ok': True, 'items': [dict(json.loads(r['item']), seq=r['seq'], expires=r['expires']) for r in rows]}
+                res = self.mail_pull(tunnel, _int(m.get('after') or 0))
             elif op == 'ack':
                 res = self.mail_ack(tunnel, m.get('seqs') if isinstance(m.get('seqs'), list) else [])
             else:
@@ -1104,9 +1110,17 @@ class Gateway:
                      msg_id=msg_id[:80], purpose=typ[:20], body_hash=sec.body_hash(body))
 
         def reject(code, reason, to_device=''):
-            self.store.gateway_audit(decision='rejected', reason=reason, to_device=to_device, **audit)
+            self.store.gateway_audit(decision='rejected', reason=reason, to_device=to_device[:40], **audit)
             return {'ok': False, 'code': code, 'error': reason}
 
+        # 限速放最前面：超了不写审计、不建线程（每个窗口只记一条），免得被刷爆 gateway_audit / mail_threads
+        limited = self._mail_rate_hit(tunnel.device['id'])
+        if limited:
+            if limited == 1:
+                self.store.gateway_audit(decision='rejected', reason=f'发得太快（每 {MAIL_RATE_WINDOW} 秒最多 '
+                                         f'{self.mail_rate} 条），本窗口内后续被拒的不再逐条记', **audit)
+            return {'ok': False, 'code': 'rate_limited', 'retry': True,
+                    'error': f'发得太快：每台设备每 {MAIL_RATE_WINDOW} 秒最多 {self.mail_rate} 条，稍后自动重发'}
         if not dev or dev['disabled']:
             return reject('device', '发件设备已停用或删除')
         if not owner or not self.store.user_active(owner) or owner['role'] == 'guest':
@@ -1119,8 +1133,11 @@ class Gateway:
             return reject('too_large', f'正文太长（上限 {MAIL_MAX_BODY // 1024} KB）')
         if not body.strip():
             return reject('bad_request', '正文不能为空')
-        if not from_addr.startswith(f'dev:{dev["name"]}/'):
-            return reject('bad_request', '发件地址必须是本设备的地址')
+        fm = MAIL_ADDR_RX.match(from_addr)
+        if not fm or fm.group(1) != dev['name']:
+            return reject('bad_request', '发件地址必须是本设备的地址（dev:<本设备>/<boss|项目>[#N]，不超过 200 字）')
+        if reply_to and not MAIL_ID_RX.match(reply_to):
+            return reject('bad_request', 'reply_to 格式不对')
         mt = MAIL_ADDR_RX.match(to)
         if not mt:
             return reject('bad_request', '收件地址要写成 dev:<设备名>/<boss|项目>[#N]')
@@ -1148,12 +1165,17 @@ class Gateway:
         if self.mail_queued(target['id']) >= MAIL_MAX_QUEUED:
             return reject('mailbox_full', f'设备 {target["name"]} 已有 {MAIL_MAX_QUEUED} 条消息没取走，先别再发',
                           to_device=target['name'])
+        if self.store.mail_queued_from(target['id'], dev['id']) >= MAIL_MAX_PER_SENDER:
+            return reject('mailbox_full', f'你已经有 {MAIL_MAX_PER_SENDER} 条消息在设备 {target["name"]} 排队没取走，先别再发',
+                          to_device=target['name'])
         now = self.clock()
         item = {'msg_id': msg_id, 'type': typ, 'to': to, 'from_addr': from_addr, 'body': body, 'reply_to': reply_to,
                 'created': now,
                 # 戳：只由网关加，收件设备只信这里的来源，不信正文里的自称
                 'stamp': {'caller_kind': 'agent', 'account': account, 'from_device': dev['name'], 'from_addr': from_addr,
                           'perm': perm}}
+        if len(json.dumps(item, ensure_ascii=False).encode()) > MAIL_MAX_ITEM:
+            return reject('too_large', f'整条消息太长（上限 {MAIL_MAX_ITEM // 1024} KB）', to_device=target['name'])
         try:
             self.store.mail_put(target['id'], dev['id'], msg_id, typ, item, self.mail_ttl,
                                 audit=dict(decision='accepted', to_device=target['name'], **audit),
@@ -1162,6 +1184,89 @@ class Gateway:
             return {'ok': True, 'msg_id': msg_id, 'duplicate': True}
         self._wake(target['id'])
         return {'ok': True, 'msg_id': msg_id, 'to_device': target['name'], 'queued': not self.hub.online(target['id'])}
+
+    def _mail_rate_hit(self, did):
+        """按发件设备限速（滑动窗口，只在内存里）。没超返回 0；超了返回本窗口内第几次超（第 1 次记审计）。"""
+        now = time.monotonic()
+        win = self._mail_rate.setdefault(did, {'hits': [], 'over': 0})
+        win['hits'] = [t for t in win['hits'] if now - t < MAIL_RATE_WINDOW]
+        if not win['hits']:
+            win['over'] = 0
+        if len(win['hits']) >= self.mail_rate:
+            win['over'] += 1
+            return win['over']
+        win['hits'].append(now)
+        return 0
+
+    def mail_pull(self, tunnel, after):
+        """取一批：按条数和总字节两道上限分批；投递前按发件方当前的权限重算（撤销分享后排着的也不送）。"""
+        items, total, last = [], 0, after
+        while True:
+            rows = self.store.mail_pending(tunnel.device['id'], MAIL_PULL_LIMIT, after=last)
+            if not rows:
+                return {'ok': True, 'items': items}
+            for r in rows:
+                last = r['seq']
+                try:
+                    item = json.loads(r['item'])
+                except ValueError:
+                    self.store.mail_drop(r['seq'])
+                    continue
+                why = self._mail_still_allowed(tunnel.device['id'], r, item)
+                if why:
+                    self._mail_revoke(r, item, why)
+                    continue
+                size = len(r['item'])
+                if items and (len(items) >= MAIL_PULL_LIMIT or total + size > MAIL_PULL_MAX_BYTES):
+                    return {'ok': True, 'items': items, 'more': True}
+                items.append(dict(item, seq=r['seq'], expires=r['expires']))
+                total += size
+
+    def _mail_still_allowed(self, to_did, row, item):
+        """发件方现在还能不能给这台设备发这条：能返回空串，不能返回原因。回信和网关通知不重算。"""
+        st = item.get('stamp') or {}
+        if st.get('caller_kind') == 'gateway' or item.get('type') == 'reply' or not row['from_device']:
+            return ''
+        src = self.store.device(row['from_device'])
+        owner = self.store.user(src['owner_id']) if src and src['owner_id'] else None
+        target = self.store.device(to_did)
+        if not src or src['disabled'] or not owner or not self.store.user_active(owner) or owner['role'] == 'guest':
+            return '发件设备或账号已停用'
+        perm = self.store.device_perm(owner, target) if target else ''
+        if not perm:
+            return f'账号 {owner["username"]} 对设备 {target["name"] if target else "?"} 的分享已撤销'
+        if perm == 'read' and item.get('type') != 'ask':
+            return f'分享已改成只读，{item.get("type")} 不再送达'
+        return ''
+
+    def _mail_revoke(self, row, item, why):
+        """权限没了：删掉这条，记审计，给发件设备回一条「对方没收到」。"""
+        if not self.store.mail_drop(row['seq']):
+            return
+        st = item.get('stamp') or {}
+        src = self.store.device(row['from_device']) if row['from_device'] else None
+        to_dev = self.store.device(row['to_device'])
+        self.store.gateway_audit('mail', 'revoked', account=st.get('account', ''),
+                                 from_device=src['name'] if src else '', to_device=to_dev['name'] if to_dev else '',
+                                 caller_kind=st.get('caller_kind', ''), msg_id=row['msg_id'], purpose=row['type'],
+                                 reason=why, body_hash=sec.body_hash(item.get('body') or ''))
+        if src and not src['disabled']:
+            self._mail_notice(src, 'rejected', row['msg_id'], item.get('from_addr', ''),
+                              f'你发给 {item.get("to", "")} 的消息没送到：{why}，对方取件前已撤下。',
+                              reason='撤销通知', prefix='rvk')
+
+    def _mail_notice(self, dev, typ, orig_msg_id, to_addr, body, reason='', prefix='exp'):
+        notice = {'msg_id': f'{prefix}-{orig_msg_id}', 'type': typ, 'to': to_addr,
+                  'from_addr': 'gateway', 'reply_to': orig_msg_id, 'created': self.clock(), 'body': body,
+                  'stamp': {'caller_kind': 'gateway', 'account': '', 'from_device': '', 'from_addr': 'gateway', 'perm': ''}}
+        try:
+            self.store.mail_put(dev['id'], None, notice['msg_id'], typ, notice, MAIL_NOTICE_TTL,
+                                audit=dict(type_='mail', decision='accepted', to_device=dev['name'],
+                                           caller_kind='gateway', msg_id=notice['msg_id'], purpose=typ,
+                                           reason=reason or f'{typ} 通知', body_hash=sec.body_hash(body)))
+        except sqlite3.IntegrityError:
+            return
+        self._wake(dev['id'])
 
     def mail_ack(self, tunnel, seqs):
         dev = tunnel.device
@@ -1191,22 +1296,12 @@ class Gateway:
                                      from_device=from_dev['name'] if from_dev else '', to_device=to_dev['name'] if to_dev else '',
                                      caller_kind=(item.get('stamp') or {}).get('caller_kind', ''), msg_id=row['msg_id'],
                                      purpose=row['type'], reason='收件设备在有效期内没有取走')
-            if row['type'] == 'expired' or not from_dev:
+            if row['type'] in ('expired', 'rejected') or not from_dev:
                 continue
             hours = max(1, round((row['expires'] - row['created']) / 3600))
-            notice = {'msg_id': 'exp-' + row['msg_id'], 'type': 'expired', 'to': item.get('from_addr', ''),
-                      'from_addr': 'gateway', 'reply_to': row['msg_id'], 'created': self.clock(),
-                      'body': f'你发给 {item.get("to", "")} 的消息已过期：{hours} 小时内对方设备没有取走，对方没收到。',
-                      'stamp': {'caller_kind': 'gateway', 'account': '', 'from_device': '', 'from_addr': 'gateway',
-                                'perm': ''}}
-            try:
-                self.store.mail_put(from_dev['id'], None, notice['msg_id'], 'expired', notice, MAIL_NOTICE_TTL,
-                                    audit=dict(type_='mail', decision='accepted', to_device=from_dev['name'],
-                                               caller_kind='gateway', msg_id=notice['msg_id'], purpose='expired',
-                                               reason='过期通知', body_hash=sec.body_hash(notice['body'])))
-            except sqlite3.IntegrityError:
-                continue
-            self._wake(from_dev['id'])
+            self._mail_notice(from_dev, 'expired', row['msg_id'], item.get('from_addr', ''),
+                              f'你发给 {item.get("to", "")} 的消息已过期：{hours} 小时内对方设备没有取走，对方没收到。',
+                              reason='过期通知')
 
     def _mail_start(self):
         if self._mail_task is None or self._mail_task.done():

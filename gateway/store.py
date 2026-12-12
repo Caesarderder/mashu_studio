@@ -313,6 +313,8 @@ class Store:
             pk = str(pubkey).strip().lower()
             if len(pk) != 64 or any(c not in '0123456789abcdef' for c in pk):
                 raise StoreError('设备公钥格式不对')
+            if not sec.ed25519_pub_ok(bytes.fromhex(pk)):
+                raise StoreError('设备公钥无效（不在曲线上或是小阶点）')
             self.x('UPDATE devices SET pubkey=?, sig_required=1 WHERE id=?', (pk, did))
         else:
             self.x('UPDATE devices SET pubkey=NULL, sig_required=0 WHERE id=?', (did,))
@@ -543,8 +545,14 @@ class Store:
         return cur.lastrowid
 
     def mail_pending(self, did, limit=50, after=0):
-        return self.q('SELECT seq, item, created, expires FROM mailbox WHERE to_device=? AND seq>? AND expires>? '
-                      'ORDER BY seq LIMIT ?', (did, int(after or 0), self.clock(), int(limit)))
+        return self.q('SELECT seq, msg_id, from_device, to_device, type, item, created, expires FROM mailbox '
+                      'WHERE to_device=? AND seq>? AND expires>? ORDER BY seq LIMIT ?',
+                      (did, int(after or 0), self.clock(), int(limit)))
+
+    def mail_queued_from(self, to_device, from_device):
+        r = self.one('SELECT COUNT(*) n FROM mailbox WHERE to_device=? AND from_device=? AND expires>?',
+                     (to_device, from_device, self.clock()))
+        return r['n'] if r else 0
 
     def mail_ack(self, did, seqs):
         rows = []

@@ -95,6 +95,8 @@ def cmd_register(args):
     # gateway 用实际连通的地址（网关自报的 main_origin 可能和实际入口不一致）
     dev = {'gateway': gw, 'device': data['device'], 'key': data['key'], 'url': data.get('url', ''),
            'target': args.target or old.get('target') or '127.0.0.1:8770', 'registered_at': time.time()}
+    if data.get('gateway'):
+        dev['gateway_origin'] = data['gateway']      # 网关自报地址：connector 签挑战前核对（#50）
     if args.cafile:
         dev['cafile'] = args.cafile
     f = save_device(dev)
@@ -167,7 +169,7 @@ def cmd_uninstall(args):
         p.unlink()
     removed = []
     if args.forget:
-        for name in ('device.json', 'status.json', 'device_key.json', 'devices.json'):
+        for name in ('device.json', 'status.json', 'device_key.json', 'devices.json', 'gateway_pin.json'):
             f = home() / name
             if f.exists():
                 f.unlink()
@@ -227,7 +229,8 @@ def cmd_run(args):
 
     async def main():
         c = client.Connector(dev['gateway'], dev['key'], target=args.target or dev.get('target') or '127.0.0.1:8770',
-                             status_file=home() / 'status.json', cafile=dev.get('cafile'), log=log, mail_home=home())
+                             status_file=home() / 'status.json', cafile=dev.get('cafile'), log=log, mail_home=home(),
+                             device=dev.get('device'), gateway_origin=dev.get('gateway_origin'))
         loop = asyncio.get_running_loop()
         for s in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(s, lambda: asyncio.ensure_future(c.stop()))
