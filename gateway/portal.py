@@ -500,7 +500,7 @@ background:color-mix(in srgb,var(--accent) 16%,var(--card));color:var(--accent);
 .fh-top .caret{width:14px;flex:none;color:var(--faint);font-size:10px;text-align:center;transition:transform .15s;padding:2px 0;border-radius:4px}
 .fh-top .caret.open{transform:rotate(90deg)}.fh-top .caret:hover{color:var(--text);background:var(--hover)}
 .fh-top .ft{flex:0 1 auto;min-width:0;font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.fh-top .fc{flex:1;min-width:0;font-size:11.5px;color:var(--faint);white-space:nowrap}
+.fh-top .fc{flex:1;min-width:0;overflow:hidden;font-size:11.5px;color:var(--faint);white-space:nowrap}
 .fh-detail{display:flex;align-items:center;gap:6px;padding-left:20px;font-size:11.5px;line-height:1.35;color:var(--muted);min-width:0}
 .row.seq-row{margin:1px 0;padding:5px 8px 5px 28px;align-items:flex-start;gap:10px}
 .seq-num{position:absolute;left:0;top:7px;width:28px;text-align:center;color:var(--faint);font-size:11px;font-weight:600;line-height:14px;
