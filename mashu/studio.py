@@ -16277,11 +16277,13 @@ def _record_state_probe(home, sha, run, limit, *, verdict=None, baseline=None, r
     return hist_baseline, warn
 
 
-def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None, baseline_sha=None, record=True):
+def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None, baseline_sha=None, record=True, warm=False):
     """状态接口测速（#69/#74/#75，发布门禁、mashu state-probe、check.sh 共用）：用 code_dir 的代码、真实数据的只读副本跑一次 status_data。
     副本只含 studio.db 的只读备份和几份小配置，放在 0700 临时目录，用完就删；项目工程按真实路径只读扫描。
     #74：超限时记 load average 和分段耗时，用同一份数据测线上版本作基线再复测一次，产出 verdict（新版独慢 / 新旧都慢），5s 线不放宽。
-    #75：每次测速记 sha、耗时、负载到 events(state-probe)，只在负载 < 核数、耗时 > 2s 且 > 基线 2 倍时打 WARN。"""
+    #75：每次测速记 sha、耗时、负载到 events(state-probe)，只在负载 < 核数、耗时 > 2s 且 > 基线 2 倍时打 WARN。
+    #53：新旧对照不能有冷缓存偏差——线上基线正式计时前先预热一次；warm=True（门禁复测）时目标版本也先预热一次再计时。
+    12-12 73ce6c5 误拦：首测拿到冷的 commit 缓存 6.5s，基线 1.5s，复测回落后门禁又整个重测一遍，那次又是冷缓存。"""
     import tempfile
     home = Path(home or HOME)
     code_dir = Path(code_dir)
@@ -16325,7 +16327,13 @@ def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None
             shutil.copy2(cache_src, ph / 'cache' / 'feature-git.json')
         copy_s = round(time.time() - t_copy, 3)
 
-        r1 = _run_probe_once(code_dir, ph, limit)
+        r1 = None
+        if warm:
+            wu = _run_probe_once(code_dir, ph, limit)       # 预热：只为让副本里的 git 缓存变热，耗时不计
+            if wu['status'] == 'error':
+                r1 = wu
+        if r1 is None:
+            r1 = _run_probe_once(code_dir, ph, limit)
         r1['phases']['copy'] = copy_s
         res.update(status=r1['status'], seconds=r1['seconds'], error=r1['error'],
                    load=r1['load'], load1=r1['load1'], ncpu=r1['ncpu'], phases=r1['phases'])
@@ -16340,6 +16348,7 @@ def state_probe(code_dir, *, home=None, limit=None, sha=None, baseline_code=None
                 pass
             if not same_dir and (b_code / 'mashu' / 'studio.py').is_file():
                 b_sha = baseline_sha or git_head(b_code) or (read_runtime_meta().get('sha') or '')
+                _run_probe_once(b_code, ph, limit)           # 基线预热（不计时）；目标版本的首测已经把缓存写热了，对照两边才同在热缓存上
                 b1 = _run_probe_once(b_code, ph, limit)
                 r2 = _run_probe_once(code_dir, ph, limit)
                 res['baseline'] = dict(sha=b_sha[:12], status=b1['status'], seconds=b1['seconds'],
@@ -16461,13 +16470,22 @@ def _probe_gate(code_dir, target_sha, cur_sha=None):
     b_code = runtime_dir() if (cur_sha != target_sha and (runtime_dir() / 'mashu' / 'studio.py').is_file()) else None
     r = state_probe(code_dir, sha=target_sha, baseline_code=b_code, baseline_sha=cur_sha)
     auto_retest = None
-    if (r['status'] == 'slow' and str(r.get('verdict') or '').startswith('新旧都慢')
-            and (r.get('retest') or {}).get('status') == 'pass' and _release_load_enabled()):
-        w = release_load_wait()
-        if not w['ok']:
-            _release_defer(target_sha, w, '发布前测速（新旧都慢、复测已回落，等负载降下来）')
-        auto_retest = dict(first_seconds=r['seconds'], first_verdict=r.get('verdict'), waited=w['waited'])
-        r = dict(state_probe(code_dir, sha=target_sha, baseline_code=b_code, baseline_sha=cur_sha), auto_retest=auto_retest)
+    verdict = str(r.get('verdict') or '')
+    if r['status'] == 'slow' and verdict.startswith('新旧都慢') and (r.get('retest') or {}).get('status') == 'pass':
+        # 线上基线复测已回落（偶发波动）：基线自己是正常的，不看 load 阈值，直接复测一次新代码；
+        # 基线本身也慢（机器真忙）：先等负载降下来，等满了还高就推迟。
+        recovered = '复测已回落' in verdict
+        if not recovered and _release_load_enabled():
+            w = release_load_wait()
+            if not w['ok']:
+                _release_defer(target_sha, w, '发布前测速（新旧都慢、复测已回落，等负载降下来）')
+            waited = w['waited']
+        else:
+            waited = 0
+        auto_retest = dict(first_seconds=r['seconds'], first_verdict=verdict, waited=waited)
+        # 复测只一次，以它为准；warm=True 先预热再计时，避免又拿到冷的 commit 缓存（12-12 73ce6c5 误拦）
+        r = dict(state_probe(code_dir, sha=target_sha, baseline_code=b_code, baseline_sha=cur_sha, warm=True),
+                 auto_retest=auto_retest)
     if r['status'] in ('slow', 'error'):
         fail('check_failed', f'发布前检查未通过（{target_sha[:7]}）：状态接口 status_data {_probe_text(r)}'
              + (f'（已等负载降下来自动复测一次，首次 {auto_retest["first_seconds"]}s，复测仍超限）' if auto_retest else ''),
