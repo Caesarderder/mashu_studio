@@ -109,6 +109,11 @@ DEFAULTS = dict(
     prices={},
     read_slots=3,                 # 只读阶段（方案）的并发上限，和写代码的并发槽分开
     check_timeout_minutes=20,
+    reply_translate_cmd='',       # 英文回复代译命令（#54）：从 stdin 读英文、stdout 出中文，如 `claude -p --model haiku "译成中文，只出译文"`；空 = 不翻译，只原样贴出并标注。不新增付费 API，由用户自己配
+    reply_translate_max_chars=4000,  # 超过这个长度的英文回复不送去翻译，只标注
+    reply_short_chars=200,        # 英文回复不超过这么多字符算短句：只标注「（原文英文）」，不翻译
+    progress_ask_patterns=['继续', '怎么样了', '怎么样', '进度', '到哪了', '好了吗', '做完了吗', '还在吗', '有进展吗', '卡住了吗', 'status', 'progress'],  # 用户短句匹配这些就由系统立刻回贴状态（#54）
+    progress_ask_max_chars=16,    # 用户消息不超过这么多字才算「问进度」，长句不回贴
     release_status_max_seconds=5,  # 发布前用真实数据副本跑一次状态接口，超过这个秒数拒发（0 = 不查）
     digest_times=['09:00', '18:00'],
     producer_kickoff_projects=[],  # 这些项目的开工闸门由子脑批；cysj 曾放开（#1243），用户 12-02 22:26 改回「开工也需要人确认」（#1247）
@@ -5551,6 +5556,80 @@ def close_report(conn, rid, answer, by, status='answered'):
     conn.commit()
 
 
+def is_progress_ask(text):
+    """用户短句问进度（继续 / 怎么样了 / 进度 / 到哪了…）：不超过 progress_ask_max_chars 字、含 progress_ask_patterns 里任一词（#54）。"""
+    t = _PUNCT.sub('', text or '').lower()
+    if not t or len(t) > int(cfg('progress_ask_max_chars') or 16):
+        return False
+    return any(str(k).strip().lower() in t for k in (cfg('progress_ask_patterns') or []) if str(k).strip())
+
+
+def _ago(ts):
+    if not ts:
+        return ''
+    secs = max(0, int(time.time() - ts))
+    return f'{secs // 60} 分钟' if secs >= 60 else f'{secs} 秒'
+
+
+def seq_progress_line(conn, f, key):
+    """一个功能的当前状态（纯读状态文件、数据库和一次 git log，不扫仓库、不唤醒任何会话）：阶段、在做什么、多久、等谁、最近提交。"""
+    data = seq_state(f, key) or {}
+    label = seq_label(f, key)
+    if seq_done(data):
+        return f'{label}：已完成'
+    parts = []
+    st = current_stage(data)
+    if st:
+        parts.append(f'阶段 {st["id"]}「{st.get("name") or ""}」{st["status"]}')
+    if data.get('kickoff') == 'pending':
+        parts.append('等用户批准开工')
+    crew = active_crew(conn, f['id'], key)
+    if crew:
+        since = crew['last_stop'] if crew['state'] == 'idle' and crew['last_stop'] else crew['last_active']
+        parts.append(('执行者排队中' if crew['state'] == 'queued' else
+                      f'执行者「{crew["name"]}」{"空闲" if crew["state"] == "idle" else "运行中"}' + (f'，{_ago(since)}前有过动静' if since else '')))
+    elif data.get('kickoff') != 'pending':
+        parts.append('当前没有执行者在跑')
+    h = data.get('handoff') or {}
+    if h.get('progress'):
+        parts.append(f'做到：{_short_text(h["progress"], 60)}')
+    if h.get('next'):
+        parts.append(f'下一步：{_short_text(h["next"], 40)}')
+    waits = []
+    for r in rows(conn, 'SELECT id, kind, holder, summary FROM reports WHERE film_id=? AND seq_key=? AND status="open" LIMIT 3', f['id'], key):
+        waits.append(f'#{r["id"]} 在{LEVEL_LABEL.get(r["holder"], r["holder"])}手上')
+    if data.get('blocker'):
+        waits.append(f'{"等待" if blocker_kind(data) == "wait" else "阻塞"}：{_short_text(data["blocker"], 40)}')
+    if waits:
+        parts.append('等：' + '；'.join(waits))
+    try:
+        c = git(set_dir(f, key), 'log', '-1', '--format=%h %s（%cr）', check=False)
+        if c:
+            parts.append(f'最近提交 {_short_text(c, 70)}')
+    except Exception:
+        pass
+    return f'{label}：' + ' · '.join(parts)
+
+
+def progress_reply(conn, channel):
+    """用户问进度时在频道里立刻回贴系统状态消息（只读状态数据；target=web，不投递给任何会话）。"""
+    film_id, seq = split_channel(channel)
+    f = film(conn, film_id) if film_id else None
+    if not f:
+        return None
+    if seq:
+        lines = [seq_progress_line(conn, f, seq)]
+    else:
+        lines = []
+        for sq in sequences(conn, f):
+            d = seq_state(f, sq['key']) or {}
+            if not seq_done(d):
+                lines.append('- ' + seq_progress_line(conn, f, sq['key']))
+        if not lines:
+            lines = ['这个项目目前没有在做的功能']
+    return post(conn, 'system', channel, 'notice', '[系统 · 进度] ' + ('\n' if len(lines) > 1 else '') + '\n'.join(lines[:12]))
+
+
 _PUNCT = re.compile(r'[\s，。,.！!？?：:；;、"“”「」『』（）()+＋/／·-]+')
 
 
@@ -5581,6 +5660,11 @@ def user_chat(conn, channel, text, target):
         answer_report(conn, r['id'], None, opt)
         return one(conn, 'SELECT MAX(id) n FROM messages')['n']
     mid = post(conn, 'executive', channel, 'chat', text, target=target)
+    if is_progress_ask(text):          # #54：问进度立刻回贴，原消息照常投递
+        try:
+            progress_reply(conn, channel)
+        except Exception as exc:
+            log_event(conn, 'error', level='warn', where='progress_reply', err=str(exc))
     if seq and (was_archived or seq_is_done):
         notify_post_done_activity(conn, f, seq, reason=f'用户发消息：{text.strip()[:80]}', actor='executive',
                                   cam=active_crew(conn, f['id'], seq), was_archived=was_archived)
@@ -12287,7 +12371,20 @@ _LOCAL_PATH_RX = re.compile(r'(?<![\w])(?:~|\.{1,2})?(?:/[\w.@+\-]+){2,}/?')
 _CJK_RX = re.compile(r'[\u3400-\u9fff\uf900-\ufaff]')
 NON_ZH_MIN_CHARS = 40
 NON_ZH_MAX_RATIO = 0.20
-NON_ZH_RESEND = '请用中文重发上一条回复（代码、命令、报错保留原样）。'
+NON_ZH_NOTE = '（原文英文，系统未翻译）'
+
+
+def translate_non_zh(text):
+    """用主配置 reply_translate_cmd 把英文译成中文（stdin → stdout）；没配置、超时、失败都返回 None，调用方退回「原样 + 标注」。不新增付费 API。"""
+    cmd = (cfg('reply_translate_cmd') or '').strip()
+    if not cmd or len(text) > int(cfg('reply_translate_max_chars') or 0):
+        return None
+    try:
+        out = subprocess.run(shlex.split(cmd), input=text, capture_output=True, text=True, timeout=45)
+    except Exception:
+        return None
+    zh = (out.stdout or '').strip()
+    return zh if out.returncode == 0 and zh and _CJK_RX.search(zh) else None
 
 
 def reply_non_chinese(text):
@@ -12306,22 +12403,21 @@ def reply_non_chinese(text):
 
 
 def guard_reply_language(conn, c, text):
-    """执行者 / 子脑的回复几乎全是英文：记 reply-non-chinese/warn，并向同一会话注入一次中文重发指令。
-    重发后的那一条回复不再触发（每轮最多 1 次，防死循环）。"""
+    """执行者 / 子脑的回复几乎全是英文（#54）：记 reply-non-chinese/warn，由系统在频道里代译或标注，**不再唤起会话重发**。
+    短句只标注；长回复配了 reply_translate_cmd 就代发「系统翻译」，没配或失败就标注。"""
     if c['role'] not in ('crew', 'producer'):
         return
-    key = f'reply_nonzh:{c["id"]}'
     hit = reply_non_chinese(text)
-    if meta_get(conn, key):           # 上一条刚被要求重发：这一条无论如何放过，清标记
-        meta_set(conn, key, '')
-        if hit:
-            log_event(conn, 'reply-non-chinese', c, level='warn', value=hit[1], chars=hit[0], resent=True)
-        return
     if not hit:
         return
-    meta_set(conn, key, '1')
-    log_event(conn, 'reply-non-chinese', c, level='warn', value=hit[1], chars=hit[0], sample=text[:80])
-    post(conn, 'system', channel_of(c), 'notice', '[系统] ' + NON_ZH_RESEND, target=target_of(c))
+    short = hit[0] <= int(cfg('reply_short_chars') or 200)
+    zh = None if short else translate_non_zh(text)
+    log_event(conn, 'reply-non-chinese', c, level='warn', value=hit[1], chars=hit[0], sample=text[:80],
+              translated=bool(zh), short=short)
+    if zh:
+        post(conn, 'system', channel_of(c), 'notice', f'[系统翻译] 上一条回复是英文，译文：\n\n{zh}')
+    else:
+        post(conn, 'system', channel_of(c), 'notice', NON_ZH_NOTE)
 
 
 def turn_images_of(conn, c):

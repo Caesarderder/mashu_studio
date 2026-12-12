@@ -2791,6 +2791,8 @@ function renderPendingBar() {
     <button class="btn small" data-next="0">逐件处理${icon('arrow-d', 13)}</button>`;
   renderBatchKickoff();
 }
+// 全选时按钮写「全部批准」：一次点击全开工；取消勾选后变成「批准所选」（#54）
+function bkLabel(n, total) { return n === total && total > 0 ? `全部批准（${n}）` : `批准所选（${n}）`; }
 function renderBatchKickoff() {
   const box = $('#batchKickoff');
   if (!box) return;
@@ -2812,7 +2814,7 @@ function renderBatchKickoff() {
     groups.forEach(([fid, arr]) => {
       const btn = box.querySelector(`[data-bk-approve="${fid}"]`);
       const n = arr.filter((r) => batchKickChecked[r.id] !== false).length;
-      if (btn) { btn.textContent = `批准所选（${n}）`; btn.disabled = n === 0; }
+      if (btn) { btn.textContent = bkLabel(n, arr.length); btn.disabled = n === 0; }
     });
     return;
   }
@@ -2841,7 +2843,7 @@ function renderBatchKickoff() {
           <b>${current === MAIN ? `${esc(fTitle)} · ` : ''}待批开工（${arr.length} 张）</b>
           <span class="bk-sub">可逐行调整执行配置、写备注给执行者，逐张记审计</span>
         </div>
-        <button class="btn primary small" data-bk-approve="${esc(fid)}" ${nChecked === 0 ? 'disabled' : ''}>批准所选（${nChecked}）</button>
+        <button class="btn primary small" data-bk-approve="${esc(fid)}" ${nChecked === 0 ? 'disabled' : ''}>${bkLabel(nChecked, arr.length)}</button>
       </div>
       <div class="bk-rows">${rowsHtml}</div>
     </div>`;
@@ -6347,7 +6349,7 @@ document.addEventListener('change', (ev) => {
     grp?.querySelectorAll('[data-bk-check]').forEach((cb) => { cb.checked = on; batchKickChecked[cb.dataset.bkCheck] = on; });
     const n = grp ? grp.querySelectorAll('[data-bk-check]:checked').length : 0;
     const btn = grp?.querySelector(`[data-bk-approve="${fid}"]`);
-    if (btn) { btn.textContent = `批准所选（${n}）`; btn.disabled = n === 0; }
+    if (btn) { btn.textContent = bkLabel(n, grp.querySelectorAll('[data-bk-check]').length); btn.disabled = n === 0; }
     return;
   }
   if (ev.target.dataset?.bkCheck) {
@@ -6361,7 +6363,7 @@ document.addEventListener('change', (ev) => {
       const allCb = grp.querySelector(`[data-bk-all="${fid}"]`);
       if (allCb) allCb.checked = n === allCbs.length;
       const btn = grp.querySelector(`[data-bk-approve="${fid}"]`);
-      if (btn) { btn.textContent = `批准所选（${n}）`; btn.disabled = n === 0; }
+      if (btn) { btn.textContent = bkLabel(n, allCbs.length); btn.disabled = n === 0; }
     }
     return;
   }

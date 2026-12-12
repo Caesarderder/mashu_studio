@@ -144,23 +144,22 @@ class TestReplyLanguage(Base):
         # 英文正文 + 夹带代码块：剥掉代码后仍判英文
         self.assertIsNotNone(studio.reply_non_chinese(self.EN + '\n```\nls\n```'))
 
-    def test_inject_once_and_no_loop(self):
+    def test_annotates_instead_of_resend(self):
+        # #54：英文回复不再唤起会话重发，系统在频道里标注（短句）/ 代译（见 test_selfiter_less_interrupt_1212）
         _, key, crew = self.feature('lang')
         cam = self.set_cam(crew['id'], state='idle')
         studio._post_camera_reply(self.conn, cam, self.EN)
-        resend = lambda: studio.one(self.conn, 'SELECT COUNT(*) n FROM messages WHERE kind="notice" AND text LIKE "%请用中文重发%"')['n']  # noqa: E731
-        self.assertEqual(resend(), 1)
+        resend = lambda: studio.one(self.conn, 'SELECT COUNT(*) n FROM messages WHERE text LIKE "%请用中文重发%"')['n']  # noqa: E731
+        self.assertEqual(resend(), 0)
         ev = studio.rows(self.conn, 'SELECT * FROM events WHERE kind="reply-non-chinese"')
         self.assertEqual([e['level'] for e in ev], ['warn'])
-        studio._post_camera_reply(self.conn, cam, self.EN)       # 重发后仍是英文：不再提醒（防死循环），只记事件
-        self.assertEqual(resend(), 1)
         studio._post_camera_reply(self.conn, cam, '做完了，测试通过，请你验收一下这次的改动结果。' * 2)
         studio._post_camera_reply(self.conn, cam, '（无）')
-        self.assertEqual(resend(), 1)
+        self.assertEqual(len(studio.rows(self.conn, 'SELECT * FROM events WHERE kind="reply-non-chinese"')), 1)
         # 主脑不管
         asst = dict(cam, role='assistant')
         studio.guard_reply_language(self.conn, asst, self.EN)
-        self.assertEqual(resend(), 1)
+        self.assertEqual(len(studio.rows(self.conn, 'SELECT * FROM events WHERE kind="reply-non-chinese"')), 1)
 
 
 class TestPollGuardAndWait(Base):
