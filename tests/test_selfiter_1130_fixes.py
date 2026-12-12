@@ -40,7 +40,7 @@ class SelfIter1130Base(unittest.TestCase):
         studio._FEATURE_COMMITS_CACHE.clear()
         studio._GIT_DISK['loaded'] = False
         studio.CONFIG_OVERRIDES.clear()
-        studio.CONFIG_OVERRIDES.update(
+        studio.CONFIG_OVERRIDES.update(self_iterate_weekly_enabled=False, 
             notify=False,
             default_session_budget=80_000_000,
             default_feature_budget=0,

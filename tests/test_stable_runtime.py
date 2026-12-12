@@ -7,6 +7,7 @@ import http.client
 import io
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -68,8 +69,28 @@ def _build_temp_mashu_repo(base_dir):
     return repo, v1
 
 
+_SLOW_STATUS_RE = re.compile(r'def status_data\(conn, \*, background=False\):\n    time\.sleep\(([0-9.]+)\)')
+
+
 class StableRuntimeBase(unittest.TestCase):
+    # #59：发布门禁里的状态接口测速默认用假的（真的要在临时副本里冷启动 studio.py，每次 1～1.5 秒，一个用例要测好几次）。
+    # 假测速照样读目标代码：status_data 里被注入 time.sleep(x) 的慢版本，报 x 秒。真测速的端到端在 test_release_status_probe，
+    # 那里 REAL_PROBE = True；单个用例要真测速调 self.real_probe()。
+    REAL_PROBE = False
+
+    def _fake_probe_once(self, code_dir, ph, limit):
+        m = _SLOW_STATUS_RE.search((Path(code_dir) / 'mashu' / 'studio.py').read_text())
+        secs = float(m.group(1)) + 0.05 if m else 0.05
+        return dict(status='pass' if secs <= limit else 'slow', seconds=secs, error='', load=None, load1=None, ncpu=1, phases={})
+
+    def real_probe(self):
+        studio._run_probe_once = self._real_probe_once
+
     def setUp(self):
+        self._real_probe_once = studio._run_probe_once
+        self.addCleanup(setattr, studio, '_run_probe_once', self._real_probe_once)
+        if not self.REAL_PROBE:
+            studio._run_probe_once = self._fake_probe_once
         self.tmp = Path(tempfile.mkdtemp(prefix='mashu-rt-test-')).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.repo, self.v1 = _build_temp_mashu_repo(self.tmp)
@@ -110,6 +131,8 @@ class StableRuntimeBase(unittest.TestCase):
         # 发布门禁的状态接口测速：单测按模块并行时机器忙，小数据也可能超过默认 5s；要测超限的用例自己 patch 成更小的值
         studio.CONFIG_OVERRIDES['release_status_max_seconds'] = 60
         self.addCleanup(studio.CONFIG_OVERRIDES.pop, 'release_status_max_seconds', None)
+        studio.CONFIG_OVERRIDES['self_iterate_weekly_enabled'] = False       # 周卡后台线程会对真仓库跑 git log -S（#59）
+        self.addCleanup(studio.CONFIG_OVERRIDES.pop, 'self_iterate_weekly_enabled', None)
         prev_no_bg = os.environ.get('MASHU_NO_BG_REFRESH')
         os.environ['MASHU_NO_BG_REFRESH'] = '1'
         self.addCleanup(

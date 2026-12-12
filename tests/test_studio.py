@@ -36,6 +36,18 @@ def _drop_test_socket(name):
                 pass
 
 
+class _FastTime:
+    """#59：测试里给 studio 换的 time 模块——别的都照旧，只有 sleep 最多睡 0.02 秒。
+    studio 里的 sleep 都是给真终端留的余量（paste 后等 0.4 秒再回车、轮询 tmux 的间隔），假 claude 不需要；
+    等条件的循环照样按真实时间算截止。"""
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    @staticmethod
+    def sleep(secs):
+        time.sleep(min(secs, 0.02))
+
+
 def wait_for(fn, timeout=10.0):
     end = time.time() + timeout
     while time.time() < end:
@@ -83,8 +95,10 @@ class Base(unittest.TestCase):
         fake.write_text(FAKE_CLAUDE)
         fake.chmod(0o755)
         studio.CONFIG_OVERRIDES.clear()
+        # 自迭代周卡默认关：它到点（周六下午起）就在 tick 里起后台线程，对真仓库跑几十次 git log -S，每个用例多 1 秒多（#59）。
+        # 测周卡的用例自己打开。
         studio.CONFIG_OVERRIDES.update(tmux_socket=self.socket, tmux_session='t', claude=str(fake), notify=False, stages=2,
-                                       producer_desks=2)
+                                       producer_desks=2, self_iterate_weekly_enabled=False)
         self.addCleanup(studio.CONFIG_OVERRIDES.clear)
         self.addCleanup(_drop_test_socket, self.socket)
         self.addCleanup(lambda: subprocess.run(['tmux', '-L', self.socket, 'kill-server'], capture_output=True))
@@ -94,6 +108,8 @@ class Base(unittest.TestCase):
         self.addCleanup(
             lambda: os.environ.pop('MASHU_NO_BG_REFRESH', None) if prev_no_bg is None else os.environ.__setitem__('MASHU_NO_BG_REFRESH', prev_no_bg)
         )
+        studio.time = _FastTime()
+        self.addCleanup(setattr, studio, 'time', time)
         self.saved_warm = studio.WARMUP_SECONDS
         studio.WARMUP_SECONDS = 0
         self.addCleanup(setattr, studio, 'WARMUP_SECONDS', self.saved_warm)
@@ -594,7 +610,7 @@ class TestStudio(Base):
         self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM messages')['n'], n)
 
     def test_memo_reply_goes_back_to_assistant(self):
-        a = self.assistant() or (self.tick() or self.assistant())
+        self.tick()                      # 助理是 tick 拉起的：先 tick 再等（原来先空等满 10 秒才 tick）
         self.tick()
         a = self.assistant()
         self.cli(a, 'memo', 'builda', '本周优先导出功能')

@@ -140,6 +140,7 @@ class TestReleaseGate(StableRuntimeBase):
 
     def test_state_probe_unverified_without_real_data(self):
         """#69：拿不到真实数据标「未验证」，CLI 不算通过。"""
+        self.real_probe()
         empty = self.tmp / 'empty-home'
         empty.mkdir()
         r = studio.state_probe(self.repo, home=empty, limit=5)
@@ -197,7 +198,8 @@ class TestReleaseHealth(StableRuntimeBase):
     def _serve(self, sha, script):
         _Handler.state = dict(sha=sha, script=list(script))
         srv = http.server.ThreadingHTTPServer(('127.0.0.1', 0), _Handler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        srv.daemon_threads, srv.block_on_close = True, False       # 收尾不等还在 sleep 的慢应答线程
+        threading.Thread(target=srv.serve_forever, kwargs=dict(poll_interval=0.05), daemon=True).start()
         self.addCleanup(srv.server_close)
         self.addCleanup(srv.shutdown)
         return srv.server_address[1]

@@ -165,7 +165,7 @@ class WorktreeStudioTest(unittest.TestCase):
         studio.HOME = self.home
         studio.HOME.mkdir(parents=True, exist_ok=True)
         studio.CONFIG_OVERRIDES.clear()
-        studio.CONFIG_OVERRIDES.update(notify=False, default_session_budget=30_000_000, strict_checks=False)
+        studio.CONFIG_OVERRIDES.update(self_iterate_weekly_enabled=False, notify=False, default_session_budget=30_000_000, strict_checks=False)
         studio._WT_SWEEP['at'] = 0.0
         self.conn = studio.db()
         self.film, _ = studio.greenlight(self.conn, str(self.repo), 'demo', '演示项目')

@@ -13,6 +13,7 @@ import studio
 
 
 class TestReleaseStatusProbe(StableRuntimeBase):
+    REAL_PROBE = True          # 这里测的就是真测速（临时副本里起 studio.py 跑 status_data）
     def test_slow_status_rejects_release_and_keeps_online_sha(self):
         restarts = []
         studio.release_runtime(self.conn, actor='executive', restart_fn=lambda: restarts.append('v1'))

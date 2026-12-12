@@ -8,7 +8,8 @@ f2b6d29 的锁只在 .mashu/check.sh 里，执行者直接敲 python3 -m unittes
 - 拿到锁的进程设 MASHU_CHECK_LOCKED=1，子进程（check.sh 里的分模块 discover 等）不再重复排队。
 
 入口：
-  bin/mashu-dev test [unittest 参数]      带锁 + nice 10 跑单测（不带参数 = discover -s tests）
+  bin/mashu-dev test [unittest 参数]      带锁 + nice 10 跑单测（不带参数 = 下一行的全量并行）
+  python3 mashu/testlock.py --suite [目录]  带锁全量并行（#59，check.sh 也用它）：按测试类切块、最慢的先跑，打印总耗时
   python3 mashu/testlock.py -- <命令…>     给任意命令加这把锁（check.sh 用）
   tests/test_00_lock.py                    全量 discover 时在导入阶段自己排队拿锁，直接敲 unittest 也绕不过；只跑单个模块（-p / 指定模块）不排队
 
@@ -140,8 +141,192 @@ def run(cmd, nice=10):
     return proc.wait()
 
 
+# ---------------------------------------------------------------- 全量并行（#59）
+# 全量单测按「测试类」切块、按上次耗时最长的先跑（LPT），限量并行 + nice 10。check.sh 与 bin/mashu-dev test（不带参数）共用。
+# 耗时记在 MASHU_TEST_DURATIONS（默认 /tmp/mashu-test-durations.json，各 worktree 共用），没记录的按每个用例 0.5 秒估。
+SUITE_BUDGET = 180            # 用户 12-12 规定：全量 ≤ 3 分钟
+SLOW_TEST = 5.0               # 单个用例超过这个秒数就列出来
+_UNIT_SPLIT = 20.0            # 一个测试类估计超过这个秒数就按用例再切
+_SMALL_CLASS = 3.0            # 同一模块里估计不到这个秒数的类合成一块跑（省进程启动）
+
+_LIST_SRC = r'''
+import json, sys, unittest
+sys.path.insert(0, sys.argv[1])
+def walk(s):
+    for t in s:
+        if isinstance(t, unittest.TestSuite):
+            yield from walk(t)
+        else:
+            yield t.id()
+s = unittest.defaultTestLoader.discover(sys.argv[1], pattern='test*.py', top_level_dir=sys.argv[1])
+print(json.dumps(list(walk(s))))
+'''
+_RUN_SRC = ('import sys, unittest; sys.path.insert(0, sys.argv[1]); '
+            "unittest.main(module=None, argv=['unittest', '--durations', '0', *sys.argv[2:]])")
+
+
+def durations_path():
+    return os.environ.get('MASHU_TEST_DURATIONS') or '/tmp/mashu-test-durations.json'
+
+
+def _load_durations():
+    try:
+        with open(durations_path()) as fh:
+            d = json.load(fh)
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_durations(new):
+    d = _load_durations()
+    d.update(new)
+    tmp = durations_path() + f'.{os.getpid()}'
+    try:
+        with open(tmp, 'w') as fh:
+            json.dump(d, fh)
+        os.replace(tmp, durations_path())
+    except OSError:
+        pass
+
+
+def plan_units(ids, known, default=0.5):
+    """把用例 id 切成并行单元：[(估计秒数, 显示名, [id…])]，估计最长的在前。
+    同模块的小类合成一块；估计超过 _UNIT_SPLIT 的类按用例切成约 _UNIT_SPLIT/2 一块。"""
+    classes = {}
+    for tid in ids:
+        mod, _, rest = tid.partition('.')
+        cls = rest.rsplit('.', 1)[0] if '.' in rest else rest
+        classes.setdefault((mod, cls), []).append(tid)
+    units, small = [], {}
+    for (mod, cls), tids in classes.items():
+        est = [float(known.get(t, default)) for t in tids]
+        total = sum(est)
+        if total < _SMALL_CLASS:
+            small.setdefault(mod, []).append((total, tids))
+            continue
+        if total <= _UNIT_SPLIT:
+            units.append((total, f'{mod}.{cls}', tids))
+            continue
+        chunk, secs, part = [], 0.0, 1
+        for t, e in sorted(zip(tids, est), key=lambda x: -x[1]):
+            chunk.append(t)
+            secs += e
+            if secs >= _UNIT_SPLIT / 2:
+                units.append((secs, f'{mod}.{cls}#{part}', chunk))
+                chunk, secs, part = [], 0.0, part + 1
+        if chunk:
+            units.append((secs, f'{mod}.{cls}#{part}', chunk))
+    for mod, parts in small.items():
+        units.append((sum(p[0] for p in parts), mod, [t for p in parts for t in p[1]]))
+    units.sort(key=lambda u: (-u[0], u[1]))
+    return units
+
+
+def _fail_blocks(out):
+    """每个失败用例的 unittest 块（FAIL/ERROR 头 + 断言全文），不截断；拿不到块时返回空列表。"""
+    import re
+    sep = '=' * 70
+    parts = ('\n' + out).split('\n' + sep + '\n')
+    blocks = []
+    for p in parts[1:]:
+        if not re.match(r'(FAIL|ERROR): ', p):
+            continue
+        blocks.append(sep + '\n' + re.split(r'\n-{70}\nRan ', p)[0].rstrip('\n'))
+    return blocks
+
+
+def default_jobs():
+    raw = os.environ.get('MASHU_TEST_JOBS', '').strip()
+    if raw:
+        return max(1, int(raw))
+    return min(4, max(1, (os.cpu_count() or 2) // 2))
+
+
+def suite(start='tests', jobs=None, say=_say, budget=SUITE_BUDGET):
+    """全量并行跑 start 目录下的单测。返回退出码；打印总数、失败全文、总耗时（超 budget 警告）和超过 SLOW_TEST 秒的用例。"""
+    import concurrent.futures
+    import re
+    t0 = time.time()
+    start = os.path.abspath(start)
+    try:
+        jobs = jobs or default_jobs()
+    except ValueError:
+        say(f'ERROR 非法 MASHU_TEST_JOBS={os.environ.get("MASHU_TEST_JOBS")!r}')
+        return 2
+    env = dict(os.environ, MASHU_CHECK_LOCKED='1', MASHU_NO_BG_REFRESH='1')
+    p = subprocess.run([sys.executable, '-c', _LIST_SRC, start], capture_output=True, text=True, env=env)
+    try:
+        ids = json.loads(p.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        say(p.stdout + p.stderr)
+        say('ERROR 列不出单测（导入失败？见上）')
+        return 1
+    if not ids:
+        say(f'ERROR 未找到 {start}/test_*.py')
+        return 1
+    loaders = [t for t in ids if t.startswith('unittest.loader.')]       # 导入失败的模块：discover 给的是占位用例
+    ids = [t for t in ids if t not in loaders]
+    known = _load_durations()
+    units = plan_units(ids, known)
+    mods = {t.split('.', 1)[0] for t in ids}
+
+    def run_unit(u):
+        est, name, tids = u
+        a = time.time()
+        r = subprocess.run(['nice', '-n', '10', sys.executable, '-c', _RUN_SRC, start, *tids],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, cwd=os.path.dirname(start))
+        return name, r.returncode, r.stdout or '', time.time() - a
+
+    results = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(units))) as ex:
+        for fut in concurrent.futures.as_completed([ex.submit(run_unit, u) for u in units]):
+            results.append(fut.result())
+    total, failed, seen, slow = 0, [], {}, []
+    for name, rc, out, _secs in sorted(results):
+        m = re.findall(r'^Ran (\d+) tests? in ', out, flags=re.M)
+        total += int(m[-1]) if m else 0
+        for secs, tid in re.findall(r'^([\d.]+)s\s+\S+ \(([^)]+)\)', out, flags=re.M):
+            seen[tid] = float(secs)
+            if float(secs) > SLOW_TEST:
+                slow.append((float(secs), tid))
+        if rc != 0:
+            failed.append((name, out))
+    if seen:
+        _save_durations(seen)
+    wall = time.time() - t0
+    if failed:
+        for name, out in failed:
+            say(f'---------- {name} ----------')
+            blocks = _fail_blocks(out)
+            if blocks:
+                say('\n'.join(blocks))
+                say(f'---------- {name} 失败用例 {len(blocks)} 个（全文如上）----------')
+            else:
+                say('\n'.join(out.splitlines()[-60:]))
+    say(f'Ran {total} tests（{len(mods)} 个模块，并发上限 {jobs}，nice 10）')
+    if slow:
+        slow.sort(reverse=True)
+        say(f'慢用例（单个超过 {SLOW_TEST:g} 秒，{len(slow)} 个）：' + '；'.join(f'{t} {s:.1f}s' for s, t in slow[:10]))
+    load = os.getloadavg()[0] if hasattr(os, 'getloadavg') else 0
+    say(f'全量单测耗时 {wall:.0f} 秒（上限 {budget} 秒；load {load:.1f}，{os.cpu_count()} 核）')
+    if wall > budget:
+        say(f'WARN 全量单测 {wall:.0f} 秒，超过 {budget} 秒规定：交付前先把慢用例提速，或者看看负载是不是太高')
+    if loaders:
+        say('ERROR 导入失败的测试模块：' + ' '.join(t.rsplit('.', 1)[-1] for t in loaders) + \
+            '（单独跑 python3 -m unittest discover -s tests -p <模块>.py 看报错）')
+    if failed or loaders:
+        say('ERROR 麻薯单测失败：' + ' '.join(n for n, _ in failed))
+        return 1
+    say('OK')
+    return 0
+
+
 if __name__ == '__main__':
     argv = sys.argv[1:]
+    if argv[:1] == ['--suite']:
+        acquire('全量单测 ' + os.getcwd())
+        sys.exit(suite(*(argv[1:2] or ['tests'])))
     if argv[:1] == ['--']:
         argv = argv[1:]
     if not argv:

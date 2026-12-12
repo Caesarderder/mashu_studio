@@ -39,7 +39,7 @@ class SelfIter1202Base(unittest.TestCase):
         studio.HOME = self.home
         studio.HOME.mkdir(parents=True, exist_ok=True)
         studio.CONFIG_OVERRIDES.clear()
-        studio.CONFIG_OVERRIDES.update(
+        studio.CONFIG_OVERRIDES.update(self_iterate_weekly_enabled=False, 
             notify=False, default_session_budget=80_000_000, default_feature_budget=0,
             hotspot_lease_minutes=15, strict_checks=False,
         )
@@ -312,19 +312,15 @@ class TestReleaseFailureDetail(unittest.TestCase):
         self.assertEqual(len(fails), 2)
 
     def test_check_sh_prints_every_failed_block_untruncated(self):
-        src = (ROOT / '.mashu' / 'check.sh').read_text()
-        m = re.search(r'def fail_blocks\(out\):.*?(?=\n\nif failed:)', src, flags=re.S)
-        self.assertIsNotNone(m, 'check.sh 里找不到 fail_blocks')
-        ns = {'re': re}
-        exec(m.group(0), ns)
-        big = self.SAMPLE + ('\nx' * 0)
-        blocks = ns['fail_blocks'](big)
+        """check.sh 的失败输出（#59 起在 mashu/testlock.py 的 _fail_blocks）：每个失败块全文，不带 Ran 行。"""
+        sys.path.insert(0, str(ROOT / 'mashu'))
+        import testlock
+        blocks = testlock._fail_blocks(self.SAMPLE)
         self.assertEqual(len(blocks), 2)
         joined = '\n'.join(blocks)
         self.assertIn('四份核心提示词总字数 6951 超限 6920', joined)
         self.assertIn('并且还有第二行说明', joined)
         self.assertNotIn('Ran 2 tests', joined)
-
 
 if __name__ == '__main__':
     unittest.main()
