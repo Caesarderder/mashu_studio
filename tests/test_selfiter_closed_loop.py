@@ -239,6 +239,34 @@ class TestRouting(LoopBase):
         self.assertEqual(sorted(i for i in meta['selfiter_weekly']['items'] if i), sorted(u))
         self.assertIsNone(loop.weekly_tick(self.conn, datetime.datetime.now()))           # 同一周不会再发第二张
 
+    def test_weekly_splits_brain_decided_user_approved_and_merged(self):
+        """周卡口径：主脑自己定、用户已批由主脑执行、并入的三类各算各的；用户已批的不进「可推翻」那一题。"""
+        u = self.item('方向类', route='用户', priority='高')
+        t = time.time() - DAY
+        brain = [self.item(f'主脑自己判过时 {i}', route='主脑', status='过时', decided=t, decided_by='麻薯（主脑）', note='前提不在了')
+                 for i in range(2)]
+        brain.append(self.item('主脑判已覆盖', route='主脑', status='已覆盖', decided=t, decided_by='麻薯（主脑）', note='已被 #135 覆盖'))   # 条目号不是卡号
+        approved = [self.item('用户批的 A', route='主脑', status='采纳', decided=t, decided_by='麻薯（主脑）', note='用户在 #2571 选 A，并进 #55'),
+                    self.item('用户批的 B', route='主脑', status='采纳', decided=t, decided_by='麻薯（主脑）', note='#2593 批准，挂 #53'),
+                    self.item('用户批的 C', route='主脑', status='采纳', decided=t, decided_by='麻薯（主脑，用户批复）', note='挂 #53')]
+        base = self.item('并入的原条目', route='主脑', status='待定')
+        merged = self.item('并入的', route='主脑', status='采纳', decided=t, decided_by='麻薯（主脑）', note='并入原条目', superseded_by=base)
+        since = time.time() - 7 * DAY
+        self.assertEqual(sorted(x['id'] for x in loop.handled_by_brain(self.conn, since)), sorted(brain))
+        self.assertEqual(sorted(x['id'] for x in loop.executed_for_user(self.conn, since)), sorted(approved))
+        with mock.patch.object(studio, 'check_questions', lambda d: d, create=True):
+            res = loop.make_weekly(self.conn, datetime.datetime.now())
+        self.assertEqual(sorted(res['handled']), sorted(brain))
+        self.assertEqual(sorted(res['executed']), sorted(approved))
+        self.assertNotIn(merged, res['handled'] + res['executed'])
+        self.assertIn(f'主脑本周自己处理了 {len(brain)} 条', res['text'])
+        self.assertIn(f'另有 {len(approved)} 条是你批过、主脑照办的', res['text'])
+        self.assertIn('用户已批，主脑执行', res['text'])
+        last = res['questions'][-1]
+        self.assertEqual(last['header'], '主脑本周已处理')
+        self.assertIn(f'直接处理了 {len(brain)} 条', last['question'])               # 推翻那题只数主脑自己定的
+        self.assertEqual(studio.report_meta(res['report'])['selfiter_weekly']['executed'], res['executed'])
+
     def test_weekly_card_falls_back_to_options_without_multi_question_support(self):
         u, h1 = self.weekly_setup()
         if hasattr(studio, 'check_questions'):
