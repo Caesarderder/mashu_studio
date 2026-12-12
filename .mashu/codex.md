@@ -1,62 +1,26 @@
 # 麻薯电脑管家工程法典
 
-> 子脑维护。最后更新 2026-12-01（星期二）。这个工程就是正在运行的麻薯系统本身，规则见 `.mashu/rules.md`（不重启服务、不动 `state/`、测试只用 `python3 -m unittest discover -s tests`）。
-
+> 子脑维护。最后更新 2026-12-12（星期六）。这个工程就是正在运行的麻薯系统本身，规则见 `.mashu/rules.md`（不重启服务、不动 `state/`、测试只用 `python3 -m unittest discover -s tests`）。
 ## 共同目标与验收
 
-**目标**：让麻薯稳定地同时跑多个项目、多个执行者，用户少操心（少排队、少重复请示、网页和终端一致）。
+**目标**：麻薯 agent team（麻薯 → bot → worker，见 `.mashu/drafts/account-brain-design.md`）。眼下的重点有两个：一是让多台设备、多个账号的 bot 能可靠地互相通信；二是让「完成」由系统核对，不靠 agent 自觉。
 
-| 功能 | 执行者 | 交付 / 状态 | 方案 |
+**验收**：每个功能的 AC 写在方案里。交付后由子脑请主脑跑 `bin/mashu-dev release` 发布（网关改动另请主脑部署网关服务器），上线后子脑用 curl 核对才算上线。网页上的「重启服务」只重启当前版本，不换代码。
+
+已结束功能的分工记录在 `.mashu/codex-archive.md`，不再注入会话。
+
+## 在跑功能的分工（2026-12-12）
+
+| 功能 | 隔离 | 负责的范围 | 方案 |
 | --- | --- | --- | --- |
-| #27 parallel-worktree-collab 多会话并行 worktree 分流与跨 worktree 协作闭环 | 晴天娃娃（已完成并自动从 worktree 合回 `c604cf6`、`85c8f17`，待主脑发布） | 改 `mashu/studio.py`（`edit_guard` 识别 worktree + 冷却去重、`parallel_roster` 标模式、`_worktree_advice`/`pitch`/`cmd_pitch`）、`mashu/prompts/producer.md`、`mashu/prompts/direct.md`、`docs/references/roles/producer.md`、`docs/workflows/project-assets.md`、`tests/test_parallel_worktree_collab.py`；不碰 `web/**` | `.mashu/plans/parallel-worktree-collab.md` |
-| #26 agy-live-ux 实时消息同步与插话注入体验改造 | 橄榄树（已上线 `85c8f3d`） | 改 `live_parsers.py`、`studio.py`、`web/app.js`（仅 `liveHtml`）、`web/style.css`（仅 `.lv-*`）、`docs/references/platforms.md`、`tests/test_agy_live_ux.py` | `.mashu/plans/agy-live-ux.md` |
-| #25 侧边栏优化，网页可拖拽布局 | 原来你什么都不要（已上线 `85c8f3d`） | 去掉原右侧 `#panel`，将顶部 tab 与页面升级为可拖拽分屏/停靠布局；只改 `web/index.html`、`web/app.js`、`web/style.css`、`tests/test_web_layout.py` | 用户网页直开 |
-| #18 gemini-quota 额度改读 agy /quota + 左下角用量面板重做 | 已完成并上线（4685784、2c9fec4、e35ab4c） | accounts.py `GeminiOps.quota`/`parse_agy_quota`；studio.py 只改 Gemini 体检循环里失败时保留旧值的处理，status_data 只增用量字段；web 改左下角整个 `#sideFoot`、模型池 Gemini 卡片 | `.mashu/plans/gemini-quota.md` |
-| #17 stable-runtime 线上跑稳定快照（发布 = 重启服务） | 已上线（线上 13bad01，15:10 发布） | `bin/mashu` 分流器、`bin/mashu-dev`、`start.sh` 服务路径、studio.py 路径常量 + `MASHU_CONTENT` + `cmd_release`/`runtime_info`/`cmd_restart_server`、`status_data` 只加 `runtime` 字段、server.py 重启接口、web 右上角。不碰 #16 的通信命令/hook_prompt/卡片，不碰 #15 的左栏 | `.mashu/plans/stable-runtime.md` |
-| #16 agent-cli 统一收发 + 收件箱分拣 + agent 友好输出 | 已上线（b1b5703…e164ae5） | 新增 `cmd_me/inbox/send/reply/forward/close`、`resolve_address`、`triage_reports`、`fail()`；旧通信命令改为别名；`reports` 加列；hook_prompt 摘要；web 卡片类型/过时；提示词瘦身。`peer` 只调用 #15 的函数，不改其表 | `.mashu/plans/agent-cli.md` |
-| #15 左栏状态细化 + 点对点等待 | 已上线（2e81a8b、6522542） | 改 `seq_status`/`status_data`/`bg_tasks_of`/`cam_view_bg`/`launch_queue`（记排队原因）/`cmd_collaboration`（peer 等待）/`collaboration_context`、新表 `peer_waits`、web 左栏与对话头部 | `.mashu/plans/status-detail.md` |
-| #14 模型池（预设 + 备选预设） | 已上线（1fb06e9、1694bfd） | 改 `session_pref`/`code_pref`/`choose_account`/`set_pref`/launch 取配置/defaults 动作/`pitch`、`config_file.py` 迁移、web 模型池页与各选择器 | `.mashu/plans/model-pool.md` |
-| #13 caesar-docs 治理 | 很好 | 已完成（d2a859a），待用户点「重启服务」生效 | `.mashu/plans/docs-governance.md`，依据 `.mashu/drafts/caesar-docs-audit-2026-11-27.md` |
-| #11 并行调度 + 法典 + 协作板 + 点对点 | — | 已完成（6e00cb8），服务 04:05 重启后已生效 | `.mashu/plans/parallel-codex.md` |
-| #12 semrush | — | 已归档 | 无 |
+| #48 网关侧栏两段式（麻薯置顶 + Bots + 工作区） | worktree | `gateway/portal.py`（`APP_*`）、`gateway/app.py` 只改 `summarize_state`、`tests/test_gateway_sidebar.py` | `.mashu/plans/gateway-sidebar-bots.md` |
+| #49 完成即核对合回（执行者「我怀念的」） | worktree | `mashu/studio.py`：所有写「已完成」的路径、`land_feature_worktree` 调用点、`worktree_tick`、`auto_archive_tick`；`mashu/prompts/crew.md`；`tests/test_done_land_guard.py` | `.mashu/plans/done-land-guard.md` |
+| #50 第 1 期底座：网关邮箱 + 设备身份 + 跨设备通信（已批开工） | worktree | `gateway/store.py`、`gateway/tunnel.py`、`gateway/security.py`、`gateway/app.py`（只加邮箱、验签、审计相关）、`bin/mashu-remote`；`mashu/studio.py` 只改 `resolve_address`、`cmd_send`/`cmd_reply` 的跨设备分支、新增 `cmd_devices` 和收件落地；`docs/references/commands.md`；`tests/test_gateway_mailbox.py` | `.mashu/plans/agent-team-phase1-mailbox.md` |
 
-**验收**：每个功能的 AC 写在方案里；交付后由子脑请主脑跑 `bin/mashu-dev release` 过检查发布上线（网页「重启服务」只重启不换版本），上线后子脑用 HTTP/curl 核对接口才算上线。
-
-**待决**：
-- **#29 ↔ #30 并行分工（2026-12-01 星期二）**：#29 已完成（代码主体 `a10f083` 已合入 main；测试修复 `759c2e4` 待合入；上线待主脑 `mashu-dev release`）。下列分界对 #30 仍有效：#29 的函数不再由 #29 改，但它们的改动以 main 上的 `a10f083` 为准，#30 改前先读最新代码。
-  - `#29`（自迭代 12-01 调度器闭环，`--worktree` 隔离在 `state/worktrees/mashu/29-selfiter-1201-harness`，分支 `mashu/29-selfiter-1201-harness`，已结束）负责 `mashu/studio.py` 里的预算与用量（`refresh_running_usage`、`budget_guard`、`_pretool` 的预算/定时拦截、`pitch`/`cmd_pitch` 的历史中位数提示）、`_post_camera_reply`/`_hook_stop` 的英文回复拦截、`_tick` 里的 `feature_wait_tick`、`auto_archive_tick`、idle-nudge；另加 `mashu/selfiter.py`、`mashu/server.py`、`web/app.js` 与 `web/style.css` 的顶部轻提示、`mashu/prompts/crew.md` 与 `producer.md`、`docs/references/commands.md`。
-  - `#30`（codex 不能用了，主目录）负责 Codex 的版本闸门与实测（`VERIFIED_VERSIONS` / `platform_versions`）、`mashu/platforms.py` 的 codex 相关函数（`build_codex_home`、`codex_config_text`、`codex_hooks_toml`、`codex_rate_limits` 等）、`mashu/accounts.py` 的 Codex 账号部分、studio.py 的 Codex 专用函数（`codex_home`、`codex_acct_*`、`codex_import_local`、`codex_login_home`、`codex_finish_login`、`codex_cmd`、`codex_model_info`、`codex_local_used_pct`、`record_codex_usage`）。不改上面 #29 的函数。
-  - **交叉点**（先协商再改）：`refresh_running_usage` 里 Codex 用量的读取（#29 改缓存周期与文件签名，#30 若改 Codex 用量来源先 `mashu send #29`）；`_pretool` 里 Codex 的 stash/state/推送拦截（#30 只可加分支，不改 #29 已动的预算段）；`platform_status`/`VERIFIED_VERSIONS` 与 `pitch` 的模型与平台选择。
-  - **git 纪律**：#30 在主目录改 `studio.py` 时，尽早做窄提交（只 `git add -p` 自己的 hunk），别让 studio.py 长期未提交；#29 合回 main 前先 `git merge main` 到自己的 worktree 解冲突，不在主目录替它改 studio.py。
-  - 进度和接口变更走 `mashu send #29` / `mashu send #30` 点对点。
-- **#30 ↔ #31 并行分工（2026-12-01 星期二）**：#31（重启按钮与发布意图，`--worktree` 隔离在 `state/worktrees/mashu/31-restart-release-intent`，分支 `mashu/31-restart-release-intent`）与 #30 都会改 `mashu/studio.py`，分界如下：
-  - `#31` 负责：`cmd_restart_server`、`cmd_release`、`runtime_info`，`status_data` 里 runtime/上线提示那一段，发布意图上报（完成即请主脑 release 的 tick）、同版本 10 分钟内重启的 409 拦截、「只重启网页服务 / 连会话一起」的确认流程；`mashu/server.py` 的重启接口；`web/app.js` 与 `web/style.css` 的右上角重启区域与未上线提示；`mashu/prompts/producer.md` 发布那一条；`tests/test_restart_release_intent.py`。
-  - `#30` 负责：`VERIFIED_VERSIONS`（0.172 已实测五项，等提交）、`platforms.py` 与 `accounts.py` 的 codex 部分、studio.py 的 codex 专用函数（`codex_*` 一组），`tests/test_platforms.py`，`docs/references/platforms.md`。不碰上面 #31 的函数。
-  - **交叉点**（先 `mashu send` 协商）：`status_data` 只有 #31 改 runtime 段，#30 若要在里面加 codex 字段先告诉 #31；studio.py 的 argparse 段两边各加自己的子命令，用窄提交暂存。
-  - **git 纪律**：#30 的 0.172 改动在主目录未提交，可以现在窄提交（只 `git add` 三个文件的自己 hunk）；#31 只在自己 worktree 提交，合回 main 前先 `git merge main`。
-- **#25 ↔ #26 并行分工（2026-11-30 星期一）**：
-  - `#25`（原来你什么都不要）负责 `web/index.html`、`web/app.js` 的顶栏 tab / `#panel` 撤除 / 拖拽分屏与停靠布局、`web/style.css` 的布局与容器响应式样式、`tests/test_web_layout.py`。**不碰** `liveHtml` / `renderLive` / `detailHtml` 实时气泡区、**不碰**右上角 `[data-restart]`（`.mashu/invariants.json` 保护）、**不碰** `mashu/*.py`。
-  - `#26`（橄榄树）负责 `mashu/live_parsers.py`、`mashu/studio.py`、`docs/references/platforms.md`、`tests/test_agy_live_ux.py`；在 `web/app.js` **仅改** `liveHtml` / 实时气泡与本轮触发逻辑，在 `web/style.css` **仅改** `.live-*` / `.lv-*` 样式。**不碰** `web/index.html`、顶栏 tab / 拖拽分屏布局、右上角 `[data-restart]`。
-  - **共享文件 `web/app.js`、`web/style.css` 纪律**：编辑前重读最新内容；提交时用 `git add -p` 只暂存自己的 hunk，确认 `git diff --cached` 不含对方改动再提交（严禁整文件提交把对方未提交改动串进去）。撞车先 `mashu send #<对方> "…"` 协商。
-- **#17 ↔ #18 并行分工（2026-11-27 星期五）**：
-  - #18 在 studio.py 里只改 Gemini 体检循环（`refresh_accounts` 一带，约 2250–2300 行）的额度失败处理，以及 `mashu account` 的 Gemini 输出。主要改动放在 `mashu/accounts.py`。
-  - #17 不碰这些地方。#18 也不碰路径常量、`cmd_release`/`cmd_restart_server`、`status_data`、argparse 里的 release 段。
-  - 网页：#18 只改左下角额度条的 Gemini 项和模型池页的 Gemini 卡片，#17 只改右上角。
-  - #18 调用 agy 时用 `shutil.which('agy')`，不依赖 `CODE`/`BIN` 路径，这样 #17 改路径常量不会影响它。
-- **#16 ↔ #17 并行分工（2026-11-27 星期五）**：
-  - `cmd_restart_server` 归 #17，改成走 release。#16 第 2 步加的确认信封（不带 `--confirm` 返回退出码 4）要保留：#17 改函数体时沿用 #16 的 `confirm_or_fail`/`MashuError`，不另写一套。
-  - `cmd_release` 的报错和 JSON 输出用 #16 的 `fail`/`out_ok`/退出码枚举（检查失败归 code=`check_failed`）。
-  - 路径常量（`CODE`/`HOME`/`KMAP`/`PLAYBOOKS`/`BIN`）、`bin/*`、`start.sh` 归 #17。#16 不碰。
-  - 通信命令、`hook_prompt`、`triage_reports`/`evaluate_stale`、`schema`/`help` 归 #16。#17 新增的 `release` 子命令要在 #16 的 schema 和 help 里登记：#17 照 #16 的格式自己补上。
-  - 网页：#16 只改上报卡片，#17 只改右上角版本和重启区域。argparse 段两边各加自己的子命令，用 `git add -p` 暂存。
-- **#15 返工 ↔ #16 并行分工（2026-11-27 星期五）**：
-  - #15 只改左栏、对话头部的状态文字：studio.py 的 `seq_status`/`status_data`/`assistant_detail` 等 detail 文案函数，以及 web/app.js、web/style.css 中左栏和对话头部的渲染与样式。
-  - #16 不碰上面这些函数和左栏渲染。#16 的网页改动只限上报卡片（类型标签、取代 / 过时标记）。
-  - #16 把 `peer` 包成 `send #N` 时只调用 #15 的 `cmd_collaboration`/`peer_waits` 辅助函数，不改它们的签名和表结构；#15 返工期间也不改这些签名。
-  - 两边都改 web/app.js 和 style.css：用 `git add -p` 只暂存自己的 hunk，编辑前重读文件。冲突时 `mashu peer` 对方，谈不拢交子脑。
-- `mashu/studio.py` 工作区有一处未提交改动（`BROWSER_PROMPT` 加了「不要起无头 Chrome」一条），归属待确认。**不是你写的就不要暂存或提交它**。
-- #13 在 studio.py 改 `skill_host`、`claude_cmd`/`agy_cmd`/`opencode_cmd`、check 流程、handoff/finish；别的功能要碰这些函数先 `mashu peer` #13。
-- #13 只读 caesar 各仓库文档；caesar 工程副本同步要等 caesar #7 docs-hardening 结单或先和它确认。
+**交叉点**
+- `gateway/app.py`：#48 只改 `summarize_state`，#50 不碰它；#50 新增的路由和帧处理 #48 不碰。
+- `mashu/studio.py`：#49 管完成、归档那几处，#50 管地址和 send / reply，互不改对方的函数。两边都会在 argparse 里加东西时，只暂存自己的 hunk。
+- 三个功能都在 worktree 里做，后合回的一方先 `git merge main` 再解冲突。进度和接口变化走 `mashu send #48` / `#49` / `#50`。
 
 ## 模块分工与接口
 
@@ -97,3 +61,4 @@
 
 ## 当前并行功能
 `mashu codex` 与会话上下文根据调度状态列出当前功能。
+
