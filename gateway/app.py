@@ -11,6 +11,7 @@ import posixpath
 import re
 import time
 import urllib.parse
+import zlib
 from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
 from . import mux, portal, security as sec
@@ -58,6 +59,80 @@ def sensitive_device_file(raw):
     return name in SECRET_FILE_NAMES or name.endswith(('.db', '.sqlite', '.sqlite3'))
 
 
+# ---------- 统一界面摘要（/api/overview） ----------
+OVERVIEW_TTL = 5.0             # 每台设备的摘要缓存秒数：同一账号多标签、多账号看同一台设备都不重复打设备
+OVERVIEW_TIMEOUT = 3.0         # 单台设备取数超时（取令牌 + 取状态合计）
+OVERVIEW_MAX_BYTES = 32 * 1024 * 1024
+TOKEN_RX = re.compile(rb'window\.MASHU_TOKEN\s*=\s*"([A-Za-z0-9_\-]{8,200})"')
+# 与麻薯网页左栏（web/app.js 的 SEQ_ST / needOf / camState）同一套状态键，状态点颜色一致
+SEQ_ST = {'stuck': 'stuck', 'apierr': 'apierr', 'sign': 'answer', 'asking': 'relay', 'queued': 'queued',
+          'shooting': 'busy', 'waiting': 'waiting', 'peer': 'peer', 'followup': 'followup',
+          'close_pending': 'close_pending', 'idle': 'idle', 'blocked': 'blocked', 'wait': 'wait',
+          'done': 'done', 'closed': 'done', 'archived': 'archived', 'stopped': 'off'}
+ST_RANK = {'approve': 0, 'answer': 0, 'blocked': 1, 'stuck': 1, 'apierr': 1, 'relay': 2, 'busy': 2, 'followup': 2,
+           'close_pending': 3, 'queued': 3, 'waiting': 3, 'peer': 3, 'wait': 3, 'done': 4, 'idle': 5, 'off': 6,
+           'rest': 6, 'archived': 7}
+
+
+def _s(v, n=120):
+    return str(v if v is not None else '')[:n]
+
+
+def _need(reports):
+    if not reports:
+        return None
+    return 'approve' if any(r.get('gate') or r.get('kind') == 'confirm' for r in reports) else 'answer'
+
+
+def _cam_state(c, off='rest'):
+    if not isinstance(c, dict):
+        return off
+    if c.get('state') == 'queued':
+        return 'queued'
+    if not c.get('alive'):
+        return off
+    if c.get('health') in ('stuck', 'apierr'):
+        return c['health']
+    return 'busy' if c.get('busy') else ('waiting' if c.get('bg') else 'idle')
+
+
+def summarize_state(st):
+    """把设备麻薯的 /api/state 提炼成设备树要的几个字段（白名单），其余一律丢掉。"""
+    st = st if isinstance(st, dict) else {}
+    inbox = [r for r in (st.get('inbox') or []) if isinstance(r, dict)]
+    projects = []
+    for f in st.get('films') or []:
+        if not isinstance(f, dict):
+            continue
+        fid = f.get('id')
+        fin = [r for r in inbox if r.get('film_id') == fid]
+        sessions, archived = [], 0
+        for s in f.get('sequences') or []:
+            if not isinstance(s, dict):
+                continue
+            if s.get('status') == 'archived':
+                archived += 1
+                continue
+            sin = [r for r in fin if r.get('seq_key') == s.get('key')]
+            num = s.get('num')
+            sessions.append({'key': _s(s.get('key'), 200), 'num': num if isinstance(num, int) else None,
+                             'title': _s(s.get('title')), 'state': _need(sin) or SEQ_ST.get(s.get('status'), 'off'),
+                             'pending': len(sin), 'detail': _s(s.get('detail'))})
+        sessions.sort(key=lambda x: (ST_RANK.get(x['state'], 9), -(x['num'] or 0)))
+        prod = f.get('producer')
+        state = _need(fin) or ('relay' if f.get('reports') else None)
+        if not state:
+            state = _cam_state(prod)
+            if state == 'idle' and f.get('waits'):
+                state = 'peer'
+        projects.append({'id': _s(fid, 200), 'title': _s(f.get('title') or fid), 'state': state, 'pending': len(fin),
+                         'detail': _s(f.get('detail')), 'sessions': sessions, 'archived': archived})
+    main_in = [r for r in inbox if not r.get('film_id')]
+    return {'assistant': {'state': _need(main_in) or _cam_state(st.get('assistant')), 'pending': len(main_in),
+                          'detail': _s(st.get('assistant_detail'))},
+            'projects': projects, 'pending': len(inbox)}
+
+
 def _int(v, what='编号'):
     try:
         return int(v)
@@ -74,6 +149,9 @@ class Gateway:
         self.idle = float(cfg.session_idle_hours) * 3600
         self.max_age = float(cfg.session_max_days) * 86400
         self._gc_at = 0
+        self._ov_cache = {}        # 设备 id → (monotonic 时刻, 摘要)
+        self._ov_inflight = {}     # 设备 id → 正在取的 Future（并发请求合并成一次）
+        self._dev_tokens = {}      # 设备 id → (隧道, 设备麻薯网页令牌)：只在内存，换隧道即作废，从不返回给页面
         self._routes = self._build_routes()
 
     # ---------- 基础 ----------
@@ -95,6 +173,17 @@ class Gateway:
 
     def clear_cookie(self, kind, dev=None):
         return self.set_cookie(kind, '', 0, dev)
+
+    def frame_src(self):
+        """统一界面 /app 的 CSP frame-src：只允许嵌本网关的设备页（子域名或设备端口）。"""
+        c = self.cfg
+        if c.port_mode:
+            return f"{c.public_scheme}://{c.base_domain}:*"
+        return f"{c.public_scheme}://*.{c.base_domain}{c.public_suffix}"
+
+    def device_frame_headers(self):
+        """设备页可被主站统一界面嵌入（只此一家，加设备自己）；其余来源一律不许嵌。"""
+        return [('Content-Security-Policy', f"frame-ancestors 'self' {self.cfg.main_origin}")]
 
     def client_ip(self, req):
         if req.peer in (self.cfg.trusted_proxies or []):
@@ -220,6 +309,7 @@ class Gateway:
         route('GET', r'/auth/guest/([A-Za-z0-9_-]+)', self.api_guest_info)
         route('POST', r'/auth/guest/redeem', self.api_guest_redeem)
         route('GET', r'/api/devices', self.api_devices)
+        route('GET', r'/api/overview', self.api_overview)
         route('POST', r'/api/devices/([a-z0-9-]+)/open', self.api_device_open)
         route('GET', r'/api/admin/users', self.api_users)
         route('POST', r'/api/admin/users', self.api_user_create)
@@ -245,6 +335,8 @@ class Gateway:
         if req.method in ('GET', 'HEAD'):
             if p == '/' or p.startswith('/guest/'):
                 return html_response(portal.PAGE, headers=portal.SECURITY_HEADERS)
+            if p == '/app':
+                return html_response(portal.APP_PAGE, headers=portal.app_headers(self.frame_src()))
             if p == '/healthz':
                 return Response(200, 'ok', ctype='text/plain')
             if p == '/favicon.ico':
@@ -463,6 +555,98 @@ class Gateway:
                 out.append(v)
         out.sort(key=lambda v: (not v['mine'], v['owner'], v['name']))
         return json_response({'devices': out})
+
+    async def api_overview(self, req):
+        """统一界面的设备树：当前账号可见的每台设备 + 在线设备的项目 / 会话状态摘要。"""
+        s, u = self.require(req)
+        vis = []
+        for d in self.store.devices():
+            perm = self.store.device_perm(u, d)
+            if perm:
+                vis.append((d, perm))
+        sums = await asyncio.gather(*(self.device_summary(d) for d, _ in vis))
+        out = []
+        for (d, perm), summ in zip(vis, sums):
+            v = self.device_view(d, perm)
+            v['mine'] = d['owner_id'] == u['id']
+            v.update(summ)
+            v['online'] = summ['status'] != 'offline'
+            out.append(v)
+        out.sort(key=lambda v: (not v['mine'], v['owner'], v['name']))
+        return json_response({'devices': out, 'ttl': OVERVIEW_TTL})
+
+    async def device_summary(self, d):
+        did = d['id']
+        if not self.hub.online(did):
+            self._ov_cache.pop(did, None)
+            return {'status': 'offline'}
+        hit = self._ov_cache.get(did)
+        if hit and time.monotonic() - hit[0] < OVERVIEW_TTL:
+            return hit[1]
+        fut = self._ov_inflight.get(did)
+        if fut is None:
+            fut = asyncio.ensure_future(self._summary_fetch(d))
+            self._ov_inflight[did] = fut
+            fut.add_done_callback(lambda _f, did=did: self._ov_inflight.pop(did, None))
+        return await asyncio.shield(fut)
+
+    async def _summary_fetch(self, d):
+        try:
+            st = await asyncio.wait_for(self._fetch_state(d), OVERVIEW_TIMEOUT)
+            out = {'status': 'ok', **summarize_state(st)}
+        except asyncio.TimeoutError:
+            out = {'status': 'error', 'error': '设备响应超时'}
+        except TunnelError as exc:
+            out = {'status': 'offline'} if not self.hub.online(d['id']) else {'status': 'error', 'error': _s(exc, 80)}
+        except Exception:
+            out = {'status': 'error', 'error': '取数失败'}
+        self._ov_cache[d['id']] = (time.monotonic(), out)
+        return out
+
+    async def _device_get(self, t, target, headers):
+        """经隧道对设备麻薯发一个 GET，读完响应体（有上限，gzip 自动解）。"""
+        status, rh, body = await t.request('GET', target, headers, b'', header_timeout=OVERVIEW_TIMEOUT)
+        chunks, n = [], 0
+        try:
+            async for c in body:
+                n += len(c)
+                if n > OVERVIEW_MAX_BYTES:
+                    raise TunnelError('响应太大')
+                chunks.append(c)
+        finally:
+            await body.aclose()
+        data = b''.join(chunks)
+        if any(k.lower() == 'content-encoding' and 'gzip' in str(v).lower() for k, v in rh):
+            z = zlib.decompressobj(16 + zlib.MAX_WBITS)          # 解压也有上限：设备回压缩炸弹不至于撑爆网关
+            data = z.decompress(data, OVERVIEW_MAX_BYTES)
+            if z.unconsumed_tail:
+                raise TunnelError('响应太大')
+        return status, data
+
+    async def _fetch_state(self, d):
+        """只读：只发 GET。令牌从设备首页取一次缓存在内存（隧道换了就重取），被拒再重取一次。"""
+        t = self.hub.get(d['id'])
+        if not t:
+            raise TunnelError('设备离线')
+        base = [('X-Mashu-Gateway', '1'), ('Accept-Encoding', 'gzip')]
+        for attempt in range(2):
+            cached = self._dev_tokens.get(d['id'])
+            tok = cached[1] if cached and cached[0] is t else None
+            if not tok:
+                status, page = await self._device_get(t, '/', base)
+                m = TOKEN_RX.search(page) if status == 200 else None
+                if not m:
+                    raise TunnelError('读不到设备麻薯的页面')
+                tok = m.group(1).decode()
+                self._dev_tokens[d['id']] = (t, tok)
+            status, data = await self._device_get(t, '/api/state', base + [('X-Mashu-Token', tok)])
+            if status == 403 and attempt == 0:
+                self._dev_tokens.pop(d['id'], None)
+                continue
+            if status != 200:
+                raise TunnelError(f'设备返回 {status}')
+            return json.loads(data)
+        raise TunnelError('设备拒绝访问')
 
     async def api_device_open(self, req, name):
         s, u = self.require(req)
@@ -757,13 +941,19 @@ class Gateway:
             return json_response({'error': msg, 'login': self.cfg.main_origin}, status)
         if status == 403:
             return html_response(portal.message_page('没有权限', msg, self.cfg.main_origin), 403,
-                                 headers=portal.SECURITY_HEADERS)
+                                 headers=portal.framed_headers(self.cfg.main_origin))
+        if (req.h.get('sec-fetch-dest') or '').lower() == 'iframe':
+            # 统一界面里嵌着的设备页登录过期：主站页面不许被嵌，跳过去只会白屏，就地提示重新打开
+            return html_response(portal.message_page('登录已过期', '请在左侧重新点这台设备（或刷新统一界面）。',
+                                                     self.cfg.main_origin + '/app'), 401,
+                                 headers=portal.framed_headers(self.cfg.main_origin))
         return redirect(f'{self.cfg.main_origin}/?open={quote(dev_name)}')
 
     async def device_request(self, req, name):
         dev = self.store.device_by_name(name)
         if not dev:
-            return html_response(portal.message_page('没有这台设备', f'{name} 还没在网关登记。', self.cfg.main_origin), 404)
+            return html_response(portal.message_page('没有这台设备', f'{name} 还没在网关登记。', self.cfg.main_origin), 404,
+                                 headers=portal.framed_headers(self.cfg.main_origin))
         if req.path == '/__gw/enter':
             return self.device_enter(req, dev)
         if req.path == '/__gw/logout':
@@ -813,7 +1003,7 @@ class Gateway:
                 return json_response({'error': '设备离线', 'offline': True}, 503)
             return html_response(portal.message_page('设备离线', f'{dev["label"] or dev["name"]} 现在没有连上网关，'
                                                      '设备恢复联网后会自动连上，稍后刷新即可。', self.cfg.main_origin),
-                                 503, headers=portal.SECURITY_HEADERS)
+                                 503, headers=portal.framed_headers(self.cfg.main_origin))
         headers = self._forward_headers(req, dev)
         try:
             status, rh, body = await tunnel.request(req.method, req.target, headers, req.body)
@@ -822,7 +1012,7 @@ class Gateway:
         if req.method not in SAFE_METHODS or self.cfg.audit_reads:
             self.store.audit('proxy', user=u['username'], ip=req.client_ip, device=dev['name'],
                              detail=f'{req.method} {req.path}', status=status)
-        return Response(status, body, self._response_headers(rh))
+        return Response(status, body, self._response_headers(rh) + self.device_frame_headers())
 
     def _response_headers(self, rh):
         """设备回来的响应头：去掉逐跳头、带换行的头；设备不能设置网关自己的 cookie
@@ -841,20 +1031,20 @@ class Gateway:
         t = self.store.take_ticket(req.query.get('t'))
         if not t or t['device_id'] != dev['id']:
             return html_response(portal.message_page('链接已失效', '请回到主站重新打开设备。', self.cfg.main_origin), 403,
-                                 headers=portal.SECURITY_HEADERS)
+                                 headers=portal.framed_headers(self.cfg.main_origin))
         parent = self.store.session_by_hash(t['session_hash'], self.idle)
         u = self.store.user(parent['user_id']) if parent else None
         if not parent or not self.store.device_perm(u, dev) or self.must_totp(u):
             return html_response(portal.message_page('没有权限', '请回到主站重新登录。', self.cfg.main_origin), 403,
-                                 headers=portal.SECURITY_HEADERS)
+                                 headers=portal.framed_headers(self.cfg.main_origin))
         ttl = max(60, parent['expires'] - self.clock())
         tok = self.store.create_session(u['id'], ttl, kind='device', device_id=dev['id'], parent=parent['id_hash'],
                                         ip=req.client_ip, ua=req.h.get('user-agent', ''))
         self.store.audit('device_enter', user=u['username'], ip=req.client_ip, device=dev['name'])
         # 不用 302：从主站跳过来的重定向链里，浏览器可能不带刚设的 SameSite=Strict cookie（跨站发起）。
         # 回一个同源小页面，由本页脚本跳到 /，这次导航由设备子域名自己发起，cookie 一定带上。
-        return html_response(portal.ENTER_PAGE, headers=[self.set_cookie('device', tok, ttl, dev), ('Referrer-Policy', 'no-referrer')]
-                             + portal.SECURITY_HEADERS)
+        return html_response(portal.ENTER_PAGE, headers=[self.set_cookie('device', tok, ttl, dev)]
+                             + portal.framed_headers(self.cfg.main_origin, referrer='no-referrer'))
 
     def _forward_headers(self, req, dev=None):
         # x-mashu-gateway / x-mashu-device-name 只由网关设置：客户端自带的一律剥掉，防伪造
