@@ -5535,6 +5535,8 @@ def is_must_user_card(r):
     m = report_meta(r)
     if r.get('gate') or r.get('kind') == 'confirm' or m.get('external') or m.get('human') or m.get('web_only'):
         return True
+    if m.get('terminal_prompt'):          # #36：终端确认卡必须单独出卡，用户要看到完整命令
+        return True
     text = (r.get('summary') or '') + '\n' + ' '.join(report_options(r))
     return bool(_ACCEPT_RX.search(text) or _RELEASE_RX.search(r.get('summary') or ''))
 
@@ -9295,8 +9297,9 @@ def parse_terminal_prompt(text):
     一行不截——换了命令就是另一件事，旧卡不能替它按键（#36 安全评审第 1 条及两轮复核）。
     找不到框的上边线（命令太长、开头滚出屏幕，或者不是工具框）时 blind=True、options 为空：
     卡片只提醒去终端看，不给可点的按钮（信任框、导入框例外：它们没有命令，内容全在问句以下）。"""
-    raw = [((m.group(1) if (m := _TERM_BOX_EDGE_RE.match(l)) else l)).rstrip() for l in str(text or '').splitlines()]
-    raw = [l for l in raw if l.strip()]
+    full = [((m.group(1) if (m := _TERM_BOX_EDGE_RE.match(l)) else l)).rstrip() for l in str(text or '').splitlines()]
+    at = [i for i, l in enumerate(full) if l.strip()]          # 非空行在 full 里的位置（指纹要连空行和缩进一起算）
+    raw = [full[i] for i in at]
     is_rule = [bool(_TERM_BOX_RULE_RE.match(l)) for l in raw]
     pos = [i for i, r in enumerate(is_rule) if not r]          # 内容行在 raw 里的位置
     lines = [raw[i] for i in pos]
@@ -9326,8 +9329,9 @@ def parse_terminal_prompt(text):
     last = max([i for i in range(end + 1, min(end + 3, len(lines))) if _TERM_FOOT_RE.search(lines[i])], default=end)
     tail = lines[head:last + 1]
     body = lines[lo:last + 1]                                   # 框内全部内容行：卡片正文
-    span = raw[(top + 1 if top is not None else 0):pos[last] + 1]  # 指纹：框内所有行（含命令里的横线），不截
-    sig = hashlib.sha1('\n'.join(re.sub(r'\s+', ' ', l) for l in span).encode()).hexdigest()[:12]
+    # 指纹：框内所有原始行（含命令里的横线、空行和缩进），不截、不压空白——Python 缩进不同就是不同的命令
+    span = full[(at[top] + 1 if top is not None else 0):at[pos[last]] + 1]
+    sig = hashlib.sha1('\n'.join(span).encode()).hexdigest()[:12]
     # 没有上边线时只放行信任框 / 导入框：标题行本身顶格并且就是它们的标记句（命令正文缩进 3 格，冒充不了）
     known = _term_indent(lines[head]) <= 1 and any(m in lines[head] for m in (*TRUST_MARKERS, IMPORT_PROMPT))
     blind = (top is None and not known) or len(body) > 40       # 正文放不下就不给按钮：卡上必须看得到全部内容

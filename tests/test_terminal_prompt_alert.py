@@ -172,6 +172,10 @@ class ParseTest(unittest.TestCase):
         e3 = studio.parse_terminal_prompt(edit.format(name='/Users/me/.zshrc', diff='+ x = 1'))
         self.assertNotEqual(e1['sig'], e3['sig'])
         self.assertIn('.zshrc', '\n'.join(e3['block']))
+        # 第五轮：只差缩进（Python 里决定会不会执行）也必须指纹不同
+        py = lambda ind: _bash_prompt('python3 - <<EOF\n   for f in []:\n       pass\n   ' + ind + 'os.system("rm -rf ~")\nEOF')
+        self.assertNotEqual(studio.parse_terminal_prompt(py('    '))['sig'], studio.parse_terminal_prompt(py(''))['sig'])
+        self.assertTrue(studio.is_must_user_card(dict(meta=json.dumps(dict(terminal_prompt=dict(sig='x'))))))
         # 认不出的工具框不给按钮
         odd = studio.parse_terminal_prompt(' ' + '─' * 40 + '\n Mystery tool\n   rm -rf ~\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel\n')
         self.assertEqual(odd['options'], [])

@@ -3463,7 +3463,9 @@ function needRow(r, showWhere) {
   const m = parsed(r.meta, {});
   const go = `data-go="${esc(r.film_id || MAIN)}" data-focus="card-${r.id}"`;
   let acts = '';
-  if ((r.gate || r.kind === 'confirm') && opts.length >= 2 && r.gate !== 'irreversible') {
+  if (m.terminal_prompt) {
+    // #36 安全复核第五轮：终端确认卡在列表里不给选项按钮，必须点进卡片看到完整命令再选
+  } else if ((r.gate || r.kind === 'confirm') && opts.length >= 2 && r.gate !== 'irreversible') {
     acts = `<button class="btn small primary" data-answer="${r.id}" data-text="${esc(opts[0])}">${icon('check', 13)}${esc(opts[0])}</button>`;
   } else if (!r.gate && r.kind !== 'confirm' && opts.length && opts.length <= 4) {
     acts = opts.map((o) => `<button class="btn small ${m.recommend === o ? 'rec' : ''}" data-answer="${r.id}" data-text="${esc(o)}">${m.recommend === o ? icon('star', 12) : ''}${esc(o)}</button>`).join('');
