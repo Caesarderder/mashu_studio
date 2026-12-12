@@ -9277,7 +9277,7 @@ TERM_PROMPT_HEADS = ('Do you want to', 'Would you like to', 'Do you trust', 'Tru
                      'Is this a project', 'Do you approve', 'Allow external', 'Allow Claude to')
 _TERM_OPT_RE = re.compile(r'^\s*([❯›>]\s*)?(\d{1,2})[.)]\s+(\S.*?)\s*$')
 _TERM_FOOT_RE = re.compile(r'Esc to (cancel|exit)|Enter to (confirm|select)|arrow keys', re.I)
-_TERM_BOX_EDGE_RE = re.compile(r'^\s*[│┃]\s?|\s?[│┃]\s*$')      # 带边框的确认框：去掉左右竖线
+_TERM_BOX_EDGE_RE = re.compile(r'^[│┃] ?(.*?) ?[│┃]\s*$')       # 带边框的确认框：第 0 列和行尾都是竖线才去边（命令里的 │ 不动）
 _TERM_BOX_RULE_RE = re.compile(r'^[\s╭╮╰╯┌┐└┘├┤─━┄═]*$')     # 纯边框的横线，不算内容
 _term_seen = {}       # 机位 id -> 已出卡（或已被用户静默）的提示签名：提示没变就不重复出卡
 _term_pending = {}    # 机位 id -> (签名, 时间, 按键前的屏幕)：刚替用户按了键，两秒后复查窗格
@@ -9293,7 +9293,7 @@ def parse_terminal_prompt(text):
     一行不截——换了命令就是另一件事，旧卡不能替它按键（#36 安全评审第 1 条及两轮复核）。
     找不到框的上边线（命令太长、开头滚出屏幕，或者不是工具框）时 blind=True、options 为空：
     卡片只提醒去终端看，不给可点的按钮（信任框、导入框例外：它们没有命令，内容全在问句以下）。"""
-    raw = [_TERM_BOX_EDGE_RE.sub('', l).rstrip() for l in str(text or '').splitlines()]
+    raw = [((m.group(1) if (m := _TERM_BOX_EDGE_RE.match(l)) else l)).rstrip() for l in str(text or '').splitlines()]
     raw = [l for l in raw if l.strip()]
     is_rule = [bool(_TERM_BOX_RULE_RE.match(l)) for l in raw]
     pos = [i for i, r in enumerate(is_rule) if not r]          # 内容行在 raw 里的位置
@@ -9310,7 +9310,8 @@ def parse_terminal_prompt(text):
     # 框的上边线：选项上方最近的一条横线，且紧接着的下一行顶格（缩进 ≤1）。命令里的「════」或折行出来的「────」
     # 下一行是缩进 3 格的命令正文，不算上边线。
     top = next((r for r in range(pos[start] - 1, -1, -1)
-                if is_rule[r] and r + 1 < len(raw) and not is_rule[r + 1] and _term_indent(raw[r + 1]) <= 1), None)
+                if is_rule[r] and r + 1 < len(raw) and not is_rule[r + 1] and _term_indent(raw[r + 1]) <= 1
+                and not raw[r + 1].rstrip().endswith('?') and not any(h in raw[r + 1] for h in TERM_PROMPT_HEADS)), None)
     lo = 0 if top is None else next(i for i, p_ in enumerate(pos) if p_ > top)
     # 标题句只在框内找；取离选项最远的（「Allow external CLAUDE.md file imports?」这类总标题在问句上面）
     heads = [i for i in range(start - 1, max(lo - 1, start - 12), -1) if any(h in lines[i] for h in TERM_PROMPT_HEADS)]
@@ -9326,10 +9327,12 @@ def parse_terminal_prompt(text):
     body = lines[lo:last + 1]                                   # 框内全部内容行：卡片正文
     span = raw[(top + 1 if top is not None else 0):pos[last] + 1]  # 指纹：框内所有行（含命令里的横线），不截
     sig = hashlib.sha1('\n'.join(re.sub(r'\s+', ' ', l) for l in span).encode()).hexdigest()[:12]
-    blind = top is None and not any(m in '\n'.join(tail) for m in (*TRUST_MARKERS, IMPORT_PROMPT))
-    shown = body if len(body) <= 24 else body[:12] + [f'  …（中间省略 {len(body) - 22} 行，完整内容请到终端看）'] + body[-10:]
+    # 没有上边线时只放行信任框 / 导入框：标题行本身顶格并且就是它们的标记句（命令正文缩进 3 格，冒充不了）
+    known = _term_indent(lines[head]) <= 1 and any(m in lines[head] for m in (*TRUST_MARKERS, IMPORT_PROMPT))
+    blind = (top is None and not known) or len(body) > 40       # 正文放不下就不给按钮：卡上必须看得到全部内容
+    shown = body if len(body) <= 40 else body[:20] + [f'  …（中间省略 {len(body) - 30} 行）'] + body[-10:]
     if blind:
-        shown = ['（没找到这个确认框的开头，可能命令太长已滚出屏幕。为了不批错命令，这张卡不给按钮，请到终端确认。）'] + shown
+        shown = ['（这个确认框没法完整显示在卡片上（开头滚出屏幕或内容太长）。为了不批错命令，这张卡不给按钮，请到终端确认。）'] + shown
     return dict(sig=sig, block=shown, tail=tail, blind=blind,
                 options=[] if blind else [dict(n=int(m.group(2)), label=m.group(3)[:60]) for m in opts])
 
