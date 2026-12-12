@@ -10,6 +10,7 @@ import time
 import unittest
 import uuid
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'mashu'))
@@ -43,6 +44,26 @@ TRUST_PROMPT_TEXT = """\
  Enter to confirm · Esc to cancel
 """
 
+def _bash_prompt(cmd):
+    """Claude Code 的命令确认框：工具名和命令写在「Do you want to proceed?」上方。"""
+    return (f' Bash command\n\n   {cmd}\n   Run a shell command\n\n'
+            ' Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don\'t ask again for this command\n   3. No\n\n'
+            ' Esc to cancel\n')
+
+
+# 带边框的确认框（#36 安全评审第 4 条）
+BOXED_PROMPT_TEXT = """\
+╭──────────────────────────────────────────────╮
+│ Bash command                                 │
+│                                              │
+│   ls -la                                     │
+│                                              │
+│ Do you want to proceed?                      │
+│ ❯ 1. Yes                                     │
+│   2. No                                      │
+╰──────────────────────────────────────────────╯
+"""
+
 # 普通回复里的编号列表：没有选中标记、没有底部操作提示，不能当成选择框
 PLAIN_LIST_TEXT = """\
 我看了一下，有三件事要做：
@@ -53,6 +74,7 @@ Do you want to hear the details?
 
 # 录屏脚本：读一个按键（写进 out 文件），清屏；sleep 表示按键不生效的情形
 _SCRIPT = """#!/bin/bash
+stty -echo      # 关回显：按下的键不会留在屏幕上，和 Claude Code 的选择框一样
 cat "$1"
 if [ "$3" = "ignore" ]; then sleep 60; fi
 IFS= read -r -n1 key
@@ -60,6 +82,12 @@ printf '%s' "$key" > "$2"
 printf '\\033[2J\\033[H'
 sleep 60
 """
+
+
+def _age_pending(cid):
+    """把按键记录的时间往前拨三秒，跳过「两秒后复查」的等待；其余字段原样保留。"""
+    pending = studio._term_pending[cid]
+    studio._term_pending[cid] = (pending[0], time.time() - 3, *pending[2:])
 
 
 class ParseTest(unittest.TestCase):
@@ -84,6 +112,43 @@ class ParseTest(unittest.TestCase):
         a = studio.parse_terminal_prompt(IMPORT_PROMPT_TEXT)['sig']
         self.assertEqual(a, studio.parse_terminal_prompt(IMPORT_PROMPT_TEXT + '\n\n')['sig'])
         self.assertNotEqual(a, studio.parse_terminal_prompt(TRUST_PROMPT_TEXT)['sig'])
+
+    def test_command_above_the_question_is_in_block_and_signature(self):
+        # 安全评审第 1 条：ls 和 rm -rf ~ 的指纹以前一样，用户批的可能是另一条命令
+        ls = studio.parse_terminal_prompt(_bash_prompt('ls'))
+        rm = studio.parse_terminal_prompt(_bash_prompt('rm -rf ~'))
+        self.assertIn('ls', '\n'.join(ls['block']))
+        self.assertIn('rm -rf ~', '\n'.join(rm['block']))
+        self.assertNotEqual(ls['sig'], rm['sig'])
+
+    def test_long_or_wrapped_command_head_still_counts(self):
+        # 复核：命令超过 8 行、或一行长命令被终端折成多行时，开头（ls / rm -rf ~）也要进指纹和卡片
+        same = '\n'.join(f'   echo step{i} &&' for i in range(12))
+        ls = studio.parse_terminal_prompt(_bash_prompt('ls &&\n' + same + '\n   true'))
+        rm = studio.parse_terminal_prompt(_bash_prompt('rm -rf ~ &&\n' + same + '\n   true'))
+        self.assertNotEqual(ls['sig'], rm['sig'])
+        self.assertIn('rm -rf ~', '\n'.join(rm['block']))
+        tail = 'x' * 70 + '\n' + ('   ' + 'y' * 77 + '\n') * 10
+        ls = studio.parse_terminal_prompt(_bash_prompt('ls -la ~; echo ' + tail))
+        rm = studio.parse_terminal_prompt(_bash_prompt('rm -rf ~; echo ' + tail))
+        self.assertNotEqual(ls['sig'], rm['sig'])
+        self.assertIn('rm -rf ~', '\n'.join(rm['block']))
+
+    def test_rule_line_bounds_the_command_box(self):
+        # 工具框以横线起头：横线上面的旧对话不算进这张卡
+        box = ' ' + '─' * 40 + '\n' + _bash_prompt('ls')
+        a = studio.parse_terminal_prompt('旧对话 A\n' + box)
+        b = studio.parse_terminal_prompt('旧对话 B\n' + box)
+        self.assertEqual(a['sig'], b['sig'])
+        self.assertNotIn('旧对话 A', '\n'.join(a['block']))
+
+    def test_boxed_prompt_is_found(self):
+        # 安全评审第 4 条：带 │ 边框的确认框也要认得出来，边框不进卡片
+        p = studio.parse_terminal_prompt(BOXED_PROMPT_TEXT)
+        self.assertIsNotNone(p)
+        self.assertEqual([o['n'] for o in p['options']], [1, 2])
+        self.assertIn('ls -la', '\n'.join(p['block']))
+        self.assertFalse(any('│' in l for l in p['block']))
 
 
 class TerminalCardTest(unittest.TestCase):
@@ -191,6 +256,73 @@ class TerminalCardTest(unittest.TestCase):
         self.assertEqual(self._cards('open'), [])
         self.assertEqual(len(self._cards('answered')), 1)
 
+    def test_card_shows_the_command_being_approved(self):
+        pane, _ = self._pane(_bash_prompt('rm -rf ~'))
+        self._camera(pane)
+        self._tick()
+        r = self._cards()[0]
+        self.assertIn('rm -rf ~', r['text'])
+
+    def test_card_for_old_command_cannot_approve_a_new_one(self):
+        # 安全评审第 1 条：卡片是 ls 的时候终端换成了 rm -rf ~，点「1」不能批到 rm 上
+        pane, out = self._pane(_bash_prompt('ls'), mode='ignore')
+        self._camera(pane)
+        self._tick()
+        r = self._cards()[0]
+        new_prompt = self.work / 'rm-prompt.txt'
+        new_prompt.write_text(_bash_prompt('rm -rf ~'))
+        subprocess.run(['tmux', '-L', self.sock, 'respawn-pane', '-k', '-t', pane,
+                        f'bash -c "cat {new_prompt}; sleep 60"'], capture_output=True)
+        time.sleep(0.5)
+        with self.assertRaises(ValueError):
+            studio.answer_report(self.conn, r['id'], None, '1. Yes')
+        self.assertFalse(out.exists())
+        self.assertEqual(self._cards('open'), [])
+
+    def test_double_answer_sends_one_key(self):
+        # 安全评审第 2 条：两个标签页同时点，拿到的都是还开着的同一张卡，只能有一个发键
+        pane, _ = self._pane(IMPORT_PROMPT_TEXT, mode='ignore')
+        self._camera(pane)
+        self._tick()
+        stale = self._cards()[0]          # 两个请求读到的是同一份「还开着」的卡
+        sent = []
+        real_tmux = studio.tmux
+
+        def spy(*args, **kw):
+            if 'send-keys' in args:
+                sent.append(args)
+            return real_tmux(*args, **kw)
+
+        with mock.patch.object(studio, 'tmux', side_effect=spy):
+            studio.answer_terminal(self.conn, stale, '1. Yes, allow external imports')
+            with self.assertRaises(ValueError):
+                studio.answer_terminal(self.conn, stale, '2. No, disable external imports')
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(studio.report(self.conn, stale['id'])['status'], 'answered')
+
+    def test_same_prompt_on_a_changed_screen_is_not_reported_as_ignored(self):
+        # 安全评审第 3 条：按键生效后，同样的提示又出现（屏幕变了），不能误报「按键未生效」
+        # 提示上方远处的输出（不在指纹取的 8 行里）变了：指纹相同，屏幕不同
+        far = '\n'.join(f'输出 {i}' for i in range(12)) + '\n'
+        pane, _ = self._pane(far + IMPORT_PROMPT_TEXT, mode='ignore')
+        cid = self._camera(pane)
+        self._tick()
+        r = self._cards()[0]
+        studio.answer_report(self.conn, r['id'], None, '1. Yes, allow external imports')
+        changed = '\n'.join(f'新输出 {i}' for i in range(4)) + '\n' + '\n'.join(f'输出 {i}' for i in range(4, 12)) + '\n'
+        new_screen = self.work / 'again.txt'
+        new_screen.write_text(changed + IMPORT_PROMPT_TEXT)
+        subprocess.run(['tmux', '-L', self.sock, 'respawn-pane', '-k', '-t', pane,
+                        f'bash -c "cat {new_screen}; sleep 60"'], capture_output=True)
+        time.sleep(0.5)
+        _age_pending(cid)
+        self._tick()
+        # 没有「按键未生效」的提醒；上方内容变了算新提示，可以出新卡，但指纹必须和旧卡不同
+        warns = self.conn.execute("SELECT COUNT(*) FROM messages WHERE kind='event' AND text LIKE '%按键未生效%'").fetchone()[0]
+        self.assertEqual(warns, 0)
+        old_sig = studio.terminal_card_meta(r)['sig']
+        self.assertTrue(all(studio.terminal_card_meta(c)['sig'] != old_sig for c in self._cards('open')))
+
     def test_answer_rejects_option_not_in_prompt(self):
         pane, _ = self._pane(IMPORT_PROMPT_TEXT)
         self._camera(pane)
@@ -231,8 +363,7 @@ class TerminalCardTest(unittest.TestCase):
         self._tick()
         r = self._cards()[0]
         studio.answer_report(self.conn, r['id'], None, '1. Yes, allow external imports')
-        sig = studio._term_pending[cid][0]
-        studio._term_pending[cid] = (sig, time.time() - 3)      # 跳过两秒等待
+        _age_pending(cid)                                       # 跳过两秒等待
         self._tick()
         opened = self._cards('open')
         self.assertEqual(len(opened), 1)

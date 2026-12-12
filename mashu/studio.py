@@ -9124,13 +9124,21 @@ TERM_PROMPT_HEADS = ('Do you want to', 'Would you like to', 'Do you trust', 'Tru
                      'Is this a project', 'Do you approve', 'Allow external', 'Allow Claude to')
 _TERM_OPT_RE = re.compile(r'^\s*([❯›>]\s*)?(\d{1,2})[.)]\s+(\S.*?)\s*$')
 _TERM_FOOT_RE = re.compile(r'Esc to (cancel|exit)|Enter to (confirm|select)|arrow keys', re.I)
+_TERM_BOX_EDGE_RE = re.compile(r'^\s*[│┃]\s?|\s?[│┃]\s*$')      # 带边框的确认框：去掉左右竖线
+_TERM_BOX_RULE_RE = re.compile(r'^[\s╭╮╰╯┌┐└┘├┤─━┄═]*$')     # 纯边框的横线，不算内容
 _term_seen = {}       # 机位 id -> 已出卡（或已被用户静默）的提示签名：提示没变就不重复出卡
-_term_pending = {}    # 机位 id -> (签名, 时间)：刚替用户按了键，两秒后复查窗格
+_term_pending = {}    # 机位 id -> (签名, 时间, 按键前的屏幕)：刚替用户按了键，两秒后复查窗格
 
 
 def parse_terminal_prompt(text):
-    """在窗格末尾找交互式选择框。返回 None 或 dict(sig, block, options=[{n, label}])。"""
-    lines = [l.rstrip() for l in str(text or '').splitlines() if l.strip()][-30:]
+    """在窗格末尾找交互式选择框。返回 None 或 dict(sig, block, options=[{n, label}])。
+    block 是卡片正文：标题句上方的工具名和命令（「Bash command / rm -rf ~」）也在里面，并算进指纹——
+    同样的选择框换了命令，就是另一件事，旧卡不能替它按键（#36 安全评审第 1 条）。"""
+    raw = [_TERM_BOX_EDGE_RE.sub('', l).rstrip() for l in str(text or '').splitlines()]
+    raw = [l for l in raw if l.strip()]
+    rule_at = [i for i, l in enumerate(raw) if _TERM_BOX_RULE_RE.match(l)]   # 边框横线的位置：工具框从这里开始
+    pos = [i for i, l in enumerate(raw) if not _TERM_BOX_RULE_RE.match(l)]  # 内容行在 raw 里的位置
+    lines = [raw[i] for i in pos]
     end = next((i for i in range(len(lines) - 1, -1, -1) if _TERM_OPT_RE.match(lines[i])), None)
     if end is None:
         return None
@@ -9149,11 +9157,17 @@ def parse_terminal_prompt(text):
     selected = any(m.group(1) for m in opts)
     if not (footer or selected):
         return None
-    block = lines[head:end + 3]
-    if len(block) > 10:
-        block = block[:1] + block[-9:]
-    sig = hashlib.sha1('\n'.join(re.sub(r'\s+', ' ', l) for l in block).encode()).hexdigest()[:12]
-    return dict(sig=sig, block=block, options=[dict(n=int(m.group(2)), label=m.group(3)[:60]) for m in opts])
+    tail = lines[head:end + 3]
+    if len(tail) > 10:
+        tail = tail[:1] + tail[-9:]
+    # 标题句上方：从最近的一条边框横线（工具框起点）到标题句，整段都是工具名、命令和说明；没有横线就取到屏幕顶。
+    # 整段算进指纹，不设行数上限——长命令、被折成多行的命令，开头不同指纹就不同（#36 安全评审第 1 条复核）。
+    top = max([r for r in rule_at if r < pos[head]], default=-1)
+    above = [lines[i] for i in range(head) if pos[i] > top]
+    sig = hashlib.sha1('\n'.join(re.sub(r'\s+', ' ', l) for l in above + tail).encode()).hexdigest()[:12]
+    shown = above if len(above) <= 14 else above[:10] + [f'  …（命令中间省略 {len(above) - 13} 行，完整内容请到终端看）'] + above[-3:]
+    return dict(sig=sig, block=shown + tail, tail=tail,
+                options=[dict(n=int(m.group(2)), label=m.group(3)[:60]) for m in opts])
 
 
 def terminal_prompts_now(conn, alive):
@@ -9167,7 +9181,7 @@ def terminal_prompts_now(conn, alive):
         if not p:
             continue
         auto_done = (c['pane'], 'trust') in _dialog_done or (c['pane'], 'import') in _dialog_done
-        if auto_done and any(m in '\n'.join(p['block']) for m in (*TRUST_MARKERS, IMPORT_PROMPT)):
+        if auto_done and any(m in '\n'.join(p['tail']) for m in (*TRUST_MARKERS, IMPORT_PROMPT)):
             continue
         found[c['id']] = dict(p, camera=c)
     return found
@@ -9210,12 +9224,13 @@ def terminal_prompt_tick(conn, alive):
     for cid in list(_term_seen):
         if cid not in found or found[cid]['sig'] != _term_seen[cid]:
             _term_seen.pop(cid, None)
-    for cid, (sig, ts) in list(_term_pending.items()):
+    for cid, (sig, ts, before) in list(_term_pending.items()):
         if now - ts < 2:
             continue
         _term_pending.pop(cid, None)
         cur = found.get(cid)
-        if cur and cur['sig'] == sig:
+        # 指纹没变且屏幕也没变，才算「按键未生效」；屏幕变了说明按键已经生效，又冒出来的同样提示是新的一张（#36 安全评审第 3 条）
+        if cur and cur['sig'] == sig and screen(cur['camera']['pane']) == before:
             c = cur['camera']
             _term_seen.pop(cid, None)          # 下一拍按新的一张卡重新提醒
             event(conn, c['film_id'], c['seq_key'], f'warn|「{c["name"]}」终端提示：按键未生效，请到终端看一眼')
@@ -9228,25 +9243,32 @@ def terminal_prompt_tick(conn, alive):
 
 
 def answer_terminal(conn, r, text):
-    """用户在网页点了终端选择框的一个选项：核对窗格还是同一个提示，再把对应数字送进去。"""
+    """用户在网页点了终端选择框的一个选项：先抢占这张卡（按条件更新，只有还开着的那次能拿到），
+    抢到了再核对窗格还是同一个提示（指纹含命令），然后才把对应数字送进去。
+    两个标签页或两个网关用户同时点，只有一个会发键（#36 安全评审第 2 条）。"""
     tp = terminal_card_meta(r)
     want = str(text or '').strip()
     opt = next((o for o in tp.get('options') or [] if o.get('text') == want), None)
     if not opt:
         raise ValueError('这个选项不在终端提示里了，刷新页面看看最新的卡片')
+    won = conn.execute('UPDATE reports SET status="answered", answer=?, answered_by="executive", closed_at=? '
+                       'WHERE id=? AND status="open"', (want, time.time(), r['id'])).rowcount
+    conn.commit()
+    if not won:
+        raise ValueError('这张卡已经有人处理了，刷新页面看看最新的卡片')
     c = camera(conn, tp['camera_id'])
-    cur = None
+    cur, before = None, ''
     if c and c['state'] in LIVE and c['pane'] and c['pane'] in alive_panes():
-        p = parse_terminal_prompt(screen(c['pane']))
+        before = screen(c['pane'])
+        p = parse_terminal_prompt(before)
         cur = p if p and p['sig'] == tp['sig'] else None
     if not cur:
         close_report(conn, r['id'], '终端提示已变化或会话已结束，卡片结案', 'system', status='closed')
         raise ValueError('终端提示已经变了或会话已结束，卡片已结案')
     tmux('send-keys', '-t', c['pane'], opt['key'], check=False)
-    close_report(conn, r['id'], want, 'executive', status='answered')
     add_route(conn, r['id'], action='answer', who='用户', level='executive', note=f'终端：{want}')
     audit(conn, 'executive', 'terminal-answer', r['film_id'], r['seq_key'], f'#{r["id"]} {camera_title(conn, c)}：{want}'[:300])
-    _term_pending[c['id']] = (tp['sig'], time.time())
+    _term_pending[c['id']] = (tp['sig'], time.time(), before)
     return report(conn, r['id'])
 
 
