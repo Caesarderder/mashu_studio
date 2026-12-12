@@ -28,6 +28,7 @@ for a in "$@"; do printf 'ARG:%s\\n' "$a" >> "$d/args"; done
 printf 'SESSION=%s\\n' "$MASHU_SESSION" >> "$d/args"
 cat > "$d/stdin"
 [ -n "$FAKE_SI_SLEEP" ] && sleep "$FAKE_SI_SLEEP"
+[ -n "$FAKE_SI_GATE" ] && while [ ! -e "$FAKE_SI_GATE" ]; do sleep 0.05; done
 echo '[claude-code:unrecognized_model] {"model":"claude-sonnet-5-5","query_source":"sdk"}' >&2
 echo 'Warning: model claude-sonnet-5-5 not in catalog, assuming 200k context'
 if [ -f "$d/raw" ]; then cat "$d/raw"; else
@@ -141,11 +142,13 @@ class TestSchedule(SelfIterBase):
         self.seed()
         self.baseline_yesterday()
         before = studio.one(self.conn, 'SELECT COUNT(*) n FROM cameras WHERE role="crew"')['n']
-        self.setenv(FAKE_SI_SLEEP='5')   # 假 claude 跑 5 秒；tick 在并行单测高负载下自身可能超 1 秒，阈值留到 3 秒
+        gate = self.tmp / 'claude-may-finish'
+        self.setenv(FAKE_SI_GATE=str(gate))   # 假 claude 一直跑到测试放行（#59：原来真睡 5 秒）
         t0 = time.time()
         studio.tick(self.conn)
         self.assertLess(time.time() - t0, 3.0, 'tick 不能等 claude 跑完')
         self.assertEqual([r['status'] for r in self.runs()], ['running'])
+        gate.touch()
         self.join_threads()
         r = self.runs()
         self.assertEqual(len(r), 1)
