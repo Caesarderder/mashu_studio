@@ -3022,3 +3022,6 @@ html.embedded #side, html.embedded #sideGrip, html.embedded #sideToggle, html.em
 .film-head .mini-btn:has(.mb-t) { width: auto; padding: 0 6px; gap: 2px; }
 .film-head .mini-btn .mb-t { font-size: 11px; }
 @media (hover: none) { .film-head .mini-btn:has(.mb-t) { display: inline-flex; } }
+.bot-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); font-weight: 500; }
+.bot-field > span { padding-left: 2px; }
+.bot-field textarea { min-height: 64px; }

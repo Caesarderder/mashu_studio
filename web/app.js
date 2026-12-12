@@ -5857,10 +5857,10 @@ function readExecPicker(prefix, defPr) {
 }
 // ---------- bot（#58）：添加 / 设置 / 删除。新建和删除只有网页上的用户本人能做 ----------
 function botFormHtml(b) {
-  return `<input id="botName" placeholder="bot 名字，例如 网站 bot、游戏引擎 bot" value="${esc(b?.name || '')}">
-    <textarea id="botScope" placeholder="负责范围：这个 bot 长期管哪一块（模块、业务、目录说明）">${esc(b?.scope_text || '')}</textarea>
-    <input id="botDirs" placeholder="负责的目录（可选，逗号分隔，例如 web, site）" value="${esc((b?.scope_dirs || []).join(', '))}">
-    <input id="botPurpose" placeholder="一句话用途，例如 维护官网前后端" value="${esc(b?.purpose || '')}">`;
+  return `<label class="bot-field"><span>名字</span><input id="botName" placeholder="例如 网站 bot、游戏引擎 bot" value="${esc(b?.name || '')}"></label>
+    <label class="bot-field"><span>负责什么</span><textarea id="botScope" placeholder="这个 bot 长期管哪一块（模块、业务、范围说明）">${esc(b?.scope_text || '')}</textarea></label>
+    <label class="bot-field"><span>负责的目录</span><input id="botDirs" placeholder="可选，逗号分隔，例如 web, site" value="${esc((b?.scope_dirs || []).join(', '))}"></label>
+    <label class="bot-field"><span>一句话用途</span><input id="botPurpose" placeholder="例如 维护官网前后端" value="${esc(b?.purpose || '')}"></label>`;
 }
 function botFormData() {
   return { name: $('#botName').value.trim(), scope_text: $('#botScope').value.trim(), scope_dirs: $('#botDirs').value.trim(), purpose: $('#botPurpose').value.trim() };
