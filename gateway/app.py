@@ -133,8 +133,10 @@ def summarize_state(st):
             if state == 'idle' and f.get('waits'):
                 state = 'peer'
         prod_since = prod.get('detail_since') if isinstance(prod, dict) else None
+        # bot（子脑）那一行的状态说明：项目上没挂时从 producer 取（老版本设备只在 producer 上有）
+        prod_detail = prod.get('detail') if isinstance(prod, dict) else None
         projects.append({'id': _s(fid, 200), 'title': _s(f.get('title') or fid), 'state': state, 'pending': len(fin),
-                         'detail': _s(f.get('detail')), 'detail_since': _since(f.get('detail_since') or prod_since),
+                         'detail': _s(f.get('detail') or prod_detail), 'detail_since': _since(f.get('detail_since') or prod_since),
                          'sessions': sessions, 'archived': archived})
     main_in = [r for r in inbox if not r.get('film_id')]
     return {'assistant': {'state': _need(main_in) or _cam_state(st.get('assistant')), 'pending': len(main_in),

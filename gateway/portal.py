@@ -427,7 +427,7 @@ def enter_page(main_origin):
 ENTER_PAGE = enter_page('')
 
 
-# ---------- 统一界面 /app：左侧照麻薯网页侧栏（状态胶囊、搜索、设备 > 项目 > 会话卡），右侧 iframe 嵌设备麻薯（#45、#47） ----------
+# ---------- 统一界面 /app：左侧 麻薯置顶 / Bots（下挂 worker）/ 工作区 三段 + 搜索、设备筛选、状态胶囊（#48），右侧 iframe 嵌设备麻薯（#45、#47） ----------
 APP_STYLE = """
 html,body{height:100%}body{display:flex;flex-direction:column;overflow:hidden}
 header .menu{display:none}header .cur{color:var(--mute);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
@@ -436,11 +436,11 @@ header .menu{display:none}header .cur{color:var(--mute);font-size:13px;overflow:
 #stage iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff}
 #stage .note{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}
 #stage .note .card{max-width:420px}
-/* 左侧栏：照麻薯网页侧栏（web/style.css 的 .status-board / .fcap / .mashu-box / .film-head / .seq-row / .st-detail）精简一份，多一层「设备」分组 */
+/* 左侧栏：配色、状态胶囊、mashu-box、seq-row、st-detail 照麻薯网页侧栏（web/style.css）精简一份；结构是 麻薯 / Bots / 工作区 三段（#48） */
 #tree{--side:#f5f2ec;--card:#fff;--card-2:#f4f1eb;--line:#ece7df;--line-strong:#ddd6ca;--text:#27241f;--text-2:#55504a;--muted:#8a857c;
 --faint:#b2aca0;--accent:#d4733f;--accent-soft:rgba(212,115,63,.12);--green:#3e9a5e;--amber:#d1962a;--red:#cf4b3a;--blue:#4a80b8;
 --purple:#8a6fb0;--hover:rgba(36,34,28,.045);--shadow-card:0 1px 2px rgba(36,34,28,.06),0 1px 1px rgba(36,34,28,.03);
-width:300px;flex:0 0 300px;display:flex;flex-direction:column;min-height:0;background:var(--side);border-right:1px solid var(--line);
+width:320px;flex:0 0 320px;display:flex;flex-direction:column;min-height:0;background:var(--side);border-right:1px solid var(--line);
 color:var(--text);font-size:13.5px}
 #tree button{font:inherit}
 .gs-top{flex:none;padding:10px 0 0}
@@ -469,20 +469,60 @@ color:var(--c);background:color-mix(in srgb,var(--c) 13%,transparent);white-spac
 .pill.st-approve{color:color-mix(in srgb,var(--amber) 78%,var(--text))}
 .badge{display:inline-block;flex:none;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:var(--accent);color:#fff;
 font-size:11px;line-height:18px;text-align:center;font-weight:600}
-/* 设备分组头：在线时不加图标，离线 / 取不到状态才提示 */
-.dv{margin-bottom:6px}
-.dv-h{display:flex;align-items:center;gap:6px;padding:8px 6px 6px;cursor:pointer;user-select:none;border-radius:8px;min-width:0}
-.dv-h:hover{background:var(--hover)}
-.dv-h .car{color:var(--faint);font-size:10px;width:12px;flex:none;text-align:center;transition:transform .15s}.dv.open .dv-h .car{transform:rotate(90deg)}
-.dv-h .nm{font-weight:650;font-size:13px;flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-letter-spacing:.3px}
-.dv-h .sp{flex:1}.dv-h .tag{margin:0;font-size:11px;line-height:17px;padding:0 6px;border-radius:4px;background:var(--card-2);color:var(--muted)}
-.dv-h .dv-st{font-size:11.5px;color:var(--faint);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
-.dv-h .dv-st.err{color:var(--amber)}
-.dv.off .dv-h .nm{color:var(--muted)}
-.dv-b{display:none}.dv.open .dv-b{display:block}
+/* 设备筛选（#48）：和状态胶囊同款，离线设备变灰仍可选 */
+.dev-board{display:flex;flex:none;flex-wrap:wrap;gap:4px;padding:0 8px 6px}
+.fcap.dcap.off:not(.on){color:var(--faint);border-style:dashed}
+#tree [hidden]{display:none!important}
+/* 三段：麻薯置顶 / Bots / 工作区 */
+.sec-h{display:flex;align-items:center;gap:6px;padding:12px 8px 5px;color:var(--muted);font-size:11.5px;font-weight:650;letter-spacing:.6px;user-select:none}
+.sec-h b{font-weight:500;color:var(--faint);font-variant-numeric:tabular-nums}
+.sec-h.fold{cursor:pointer;border-radius:7px;margin-top:6px;border-top:1px solid var(--line);border-radius:0;padding-top:12px}
+.sec-h.fold:hover{color:var(--text-2)}
+.car{color:var(--faint);font-size:10px;width:12px;flex:none;text-align:center;transition:transform .15s}.car.open{transform:rotate(90deg)}
+.tag{flex:none;margin:0;font-size:11px;line-height:17px;padding:0 6px;border-radius:4px;background:var(--card-2);color:var(--muted);white-space:nowrap}
 .dv-sub{padding:2px 8px 6px 24px;color:var(--muted);font-size:12px}
-.grp-t{padding:10px 8px 2px;color:var(--faint);font-size:11.5px;letter-spacing:.5px}
+.mashu-top{margin:2px 2px 2px;padding:4px}
+.mashu-top .main-row{padding:9px 8px}
+.mashu-top .av{width:38px;height:38px;font-size:17px}
+.mashu-top .t-line .t{font-size:15px;flex:0 0 auto}
+.mashu-top .row.off{cursor:default}.mashu-top .row.off:hover{background:none}
+.mashu-pick{flex:0 1 auto;min-width:0;max-width:140px;width:auto;margin-left:auto;padding:1px 4px;font-size:11.5px;color:var(--muted);
+background:var(--card-2);border:1px solid var(--line);border-radius:6px;cursor:pointer}
+.mashu-pick:hover{border-color:var(--line-strong);color:var(--text-2)}
+/* bot 卡：比 worker 行醒目（方形头像、大一号字、白底） */
+.bot-card{margin:0 2px 7px;padding:3px;border:1px solid var(--line);border-radius:13px;background:var(--card);box-shadow:var(--shadow-card)}
+.bot-card:hover{border-color:var(--line-strong)}.bot-card.cur{border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
+.bot-head{display:flex;flex-direction:column;gap:3px;padding:8px 8px 8px 6px;border-radius:10px;cursor:pointer}
+.bot-head:hover{background:var(--hover)}
+.bot-head.active{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
+.bot-card.open>.bot-head{border-bottom:1px solid var(--line);border-radius:10px 10px 0 0;margin-bottom:3px}
+.bot-card.open>.bot-head.active{border-radius:10px}
+.bh-top{display:flex;align-items:center;gap:6px;min-width:0}
+.bh-top .caret{width:14px;flex:none;color:var(--faint);font-size:10px;text-align:center;transition:transform .15s;padding:2px 0;border-radius:4px}
+.bh-top .caret.open{transform:rotate(90deg)}.bh-top .caret:hover{color:var(--text);background:var(--hover)}
+.bav{position:relative;flex:none;width:24px;height:24px;border-radius:7px;display:inline-flex;align-items:center;justify-content:center;
+background:color-mix(in srgb,var(--c,var(--accent)) 15%,var(--card));color:color-mix(in srgb,var(--c,var(--accent)) 80%,var(--text));font-weight:700;font-size:12.5px}
+.bav .sdot{position:absolute;right:-2px;bottom:-2px;box-shadow:0 0 0 2px var(--card)}
+.bh-top .bt{flex:1 1 auto;min-width:0;font-size:14px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bh-sub,.bh-detail{display:flex;align-items:center;gap:6px;padding-left:44px;font-size:11.5px;line-height:1.35;color:var(--muted);min-width:0}
+.bh-sub .bd{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bh-sub .wk{flex:none;margin-left:auto;font-size:11px;color:var(--faint);white-space:nowrap}
+.bh-detail .st-dt{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.bh-detail.em .st-dt{color:var(--text-2)}.bh-detail.bad .st-dt{color:var(--red)}
+.bot-card .row.seq-row{border-radius:9px;margin-left:14px}
+.off-dev{opacity:.85}.off-dev .t{font-weight:600;font-size:13px}
+/* 工作区段 */
+.ws{margin:0 2px 2px}
+.ws-row{display:flex;align-items:flex-start;gap:6px;padding:6px 8px 6px 6px;border-radius:9px;cursor:pointer;min-width:0}
+.ws-row:hover{background:var(--hover)}.ws-row .meta{flex:1;min-width:0}.ws-row>.car{margin-top:3px}
+.ws-row .wt{flex:1 1 auto;min-width:0;font-weight:600;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ws-sub{display:flex;align-items:center;gap:6px;margin-top:2px;min-width:0;font-size:11.5px;color:var(--muted)}
+.ws-sub .wd{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ws-sub .wn{flex:none;margin-left:auto;font-size:11px;color:var(--faint);white-space:nowrap}
+.add-bot{flex:none;font-size:11px;line-height:17px;padding:0 6px;border:1px dashed var(--line-strong);border-radius:6px;color:var(--faint);
+cursor:not-allowed;white-space:nowrap}
+.ws-b{padding:0 0 4px 20px}
+.ws-b .row{padding:5px 8px}.ws-b .row .t{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:10px;cursor:pointer;min-width:0;position:relative}
 .row:hover{background:var(--hover)}.row .meta{flex:1;min-width:0}
 .row.active{background:var(--card);box-shadow:var(--shadow-card),inset 3px 0 0 var(--accent)}
@@ -494,14 +534,6 @@ background:color-mix(in srgb,var(--accent) 16%,var(--card));color:var(--accent);
 .st-line{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin-top:2px;min-width:0}
 .st-line .st-t,.st-dt{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .st-age{flex:none;font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
-.film-head{display:flex;flex-direction:column;gap:2px;padding:8px 6px 5px;margin-top:2px;border-radius:8px;cursor:pointer}
-.film-head:hover{background:var(--hover)}.film-head.active{background:var(--card);box-shadow:var(--shadow-card)}
-.fh-top{display:flex;align-items:center;gap:6px;min-width:0}
-.fh-top .caret{width:14px;flex:none;color:var(--faint);font-size:10px;text-align:center;transition:transform .15s;padding:2px 0;border-radius:4px}
-.fh-top .caret.open{transform:rotate(90deg)}.fh-top .caret:hover{color:var(--text);background:var(--hover)}
-.fh-top .ft{flex:0 1 auto;min-width:0;font-size:13px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.fh-top .fc{flex:1;min-width:0;overflow:hidden;font-size:11.5px;color:var(--faint);white-space:nowrap}
-.fh-detail{display:flex;align-items:center;gap:6px;padding-left:20px;font-size:11.5px;line-height:1.35;color:var(--muted);min-width:0}
 .row.seq-row{margin:1px 0;padding:5px 8px 5px 28px;align-items:flex-start;gap:10px}
 .seq-num{position:absolute;left:0;top:7px;width:28px;text-align:center;color:var(--faint);font-size:11px;font-weight:600;line-height:14px;
 font-variant-numeric:tabular-nums}
@@ -510,15 +542,9 @@ font-variant-numeric:tabular-nums}
 .t-line .t{flex:1;min-width:0;font-weight:600;font-size:13.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .st-detail{display:flex;align-items:center;gap:6px;margin-top:2px;font-size:11.5px;line-height:1.35;color:var(--muted);min-width:0}
 .st-detail.dim{color:var(--faint)}
-.st-detail.em,.fh-detail.em,.st-line.em .st-t{color:var(--text-2)}.st-detail.bad,.fh-detail.bad,.st-line.bad .st-t{color:var(--red)}
+.st-detail.em,.st-line.em .st-t{color:var(--text-2)}.st-detail.bad,.st-line.bad .st-t{color:var(--red)}
 .where{flex:none;max-width:55%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--text-2);
 background:var(--card-2);border-radius:4px;padding:0 5px}
-/* 一个项目一张卡（照麻薯 .film-card） */
-.film-card{margin:0 2px 8px;padding:3px;border:1px solid var(--line);border-radius:13px;background:color-mix(in srgb,var(--card) 55%,transparent)}
-.film-card:hover{border-color:var(--line-strong)}.film-card.cur{border-color:color-mix(in srgb,var(--accent) 35%,var(--line))}
-.film-card .film-head{margin:0;padding:8px 8px 8px 6px}.film-card.open>.film-head{border-bottom:1px solid var(--line);border-radius:10px 10px 0 0;margin-bottom:3px}
-.film-card .film-head.active{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent);border-radius:10px}
-.film-card .row.seq-row{border-radius:9px}
 .side-done>summary{list-style:none;cursor:pointer;color:var(--faint);font-size:11.5px;padding:4px 8px 4px 28px}
 .side-done>summary::-webkit-details-marker{display:none}.side-done>summary:hover{color:var(--muted)}
 .empty{padding:16px;color:var(--muted);font-size:13px}
@@ -531,7 +557,7 @@ background:var(--card-2);border-radius:4px;padding:0 5px}
     box-shadow:2px 0 16px #0002;padding-top:4px}
   body.drawer #tree{transform:none}
   body.drawer #scrim{display:block;position:fixed;inset:0;background:#0004;z-index:4}
-  .status-board{display:none}.side-tools select{display:block}
+  .status-board,.dev-board{display:none}.side-tools{flex-wrap:wrap}.side-tools input{flex:1 1 100%}.side-tools select{display:block;flex:1 1 40%}
   header{padding:8px 10px;gap:6px}header>b,header .who{display:none}
   header button,header a{white-space:nowrap;flex:0 0 auto}header .cur{flex:1 1 auto}header .sp{display:none}
 }
@@ -562,10 +588,16 @@ const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); re
 let ME = null, DEVS = [], SEL = load('mg_sel', null), timer = null, FILTER = load('mg_filter', null), Q = '';
 if (!FILTERS.some(f => f[0] === FILTER) || FILTER === 'all') FILTER = null;
 const FRAMES = {};          // 设备名 → iframe：每台设备一个，切换只显隐，不重复登录、不串台
-const CLOSED_DEV = new Set(load('mg_dev_closed', []));       // 收起的设备（默认全展开，像麻薯侧栏一样一眼看全）
-const CLOSED_PJ = new Set(load('mg_tree_pj_closed', []));    // 收起的项目：设备名|项目 id
-const OPEN_DONE = new Set();                                  // 展开了「已完成」折叠的项目
-const saveSets = () => { store('mg_dev_closed', [...CLOSED_DEV]); store('mg_tree_pj_closed', [...CLOSED_PJ]); };
+const CLOSED_PJ = new Set(load('mg_tree_pj_closed', []));    // 收起的 bot：设备名|项目 id（有 worker 的 bot 默认展开）
+const OPEN_DONE = new Set();                                  // 展开了「已完成」折叠的 bot
+// #48：设备筛选、麻薯用哪台设备、工作区段折叠。按网关用户名分键存，同一浏览器换账号不串（boot 里拿到用户后再读）
+let DEVF = null, MASHU = null, WS_OPEN = false, WS_ITEMS = new Set();
+const ukey = k => k + ':' + (ME ? ME.username : '');
+const saveSets = () => { store('mg_tree_pj_closed', [...CLOSED_PJ]); store(ukey('mg_ws_items'), [...WS_ITEMS]); };
+function loadUserPrefs() {
+  DEVF = load(ukey('mg_devf'), null); MASHU = load(ukey('mg_mashu'), null);
+  WS_OPEN = !!load(ukey('mg_ws_open'), false); WS_ITEMS = new Set(load(ukey('mg_ws_items'), []));
+}
 
 function inFilter(k, f = FILTER) { const x = FILTERS.find(y => y[0] === f); return !x || !x[2] || x[2].includes(k); }
 // 时长与状态说明：照麻薯侧栏 compactSideDetail（网关没有实时推送，只走非实时分支）
@@ -609,7 +641,7 @@ const badge = n => n ? `<span class="badge" title="${n} 件待处理">${n}</span
 const devName = d => d.label || d.name;
 const live = d => d.status === 'ok';
 
-// 搜索：设备名、项目名、会话标题、编号（#12 精确匹配编号）
+// 搜索：bot（项目）、工作区、设备名、worker 标题、编号（#12 精确匹配编号）
 function matcher(q) {
   q = String(q || '').trim().toLowerCase();
   if (!q) return null;
@@ -618,135 +650,189 @@ function matcher(q) {
 }
 const hitText = (m, ...xs) => !m || (m.num == null && xs.join(' ').toLowerCase().includes(m.q));
 const hitSeq = (m, p, s) => !m || (m.num != null ? s.num === m.num : hitText(m, p.title, p.id, s.title, s.key, s.num != null ? '#' + s.num : ''));
+const hitDev = (m, d) => !!(m && m.num == null && hitText(m, d.label, d.name, d.owner));
 
-// 顶部状态胶囊：所有在线设备的会话合计（与各设备麻薯网页一样只数未归档的会话）
+// 设备筛选（#48）：选了一台设备，Bots 段和工作区段都只剩这台的；选过的设备没了就当「全部」
+const devF = () => (DEVF && DEVS.some(d => d.name === DEVF) ? DEVF : null);
+const inScope = d => !devF() || d.name === devF();
+// 麻薯置顶：自己设备里选定的那台（没选过 / 选的没了：第一台在线的自己设备）上的主脑。第 2 期换成账号级麻薯，界面不变
+function mashuDev() {
+  const own = DEVS.filter(d => d.mine);
+  return own.find(d => d.name === MASHU) || own.find(live) || own[0] || null;
+}
+
+// 顶部状态胶囊：设备筛选范围内所有在线设备的 worker 合计（与各设备麻薯网页一样只数未归档的会话）
 function counts() {
-  const keys = DEVS.filter(live).flatMap(d => (d.projects || []).flatMap(p => (p.sessions || []).map(s => s.state)));
+  const keys = DEVS.filter(d => live(d) && inScope(d)).flatMap(d => (d.projects || []).flatMap(p => (p.sessions || []).map(s => s.state)));
   return FILTERS.map(([id, label]) => [id, label, keys.filter(k => inFilter(k, id)).length]);
 }
 function boardHtml(cs) {
   return cs.map(([id, label, n]) => { const on = (FILTER || 'all') === id;
-    return `<button class="fcap f-${id} ${on ? 'on' : ''} ${n ? '' : 'zero'}" data-sfilter="${id}" aria-pressed="${on}" title="只看「${label}」的会话">${label}<b>${n}</b></button>`; }).join('');
+    return `<button class="fcap f-${id} ${on ? 'on' : ''} ${n ? '' : 'zero'}" data-sfilter="${id}" aria-pressed="${on}" title="只看「${label}」的 worker">${label}<b>${n}</b></button>`; }).join('');
+}
+const devOptLabel = d => devName(d) + (d.status === 'offline' ? '（离线）' : '');
+function devBoardHtml() {
+  if (DEVS.length < 2) return '';
+  const cur = devF();
+  return [`<button class="fcap dcap ${cur ? '' : 'on'}" data-dfilter="" aria-pressed="${!cur}">全部设备</button>`].concat(DEVS.map(d =>
+    `<button class="fcap dcap ${cur === d.name ? 'on' : ''} ${d.status === 'offline' ? 'off' : ''}" data-dfilter="${esc(d.name)}" aria-pressed="${cur === d.name}"
+      title="${esc(d.status === 'offline' ? '离线 · 最后在线 ' + ago(d.last_seen) : (d.mine ? '我的设备' : '分享来的 · ' + (PERM[d.perm] || '')))}">${esc(devName(d))}</button>`)).join('');
 }
 
 const isSel = (d, ch) => !!(SEL && SEL.dev === d.name && SEL.ch === ch);
-// 会话卡：两行，第一行编号 + 标题 + 状态，第二行状态说明 + 已持续时长（where：「需要我」平铺时标明设备 · 项目）
-function seqHtml(d, p, s, where) {
+const shareTag = d => d.mine ? '' : `<span class="tag" title="来自 ${esc(d.owner)}">分享来的 · ${PERM[d.perm] || ''}</span>`;
+// worker 卡：两行，第一行编号 + 标题 + 状态，第二行状态说明 + 已持续时长（照 #47）
+function seqHtml(d, p, s) {
   const ch = p.id + '/' + s.key, k = s.state, det = compactDetail(s.detail, s.detail_since, k);
   const tip = `${devName(d)} · ${p.title} ${s.num != null ? '#' + s.num + ' ' : ''}${s.title || s.key}${det.full ? '\n' + det.full : ''}`;
   return `<div class="row seq-row ${isSel(d, ch) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(ch)}" title="${esc(tip)}">
     ${s.num != null ? `<span class="seq-num">${esc(s.num)}</span>` : ''}
     <div class="meta"><div class="t-line"><span class="t">${esc(s.title || s.key)}</span>${pill(k)}${badge(s.pending)}</div>
-    <div class="st-detail ${det.text ? detailTone(k) : 'dim'}" title="${esc(det.full)}">${where ? `<span class="where">${esc(where)}</span>` : ''}<span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div></div>`;
+    <div class="st-detail ${det.text ? detailTone(k) : 'dim'}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div></div>`;
 }
-// 主脑行：照麻薯侧栏的 mashu-box（头像 + 名字 + 状态说明 + 时长）
-function mainHtml(d, where) {
+// 主脑行（Bots 段末尾的「主脑 · 设备名」，照麻薯侧栏的 mashu-box）
+function mainHtml(d) {
   const a = d.assistant || {state: 'rest', pending: 0}, det = compactDetail(a.detail, a.detail_since, a.state);
-  return `<div class="mashu-box"><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(devName(d) + ' 的麻薯主脑' + (det.full ? '\n' + det.full : ''))}">
+  const err = d.status === 'error' ? `取不到状态：${d.error || ''}（仍可打开）` : '';
+  return `<div class="mashu-box"><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(devName(d) + ' 的主脑' + (det.full ? '\n' + det.full : ''))}">
     <span class="av">${esc(Array.from(devName(d))[0] || '麻')}</span>
-    <div class="meta"><div class="t">${where ? esc(where) + ' · ' : ''}主脑</div>
-    <div class="st-line ${detailTone(a.state)}">${sdot(a.state)}<span class="st-t">${esc(det.text || ST[a.state] || '')}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div>
+    <div class="meta"><div class="t-line"><span class="t">主脑 · ${esc(devName(d))}</span>${shareTag(d)}</div>
+    <div class="st-line ${err ? 'bad' : detailTone(a.state)}">${sdot(err ? 'apierr' : a.state)}<span class="st-t">${esc(err || det.text || ST[a.state] || '')}</span>${!err && det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div>
     ${badge(a.pending)}</div></div>`;
 }
-function filmHeadHtml(d, p, open, nSess, where) {
-  const pk = d.name + '|' + p.id, det = compactDetail(p.detail, p.detail_since, p.state);
-  const nRun = (p.sessions || []).filter(s => ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'].includes(s.state)).length;
-  return `<div class="film-head ${isSel(d, p.id) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(p.id)}" title="${esc(devName(d))} 上 ${esc(p.title)} 的子脑">
-    <div class="fh-top">${nSess && open != null ? `<span class="caret ${open ? 'open' : ''}" data-pj="${esc(pk)}" title="${open ? '收起' : '展开'}会话">▶</span>` : '<span class="caret"></span>'}
-      ${sdot(p.state)}<span class="ft">${where ? esc(where) + ' · ' : ''}${esc(p.title)}</span><span class="fc">${nSess || ''}${nRun ? ` · ${nRun} 在跑` : ''}</span>${badge(p.pending)}${pill(p.state)}</div>
-    ${det.text ? `<div class="fh-detail ${detailTone(p.state)}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div>` : ''}</div>`;
+// 麻薯置顶卡：头像 +「麻薯」+ 设备下拉（只列自己的设备）+ 状态说明 + 待处理数。界面不写「主脑」
+function mashuHtml() {
+  const own = DEVS.filter(d => d.mine), d = mashuDev();
+  if (!d) {
+    const why = ME && ME.role === 'guest' ? '访客没有自己的麻薯，下面是分享给你的 bots' : '还没有自己的设备，到「管理」绑定一台开着麻薯的电脑';
+    return `<div class="mashu-box mashu-top"><div class="row main-row off"><span class="av">麻</span>
+      <div class="meta"><div class="t-line"><span class="t">麻薯</span></div><div class="st-line"><span class="st-t">${esc(why)}</span></div></div></div></div>`;
+  }
+  const a = d.assistant || {state: 'rest', pending: 0}, det = compactDetail(a.detail, a.detail_since, a.state);
+  let k = a.state, text = det.text || ST[k] || '', age = det.age, tone = detailTone(k);
+  if (d.status === 'offline') { k = 'off'; text = `${devName(d)} 离线 · 最后在线 ${ago(d.last_seen)}`; age = ''; tone = ''; }
+  else if (d.status === 'error') { k = 'apierr'; text = `取不到状态：${d.error || ''}`; age = ''; tone = 'bad'; }
+  const pick = own.length > 1 ? `<select class="mashu-pick" data-mashu-pick aria-label="麻薯用哪台设备" title="麻薯用哪台设备上的主脑（只在这个浏览器记住）">${own.map(x =>
+    `<option value="${esc(x.name)}" ${x.name === d.name ? 'selected' : ''}>${esc(devOptLabel(x))}</option>`).join('')}</select>`
+    : `<span class="mashu-pick" style="cursor:default" title="麻薯所在的设备">${esc(devName(d))}</span>`;
+  return `<div class="mashu-box mashu-top"><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" data-mashu="1" title="${esc('麻薯（' + devName(d) + '）' + (det.full ? '\n' + det.full : ''))}">
+    <span class="av">麻</span>
+    <div class="meta"><div class="t-line"><span class="t">麻薯</span>${pick}</div>
+    <div class="st-line ${tone}">${sdot(k)}<span class="st-t">${esc(text)}</span>${age ? `<span class="st-age">${esc(age)}</span>` : ''}</div></div>
+    ${d.status === 'ok' ? badge(a.pending) : ''}</div></div>`;
 }
 
-// 一台设备的分组：设备头（名字、只读 / 可控制、待处理数、离线时最后在线）+ 主脑 + 项目 > 会话卡
-function devHtml(d, m) {
-  const showing = !!(m || FILTER);
-  const devHit = m && m.num == null && hitText(m, d.label, d.name, d.owner);
-  const mm = devHit ? null : m;          // 搜到设备名：这台设备的内容全部列出
-  const tag = d.mine ? '' : `<span class="tag" title="来自 ${esc(d.owner)}">${PERM[d.perm] || ''}</span>`;
-  let st = '';
-  if (d.status === 'offline') st = `<span class="dv-st">离线 · 最后在线 ${esc(ago(d.last_seen))}</span>`;
-  else if (d.status === 'error') st = `<span class="dv-st err" title="${esc(d.error || '')}">取不到状态</span>`;
-  let body = '';
-  if (d.status === 'offline') {
-    if (showing && !devHit) return '';
-    body = `<div class="row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}"><span class="dv-sub" style="padding:0">设备没有连上网关，恢复联网后会自动刷新</span></div>`;
-  } else {
-    if (d.status === 'error') body += `<div class="dv-sub">在线，但取不到状态：${esc(d.error || '')}（点主脑仍可打开）</div>`;
-    const a = d.assistant || {state: 'rest'};
-    const showMain = !showing || (inFilter(a.state) && (!mm || hitText(mm, '主脑')));
-    if (showMain || d.status === 'error') body += mainHtml(d);
-    let nPj = 0;
+const RUN = ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'];
+const NEED = FILTERS.find(f => f[0] === 'need')[2];
+// bot 排序：有「需要我」的（bot 自己或它的 worker）在前，然后是有 worker 在跑的，最后是空闲的
+function botRank(p) {
+  const ks = [p.state, ...(p.sessions || []).map(s => s.state)];
+  return ks.some(k => NEED.includes(k)) ? 0 : ks.some(k => RUN.includes(k)) ? 1 : 2;
+}
+// bot 卡：头（方形头像 + 项目名 · 设备名 + 状态 + 待处理）+ 状态说明 + worker 数；展开是它的 worker
+function botHtml(d, p, seqs, showing, label) {
+  const all = p.sessions || [], pk = d.name + '|' + p.id, k = p.state, det = compactDetail(p.detail, p.detail_since, k);
+  const open = seqs.length > 0 && (showing || !CLOSED_PJ.has(pk));
+  const nRun = all.filter(s => RUN.includes(s.state)).length;
+  const inBot = !!(SEL && SEL.dev === d.name && (SEL.ch === p.id || SEL.ch.startsWith(p.id + '/')));
+  const caret = seqs.length && !showing ? `<span class="caret ${open ? 'open' : ''}" data-pj="${esc(pk)}" title="${open ? '收起' : '展开'} worker">▶</span>` : '<span class="caret"></span>';
+  let h = `<div class="bot-card ${inBot ? 'cur' : ''} ${open ? 'open' : ''}">
+    <div class="bot-head ${isSel(d, p.id) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(p.id)}" title="${esc(`${p.title} · ${devName(d)} 的 bot（子脑）${det.full ? '\n' + det.full : ''}`)}">
+    <div class="bh-top">${caret}<span class="bav st-${esc(k)}">${esc(Array.from(p.title || p.id)[0] || 'b')}${sdot(k)}</span>
+      <span class="bt">${esc(label || p.title)}</span>${badge(p.pending)}${pill(k)}</div>
+    <div class="bh-sub"><span class="bd">${esc(devName(d))}</span>${shareTag(d)}<span class="wk">${all.length ? `${all.length} worker${nRun ? ` · ${nRun} 在跑` : ''}` : '没有 worker'}</span></div>
+    ${det.text ? `<div class="bh-detail ${detailTone(k)}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div>` : ''}</div>`;
+  if (open) {
+    // 和麻薯侧栏一样：已完成的收进折叠（当前选中的除外），筛选 / 搜索时全部平铺
+    const done = showing ? [] : seqs.filter(s => s.state === 'done' && !isSel(d, p.id + '/' + s.key));
+    h += seqs.filter(s => !done.includes(s)).map(s => seqHtml(d, p, s)).join('');
+    if (done.length) h += `<details class="side-done" data-done="${esc(pk)}" ${OPEN_DONE.has(pk) ? 'open' : ''}><summary>▸ 已完成（${done.length}）</summary>${done.map(s => seqHtml(d, p, s)).join('')}</details>`;
+  }
+  return h + '</div>';
+}
+
+// Bots 段：设备筛选范围内每台在线设备的每个项目一个 bot；之后是其他设备的主脑；离线设备排在最后
+function botsHtml(m) {
+  const showing = !!(m || FILTER), md = mashuDev(), items = [], mains = [], offs = [];
+  DEVS.filter(inScope).forEach((d, di) => {
+    const devHit = hitDev(m, d), mm = devHit ? null : m;
+    if (d.status === 'offline') {
+      if (!FILTER && (!m || devHit)) offs.push(`<div class="row off-dev ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(d.url || '')}">
+        ${sdot('off')}<div class="meta"><div class="t-line"><span class="t">${esc(devName(d))}</span>${shareTag(d)}</div>
+        <div class="st-detail dim"><span class="st-dt">离线 · 最后在线 ${esc(ago(d.last_seen))}</span></div></div></div>`);
+      return;
+    }
+    if (d !== md) {         // 麻薯那台的主脑已经置顶；其他设备的主脑列在 Bots 段末尾，保证还能点进去
+      const a = d.assistant || {state: 'rest'};
+      const byState = !FILTER || (FILTER === 'need' && inFilter(a.state));
+      if (!showing || (byState && (!mm || hitText(mm, '主脑', '麻薯')))) mains.push(mainHtml(d));
+    }
     for (const p of d.projects || []) {
-      const all = p.sessions || [];
-      const seqs = all.filter(s => inFilter(s.state) && hitSeq(mm, p, s))
+      const seqs = (p.sessions || []).filter(s => inFilter(s.state) && hitSeq(mm, p, s))
         .sort((x, y) => (ST_RANK[x.state] ?? 9) - (ST_RANK[y.state] ?? 9));
-      if (showing && !seqs.length && !(inFilter(p.state) && (!mm || (mm.num == null && hitText(mm, p.title, p.id))))) continue;
-      nPj++;
-      const pk = d.name + '|' + p.id, open = showing || !CLOSED_PJ.has(pk);
-      const inFilm = !!(SEL && SEL.dev === d.name && (SEL.ch === p.id || SEL.ch.startsWith(p.id + '/')));
-      body += `<div class="film-card ${inFilm ? 'cur' : ''} ${open && seqs.length ? 'open' : ''}">${filmHeadHtml(d, p, showing ? null : open, all.length)}`;
-      if (open) {
-        // 和麻薯侧栏一样：已完成的收进折叠（当前选中的除外），筛选 / 搜索时全部平铺
-        const done = showing ? [] : seqs.filter(s => s.state === 'done' && !isSel(d, p.id + '/' + s.key));
-        body += seqs.filter(s => !done.includes(s)).map(s => seqHtml(d, p, s)).join('');
-        if (done.length) body += `<details class="side-done" data-done="${esc(pk)}" ${OPEN_DONE.has(pk) ? 'open' : ''}><summary>▸ 已完成（${done.length}）</summary>${done.map(s => seqHtml(d, p, s)).join('')}</details>`;
-      }
-      body += '</div>';
+      // 状态胶囊作用在 worker 上；「需要我」也算 bot 自己的待处理（子脑等你回）
+      const selfHit = (!FILTER || (FILTER === 'need' && inFilter(p.state))) && (!mm || (mm.num == null && hitText(mm, p.title, p.id)));
+      if (showing && !seqs.length && !selfHit) continue;
+      items.push({d, p, seqs, rank: botRank(p), di});
     }
-    if (d.status === 'ok' && !(d.projects || []).length) body += '<div class="dv-sub">还没有项目</div>';
-    if (showing && !devHit && !nPj && !showMain) return '';
-  }
-  const open = showing || !CLOSED_DEV.has(d.name);
-  return `<div class="dv ${open ? 'open' : ''} ${d.status === 'offline' ? 'off' : ''}" data-name="${esc(d.name)}">
-    <div class="dv-h" data-head="${esc(d.name)}" title="${esc(d.url || '')}"><span class="car">▶</span>
-      <span class="nm">${esc(devName(d))}</span>${tag}${st}<span class="sp"></span>${badge(d.pending)}</div>
-    <div class="dv-b">${body}</div></div>`;
+  });
+  items.sort((x, y) => x.rank - y.rank || x.di - y.di);
+  const n = items.length;
+  let body = items.map(x => botHtml(x.d, x.p, x.seqs, showing)).join('') + mains.join('') + offs.join('');
+  if (!body) body = `<div class="empty">${showing ? '没有符合条件的 bot 或 worker' : (devF() ? '这台设备还没有项目' : '还没有 bot：在设备的麻薯里建项目后，这里会出现它的子脑')}</div>`;
+  const offN = DEVS.filter(d => inScope(d) && d.status === 'offline').length;
+  if (FILTER && offN) body += `<div class="dv-sub" style="padding-left:8px">另有 ${offN} 台设备离线，未计入</div>`;
+  return `<div class="sec-h">Bots<b>${n}</b></div>` + body;
 }
 
-// 「需要我」：跨设备平铺待审批 / 待回复 / 阻塞的会话（以及有待办的主脑、子脑），每张卡标明设备 · 项目
-function needHtml(m) {
-  const items = [];
-  for (const d of DEVS.filter(live)) {
-    const a = d.assistant || {};
-    if (inFilter(a.state, 'need') && (!m || hitText(m, d.label, d.name, '主脑'))) items.push([ST_RANK[a.state] ?? 9, mainHtml(d, devName(d))]);
+// 工作区段：每台设备上的项目（分享来的标记权限），默认整段折叠；本期一个工作区一个 bot，「添加 bot」先占位
+const ADD_BOT_TIP = '一个工作区多个 bot 在第 2 期支持';
+function wsHtml(m) {
+  const rows = [], offs = [];
+  for (const d of DEVS.filter(inScope)) {
+    const devHit = hitDev(m, d);
+    if (d.status === 'offline') {
+      if (!m || devHit) offs.push(`<div class="dv-sub" style="padding-left:24px">${esc(devName(d))} 离线，看不到它的工作区</div>`);
+      continue;
+    }
     for (const p of d.projects || []) {
-      const devHit = m && m.num == null && hitText(m, d.label, d.name);
-      if (inFilter(p.state, 'need') && (!m || devHit || (m.num == null && hitText(m, p.title, p.id))))
-        items.push([ST_RANK[p.state] ?? 9, filmHeadHtml(d, p, null, 0, devName(d))]);
-      for (const s of p.sessions || []) {
-        if (inFilter(s.state, 'need') && (devHit || hitSeq(m, p, s))) items.push([ST_RANK[s.state] ?? 9, seqHtml(d, p, s, `${devName(d)} · ${p.title}`)]);
-      }
+      if (m && !devHit && !(m.num == null && hitText(m, p.title, p.id))) continue;
+      const wk = d.name + '|' + p.id, open = WS_ITEMS.has(wk);
+      rows.push(`<div class="ws"><div class="ws-row" data-ws="${esc(wk)}" title="${esc(p.title + ' · ' + devName(d))}"><span class="car ${open ? 'open' : ''}">▶</span>
+        <div class="meta"><div class="t-line"><span class="wt">${esc(p.title)}</span><span class="add-bot" data-addbot aria-disabled="true" title="${ADD_BOT_TIP}">+ 添加 bot</span></div>
+        <div class="ws-sub"><span class="wd">${esc(devName(d))}</span>${shareTag(d)}<span class="wn">1 bot</span></div></div></div>
+        ${open ? `<div class="ws-b"><div class="row ${isSel(d, p.id) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(p.id)}" title="打开 bot（子脑）">
+          ${sdot(p.state)}<div class="meta"><span class="t">${esc(p.title)} · ${esc(devName(d))}</span></div>${badge(p.pending)}${pill(p.state)}</div></div>` : ''}</div>`);
     }
   }
-  items.sort((x, y) => x[0] - y[0]);
-  const off = DEVS.filter(d => d.status === 'offline').length;
-  return (items.length ? items.map(x => x[1]).join('') : `<div class="empty">${m ? '没有符合条件的会话' : '没有要你处理的事'}</div>`)
-    + (off ? `<div class="dv-sub" style="padding-left:8px">另有 ${off} 台设备离线，未计入</div>` : '');
+  const n = rows.length, open = WS_OPEN || !!(m && n);
+  rows.push(...offs);
+  return `<div class="sec-h fold" data-ws-sec role="button" aria-expanded="${open}"><span class="car ${open ? 'open' : ''}">▶</span>工作区<b>${n}</b></div>`
+    + (open ? (rows.join('') || `<div class="dv-sub">${m ? '没有符合条件的工作区' : '还没有工作区'}</div>`) : '');
 }
 
 function listHtml() {
   if (!DEVS.length) {
-    return `<div class="empty">还没有可访问的设备。${ME && ME.role !== 'guest' ? '到 <a href="/?tab=mydev">我的设备</a> 绑定一台开着麻薯的电脑，或请别人把设备分享给你。'
+    return mashuHtml() + `<div class="empty">还没有可访问的设备。${ME && ME.role !== 'guest' ? '到 <a href="/?tab=mydev">我的设备</a> 绑定一台开着麻薯的电脑，或请别人把设备分享给你。'
       : '你现在是访客，请把用户名告诉设备主人，请 TA 把麻薯分享给你。'}</div>`;
   }
   const m = matcher(Q);
-  if (FILTER === 'need') return needHtml(m);
-  const offLast = (a, b) => (a.status === 'offline') - (b.status === 'offline');      // 离线设备留着分组头，排到在线的后面
-  const mine = DEVS.filter(d => d.mine).sort(offLast).map(d => devHtml(d, m)).filter(Boolean);
-  const shared = DEVS.filter(d => !d.mine).sort(offLast).map(d => devHtml(d, m)).filter(Boolean);
-  let out = (shared.length && mine.length ? '<div class="grp-t">我的设备</div>' : '') + mine.join('')
-    + (shared.length ? '<div class="grp-t">分享给我的</div>' + shared.join('') : '');
-  if (!mine.length && !shared.length) out = '<div class="empty">没有符合条件的设备、项目或会话</div>';
-  return out + `<div class="foot">每 10 秒刷新状态。<a href="/?tab=mydev">管理设备、分享和访客链接</a></div>`;
+  return mashuHtml() + botsHtml(m) + wsHtml(m)
+    + `<div class="foot">每 10 秒刷新状态。<a href="/?tab=mydev">管理设备、分享和访客链接</a></div>`;
 }
 
 function renderTree() {
   const cs = counts();
   const b = $('#board'), h = boardHtml(cs);
   if (b._html !== h) { b.innerHTML = h; b._html = h; }
+  const db = $('#devboard'), dh = devBoardHtml();
+  if (db._html !== dh) { db.innerHTML = dh; db._html = dh; db.hidden = !dh; }
   const sel = $('#fsel'), opts = cs.map(([id, label, n]) => `<option value="${id}">${label} ${n}</option>`).join('');
   if (sel._html !== opts) { sel.innerHTML = opts; sel._html = opts; }
   sel.value = FILTER || 'all';
+  const ds = $('#dsel'), dopts = '<option value="">全部设备</option>' + DEVS.map(d => `<option value="${esc(d.name)}">${esc(devOptLabel(d))}</option>`).join('');
+  if (ds._html !== dopts) { ds.innerHTML = dopts; ds._html = dopts; }
+  ds.value = devF() || ''; ds.hidden = DEVS.length < 2;
   const l = $('#list'), lh = listHtml();
   if (l._html !== lh) { l.innerHTML = lh; l._html = lh; }
 }
@@ -754,14 +840,12 @@ function renderTree() {
 function curTitle() {
   if (!SEL) return '';
   const d = DEVS.find(x => x.name === SEL.dev); if (!d) return '';
-  let what = '主脑';
-  if (SEL.ch && SEL.ch !== MAIN) {
-    const [pid, key] = SEL.ch.split(/\/(.*)/s);
-    const p = (d.projects || []).find(x => x.id === pid);
-    const s = p && key ? p.sessions.find(x => x.key === key) : null;
-    what = s ? `${s.num != null ? '#' + s.num + ' ' : ''}${s.title || s.key}` : (p ? p.title : SEL.ch);
-  }
-  return `${devName(d)} · ${what}`;
+  if (!SEL.ch || SEL.ch === MAIN) return d === mashuDev() ? `麻薯 · ${devName(d)}` : `主脑 · ${devName(d)}`;
+  const [pid, key] = SEL.ch.split(/\/(.*)/s);
+  const p = (d.projects || []).find(x => x.id === pid);
+  const s = p && key ? p.sessions.find(x => x.key === key) : null;
+  if (!p) return `${devName(d)} · ${SEL.ch}`;
+  return s ? `${s.num != null ? '#' + s.num + ' ' : ''}${s.title || s.key} · ${p.title} · ${devName(d)}` : `${p.title} · ${devName(d)}`;
 }
 
 // 选中同步（#47）：内嵌的设备麻薯页切会话时发 {type:'mashu:nav', ch}。只认当前显示的那台设备的 iframe、
@@ -790,7 +874,7 @@ function note(html) {
 async function select(name, ch, fromClick) {
   const d = DEVS.find(x => x.name === name); if (!d) return;
   SEL = {dev: name, ch: ch || MAIN}; store('mg_sel', SEL);
-  CLOSED_DEV.delete(name); saveSets();
+  if (SEL.ch !== MAIN) { CLOSED_PJ.delete(name + '|' + SEL.ch.split('/')[0]); saveSets(); }
   document.body.classList.remove('drawer');
   renderTree(); $('#cur').textContent = curTitle();
   for (const [n, f] of Object.entries(FRAMES)) f.hidden = n !== name;
@@ -863,19 +947,27 @@ async function boot() {
   try { const r = await api('/auth/me'); ME = r.user; if (r.must_totp) return location.replace('/'); }
   catch (e) { return location.replace('/'); }
   $('#who').textContent = `${ME.username} · ${ROLE[ME.role] || ME.role}`;
+  loadUserPrefs();
   await refresh();
   if (SEL && !DEVS.find(d => d.name === SEL.dev)) SEL = null;
-  if (!SEL) { const d = DEVS.find(x => x.status === 'ok') || DEVS[0]; if (d) SEL = {dev: d.name, ch: MAIN}; }
+  if (!SEL) { const d = mashuDev() || DEVS.find(x => x.status === 'ok') || DEVS[0]; if (d) SEL = {dev: d.name, ch: MAIN}; }   // 默认打开麻薯
   if (SEL) select(SEL.dev, SEL.ch);
-  else note('<div class="card"><p class="mute">左侧选一台设备开始。</p></div>');
+  else note('<div class="card"><p class="mute">左侧选一个 bot 开始。</p></div>');
 }
 
 function setFilter(f) { FILTER = !f || f === 'all' || FILTER === f ? null : f; store('mg_filter', FILTER); renderTree(); }
+function setDevF(n) { DEVF = n || null; store(ukey('mg_devf'), DEVF); renderTree(); }
+function setMashu(n) { MASHU = n; store(ukey('mg_mashu'), MASHU); select(n, MAIN, true); }
 
 document.addEventListener('DOMContentLoaded', () => {
   $('#tree').addEventListener('click', ev => {
     const fb = ev.target.closest('[data-sfilter]');
     if (fb) return setFilter(fb.dataset.sfilter);
+    const df = ev.target.closest('[data-dfilter]');
+    if (df) return setDevF(df.dataset.dfilter);
+    if (ev.target.closest('[data-mashu-pick]')) return;               // 麻薯卡上的设备下拉：只换设备，不当成点卡片
+    if (ev.target.closest('[data-addbot]')) { ev.stopPropagation(); return toast(ADD_BOT_TIP); }
+    if (ev.target.closest('[data-ws-sec]')) { WS_OPEN = !WS_OPEN; store(ukey('mg_ws_open'), WS_OPEN); return renderTree(); }
     if (ev.target.closest('.side-done > summary')) {
       const k = ev.target.closest('.side-done').dataset.done;
       setTimeout(() => { const el = [...document.querySelectorAll('.side-done')].find(x => x.dataset.done === k);
@@ -886,11 +978,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (pj) { ev.stopPropagation(); const k = pj.dataset.pj; CLOSED_PJ.has(k) ? CLOSED_PJ.delete(k) : CLOSED_PJ.add(k); saveSets(); renderTree(); return; }
     const it = ev.target.closest('[data-ch]');
     if (it) return select(it.dataset.dev, it.dataset.ch, true);
-    const h = ev.target.closest('[data-head]');
-    if (h && !(Q || FILTER)) { const n = h.dataset.head; CLOSED_DEV.has(n) ? CLOSED_DEV.delete(n) : CLOSED_DEV.add(n); saveSets(); renderTree(); }
+    const w = ev.target.closest('[data-ws]');
+    if (w) { const k = w.dataset.ws; WS_ITEMS.has(k) ? WS_ITEMS.delete(k) : WS_ITEMS.add(k); saveSets(); renderTree(); }
   });
+  $('#tree').addEventListener('change', ev => { const pk = ev.target.closest('[data-mashu-pick]'); if (pk) setMashu(pk.value); });
   $('#q').addEventListener('input', ev => { Q = ev.target.value; renderTree(); });
   $('#fsel').addEventListener('change', ev => { FILTER = ev.target.value === 'all' ? null : ev.target.value; store('mg_filter', FILTER); renderTree(); });
+  $('#dsel').addEventListener('change', ev => setDevF(ev.target.value));
   window.addEventListener('message', onFrameMessage);
   $('#menu').onclick = () => document.body.classList.toggle('drawer');
   $('#scrim').onclick = () => document.body.classList.remove('drawer');
@@ -908,13 +1002,14 @@ document.addEventListener('DOMContentLoaded', () => {
 APP_PAGE = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="referrer" content="same-origin"><title>麻薯远程 · 统一界面</title><style>{STYLE}{APP_STYLE}</style></head>
-<body><header><button class="sm menu" id="menu" title="设备与会话列表">☰ 设备</button><b>麻薯远程</b><span class="cur" id="cur"></span>
+<body><header><button class="sm menu" id="menu" title="麻薯、bots 与工作区">☰ Bots</button><b>麻薯远程</b><span class="cur" id="cur"></span>
 <span class="sp"></span><span class="who" id="who"></span><button class="sm" id="reload" title="重新进入当前设备（登录过期或页面卡住时用）">↻</button><button class="sm hide-sm" id="newtab" title="在新标签页打开当前设备">新标签打开</button>
 <a class="sm" href="/?tab=mydev" style="font-size:13px">管理</a><button class="sm" id="logout">退出</button></header>
-<div class="shell"><nav id="tree" aria-label="设备、项目与会话"><div class="gs-top"><div class="side-tools">
-<input id="q" type="search" placeholder="搜索设备、项目、会话或 #编号" aria-label="搜索设备、项目、会话或编号" autocomplete="off">
-<select id="fsel" aria-label="按状态筛选"></select></div>
-<div class="status-board" id="board" role="group" aria-label="会话状态筛选"></div></div>
+<div class="shell"><nav id="tree" aria-label="麻薯、bots 与工作区"><div class="gs-top"><div class="side-tools">
+<input id="q" type="search" placeholder="搜索 bot、工作区、设备、worker 或 #编号" aria-label="搜索 bot、工作区、设备、worker 或编号" autocomplete="off">
+<select id="dsel" aria-label="按设备筛选"></select><select id="fsel" aria-label="按状态筛选"></select></div>
+<div class="dev-board" id="devboard" role="group" aria-label="按设备筛选"></div>
+<div class="status-board" id="board" role="group" aria-label="worker 状态筛选"></div></div>
 <div id="list"><div class="empty">加载中…</div></div></nav><div id="scrim"></div><section id="stage"></section></div>
 <div id="toast" hidden style="position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1f2328;color:#fff;
 padding:10px 16px;border-radius:8px;font-size:14px;max-width:90vw;z-index:9"></div>
