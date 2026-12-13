@@ -3746,6 +3746,8 @@ def kickoff_exec(conn, f, key):
     c = dict(id=0, role='crew', film_id=f['id'], seq_key=key, resume_sid=None, claude_sid=None)
     res = resolve_exec(conn, c)
     out = dict(cli=res['cli'], model=res['model'], effort=res['effort'])
+    if res.get('speed'):           # #69：卡上要带上速度，否则网页拿它和预设比对时少一格，显示成「自定义」
+        out['speed'] = res['speed']
     if res['cli'] in ACCT_KEY and res['account']:
         out['account'] = res['account']
     if res['cli'] == 'claude' and res['code']:
@@ -3773,6 +3775,9 @@ def grant_kickoff(conn, f, key, who, exec_cfg=None, note=None):
         return
     r_kick = one(conn, 'SELECT meta FROM reports WHERE film_id=? AND seq_key=? AND gate="kickoff" ORDER BY id DESC LIMIT 1', f['id'], key)
     rmeta = json.loads((r_kick or {}).get('meta') or '{}')
+    # #69：记下批准时收到的执行配置来自哪里（卡上原样 / 用户改过），出了偏差可以直接查是请求带的还是后端换的
+    log_event(conn, 'kickoff-exec-in', film=f['id'], seq=key,
+              source='card' if exec_cfg is None else 'edited', posted=exec_cfg, card=rmeta.get('exec'))
     if exec_cfg is None:
         exec_cfg = rmeta.get('exec')
         try:
@@ -8526,7 +8531,8 @@ def collaboration_context(conn, cam):
     prefix = f'collab:{cam["id"]}:'
     out = []
     if cam['role'] in ('assistant', 'producer'):
-        profile = brain_profile(cam['role'], f)
+        my_bot = bot_of_cam(conn, cam) if f else None      # #552：按 bot 取人格，和启动时一致，否则非默认 bot 会被换回默认人格
+        profile = brain_profile(cam['role'], f, my_bot['id'] if my_bot else None)
         previous = meta_get(conn, prefix + 'profile')
         if previous != profile:
             if previous is not None:

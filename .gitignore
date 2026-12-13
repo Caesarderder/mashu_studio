@@ -9,3 +9,6 @@ __pycache__/
 *.pyc
 *.bak*
 .DS_Store
+
+# 本机才有的真实地址等，不进公开仓库
+deploy/*.local.*

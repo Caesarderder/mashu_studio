@@ -1,6 +1,7 @@
 # 把一台电脑上的麻薯接入远程网站
 
-> 网站：**https://47.93.141.241:9443**（地址栏要写全 `https://`，只写 IP 和端口会被当成 http 而报 400）
+> 网站：**https://<网关IP>:9443**（地址栏要写全 `https://`，只写 IP 和端口会被当成 http 而报 400）
+> 真实地址不进仓库：见本机 `deploy/CONNECT.local.md`（已 gitignore），或问仓库主人。
 > 这篇可以直接交给那台电脑上的麻薯（AI）照着做。只有第 2 步要人在网页上点。
 
 ## 0. 前提（在要接入的那台 Mac 上检查）
@@ -22,11 +23,11 @@ python3 --version                               # 3.9 及以上
 
 ## 2. 在网站上绑定这台设备，拿到设备码（人做）
 
-1. 浏览器打开 https://47.93.141.241:9443 并登录。
+1. 浏览器打开 https://<网关IP>:9443 并登录。
 2. 进入「我的设备」页，点「绑定设备」。设备名只能用小写字母、数字和 `-`，例如 `office-mac`。
 3. 页面会给出一行命令，形如：
    ```bash
-   bin/mashu-remote register mdc_xxxxxxxx --gateway https://47.93.141.241:9443 && bin/mashu-remote install
+   bin/mashu-remote register mdc_xxxxxxxx --gateway https://<网关IP>:9443 && bin/mashu-remote install
    ```
    设备码 **1 小时内有效，只能用一次**。过期了就在「我的设备」里对这台设备点「重新绑定（新命令）」。
 
@@ -36,7 +37,7 @@ python3 --version                               # 3.9 及以上
 
 ```bash
 cd <麻薯目录>
-bin/mashu-remote register <设备码> --gateway https://47.93.141.241:9443
+bin/mashu-remote register <设备码> --gateway https://<网关IP>:9443
 bin/mashu-remote install     # 安装 launchd 守护：开机自启、崩溃后拉起、断线自动重连
 bin/mashu-remote status      # 应显示已注册，守护在运行，并且已连上
 ```
@@ -47,8 +48,8 @@ bin/mashu-remote status      # 应显示已注册，守护在运行，并且已�
 
 ## 4. 验证
 
-1. 在任意电脑的浏览器打开 https://47.93.141.241:9443 并登录。设备列表里这台设备显示「在线」后，点「打开」。
-2. 网站会在新标签页打开这台设备的麻薯，地址是 `https://47.93.141.241:94xx`，每台设备一个端口。在里面能看到会话，也能发消息。
+1. 在任意电脑的浏览器打开 https://<网关IP>:9443 并登录。设备列表里这台设备显示「在线」后，点「打开」。
+2. 网站会在新标签页打开这台设备的麻薯，地址是 `https://<网关IP>:94xx`，每台设备一个端口。在里面能看到会话，也能发消息。
 
 ## 5. 分享给别人 / 访客
 
@@ -61,7 +62,7 @@ bin/mashu-remote status      # 应显示已注册，守护在运行，并且已�
 | --- | --- |
 | 浏览器报 400「plain HTTP request was sent to HTTPS port」 | 地址前面补上 `https://` |
 | `register` 报设备码无效 | 设备码过期或已经用过，在网站上重新生成 |
-| `status` 显示未连上 | 看 `~/.mashu-remote/connector.log`；确认本机麻薯在跑；确认网络能访问 `https://47.93.141.241:9443` |
+| `status` 显示未连上 | 看 `~/.mashu-remote/connector.log`；确认本机麻薯在跑；确认网络能访问 `https://<网关IP>:9443` |
 | 网站上设备是「离线」 | 先跑 `bin/mashu-remote status`，再 `launchctl list \| grep mashu` 确认守护在运行 |
 | 设备里点文件没有打开访达 | 这是预期行为：远程访问时，文件在浏览器里打开或下载 |
 

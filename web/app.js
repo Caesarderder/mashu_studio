@@ -2611,7 +2611,7 @@ function kickModelOpts(prov, cur, aid) {
   return '<option value="">默认模型</option>' + (cur && !list.includes(cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}</option>` : '')
     + list.map((x) => `<option value="${esc(x)}" ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
 }
-const kickSel = {};       // 卡片上改过但还没批的执行配置：重画消息时保留
+const kickSel = {};       // 卡片上改过但还没批的执行配置：重画消息时保留；没改过的卡批准时不带执行配置，后端按卡上 meta.exec 原样开工（#69）
 const kickNoteSel = {};   // 开工卡上写了还没批的备注（给执行者的话）：rid -> 文字；重画消息时保留（12-03）
 const batchKickChecked = {}; // 批量开工勾选项：rid -> boolean
 const KICK_NOTE_MAX = 500;
@@ -2633,13 +2633,27 @@ function execMatchesPreset(ex, pr) {
     speed: ex.speed || '', account: ex.account || '', code: !!ex.code_mode }, { cli: pr.cli || 'claude', model: pr.model || '',
     effort: pr.effort || '', speed: pr.speed || '', account: pr.account || '', code: !!pr.code_mode });
 }
+// 卡片元数据：优先取已加载的完整卡，再取传进来的（收件箱里的 meta 是 JSON 字符串，要解析；#69 批量区曾因此显示成角色默认）
+function kickMetaOf(r) {
+  for (const x of [reports[r.id], r]) {
+    let m = x && x.meta;
+    if (typeof m === 'string') { try { m = JSON.parse(m); } catch { m = null; } }
+    if (m && typeof m === 'object') return m;
+  }
+  return null;
+}
+// 卡上写的执行配置补齐成完整一份：缺的字段（旧卡没有 speed 等）按卡上写的预设补，不因少一格就判成「自定义」（#69）
+function kickExecNorm(raw) {
+  const pr = raw.preset ? presetById(raw.preset) : null;
+  const pick = (k, d) => (raw[k] !== undefined && raw[k] !== null ? raw[k] : (pr && pr[k] !== undefined && pr[k] !== null ? pr[k] : d));
+  return { preset: raw.preset || '', cli: pick('cli', 'claude') || 'claude', model: pick('model', '') || '', effort: pick('effort', '') || '',
+    speed: pick('speed', '') || '', account: pick('account', '') || '', code_mode: !!pick('code_mode', false) };
+}
 function kickExecHtml(r) {
-  const full = reports[r.id] || r;
   const defPr = rolePreset('crew');
   const defEx = roleDefaultExec('crew');
-  const raw = kickSel[r.id] || (full.meta || {}).exec || (r.meta || {}).exec || { preset: defPr ? defPr.id : '', cli: defEx.cli, model: defEx.model, effort: defEx.effort, speed: defEx.speed, account: defEx.account, code_mode: defEx.code };
-  const ex = { preset: raw.preset || '', cli: raw.cli || 'claude', model: raw.model || '', effort: raw.effort || '',
-    speed: raw.speed || '', account: raw.account || '', code_mode: !!raw.code_mode };
+  const raw = kickSel[r.id] || (kickMetaOf(r) || {}).exec || { preset: defPr ? defPr.id : '', cli: defEx.cli, model: defEx.model, effort: defEx.effort, speed: defEx.speed, account: defEx.account, code_mode: defEx.code };
+  const ex = kickExecNorm(raw);
   const matchedPr = ex.preset ? presetById(ex.preset) : null;
   const isDefault = !ex.preset && execSame({ ...ex, code: ex.code_mode }, defEx);
   const isCustom = !isDefault && !(matchedPr && execMatchesPreset(ex, matchedPr));
@@ -2655,9 +2669,12 @@ function kickExecHtml(r) {
     <select data-kick-code="${r.id}" title="Claude Code 实验性 Code Mode" ${ex.cli === 'claude' ? '' : 'hidden'}><option value="off" ${!ex.code_mode ? 'selected' : ''}>Code 关</option><option value="on" ${ex.code_mode ? 'selected' : ''}>Code 开</option></select>
   </div>`;
 }
-function kickExecOf(rid, el) {
-  const box = (el && el.querySelector(`[data-kick="${rid}"]`)) || document.querySelector(`[data-kick="${rid}"]`);
-  if (!box) return null;
+// 批准时带上的执行配置：只有用户在这张卡上改过才带（取改动时记下的那份）；没改过返回 null，后端按卡上 meta.exec 原样开工。
+// 不再在批准那一刻回读下拉框：同一张卡在批量区和卡片里各有一份，下拉框的显示状态也可能和卡上不一致（#69）
+function kickExecOf(rid) {
+  return kickSel[rid] ? { ...kickSel[rid] } : null;
+}
+function kickExecFromBox(box) {
   const prEl = box.querySelector('[data-kick-preset]');
   const cli = box.querySelector('[data-kick-cli]').value;
   const ac = box.querySelector('[data-kick-acct]');
@@ -2716,7 +2733,10 @@ document.addEventListener('change', (ev) => {
       prEl.value = '__custom__';
     }
   }
-  kickSel[box.dataset.kick] = kickExecOf(box.dataset.kick, box.parentElement);
+  const rid = box.dataset.kick;
+  kickSel[rid] = kickExecFromBox(box);
+  // 同一张卡在批量区和卡片里各有一份：另一份按改后的配置重画，两处显示一致
+  document.querySelectorAll(`[data-kick="${rid}"]`).forEach((other) => { if (other !== box) other.outerHTML = kickExecHtml({ id: Number(rid) }); });
 });
 document.addEventListener('input', (ev) => {
   const ta = ev.target.closest('textarea[data-kick-note]');
@@ -3187,7 +3207,7 @@ async function batchApproveKickoff(fid, btn) {
   if (!rows.length) return toast('请先勾选要批准的开工卡');
   const items = rows.map((row) => {
     const rid = Number(row.dataset.bkRow);
-    return { report_id: rid, exec: kickExecOf(rid, row), note: kickNoteOf(rid, row) };
+    return { report_id: rid, exec: kickExecOf(rid), note: kickNoteOf(rid, row) };
   });
   if (btn) btn.disabled = true;
   try {
@@ -6390,10 +6410,11 @@ async function answer(rid, text, el = null) {
   try {
     const rr = reports[rid];
     const isKickYes = rr && rr.gate === 'kickoff' && (rr.options || [])[0] === text;
-    const exec = isKickYes ? kickExecOf(rid, card) : null;
+    const exec = isKickYes ? kickExecOf(rid) : null;
     const note = isKickYes ? kickNoteOf(rid, card) : '';
     await api('/api/answer', { report_id: Number(rid), text, ...(exec ? { exec } : {}), ...(note ? { note } : {}) });
     delete kickNoteSel[rid];
+    delete kickSel[rid];
     expanded.delete(Number(rid));
     await refresh();
     if (view === 'mail') await loadMail();
