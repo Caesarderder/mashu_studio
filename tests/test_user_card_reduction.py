@@ -150,6 +150,43 @@ class TestMergeAndMustKeep(CardBase):
         self.assertIsNone(studio.report_meta(studio.report(self.conn, nxt['id'])).get('merged_into'))
         self.assertEqual(len(self.card_msgs(nxt['id'])), 1)
 
+    def test_different_source_or_kind_or_questions_not_merged(self):
+        """cysj #2800：子脑的多题请示被并进了别的来源发来的发布批准卡，对话里出不来卡。来源、kind 不同或带 questions 都不合并。"""
+        head = self.user_card('关卡做多大？')
+        other = self.user_card('工单清理：这几张怎么处理？', source=dict(id=None, role='assistant', name='主脑'))
+        kind2 = self.user_card('补一句：要不要多语言？', kind='tell')
+        multi = self.user_card('两个问题一起答', meta=dict(questions=[dict(question='q1', options=['A', 'B'])]))
+        for r in (other, kind2, multi):
+            with self.subTest(summary=r['summary']):
+                self.assertIsNone(studio.report_meta(studio.report(self.conn, r['id'])).get('merged_into'))
+        self.assertEqual(len(self.card_msgs(other['id'])), 1)
+        self.assertEqual(len(self.card_msgs(multi['id'])), 1)
+        self.assertNotIn('merged', studio.report_meta(studio.report(self.conn, head['id'])))
+
+    def test_answering_head_reissues_merged_card(self):
+        """守护（cysj #2800）：头卡答掉后，并在它下面没答的卡要单独出卡，能在对话里答。"""
+        head = self.user_card('关卡做多大？')
+        second = self.user_card('角色等级加不加属性？')
+        self.assertEqual(self.card_msgs(second['id']), [])
+        studio.answer_report(self.conn, head['id'], None, 'A')
+        row = studio.report(self.conn, second['id'])
+        self.assertEqual(row['status'], 'open')
+        self.assertIsNone(studio.report_meta(row).get('merged_into'))
+        self.assertEqual(len(self.card_msgs(second['id'])), 1)
+        studio.answer_report(self.conn, second['id'], None, 'B')
+        self.assertEqual(studio.report(self.conn, second['id'])['status'], 'answered')
+
+    def test_orphan_merged_card_reissued_by_sweep(self):
+        """头卡从别的路径结掉（没走 close_report）：定时巡检兜底，被合并卡重新单独出卡；头卡还开着的不动。"""
+        head = self.user_card('关卡做多大？')
+        second = self.user_card('角色等级加不加属性？')
+        self.assertEqual(studio.release_merged(self.conn), [])
+        self.conn.execute('UPDATE reports SET status="closed" WHERE id=?', (head['id'],))
+        self.conn.commit()
+        self.assertEqual(studio.release_merged(self.conn), [second['id']])
+        self.assertEqual(len(self.card_msgs(second['id'])), 1)
+        self.assertEqual(studio.release_merged(self.conn), [])
+
     def test_must_cards_always_reach_user_separately(self):
         """AC3：开工、验收、上线、不可逆、生产、--human、外部卡，哪怕同轮已有未答卡，也单独出卡、单独推送。"""
         f, key, _ = self.feature('must')

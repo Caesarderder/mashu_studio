@@ -5360,6 +5360,8 @@ def supersede_report(conn, old_id, new_id, by_role, by_label):
     conn.commit()
     add_route(conn, old_id, action='supersede', who=by_label or '调度器', level=by_role or 'system', note=reason, by_id=new_id)
     notice(conn, report_channel(old), f'#{old_id} 已被 #{new_id} 取代并自动结案')
+    if m.get('merged'):
+        release_merged(conn, old_id)
     return True
 
 
@@ -5919,6 +5921,7 @@ def triage_reports(conn, notify_remind=True, now=None):
                 cards=[rid], text=f'#{rid} 停掉空闲执行者「{st_info["camera_name"]}」：{st_info["summary"]}'[:300],
             )
         user_ask_nudge(conn, now)
+        release_merged(conn)          # 兜底：头卡从别的路径结掉时，被合并卡重新单独出卡
         flush_quiet_cards(conn, now)
     return dict(updated=changed, reminded=reminded, auto_stopped=auto_stopped, notified=notified_ids)
 
@@ -6069,17 +6072,61 @@ def is_must_user_card(r):
     return bool(_ACCEPT_RX.search(text) or _RELEASE_RX.search(r.get('summary') or ''))
 
 
+def _merge_key(r):
+    """能合并的卡：同一来源（发卡的机位 + 角色）、同一 kind；带 questions 的多题卡和必须单独到用户手上的卡不参与。"""
+    return (r.get('source_camera'), r.get('source_role') or '', r.get('kind') or '')
+
+
+def mergeable_card(r):
+    return not (is_must_user_card(r) or report_meta(r).get('questions') or r.get('kind') in NOTIFY_KINDS)
+
+
 def merge_head_for(conn, r):
-    """同一项目 10 分钟内已经有一张还没回、本身没被合并的用户卡：返回它作为头卡；r 是必须卡时不合并。"""
-    if is_must_user_card(r):
+    """同一项目 10 分钟内已经有一张还没回、本身没被合并、同来源同 kind 的用户卡：返回它作为头卡。
+    r 或头卡是必须卡 / 多题卡时都不合并（cysj #2800：子脑的多题请示被并进了 #1377 的发布批准卡，对话里出不来卡）。"""
+    if not mergeable_card(r):
         return None
     since = time.time() - CARD_MERGE_SECONDS     # 按「现在」算窗口：转交来的旧卡 created_at 可能是几小时前，不能并进早就挂着的头卡
     for h in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" AND id<? AND IFNULL(film_id,"")=? '
                         'AND holder_since>=? ORDER BY id', r['id'], r.get('film_id') or '', since):
-        if h['kind'] in NOTIFY_KINDS or report_meta(h).get('merged_into'):
+        if report_meta(h).get('merged_into') or not mergeable_card(h) or _merge_key(h) != _merge_key(r):
             continue
         return h
     return None
+
+
+def release_merged(conn, head_id=None):
+    """头卡已答 / 已关 / 已取代：并在它下面、还没答的卡各自重新单独出卡（cysj #2800）。
+    head_id=None 时扫一遍所有孤儿（头卡已不在待处理里的被合并卡），由定时巡检兜底。返回重新出卡的编号。"""
+    if head_id is not None:
+        h = report(conn, head_id)
+        if not h or h['status'] == 'open':
+            return []
+        cand = [report(conn, x) for x in (report_meta(h).get('merged') or [])]
+    else:
+        cand = rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" AND meta LIKE \'%merged_into%\'')
+    out = []
+    for r in cand:
+        if not r or r['status'] != 'open':
+            continue
+        m = dict(report_meta(r))
+        hid = m.get('merged_into')
+        if not hid:
+            continue
+        h = report(conn, hid) if hid != head_id else None
+        if head_id is None and h and h['status'] == 'open':
+            continue
+        m.pop('merged_into', None)
+        m['unmerged_from'] = hid
+        conn.execute('UPDATE reports SET meta=? WHERE id=?', (json.dumps(m, ensure_ascii=False), r['id']))
+        conn.commit()
+        add_route(conn, r['id'], action='unmerge', who='调度器', level='system', note=f'#{hid} 已结，单独出卡', by_id=hid)
+        if r['holder'] == 'executive':
+            deliver_report(conn, r['id'], allow_merge=False)
+        out.append(r['id'])
+    if out:
+        log_event(conn, 'card-unmerged', head=head_id, cards=out)
+    return out
 
 
 def user_in_dialog(conn, film_id, now=None):
@@ -6148,7 +6195,7 @@ def flush_quiet_cards(conn, now=None):
     return text
 
 
-def deliver_report(conn, rid):
+def deliver_report(conn, rid, allow_merge=True):
     r = report(conn, rid)
     if r['holder'] == 'digest':      # 例行通报：不唤醒任何 agent，等简报时间由麻薯汇总
         if r['film_id']:
@@ -6161,7 +6208,7 @@ def deliver_report(conn, rid):
             post(conn, 'assistant', channel, 'card', r['text'], report_id=rid)
             close_report(conn, rid, '', 'executive', status='closed')
             return
-        head = merge_head_for(conn, r)
+        head = merge_head_for(conn, r) if allow_merge else None
         if head:
             # #51 同轮合并：卡照样在用户待处理里（holder 不变），只是不再单独出卡片、不弹通知
             m = dict(report_meta(r), merged_into=head['id'])
@@ -6369,6 +6416,8 @@ def close_report(conn, rid, answer, by, status='answered'):
     conn.execute('UPDATE reports SET status=?, answer=?, answered_by=?, closed_at=? WHERE id=?',
                  (status, answer, by, time.time(), rid))
     conn.commit()
+    if report_meta(report(conn, rid)).get('merged'):
+        release_merged(conn, rid)
 
 
 def is_progress_ask(text):
@@ -16727,7 +16776,8 @@ def status_data(conn, *, background=False):
                     by_account=[dict(key=k, label=account_key_label(k), used=n) for k, n in sorted(crew_by_account(conn).items())]),
         reads=dict(used=crew_slots(conn)[1], max=cfg('read_slots')),
         desks=dict(used=live_count(conn, 'producer'), max=cfg('producer_desks')),
-        inbox=[dict(r, origin=' · '.join(report_origin(conn, r))) for r in open_reports(conn, 'executive')],
+        inbox=[dict(r, origin=' · '.join(report_origin(conn, r)), merged_into=report_meta(r).get('merged_into'))
+               for r in open_reports(conn, 'executive')],
         decisions_pending=one(conn, 'SELECT COUNT(*) n FROM decisions WHERE status="待追认"')['n'],
         self_iterate_pending=selfiter_call('pending_count', conn, default=0),
         tmux=session_name(), stage_names=STAGES, approval_ttl_hours=cfg('approval_ttl_hours'),

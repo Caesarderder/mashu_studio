@@ -3032,7 +3032,11 @@ function renderStaleBanner() {
 }
 // ---------- 待你处理卡片：待办条与卡号链接（纯函数，测试见 tests/test_web_pending_bar.py）----------
 // 卡落到哪个对话、定位哪个元素：功能的序列卡在序列对话里（raised-N），其余在功能 / 主对话（card-N）
-function pendingCardTarget(r) {
+// 被并入头卡的卡（merged_into）：头卡还在待处理里就跳到头卡；头卡已结时调度器会让它单独出卡，跳它自己（cysj #2800）
+function pendingCardTarget(r, cards) {
+  const all = cards || (typeof state !== 'undefined' && state && state.inbox ? pendingCardMap(state.inbox) : null);
+  const head = r.merged_into && all ? all.get(Number(r.merged_into)) : null;
+  if (head && head.id !== r.id && !head.merged_into) return pendingCardTarget(head, all);
   if (r.film_id && r.seq_key) return { ch: `${r.film_id}/${r.seq_key}`, focus: `raised-${r.id}` };
   return { ch: typeof reportCh === 'function' ? reportCh(r) : (r.film_id || MAIN), focus: `card-${r.id}` };      // 纯函数区域：测试里没有 bot 辅助函数时退回项目频道
 }
@@ -3051,7 +3055,7 @@ function linkCardRefs(html, cards) {
     return tok.replace(/(^|[^\w&#])#(\d{2,6})(?!\d)/g, (all, pre, num) => {
       const r = cards.get(Number(num));
       if (!r) return all;
-      const t = pendingCardTarget(r);
+      const t = pendingCardTarget(r, cards);
       return `${pre}<a class="card-ref" data-go="${esc(t.ch)}" data-focus="${esc(t.focus)}" title="待你处理：${esc(r.summary || '')}">#${num}</a>`;
     });
   }).join('');

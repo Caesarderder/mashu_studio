@@ -28,7 +28,8 @@ for a in "$@"; do printf 'ARG:%s\\n' "$a" >> "$d/args"; done
 printf 'SESSION=%s\\n' "$MASHU_SESSION" >> "$d/args"
 cat > "$d/stdin"
 [ -n "$FAKE_SI_SLEEP" ] && sleep "$FAKE_SI_SLEEP"
-[ -n "$FAKE_SI_GATE" ] && while [ ! -e "$FAKE_SI_GATE" ]; do sleep 0.05; done
+# 等测试放行；最多等 60 秒（tick 若错误地同步等 claude，测试会失败而不是挂死）
+[ -n "$FAKE_SI_GATE" ] && { n=0; while [ ! -e "$FAKE_SI_GATE" ] && [ $n -lt 1200 ]; do sleep 0.05; n=$((n+1)); done; [ -e "$FAKE_SI_GATE" ] || touch "$d/gate-timeout"; }
 echo '[claude-code:unrecognized_model] {"model":"claude-sonnet-5-5","query_source":"sdk"}' >&2
 echo 'Warning: model claude-sonnet-5-5 not in catalog, assuming 200k context'
 if [ -f "$d/raw" ]; then cat "$d/raw"; else
@@ -144,9 +145,10 @@ class TestSchedule(SelfIterBase):
         before = studio.one(self.conn, 'SELECT COUNT(*) n FROM cameras WHERE role="crew"')['n']
         gate = self.tmp / 'claude-may-finish'
         self.setenv(FAKE_SI_GATE=str(gate))   # 假 claude 一直跑到测试放行（#59：原来真睡 5 秒）
-        t0 = time.time()
         studio.tick(self.conn)
-        self.assertLess(time.time() - t0, 3.0, 'tick 不能等 claude 跑完')
+        # tick 返回时假 claude 还卡在闸门上（没放行、也没等到超时）= tick 没等 claude 跑完；
+        # 不用墙钟判断：发布检查时机器负载 50+，原来的「3 秒内返回」两次误报（7beb404 发布、#63 检查）
+        self.assertFalse((self.si / 'gate-timeout').exists(), 'tick 不能等 claude 跑完')
         self.assertEqual([r['status'] for r in self.runs()], ['running'])
         gate.touch()
         self.join_threads()
