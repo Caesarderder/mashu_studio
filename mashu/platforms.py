@@ -380,21 +380,29 @@ def codex_rate_limits(entries, mtime=None):
         t, p = d.get('type'), d.get('payload') or {}
         if t == 'event_msg' and p.get('type') == 'token_count' and isinstance(p.get('rate_limits'), dict):
             rl = p['rate_limits']
-            pri = rl.get('primary') or {}
-            sec = rl.get('secondary') or {}
-            five_hour = None
-            if pri.get('used_percent') is not None:
-                five_hour = {
-                    'used_percentage': pri.get('used_percent'),
-                    'resets_at': pri.get('resets_at'),
-                    'window_minutes': pri.get('window_minutes', 300),
-                }
-            seven_day = None
-            if sec.get('used_percent') is not None:
-                seven_day = {
-                    'used_percentage': sec.get('used_percent'),
-                    'resets_at': sec.get('resets_at'),
-                    'window_minutes': sec.get('window_minutes', 10080),
+            windows = {'five_hour': None, 'seven_day': None}
+            for field, default_minutes in (('primary', 300), ('secondary', 10080)):
+                window = rl.get(field)
+                if not isinstance(window, dict):
+                    continue
+                used = window.get('used_percent')
+                if isinstance(used, bool) or not isinstance(used, (int, float)):
+                    continue
+                minutes = window.get('window_minutes', default_minutes)  # 兼容早期没有时长的日志
+                if isinstance(minutes, bool) or not isinstance(minutes, (int, float)):
+                    continue
+                if 0 < minutes <= 360:
+                    key = 'five_hour'
+                elif minutes >= 1440:
+                    key = 'seven_day'
+                else:
+                    continue
+                if windows[key] and windows[key]['used_percentage'] >= used:
+                    continue
+                windows[key] = {
+                    'used_percentage': used,
+                    'resets_at': window.get('resets_at'),
+                    'window_minutes': minutes,
                 }
             at = mtime
             ts = d.get('timestamp')
@@ -404,8 +412,7 @@ def codex_rate_limits(entries, mtime=None):
                 except Exception:
                     pass
             return {
-                'five_hour': five_hour,
-                'seven_day': seven_day,
+                **windows,
                 'credits': rl.get('credits'),
                 'plan_type': rl.get('plan_type'),
                 'at': at,
