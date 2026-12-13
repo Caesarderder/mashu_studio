@@ -466,8 +466,12 @@ class TestStableRuntime(StableRuntimeBase):
             self.assertIn('unit test boom', err.get('check_output', '') + err.get('error', ''))
             self.assertEqual(m_restart.call_count, 0)
 
-            # 3) same=True 跳过检查，直接重启
-            code, ok_same = req('POST', '/api/restart-server', {'same': True})
+            # 3) 网页「重启服务」（same=True）有未上线提交：409 pending_release 说明不执行（#12）；带 force（确认框「仍要重启」）才只重启
+            code, held = req('POST', '/api/restart-server', {'same': True})
+            self.assertEqual(code, 409)
+            self.assertEqual(held['code'], 'pending_release')
+            self.assertEqual(m_restart.call_count, 0)
+            code, ok_same = req('POST', '/api/restart-server', {'same': True, 'force': True})
             self.assertEqual(code, 200)
             self.assertTrue(ok_same['ok'])
             self.assertEqual(ok_same['mode'], 'same')

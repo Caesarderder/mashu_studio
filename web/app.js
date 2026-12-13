@@ -2188,8 +2188,9 @@ function renderSide() {
   const rb = (rt && rt.last_rollback) || null;
   const unreleased = !!shortSha && headSha !== shortSha;    // main HEAD 不是线上快照：有未上线提交（#110）
   const requested = !!(rt && rt.release_requested);          // 这个 HEAD 已经替主脑排过发布请求
+  const pend = (rt && rt.pending_release) || null;            // #12：有未上线提交或未结的发布请求
   const verText = shortSha
-    ? (unreleased ? `线上 ${shortSha}｜main 有未上线提交 ${headSha}${requested ? '，已请主脑发布' : ''}` : `线上 ${shortSha}`)
+    ? ((unreleased ? `线上 ${shortSha}｜main 有未上线提交 ${headSha}${requested ? '，已请主脑发布' : ''}` : `线上 ${shortSha}`) + (pend ? '｜有新代码待主脑发布' : ''))
     : '';
   const verTitle = shortSha
     ? `线上版本：${rt.sha}${rt.head ? `\n仓库 HEAD：${rt.head}` : ''}${rt.released_at ? `\n发布时间：${rt.released_at}` : ''}${rt.released_by ? `\n发布人：${rt.released_by}` : ''}${unreleased ? `\nmain 有未上线提交 ${headSha}${requested ? '（已请主脑发布）' : ''}：由主脑 mashu-dev release 发布，「重启服务」只重启不换版本` : ''}${rt.quarantined_head ? '\n注意：仓库最新提交上次自检失败已隔离，需修复后提交新版本' : ''}${dirty ? '\n工作区有未提交改动（不影响线上快照）' : ''}`
@@ -2205,7 +2206,7 @@ function renderSide() {
   loadGwMe();
   const gwKey = GW_ME ? `${GW_ME.username}|${GW_ME.role}|${GW_ME.perm}` : '';
   const resKey = resView ? `${resView.cls}|${resView.text}|${resView.title}` : '';
-  const trKey = `${tmuxCmd}|${shortSha}|${headSha}|${ahead}|${requested}|${dirty}|${stale}|${busy}|${btnText}|${resKey}|${rb ? rb.at : ''}|${gwKey}`;
+  const trKey = `${tmuxCmd}|${shortSha}|${headSha}|${ahead}|${requested}|${dirty}|${stale}|${busy}|${btnText}|${resKey}|${rb ? rb.at : ''}|${gwKey}|${pend ? `p${pend.commits}-${pend.request_id || ''}` : ''}`;
   if (tr._cmd !== trKey) {
     tr._cmd = trKey;
     tr.innerHTML = `${GW_ME ? `<a class="ghost-btn gw-user" href="${esc(GW_ME.main_origin)}/?tab=me" target="_blank" rel="noopener" title="${esc(`当前网关账号：${GW_ME.username}（${GW_ROLE[GW_ME.role] || GW_ME.role}）· 对「${GW_ME.device}」${GW_ME.perm === 'control' ? '可控制' : '只读'}\n点击进入网关账号管理（改密码、设备、分享、账号）`)}"><span class="gw-user-name">${esc(GW_ME.username)}</span><span class="gw-user-role">${esc(GW_ROLE[GW_ME.role] || GW_ME.role)}</span></a>` : ''}${verText ? `<span class="runtime-ver${unreleased ? ' ahead' : ''}" title="${esc(verTitle)}">${esc(verText)}</span>` : ''}
@@ -7033,6 +7034,20 @@ function confirmRepeatRestart(data, opts) {
   const okBtn = $('#confirmRepeatRestartBtn');
   if (okBtn) okBtn.onclick = () => { closeModal(); restartServer({ ...opts, force: true }); };
 }
+function confirmPendingRestart(data, opts) {
+  // #12：有未上线提交或未结的发布请求：重启只重启当前版本、不带新代码，服务端 409 说明、不执行。
+  // 这是说明不是失败框；「仍要重启」是小字链接，带 force 再请求（只重启，不换版本）。
+  const text = data.error || '现在不用点重启：重启只重启当前版本，不带新代码。';
+  openModal(`<h2>现在不用点重启</h2>
+    <p style="margin:6px 0 0;color:var(--text-2)">${esc(text)}</p>
+    <p class="hint" style="margin-top:8px">发布后会在这里报版本号；要更新代码，请等主脑执行 mashu-dev release。</p>
+    <div class="api-actions" style="margin-top:14px">
+      <button class="btn primary" data-close>知道了</button>
+    </div>
+    <p class="hint" style="margin-top:10px"><a href="#" id="pendingForceRestartBtn">服务卡住了，仍要重启（只重启当前版本）</a></p>`);
+  const fb = $('#pendingForceRestartBtn');
+  if (fb) fb.onclick = (ev) => { ev.preventDefault(); closeModal(); restartServer({ ...opts, force: true }); };
+}
 function showReleaseFailure(data, fallbackMsg) {
   const msg = (data && data.error) || fallbackMsg || '发布或重启失败';
   const detail = (data && data.check_output) || '';
@@ -7081,6 +7096,11 @@ async function restartServer(opts = {}) {
     restartBusy = false;
     renderSide();
     return confirmRepeatRestart(data, opts || {});
+  }
+  if (res.status === 409 && data.code === 'pending_release') {    // #12：有待发布内容，不是失败：说明为什么不执行
+    restartBusy = false;
+    renderSide();
+    return confirmPendingRestart(data, opts || {});
   }
   if (!res.ok) {
     restartBusy = false;

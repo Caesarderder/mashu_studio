@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import time
 
@@ -29,10 +30,13 @@ _ROOT = content_root(_CODE)
 SOURCE = _ROOT / 'skills' / NAME
 SUBMODULE = '子模块（随上游）'
 WORKTREE = '工作树（随分支）'
-PINNED = (SUBMODULE, WORKTREE)
+TRACKED = '仓库跟踪（项目自管）'
+PINNED = (SUBMODULE, WORKTREE, TRACKED)
 LEGACY = {'SKILL.md': '54f6b347ddafaaf4e4b04d79e08dea7f666034c205fbc44a52cbdffab9fde17e'}
 IGNORED = {'.ruff_cache', '__pycache__', '.DS_Store'}
 PRUNE = {'.git', '.agents', '.mashu', 'state', 'node_modules', '.venv', '.build', 'Library', 'DerivedData'}
+REPORT = _ROOT / '.mashu' / 'drift-report.md'     # docs-sync --fix 写出：本地改过的条目（未覆盖），交对应项目子脑处理（#194）
+SELF_MANAGED = ('zeus',)                           # 默认自管项目：它们的 caesar-docs 副本由项目自己维护，--fix 不动（可用配置 skills_self_managed 改）
 
 
 def walk(root):
@@ -60,6 +64,16 @@ def nested_checkout(root, directory):
     return None
 
 
+def git_tracked(directory):
+    """directory 下的 .agents/skills/caesar-docs 被所在 git 仓库跟踪：副本随那个仓库的提交走，覆盖会弄脏 clone（xnergy #545）。"""
+    try:
+        out = subprocess.run(['git', '-C', str(directory), 'ls-files', '--', f'.agents/skills/{NAME}'],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and bool(out.stdout.strip())
+
+
 def project_paths(projects, include_submodules=False):
     seen = set()
     for project in projects:
@@ -69,6 +83,8 @@ def project_paths(projects, include_submodules=False):
             if directory not in seen and (lock_path(directory).is_file() or target.exists() or target.is_symlink()):
                 seen.add(directory)
                 pinned = nested_checkout(root, directory)
+                if not pinned and not lock_path(directory).is_file() and git_tracked(directory):
+                    pinned = TRACKED          # 没有麻薯锁文件、又被仓库跟踪：项目自管，不同步不报漂移
                 if include_submodules or not pinned:
                     yield project['id'], directory, target, pinned
 
@@ -163,21 +179,32 @@ def status_row(target, wanted, source, root=None, project=None):
                 status=status, linked=linked)
 
 
+def diff_label(target):
+    return str(target).strip('/').replace('/', '__')[-180:]
+
+
+def changed_files(source, target):
+    local, ref = digest(target), digest(source)
+    return [rel for rel in sorted(set(local) | set(ref)) if local.get(rel) != ref.get(rel)]
+
+
+def unified_diff(source, target):
+    """来源 → 本地副本的统一 diff（文本文件）；只有二进制或仅元数据不同时给一句说明。"""
+    lines = []
+    for rel in changed_files(source, target):
+        a = (source / rel).read_text(errors='replace').splitlines(keepends=True) if (source / rel).is_file() else []
+        b = (target / rel).read_text(errors='replace').splitlines(keepends=True) if (target / rel).is_file() else []
+        lines.extend(difflib.unified_diff(a, b, fromfile=f'来源/{rel}', tofile=f'本地/{rel}'))
+    return ''.join(lines) or '（只有二进制文件或仅元数据不同）\n'
+
+
 def save_drift(home, target, source, stamp):
     """本地改过的副本覆盖前：把它和来源的统一 diff 与整份副本存进 home/skill-host/merge-back/<时间>/，由主脑核对后再合回来源（#180）。返回 diff 文件路径。"""
-    label = str(target).strip('/').replace('/', '__')[-180:]
+    label = diff_label(target)
     out = home / 'skill-host' / 'merge-back' / stamp
     out.mkdir(parents=True, exist_ok=True)
-    local, ref = digest(target), digest(source)
-    lines = []
-    for rel in sorted(set(local) | set(ref)):
-        if local.get(rel) == ref.get(rel):
-            continue
-        a = (source / rel).read_text(errors='replace').splitlines(keepends=True) if rel in ref else []
-        b = (target / rel).read_text(errors='replace').splitlines(keepends=True) if rel in local else []
-        lines.extend(difflib.unified_diff(a, b, fromfile=f'来源/{rel}', tofile=f'本地/{rel}'))
     diff = out / f'{label}.diff'
-    atomic_text(diff, ''.join(lines) or '（只有二进制文件或仅元数据不同）\n')
+    atomic_text(diff, unified_diff(source, target))
     shutil.copytree(target, out / 'copy' / label, symlinks=True, dirs_exist_ok=True,
                     ignore=shutil.ignore_patterns(*IGNORED, '*.pyc'))
     return diff
@@ -297,3 +324,145 @@ def sync_targets(home, user_home, codex_homes, projects, source, wanted, apply, 
         except (ValueError, OSError, TypeError) as exc:
             errors.append(f'{target}：{exc}')
     return changes, errors
+
+
+def self_managed(target, projects, names, project=None):
+    """project 在自管名单里，或 target 实际落在名单里某个工程的目录下（软链接解析后看）：--fix 不动。"""
+    names = set(names or ())
+    if not names:
+        return False
+    if project in names:
+        return True
+    try:
+        resolved = Path(target).resolve()
+    except OSError:
+        return False
+    for item in projects:
+        if item['id'] in names:
+            root = Path(item['path']).resolve()
+            if resolved == root or root in resolved.parents:
+                return True
+    return False
+
+
+def relink(target, source, backup):
+    """target 是软链接（断开的，或指向内容与来源一致的别处）：旧链接的去向记成文本存进备份，再原子地改指向来源。返回备份记录路径。"""
+    backup.mkdir(parents=True, exist_ok=True)
+    record = backup / f'{diff_label(target)}.link'
+    atomic_text(record, f'{target} -> {os.readlink(target)}\n')
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix='.mashu-skill-') as tmp:
+        ready = Path(tmp) / NAME
+        ready.symlink_to(source.resolve())
+        os.replace(ready, target)
+    return record
+
+
+def diff_stats(text):
+    lines = text.splitlines()
+    return (sum(1 for line in lines if line.startswith('+') and not line.startswith('+++')),
+            sum(1 for line in lines if line.startswith('-') and not line.startswith('---')))
+
+
+def fix(home, user_home, codex_homes, projects, *, apply=False, self_managed_ids=SELF_MANAGED, source=SOURCE,
+        report=REPORT, stamp=None):
+    """docs-sync --fix（#194）。逐个安装位置分类处理，能自动修的直接修，本地改过的只出报告：
+    - 缺失：用户级补软链；工程副本按锁文件补齐（副本不改成软链，免得工程仓库里出现指向本机的链接）。
+    - 该是软链却是副本、内容与来源一致：原件先备份到 home/backup/caesar-docs/<时间>/，再改软链。
+    - 软链断开，或指向内容与来源一致的别处：旧链接记入备份，再改指向来源。
+    - 工程副本落后（没有本地改动）：按锁文件更新。
+    - 本地改过：不覆盖，对来源生成 diff（home/drift-diffs/）并写入报告 report。
+    - 工作树 / 子模块、自管名单（self_managed_ids，默认 zeus）：不动。
+    单条出错不中断其他条目，结果里汇总 errors。apply=False 只预览，不写任何文件（备份、diff、报告都不写）。"""
+    wanted = digest(source)
+    if 'SKILL.md' not in wanted or 'VERSION' not in wanted:
+        raise ValueError(f'缺少 caesar-docs 来源：{source}')
+    stamp = stamp or time.strftime('%Y%m%d-%H%M%S')
+    ctx = dict(home=home, source=source, wanted=wanted, apply=apply, stamp=stamp, projects=projects,
+               managed=self_managed_ids, backup=home / 'backup' / NAME / stamp,
+               result=dict(applied=apply, fixed=[], drift=[], skipped=[], errors=[], report=None))
+    if apply:
+        home.mkdir(parents=True, exist_ok=True)
+        with (home / '.caesar-docs-sync.lock').open('a') as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            _fix_all(ctx, user_home, codex_homes)
+    else:
+        _fix_all(ctx, user_home, codex_homes)
+    result = ctx['result']
+    if apply and report is not None:
+        atomic_text(Path(report), render_report(result, source, time.strftime('%Y-%m-%d %H:%M:%S')))
+        result['report'] = str(report)
+    return result
+
+
+def _fix_all(ctx, user_home, codex_homes):
+    entries = [(None, None, target, None) for target in installations(ctx['home'], user_home, codex_homes)]
+    entries += list(project_paths(ctx['projects'], include_submodules=True))
+    for project, root, target, pinned in entries:
+        try:
+            _fix_one(ctx, project, root, target, pinned)
+        except (ValueError, OSError, TypeError) as exc:
+            ctx['result']['errors'].append(f'{target}：{exc}')
+
+
+def _fix_one(ctx, project, root, target, pinned):
+    res, source, wanted, apply = ctx['result'], ctx['source'], ctx['wanted'], ctx['apply']
+    if pinned:
+        res['skipped'].append(f'[{pinned}，不动] {target}')
+        return
+    if self_managed(target, ctx['projects'], ctx['managed'], project):
+        res['skipped'].append(f'[项目自管，不动] {target}')
+        return
+    if target.is_symlink() and target.resolve() == source.resolve():
+        return
+    if root is not None:
+        if status_row(target, wanted, source, root, project)['status'] == '本地改过':
+            return _drift(ctx, project, target)
+        label = sync_copy(root, target, source, wanted, apply, home=ctx['home'], stamp=ctx['stamp'])
+        if label:
+            res['fixed'].append(f'[{label}] {target}')
+        return
+    if not target.exists() and not target.is_symlink():
+        label, act = '补软链', lambda: link_skill(target, source)
+    elif target.is_symlink():
+        if target.exists() and digest(target) != wanted:
+            return _drift(ctx, project, target)
+        label, act = '重指软链', lambda: relink(target, source, ctx['backup'])
+    elif target.is_dir() and digest(target) == wanted:
+        label, act = '改软链', lambda: link_skill(target, source, ctx['backup'])
+    else:
+        return _drift(ctx, project, target)
+    saved = act() if apply else None
+    res['fixed'].append(f'[{label}] {target}' + (f'（原件备份 {saved}）' if saved else ''))
+
+
+def _drift(ctx, project, target):
+    """本地改过：不覆盖。记下改动摘要；--fix 时把完整 diff 写到 home/drift-diffs/。"""
+    text = unified_diff(ctx['source'], target)
+    diff = None
+    if ctx['apply']:
+        diff = ctx['home'] / 'drift-diffs' / f'{diff_label(target)}.diff'
+        atomic_text(diff, text)
+    add, dele = diff_stats(text)
+    files = changed_files(ctx['source'], target)
+    ctx['result']['drift'].append(dict(path=str(target), project=project or '用户级', files=files, add=add, dele=dele,
+                                       diff=str(diff) if diff else None))
+
+
+def render_report(result, source, when):
+    """报告（.mashu/drift-report.md）：本地改过的条目逐条列 diff 路径和建议，交对应项目子脑处理；其余按类列出，便于核对。"""
+    out = ['# caesar-docs 漂移报告', '', f'生成于 {when}；来源 {source}（版本 {version(source) or "未知"}）。', '',
+           f'本次 `mashu docs-sync --fix`：已处理 {len(result["fixed"])} 处，本地改过 {len(result["drift"])} 处（未覆盖），'
+           f'跳过 {len(result["skipped"])} 处，出错 {len(result["errors"])} 处。', '',
+           '## 本地改过（未覆盖，请对应项目子脑处理）', '',
+           '本地版本没有被覆盖。核对下面的 diff：默认建议「保留本地版并上交来源」（把有用的改动合进 caesar-docs 来源）；'
+           '确认来源应当覆盖时再手动处理。', '']
+    for item in result['drift']:
+        names = '、'.join(item['files'][:5]) + ('…' if len(item['files']) > 5 else '')
+        out += [f'- `{item["path"]}`', f'  - 所属项目：{item["project"]}',
+                f'  - 改动：{len(item["files"])} 个文件不同（{names or "无"}），+{item["add"]} −{item["dele"]} 行',
+                f'  - 完整 diff：{item["diff"] or "（预览时不生成，--fix 后出现）"}', '  - 建议：保留本地版并上交来源']
+    if not result['drift']:
+        out.append('（无）')
+    for title, key in (('已处理（本次）', 'fixed'), ('跳过（工作树、子模块、项目自管，不动）', 'skipped'), ('出错', 'errors')):
+        out += ['', f'## {title}', *(f'- {line}' for line in result[key]), *([] if result[key] else ['（无）'])]
+    return '\n'.join(out) + '\n'

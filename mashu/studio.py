@@ -103,7 +103,9 @@ DEFAULTS = dict(
     handoff_grace_minutes=10,     # 提醒后超过这么久还没交接：调度器强制交接
     crew_linger_minutes=0,        # 功能全部完成后默认立即收工退出；设为 >0 可先空留这么久待微调（用户 11-30 取消默认 30 分钟留存）
     crew_ask_park_minutes=30,     # 执行者的请示挂这么久没回复：功能挂起「等请示 #N 回复」、执行者写 handoff 收工，回复到了再拉起（0 = 不挂起）
+    crew_heartbeat_minutes=10,    # 执行者连续工作这么久、频道里没有它的发言也没有系统进度贴：调度器替它在功能频道贴一条「进行中」（每个窗口最多一条；0 = 关闭）
     docs_skill='skills/caesar-docs',   # 启用仓库里的唯一来源；保留旧配置字段，空值跳过受管挂载
+    skills_self_managed=['zeus'],      # #194：caesar-docs 由项目自管的工程（docs-sync --fix 不动它的副本，漂移提醒也不计入）
     permission_mode='bypassPermissions',
     claude='claude',
     agy='agy',                    # Antigravity CLI（Gemini）的可执行文件；Gemini 会话用它开
@@ -10880,6 +10882,94 @@ def idle_nudge_tick(conn, alive=None):
         log_event(conn, 'idle-nudge', c, value=round(now - c['last_stop']), tail=tail)
 
 
+# ---------- 执行者进度心跳 crew heartbeat（#197，自迭代） ----------
+HEARTBEAT_PREFIX = '[系统 · 进行中]'
+HEARTBEAT_TOOLS = 3          # 进度贴里列出最近几次工具调用
+
+
+def crew_recent_tools(conn, c, n=HEARTBEAT_TOOLS):
+    """本轮最近 n 次工具调用的简述。Claude 读 transcript 尾部；Codex / Gemini / OpenCode 只有实时解析给的最后一个工具。
+    读不到就返回 []，调用方省略这一段，不报错。"""
+    try:
+        if cam_provider(conn, c) in ('gemini', 'codex', 'opencode'):
+            tool = turn_progress_of(conn, c)[1]
+            return [acct.redact(tool)[:80]] if tool else []
+        p = transcript_file(conn, c)
+        if not p or not c['claude_sid']:
+            return []
+        with Path(p).open('rb') as fh:
+            size = os.fstat(fh.fileno()).st_size
+            if size > 256_000:
+                fh.seek(size - 256_000)
+                fh.readline()       # 丢掉半行
+            raw = fh.read().decode(errors='ignore')
+        labels = []
+        for line in raw.splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get('isSidechain'):
+                continue
+            t, content = d.get('type'), (d.get('message') or {}).get('content')
+            if t == 'user' and not d.get('isMeta'):
+                blocks = content if isinstance(content, list) else []
+                if (isinstance(content, str) or any(b.get('type') == 'text' for b in blocks)) and \
+                        not any(b.get('type') == 'tool_result' for b in blocks):
+                    labels = []         # 新一轮：只看本轮
+            elif t == 'assistant' and isinstance(content, list):
+                labels += [tool_label(b) for b in content if b.get('type') == 'tool_use']
+        return [acct.redact(x)[:80] for x in labels[-n:]]
+    except Exception:
+        return []
+
+
+def crew_heartbeat_tick(conn, alive=None):
+    """执行者连续工作满 crew_heartbeat_minutes 分钟，且这个窗口里频道没有它自己的发言、也没有系统进度贴（含上一条心跳），
+    就替它在功能频道贴一条「进行中」：已耗时、阶段、最近工具调用、最近提交。只贴频道（target=web）：不弹通知、
+    不进待处理、不投递给任何会话。空闲、等批复、有阻塞的不贴（那是 idle_nudge 和卡片的事）。"""
+    try:
+        mins = float(cfg('crew_heartbeat_minutes') or 0)
+    except (TypeError, ValueError):
+        mins = 0
+    if mins <= 0:
+        return
+    alive = alive_panes() if alive is None else alive
+    now = time.time()
+    win = mins * 60
+    cutoff = datetime.datetime.fromtimestamp(now - win).astimezone().isoformat(timespec='seconds')
+    for c in rows(conn, 'SELECT * FROM cameras WHERE role="crew" AND state="running" AND wrap_reason IS NULL '
+                        'AND film_id IS NOT NULL AND seq_key IS NOT NULL'):
+        if c['pane'] not in alive or not c['last_active'] or c['last_stop'] >= c['last_active']:
+            continue
+        if now - c['last_active'] < win:
+            continue
+        f = film(conn, c['film_id'])
+        data = seq_state(f, c['seq_key']) if f else None
+        if not data or seq_done(data) or data.get('blocker') or kickoff_pending(f, c['seq_key']):
+            continue
+        if one(conn, 'SELECT id FROM reports WHERE status="open" AND film_id=? AND seq_key=?', f['id'], c['seq_key']):
+            continue
+        if one(conn, 'SELECT id FROM peer_waits WHERE from_camera=? AND cleared_at IS NULL', c['id']):
+            continue
+        spoke = one(conn, 'SELECT id FROM messages WHERE ts>=? AND ((camera_id=? AND sender=?) OR '
+                          '(channel=? AND sender="system" AND (text LIKE "[系统 · 进度]%" OR text LIKE "[系统 · 进行中]%")))',
+                    cutoff, c['id'], c['role'], channel_of(c))
+        if spoke:
+            continue
+        line = seq_progress_line(conn, f, c['seq_key'])
+        segs = line.partition('：')[2].split(' · ')      # 去掉开头的「功能名：」，只留阶段、提交等片段
+        stage = [s for s in segs if s.startswith('阶段')]
+        commit = [s for s in segs if s.startswith('最近提交')]
+        tools = crew_recent_tools(conn, c)
+        parts = [f'已连续工作 {int((now - c["last_active"]) // 60)} 分钟'] + stage
+        if tools:
+            parts.append('最近在做：' + '；'.join(tools))
+        parts += commit
+        notice(conn, channel_of(c), f'{HEARTBEAT_PREFIX} ' + ' · '.join(parts))
+        log_event(conn, 'crew-heartbeat', c, value=round((now - c['last_active']) / 60), tools=len(tools))
+
+
 AGY_STOP_IDLE_SECONDS = 30
 _AGY_BUSY_RE = re.compile(r'[\u2800-\u28ff]|esc to interrupt|Running command|Thinking\b', re.I)
 
@@ -11961,6 +12051,7 @@ def _tick(conn, steps=None):
     _run('overlap_conflicts', overlap_conflict_tick, conn)      # #57：真冲突预演，每 15 分钟一次
     _run('bg_done_wake', bg_done_wake, conn, alive)
     _run('idle_nudge_tick', idle_nudge_tick, conn, alive)
+    _run('crew_heartbeat_tick', crew_heartbeat_tick, conn, alive)     # #197：连续干活超 10 分钟不说话，替它贴一条进行中
     _run('adapters_tick', adapters_tick, conn, threaded=ADAPTER_THREADED)
     _run('accounts_tick', accounts_tick, conn)
     _run('refresh_running_usage', refresh_running_usage, conn)
@@ -17023,6 +17114,7 @@ def status_data(conn, *, background=False):
     accounts = cli_accounts(background=background)
     _trace_mark('quotas')
     runtime = runtime_info(git_timeout=0.5 if background else 15)
+    runtime['pending_release'] = pending_release_safe(conn, runtime)     # #12：侧栏提示「有新代码待主脑发布」
     _trace_mark('runtime')
     return dict(
         assistant=asst, assistant_detail=a_det, assistant_detail_since=a_det_since, films=out_films, cameras=cams,
@@ -18520,6 +18612,76 @@ def _repeat_same_guard(conn, meta, sha, *, force, actor):
     return rep
 
 
+PENDING_RELEASE_DAYS = 7      # #12：发布请求卡只看最近 7 天（和 release_request_reports 同一窗口）
+
+
+def pending_release_info(conn, *, info=None):
+    """网页「重启服务」前的待发布判断（#12）。两样任一样算待发布：
+    · main HEAD 比线上 sha 新（有未上线提交）；
+    · 主脑收件箱里有未结的发布请求卡（meta.release_sha 且目标还没上线，最近 7 天）。
+    没有返回 None；有返回 dict(commits, head, live, request_id, request_sha)。
+    request_id 是覆盖 HEAD 的那张请求卡（没有则 None）；没有提交时取第一张待办请求卡。
+    没有 release_sha 的旧卡不算（只靠正文关键词猜的卡会误拦重启）。"""
+    info = info if info is not None else runtime_info()
+    live, head = info.get('sha') or '', info.get('head') or ''
+    commits = int(info.get('ahead') or 0)
+    cutoff = time.time() - PENDING_RELEASE_DAYS * 86400
+    pend = []
+    for r in rows(conn, 'SELECT * FROM reports WHERE holder="assistant" AND status="open" AND created_at>? '
+                         'ORDER BY id DESC LIMIT 200', cutoff):
+        m = report_meta(r)
+        if r.get('holder') != 'assistant' or not (m.get('release_sha') or m.get('release_request')):
+            continue                                   # 不是发给主脑的发布请求（系统自排的 release_intent 卡也算）
+        rsha = (m.get('release_sha') or '').strip().lower()
+        if not rsha or (live and _sha_matches_target(rsha, live, include_ancestors=True)):
+            continue                                   # 没有目标 sha，或目标已在线上：不算待办
+        pend.append((r, rsha))
+    if not commits and not pend:
+        return None
+    if commits:
+        cover = next(((r, s) for r, s in pend if head and _sha_matches_target(s, head, include_ancestors=True)), None)
+    else:
+        cover = pend[0]
+    return dict(commits=commits, head=head, live=live,
+                request_id=cover[0]['id'] if cover else None,
+                request_sha=cover[1] if cover else '')
+
+
+def pending_release_text(p):
+    """网页 409 说明（#12）：点重启为什么不执行、新代码交到哪张请求卡了。"""
+    live7 = (p.get('live') or '')[:7] or '未知'
+    if p.get('commits'):
+        what = f'新提交 {(p.get("head") or "")[:7]}（{p["commits"]} 个）'
+        tail = (f'已交主脑发布（请求 #{p["request_id"]}），发布后会在这里报版本号。' if p.get('request_id')
+                else '还没人请求发布，新提交要等主脑执行 mashu-dev release 才会上线。')
+    else:
+        what = f'发布请求 #{p.get("request_id")}（{(p.get("request_sha") or "")[:7]}）'
+        tail = '还没上线，发布后会在这里报版本号。'
+    return f'现在不用点重启：重启只重启当前版本（线上 {live7}），不带新代码。{what}{tail}'
+
+
+def pending_release_nudge(conn):
+    """网页重启前顺手补请求（#12）：有未上线提交却还没人请求发布，就用 release_intent_tick 补一张（同 HEAD 只补一次）。
+    发布正在进行时直接跳过：那时 tick 要等发布锁，网页请求不能陪着等。"""
+    if _release_in_progress():
+        return None
+    return release_intent_safe(conn)
+
+
+def pending_release_safe(conn, info):
+    """/api/state 用（#12）：出错只记运行日志，不影响状态接口。"""
+    try:
+        return pending_release_info(conn, info=info)
+    except Exception as exc:
+        log_event(conn, 'error', level='warn', where='pending_release_info', err=f'{type(exc).__name__}: {exc}'[:300])
+        return None
+
+
+def _already_notified_ok(text, sha):
+    """这张卡里是否已经有过「这个版本已上线」的结果行（没作废的）：同一请求只报一次（#12）。"""
+    return any(sha[:7] in (m.group(2) or '') for m in _PRIOR_RELEASE_OK_RX.finditer(text or ''))
+
+
 def _keep_runtime_meta(meta, rec):
     """切换快照重写 runtime.json 时保留健康版本、隔离清单与上次操作记录（#73/#91）。"""
     for k in RUNTIME_KEEP_KEYS:
@@ -18558,7 +18720,7 @@ def _state_counts(conn):
 
 def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False,
                     actor=None, reason='', restart=True, restart_fn=None, check=True, entry='cli', health_fn=None,
-                    force=False):
+                    force=False, pending_guard=None):
     """发布已提交快照到 state/runtime/ 并重启服务（或 --rollback / --same / --dry-run）。
     force：同版本 10 分钟内重复重启时放行（#110；不带 force 会被拒绝，错误码 repeat_same_restart）。
     check=True（mashu release）跑完整门禁；check=False（网页「重启服务」、mashu restart-server）跑快速门禁：
@@ -18594,6 +18756,23 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 if dry_run:
                     return dict(mode='same', dry_run=True, sha=info['sha'], prev_sha=meta.get('prev_sha') or '',
                                 restarting=False, reason=reason or '')
+                # #12：网页「重启服务」只重启不换版本；有待发布内容（未上线提交或未结的发布请求）时不执行，返回 409 说明。
+                # 强制（确认框「仍要重启」）才放行，审计里标明。
+                guard = (entry == 'web') if pending_guard is None else bool(pending_guard)   # restart_auto 的隔离回滚分支自己关掉
+                pend = pending_release_info(conn, info=info) if guard else None
+                if pend and not force:
+                    fail('pending_release', pending_release_text(pend),
+                         fix='等主脑执行 mashu-dev release 发布新代码；确需只重启当前版本，在说明里点「仍要重启」',
+                         exit_code=EXIT_CONFIRM,
+                         data=dict(pending_release=True, commits=pend['commits'], head=pend['head'],
+                                   live=pend['live'], request_id=pend['request_id']))
+                basis = ''
+                if guard:
+                    why = ('无待发布内容' if not pend else
+                           (f'待办请求 #{pend["request_id"]}' if pend.get('request_id') else '有未发布提交但无发布请求'))
+                    basis = (f'；待发布判断：线上 {(info.get("sha") or "")[:7] or "未知"}，'
+                             f'HEAD {(info.get("head") or "")[:7] or "未知"}，{why}，'
+                             f'是否强制：{"是" if force else "否"}' + ('（待发布时强制重启）' if force and pend else ''))
                 if restart:
                     _repeat_same_guard(conn, meta, info['sha'], force=force, actor=actor)
                 kept = live_sessions(conn)
@@ -18606,7 +18785,7 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 )
                 audit(conn, actor, 'restart-server', None, None,
                       _release_detail(ident, info['sha'], info['sha'], dict(ran=[], skipped=['全部（同版本重启）']),
-                                      reason=(reason or '保持当前版本重启服务') + f'；在跑会话 {len(kept)} 个不受影响'))
+                                      reason=(reason or '保持当前版本重启服务') + f'；在跑会话 {len(kept)} 个不受影响' + basis))
                 if restart:
                     (restart_fn or schedule_server_restart)()
                 return dict(mode='same', dry_run=False, sha=info['sha'], prev_sha=meta.get('prev_sha') or '',
@@ -18897,7 +19076,10 @@ def on_release_verified(conn, sha, *, cold=None, cached=None):
         if r['id'] in seen:
             continue
         seen.add(r['id'])
-        notify_release(conn, sha, True, line, report_row=r)
+        rsha = (report_meta(r).get('release_sha') or '').strip()
+        own = f'你请求的 {rsha[:7]} 已包含在内。' if rsha and rsha[:7] != sha[:7] else ''
+        if not _already_notified_ok(r.get('text'), sha):       # #12：同一个请求只报一次版本号
+            notify_release(conn, sha, True, line + own, report_row=r)
         if r.get('status') == 'open' and _is_release_request_card(r):
             why = f'{sha[:7]} 已上线{detail}，自动结案'
             close_report(conn, r['id'], why, '调度器', status='closed')
@@ -19022,7 +19204,7 @@ def release_logged(conn, **kw):
         if exc.code == 'release_deferred' and not kw.get('dry_run'):
             _note_release_deferred(conn, exc, kw)       # #53 负载高推迟：不是发布失败，不记 release-fail、不通报失败
             raise
-        if exc.code not in ('usage_error', 'repeat_same_restart') and not kw.get('dry_run'):   # 重复重启是确认拦截，不是发布失败
+        if exc.code not in ('usage_error', 'repeat_same_restart', 'pending_release') and not kw.get('dry_run'):   # 重复重启 / 待发布拦截是确认拦截，不是发布失败（#12）
             d = exc.data if isinstance(exc.data, dict) else {}
             target = d.get('sha') or ''
             if not target and not kw.get('rollback') and is_git(CONTENT):
@@ -19068,6 +19250,7 @@ def restart_auto(conn, **kw):
     for k in ('same', 'sha', 'rollback'):
         kw.pop(k, None)
     kw['check'] = False
+    kw['pending_guard'] = False       # #12 的待发布拦截只挡「网页重启」这条 same 请求；这里的 same 是自动路径（隔离时保持当前版本）
     head = git_head(CONTENT) or ''
     if ahead > 0 and quarantined(head):
         # 最新提交被上线后检查回滚过（#73）：保持当前版本重启，并说明原因
@@ -20895,8 +21078,34 @@ def cmd_init(args):
            '\n'.join(lines), as_json=getattr(args, 'json', False))
 
 
+def cmd_docs_sync(args):
+    """mashu docs-sync [--fix]：caesar-docs 漂移（#194）。不带 --fix 只预览；--fix 能修的直接修（缺失补软链、改软链先备份），
+    本地改过的不覆盖，只把 diff 和建议写进 .mashu/drift-report.md，交对应项目子脑处理。自管项目（配置 skills_self_managed，默认 zeus）不动。"""
+    as_json = getattr(args, 'json', False)
+    with db() as conn:
+        projects = films(conn)
+        if args.project:
+            projects = [require_film(conn, args.project)]
+        res = skills_dist.fix(HOME, Path.home(), codex_homes(), projects, apply=bool(args.fix),
+                              self_managed_ids=cfg('skills_self_managed') or [], report=skills_dist.REPORT)
+    verb = '已' if res['applied'] else '将'
+    lines = ['已执行 --fix' if res['applied'] else '预览（加 --fix 执行；本地改过的只出报告，不覆盖）']
+    lines += [f'- {verb}处理：{x}' for x in res['fixed']]
+    lines += [f'- 本地改过，未覆盖：{d["path"]}（{d["project"]}，+{d["add"]} −{d["dele"]} 行）'
+              + (f'，diff {d["diff"]}' if d['diff'] else '') for d in res['drift']]
+    lines += [f'- 跳过：{x}' for x in res['skipped']]
+    lines += [f'- 出错：{x}' for x in res['errors']]
+    if not any(res[k] for k in ('fixed', 'drift', 'skipped', 'errors')):
+        lines.append('无漂移，无需处理')
+    if res['report']:
+        lines.append(f'报告：{res["report"]}')
+    out_ok(res, '\n'.join(lines), as_json=as_json)
+
+
 def cmd_skills(args):
     as_json = getattr(args, 'json', False)
+    if args.action == 'sync' and getattr(args, 'fix', False):
+        return cmd_docs_sync(args)          # mashu skills sync --fix 是 docs-sync --fix 的别名（#194）
     with db() as conn:
         if args.action == 'status':
             items = skill_inventory(conn)
@@ -21332,10 +21541,14 @@ def build_parser(include_selfiter=True):
     s.add_argument('--enable', action='store_true', help='建好就启用（默认停用）')
     s = add('claim', help='声明改动范围'); s.add_argument('globs', nargs='+'); s.add_argument('--add', action='store_true')
     s = add('sync', help='查看或更新项目协作板（兼容别名，发布等价于 send @crew）'); s.add_argument('text', nargs='?')
+    s = add('docs-sync', help='caesar-docs 漂移：预览；--fix 自动修能修的，本地改过的只出报告不覆盖（#194）')
+    s.add_argument('--fix', action='store_true', help='执行：缺失补软链、改软链先备份；本地改过只出 diff 报告，不覆盖')
+    s.add_argument('--project', help='只看指定工程的副本')
     sk = add('skills', help='检查或同步 caesar-docs').add_subparsers(dest='action', required=True)
     sk.add_parser('status', help='查看版本和指纹', parents=[jp])
     s = sk.add_parser('sync', help='预览或应用同步', parents=[jp])
     s.add_argument('--apply', action='store_true')
+    s.add_argument('--fix', action='store_true', help='等同 mashu docs-sync --fix（不覆盖本地改过的副本）')
     s.add_argument('--managed-only', action='store_true', help='跳过用户级目录')
     s.add_argument('--project', help='只同步指定工程的副本')
     s = add('peer', help='联系同项目执行者（兼容别名，等价于 send #N）'); s.add_argument('ref'); s.add_argument('text'); s.add_argument('--fyi', action='store_true', help='只通知，不等对方回复')
@@ -21531,7 +21744,7 @@ def main(argv=None):
         'tell': cmd_tell, 'report': cmd_report, 'pass': cmd_pass, 'answer': cmd_answer, 'decide': cmd_decide, 'browser': cmd_browser,
         'finish': cmd_finish, 'handoff': cmd_handoff, 'reports': cmd_reports, 'priority': cmd_priority, 'feature': cmd_seq, 'tick': cmd_tick,
         'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'schedule': cmd_schedule, 'brain': cmd_brain, 'bot': cmd_bot, 'worker': cmd_worker, 'context': cmd_context, 'waive': cmd_waive, 'digest': cmd_digest,
-        'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills,
+        'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills, 'docs-sync': cmd_docs_sync,
         'statusline': cmd_statusline, 'hook-prompt': cmd_hook_prompt, 'hook-stop': cmd_hook_stop, 'hook-notify': cmd_hook_notify,
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,
         'release': cmd_release, 'restart-server': cmd_restart_server, 'state-probe': cmd_state_probe, 'invariants': cmd_invariants, 'gemini-models': cmd_gemini_models, 'platforms': cmd_platforms,

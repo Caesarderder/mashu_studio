@@ -1,6 +1,6 @@
 # 麻薯电脑管家工程法典
 
-> 子脑维护。最后更新 2026-12-12（星期六）。这个工程就是正在运行的麻薯系统本身，规则见 `.mashu/rules.md`（不重启服务、不动 `state/`、测试只用 `python3 -m unittest discover -s tests`）。
+> 子脑维护。最后更新 2026-12-13（星期日）。这个工程就是正在运行的麻薯系统本身，规则见 `.mashu/rules.md`（不重启服务、不动 `state/`、测试只用 `python3 -m unittest discover -s tests`）。
 ## 共同目标与验收
 
 **目标**：麻薯 agent team（麻薯 → bot → worker，见 `.mashu/drafts/account-brain-design.md`）。眼下的重点有两个：一是让多台设备、多个账号的 bot 能可靠地互相通信；二是让「完成」由系统核对，不靠 agent 自觉。
@@ -9,9 +9,9 @@
 
 已结束功能的分工记录在 `.mashu/codex-archive.md`，不再注入会话。
 
-> **main 已解冻（2026-12-12 16:10，cd90d15 上线后）**：按 #58 → #59 → #60 顺序逐个合回，每合一个报主脑分批发布。
+> **main 已解冻（2026-12-13 星期日）**：本机 #58–#67 与另一台设备 mashuHome 的「本机 #12–#14」已合到一起（合入 origin/main）。之后按常规合回，合回前先 `git merge main`（不要 rebase）；两台设备都往同一个 origin 推，发布前先 fetch 合入 origin。
 
-**解冻后待办**：①按顺序合回 #58 → #59（#53 的 75398df 已经被自动合进 main）；②文案断言改造（344 处，清单 `.mashu/features/59-test-suite-3min/docs/text-asserts.md`）以后按模块逐步做，暂不开功能；③main 冻结开关已并入 #60（D 部分）；#60 合回排在 #59 之后。
+**解冻后待办**：①文案断言改造（344 处，清单 `.mashu/features/59-test-suite-3min/docs/text-asserts.md`）以后按模块逐步做，暂不开功能；②main 冻结开关已并入 #60（D 部分，`mashu worktree freeze`）。
 
 ## 在跑功能的分工（2026-12-12）
 
@@ -27,6 +27,9 @@
 | #65 网关 bot 显示与隐藏（已开工） | 主目录 | `gateway/portal.py` Bots 段隐藏按钮与「已隐藏」栏；`gateway/app.py`、`gateway/store.py` 侧栏偏好接口（排序与隐藏互不覆盖）；`tests/test_gateway_sidebar*.py`；`commands.md` 只追加自己的接口行 | `.mashu/plans/gateway-bot-hide.md` |
 | #66 头部精简 + 模型常驻条 + 网关占比与额度（已开工） | worktree | `web/app.js`、`web/style.css` 对话头部与模型常驻条；`gateway/portal.py` 侧栏上下文占比与左下角额度；`gateway/app.py` 只改 `summarize_state` 白名单；`mashu/studio.py` 只在 `status_data` 加只读摘要 | `.mashu/plans/header-model-bar-gateway-usage.md` |
 | #67 预设适用场景 + 子脑按任务选预设（已上线 46e5109） | worktree | `mashu/config_file.py` `normalize_preset`；`mashu/studio.py` 只改 `preset_action`、`cmd_preset`、`new-feature` 参数与输出、开工卡数据、子脑上下文注入；`web/app.js`、`web/style.css` 只改模型池预设编辑与开工卡预设行；`mashu/prompts/producer.md`；`tests/test_preset_usage.py` | `.mashu/plans/preset-usage-guide.md` |
+| mashuHome #12 重启按钮拦截（自迭代 #192+#200，已开工） | worktree | `mashu/studio.py`：新增 `pending_release_info`、`notify_release_requesters`；`release_runtime` 的 same 分支（web 入口）加拦截；发布成功收尾处加一行通知调用（不碰 #53 的重试段）；`/api/state` 的 runtime 字段；`mashu/server.py` `/api/restart-server` 409 分支；`web/app.js`、`web/style.css` 只改 `restartServer` 与侧栏重启按钮提示；`tests/test_restart_pending_guard.py`。不得违反 `.mashu/invariants.json` web-restart-same | `.mashu/plans/restart-pending-guard.md` |
+| mashuHome #13 caesar-docs 漂移修复（自迭代 #194，已开工） | 主目录 | `mashu/skill_sync.py` 新增 `fix()`；`mashu/studio.py` 只改 `cmd_skills` 与 argparse 的 `docs-sync`/`skills sync --fix`；`mashu/selfiter.py` 只改漂移节与 5 天通知；`docs/references/commands.md`；`tests/test_docs_sync_fix.py` | `.mashu/plans/docs-drift-fix.md` |
+| mashuHome #14 执行者进度心跳（自迭代 #197，已开工） | 主目录 | `mashu/studio.py`：新增 `crew_heartbeat_tick`，`_tick` 调用列表只加一行，默认配置加 `crew_heartbeat_minutes`；`mashu/prompts/crew.md` 一句；`tests/test_crew_progress_heartbeat.py`。不改 `idle_nudge_tick`、`progress_reply` | `.mashu/plans/crew-progress-heartbeat.md` |
 
 **交叉点**
 - #65 ↔ #64：#65 只改 `gateway/`，#64 不碰 `gateway/`；`docs/references/commands.md` 各追加自己的行。
