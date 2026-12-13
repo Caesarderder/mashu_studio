@@ -86,9 +86,8 @@ console.log(JSON.stringify({{html: listHtml()}}));""")['html']
         self.assertIn('Bots<b>4</b>', html)
         open_ = self.render({'studio': ['idlep']}, hid_open=True)
         self.assertEqual(self.split(open_), (['mashu', 'relayp', 'caesar', 'game'], ['idlep']))
-        self.assertIn('data-bhide="1" data-bdev="studio" data-bch2="idlep"', open_)
         hid = open_[open_.index('data-hid-sec'):]
-        self.assertIn('>显示</span>', hid)
+        self.assertIn('data-bmore="pin show newtab" data-bdev="studio" data-bch2="idlep"', hid)   # ⋯ 里是「取消隐藏」
         self.assertNotIn('draggable', hid)                                         # 被藏的不参与拖拽
         self.assertNotIn('data-dkind="bot"', hid)
         # 取消隐藏：按原来的顺序位置回来（顺序里有它就在原位）
@@ -119,7 +118,7 @@ console.log(JSON.stringify({{html: listHtml()}}));""")['html']
 
     def test_main_brain_card_can_be_hidden(self):
         base = self.render({})
-        self.assertIn('data-bdev="laptop" data-bch2="assistant"', base)             # 其他设备的「主脑 · 设备」卡有隐藏按钮
+        self.assertIn('data-bmore="pin hide newtab" data-bdev="laptop" data-bch2="assistant"', base)   # 其他设备的「主脑 · 设备」⋯ 里能隐藏
         self.assertNotIn('data-bdev="studio" data-bch2="assistant"', base)          # 置顶的「麻薯」（studio 是麻薯所在设备）不能藏
         html = self.render({'laptop': ['assistant'], 'home': ['assistant']}, hid_open=True)
         sec = html[html.index('Bots<b>'):html.index('data-ws-sec')]
@@ -129,7 +128,7 @@ console.log(JSON.stringify({{html: listHtml()}}));""")['html']
         self.assertIn('已隐藏（2）', hid)
         self.assertIn('主脑 · 笔记本', hid)
         self.assertIn('主脑 · 家中', hid)
-        self.assertEqual(hid.count('>显示</span>'), 2)
+        self.assertEqual(hid.count('data-bmore="pin show newtab"'), 2)
         self.assertRegex(hid, r'hid-need"[^>]*>1 件待处理')                          # 笔记本主脑在等你回：待处理照常提醒
         # 取消隐藏回到组尾；需要我 / 搜索里仍列出并标「已隐藏」
         need = self.render({'laptop': ['assistant']}, filt='need')
