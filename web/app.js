@@ -685,10 +685,17 @@ function renderLoadEarlier() {
   const bar = $('#loadEarlier');
   if (!bar) return;
   const st = chanPage[current] || {};
-  const show = messagesSynced && tailFull && st.more !== false && channelMessages(current).length > 0;
+  // 不再常驻「加载更早」按钮：滚到顶自动补拉，这里只在加载中 / 失败时露一行
+  const show = messagesSynced && tailFull && channelMessages(current).length > 0 && !!(st.loading || st.failed);
   bar.hidden = !show;
   if (!show) return;
-  bar.innerHTML = st.loading ? '<span>加载中…</span>' : `<button type="button" class="btn small" data-load-earlier>${st.failed ? '加载失败，点此重试' : '加载更早'}</button>`;
+  bar.innerHTML = st.loading ? '<span>加载中…</span>' : '<button type="button" class="btn small" data-load-earlier>加载失败，点此重试</button>';
+}
+function autoLoadEarlier() {
+  const box = $('#messages'), st = chanPage[current] || {};
+  if (box.scrollTop > 240 || st.loading || st.failed || st.more === false) return;
+  if (!messagesSynced || !tailFull || !channelMessages(current).length) return;
+  loadEarlier(current);
 }
 function unreadList(ch) {
   return messages.filter((m) => m.channel === ch && !m._old && m.id > (seen[m.channel] || 0) && m.sender !== 'executive' && inChat(m) &&
@@ -2459,7 +2466,7 @@ function renderProjectBoard(project) {
   if (board.dataset.film !== project.id) board.open = false;
   board.dataset.film = project.id;
   const entries = project.board || [];
-  const html = `<summary>协作板 <small>最近 ${entries.length} 条</small></summary><ul>${entries.length ? entries.slice().reverse().map(item =>
+  const html = `<summary title="最近 ${entries.length} 条进展，点开看">协作板 <small>${entries.length}</small></summary><ul>${entries.length ? entries.slice().reverse().map(item =>
     `<li><b>${esc(item.author)}</b><time>${esc(item.ts.slice(5, 16).replace('T', ' '))}</time><p>${esc(item.text)}</p></li>`).join('') : '<li>暂无进展</li>'}</ul>`;
   if (board._html !== html) { board.innerHTML = html; board._html = html; }
 }
@@ -6973,6 +6980,8 @@ function syncToBottom() {
   if (far) btn.style.bottom = `${box.offsetParent.clientHeight - (box.offsetTop + box.clientHeight) + 14}px`;
 }
 $('#messages').addEventListener('scroll', syncToBottom, { passive: true });
+document.addEventListener('click', (ev) => { const b = $('#projectBoard'); if (b?.open && !b.contains(ev.target)) b.open = false; });
+$('#messages').addEventListener('scroll', autoLoadEarlier, { passive: true });
 $('#loadEarlier').addEventListener('click', (ev) => { if (ev.target.closest('[data-load-earlier]')) loadEarlier(current); });
 window.addEventListener('resize', syncToBottom);
 new MutationObserver(syncToBottom).observe($('#messages'), { childList: true });

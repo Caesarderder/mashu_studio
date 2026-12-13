@@ -954,7 +954,7 @@ body.panel-off .pg-btn::before { content: "‹"; }
 .mb-meter i { display: block; height: 100%; border-radius: 3px; background: var(--green); transition: width .6s var(--ease); }
 .mb-meter i.mid { background: var(--amber); }
 .mb-meter i.hi { background: var(--red); }
-#view-chat.wf-mode > .model-bar { display: none !important; }
+#view-chat.wf-mode .head-row > :is(.model-bar, #projectBoard) { display: none !important; }
 @container chat (max-width: 720px) {
   .model-bar { padding: 5px 14px; }
   .mb-in { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
@@ -1484,7 +1484,7 @@ table { border-radius: var(--r-card); box-shadow: var(--shadow-card); border: 1p
 /* ---------- #7 项目页「工作流」视图：标签 + 概况 + 阶段流水线看板 ---------- */
 .proj-mode { margin: 0; flex: none; }
 .proj-mode button { display: inline-flex; align-items: center; gap: 5px; padding: 5px 12px; font-size: 13px; }
-#view-chat.wf-mode > :not(.chat-head):not(.wf-dash) { display: none !important; }
+#view-chat.wf-mode > :not(.chat-head):not(.head-row):not(.wf-dash) { display: none !important; }
 .wf-dash { flex: 1; min-height: 0; overflow: auto; padding: 0 22px 28px; background: var(--main); }
 .wf-loading, .wf-none { color: var(--muted); text-align: center; padding: 60px 20px; line-height: 1.9; }
 .wf-none { padding: 18px 0 0; text-align: left; font-size: 12.5px; }
@@ -3110,3 +3110,33 @@ html.embedded #side, html.embedded #sideGrip, html.embedded #sideToggle, html.em
 @media (max-width: 720px) { .bm-split { grid-template-columns: 1fr; } }
 /* #36 终端确认卡：终端原文原样显示（不走 Markdown） */
 .ct pre.term-raw { white-space: pre-wrap; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; margin: 0; }
+
+/* 头部压成一行（用户 12-13「高度太高，尽可能放在同一行」）：名字 + 状态点 + 模型条 + 协作板 + 按钮；
+   .chat-head 用 display: contents 把子元素交给 .head-row 排，窄屏时模型条换到第二行 */
+.head-row { position: relative; display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; min-width: 0;
+  padding: 6px 16px; border-bottom: 1px solid var(--line); background: var(--main); }
+.head-row > .chat-head { display: contents; }
+.head-row .chat-head > .av { order: 0; width: 28px; height: 28px; }
+.head-row .chat-head .meta { order: 1; flex: 0 1 auto; min-width: 0; max-width: 32%; }
+.head-row .chat-head .t { font-size: 15px; }
+.head-row > .model-bar { order: 2; flex: 1 1 360px; padding: 0; border: 0; background: none; }
+.head-row .model-bar .sess-pill { flex: 0 1 auto; min-height: 28px; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+.head-row .mb-in { flex-wrap: nowrap; gap: 10px; }
+.head-row .mb-meter { width: 64px; }
+.head-row > #projectBoard { order: 3; flex: none; padding: 0; border: 0; font-size: 12px; }
+.head-row .chat-head > :is(.chat-display-actions, .head-more) { order: 4; }
+.head-row .chat-head.more-open .head-acts { order: 5; }
+.head-row > #projectBoard > summary { list-style: none; display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 10px;
+  border: 1px solid var(--line); border-radius: var(--r-ctl); background: var(--card); font-weight: 600; white-space: nowrap; }
+.head-row > #projectBoard > summary::-webkit-details-marker { display: none; }
+.head-row > #projectBoard > summary small { margin-left: 0; }
+.head-row > #projectBoard[open] > summary { color: var(--accent); border-color: var(--accent); }
+.head-row > #projectBoard > ul { position: absolute; top: calc(100% + 4px); right: 16px; z-index: 30; width: min(560px, calc(100% - 32px));
+  max-height: 50vh; margin: 0; padding: 4px 14px; background: var(--card); border: 1px solid var(--line); border-radius: var(--r-card); box-shadow: var(--shadow); }
+body[data-chat-display="fullscreen"] .head-row { padding-top: max(6px, env(safe-area-inset-top)); }
+body[data-chat-display="landscape"] .head-row { padding: 2px 8px; gap: 4px 6px; }
+@container chat (max-width: 720px) {
+  .head-row { padding: 6px 12px; }
+  .head-row .chat-head .meta { flex: 1 1 0; max-width: none; }
+  .head-row > .model-bar { order: 6; flex: 1 1 100%; }
+}
