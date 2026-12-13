@@ -64,6 +64,29 @@ def _git(repo, *args, timeout=60):
     return r.returncode, (r.stdout or '').strip(), (r.stderr or '').strip()
 
 
+def is_ancestor(repo, ancestor, descendant):
+    rc, _, _ = _git(repo, 'merge-base', '--is-ancestor', ancestor, descendant)
+    return {0: True, 1: False}.get(rc)
+
+
+def fetch_origin_main(repo):
+    """刷新 origin/main，即使仓库使用自定义 fetch refspec。返回 (sha, 告警)。"""
+    ref = 'refs/remotes/origin/main'
+    try:
+        rc, _, _ = _git(repo, 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules', '--no-write-fetch-head',
+                        'origin', f'+refs/heads/main:{ref}', timeout=10)
+        if rc != 0:
+            return '', '告警：git fetch origin main 失败，跳过 origin/main 检查'
+        rc, sha, _ = _git(repo, 'rev-parse', '--verify', '--quiet', ref)
+        if rc == 0 and sha:
+            return sha, ''
+    except subprocess.TimeoutExpired:
+        return '', '告警：刷新 origin/main 超时，跳过 origin/main 检查'
+    except OSError:
+        return '', '告警：无法运行 Git，跳过 origin/main 检查'
+    return '', '告警：找不到 origin/main，跳过 origin/main 检查'
+
+
 def hooks_dir(repo):
     rc, out, _ = _git(repo, 'rev-parse', '--path-format=absolute', '--git-common-dir')
     if rc != 0 or not out:
@@ -166,8 +189,7 @@ def check(repo, sha, served, remote='origin', branch='main', fetch=True):
         return False, f'找不到 {remote}/{branch}（先 git fetch {remote}）', ''
     if rsha == full:
         return True, f'{remote}/{branch} 已经是线上版本 {full[:12]}，不用推', rsha
-    rc, _, _ = _git(repo, 'merge-base', '--is-ancestor', rsha, full)
-    if rc != 0:
+    if not is_ancestor(repo, rsha, full):
         return False, (f'线上版本 {full[:12]} 不是 {remote}/{branch}（{rsha[:12]}）的快进后代：远端有本地没有的提交，'
                        '或线上版本回滚过；先查清楚再推，不要强推'), rsha
     return True, f'{remote}/{branch} {rsha[:12]} → 线上版本 {full[:12]}（快进）', rsha
