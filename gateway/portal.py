@@ -491,7 +491,7 @@ body:has(#acctMenu:not([hidden]),#relpop:not([hidden])) #stage:has(#play) iframe
 #stage .note .card{max-width:420px}
 /* 左侧栏：配色、状态胶囊、mashu-box、seq-row、st-detail 照麻薯网页侧栏（web/style.css）精简一份；结构是 麻薯 / Bots / 工作区 三段（#48） */
 #tree{--side:#f5f2ec;--card:#fff;--card-2:#f4f1eb;--line:#ece7df;--line-strong:#ddd6ca;--text:#27241f;--text-2:#55504a;--muted:#8a857c;
---faint:#b2aca0;--accent:#d4733f;--accent-soft:rgba(212,115,63,.12);--sel:rgba(212,115,63,.09);--green:#3e9a5e;--amber:#d1962a;--red:#cf4b3a;--blue:#4a80b8;
+--faint:#b2aca0;--accent:#d4733f;--accent-soft:rgba(212,115,63,.12);--green:#3e9a5e;--amber:#d1962a;--red:#cf4b3a;--blue:#4a80b8;
 --purple:#8a6fb0;--hover:rgba(36,34,28,.045);--shadow-card:0 1px 2px rgba(36,34,28,.06),0 1px 1px rgba(36,34,28,.03);
 width:320px;flex:0 0 320px;display:flex;flex-direction:column;min-height:0;background:var(--side);border-right:1px solid var(--line);
 color:var(--text);font-size:13.5px}
@@ -564,7 +564,7 @@ background:var(--card-2);border:1px solid var(--line);border-radius:6px;cursor:p
 .bot-card{margin:0;padding:0;border-radius:8px}
 .bot-head{position:relative;display:flex;flex-direction:column;justify-content:center;gap:1px;min-height:36px;padding:5px 6px 5px 4px;border-radius:8px;cursor:pointer}
 .bot-head:hover{background:var(--hover)}
-.bot-head.active{background:var(--sel)}
+.bot-head.active{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
 .bh-top{display:flex;align-items:center;gap:5px;min-width:0;height:22px}
 .bh-top .caret{width:14px;flex:none;color:var(--faint);font-size:9px;text-align:center;transition:transform .15s;padding:3px 0;border-radius:4px}
 .bh-top .caret.open{transform:rotate(90deg)}.bh-top .caret:hover{color:var(--text);background:var(--hover)}
@@ -595,10 +595,8 @@ background:none;color:var(--muted);font-size:15px;font-weight:700;line-height:1;
 .bot-menu .am-i{padding:6px 10px}
 /* 键盘导航（#73）：↑↓ 选行、Enter 打开、→ / ← 展开 / 收起 worker；只在用过键盘后显示光标框 */
 #tree.kbd .kcur{outline:2px solid color-mix(in srgb,var(--accent) 60%,transparent);outline-offset:-2px}
-/* worker 行：缩进，左边一条细竖线（画在行外，选中底色是独立的圆角块，不贴竖线）；字号、字重比 bot 行低一级，和 bot 拉开层级 */
-.bot-card>.row.seq-row,.bot-card>.side-done{position:relative;margin:0 0 0 22px}
-.bot-card>.seq-row::before,.bot-card>.side-done::before{content:'';position:absolute;left:-7px;top:0;bottom:0;width:1px;background:var(--line)}
-.bot-card+.bot-card,.bot-card+.mashu-box,.mashu-box+.bot-card{margin-top:2px}
+/* worker 行：缩进，左边一条细竖线 */
+.bot-card>.seq-row,.bot-card>.side-done{margin-left:15px;border-left:1px solid var(--line)}
 .bot-card.open{margin-bottom:4px}
 .off-dev{opacity:.85}.off-dev .t{font-weight:600;font-size:13px}
 /* 工作区段 */
@@ -626,7 +624,7 @@ cursor:pointer;white-space:nowrap}
 .ws-b .row{padding:5px 8px}.ws-b .row .t{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;cursor:pointer;min-width:0;position:relative}
 .row:hover{background:var(--hover)}.row .meta{flex:1;min-width:0}
-.row.active{background:var(--sel)}
+.row.active{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
 /* 麻薯卡是一张浅卡；Bots 段里「主脑 · 设备名」和 bot 行同一个样子（#73） */
 .mashu-box{margin:0;padding:0;border-radius:8px}
 .mashu-box.mashu-top{border:1px solid var(--line);background:var(--card);border-radius:10px;box-shadow:var(--shadow-card)}
@@ -640,9 +638,8 @@ background:color-mix(in srgb,var(--accent) 16%,var(--card));color:var(--accent);
 .st-line{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted);margin-top:2px;min-width:0}
 .st-line .st-t,.st-dt{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .st-age{flex:none;font-size:11px;color:var(--faint);font-variant-numeric:tabular-nums;white-space:nowrap}
-.row.seq-row{min-height:30px;padding:5px 6px 5px 30px;border-radius:8px;align-items:center;gap:8px}
-.seq-row .t-line .t{font-size:12.5px;font-weight:400;color:var(--text-2)}
-.seq-row.active .t-line .t{color:var(--text);font-weight:600}
+.row.seq-row{margin:0;min-height:32px;padding:6px 6px 6px 30px;border-radius:0 8px 8px 0;align-items:center;gap:8px}
+.seq-row .t-line .t{font-size:13px;font-weight:500}
 .seq-row .st-detail{margin-top:1px}
 .seq-num{position:absolute;left:0;top:9px;width:28px;text-align:center;color:var(--faint);font-size:11px;font-weight:600;line-height:14px;
 font-variant-numeric:tabular-nums}
