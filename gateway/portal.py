@@ -624,25 +624,49 @@ background:var(--card-2);border-radius:4px;padding:0 5px}
 .ctx{flex:none;font-size:10.5px;line-height:16px;padding:0 5px;border-radius:5px;color:var(--muted);background:var(--card-2);font-variant-numeric:tabular-nums;white-space:nowrap}
 .ctx.mid{color:color-mix(in srgb,var(--amber) 78%,var(--text));background:color-mix(in srgb,var(--amber) 14%,transparent)}
 .ctx.hi{color:var(--red);background:color-mix(in srgb,var(--red) 12%,transparent);font-weight:600}
-/* 左下角额度（#66）：所选设备的各 CLI 5 小时 / 周用量，设备离线显示最后一次数据 */
-.gs-quota{flex:none;border-top:1px solid var(--line);padding:8px 10px 10px;background:var(--side);font-size:11.5px;color:var(--text-2);max-height:34vh;overflow-y:auto}
-.gq-top{display:flex;align-items:center;gap:6px;color:var(--text-2);font-size:11.5px}
-.gq-run{display:flex;align-items:center;gap:5px;min-width:0}.gq-run b{color:var(--text);font-variant-numeric:tabular-nums}
-.gq-fold{margin-left:auto;border:0;background:none;color:var(--muted);font:inherit;font-size:11px;padding:2px 4px;border-radius:5px;cursor:pointer;white-space:nowrap}
-.gq-fold{display:inline-flex;align-items:center;gap:3px}.gq-ar{width:14px;height:14px;transition:transform .15s}.gq-ar.up{transform:rotate(180deg)}
-.gq-fold:hover{background:var(--card-2);color:var(--text)}
-.gq-body{margin-top:6px}
-.gq-h{display:flex;align-items:center;gap:6px;margin-bottom:4px;color:var(--muted);font-size:11px}
-.gq-h b{color:var(--text-2);font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.gq-h .gq-old{margin-left:auto;color:var(--faint);white-space:nowrap}
-.gq-c{margin-top:4px}.gq-n{font-weight:600;color:var(--text);font-size:11.5px}
-.gq-r{display:grid;grid-template-columns:18px 1fr 30px 34px;gap:0 6px;align-items:center;margin-top:2px}
-.gq-l{color:var(--muted);font-size:11px}.gq-p{text-align:right;font-variant-numeric:tabular-nums;font-size:11px}
+/* 左下角 CLI 轮换条与详情浮层 */
+.gs-quota{position:relative;z-index:1;flex:none;border-top:1px solid var(--line);background:var(--side);font-size:12px;color:var(--text-2)}
+.gs-quota .gq-fold{display:flex;align-items:center;gap:8px;width:100%;min-height:32px;padding:0 12px;border:0;background:none;
+  color:inherit;text-align:left;cursor:pointer;font-size:12px}
+.gq-fold:hover,.gq-fold[aria-expanded="true"]{background:var(--hover)}
+.gq-fold:focus-visible{outline-offset:-2px}
+.gq-frames{flex:1;min-width:0;display:grid}
+.gq-frame{grid-area:1/1;display:flex;align-items:center;gap:7px;white-space:nowrap;opacity:0;visibility:hidden;
+  transition:opacity .2s,visibility 0s linear .2s}
+.gq-frames[data-cli="claude"] [data-cli="claude"],.gq-frames[data-cli="codex"] [data-cli="codex"]{
+  opacity:1;visibility:visible;transition-delay:0s}
+.gq-cli{display:inline-flex;align-items:center;gap:5px;color:var(--text);font-weight:650}
+.gq-cli .sdot{background:#c7c7c7;animation:none}
+.gq-cli .sdot.st-busy{background:var(--green)}
+.gq-sep{color:var(--faint)}.gq-count,.gq-p{font-variant-numeric:tabular-nums}
+.gq-tight{flex:1;min-width:0;display:flex;align-items:center;gap:6px}
+.gq-tight .gq-b{flex:1}
+.gq-ar{flex:none;width:14px;height:14px;color:var(--muted);transform:rotate(-90deg);transition:transform .15s}
+.gq-fold[aria-expanded="true"] .gq-ar{transform:rotate(180deg)}
+.gq-panel{position:absolute;bottom:calc(100% + 6px);left:8px;right:8px;max-height:min(60vh,380px);overflow:auto;
+  padding:12px;background:var(--card);border:1px solid var(--line-strong);border-radius:12px;box-shadow:0 8px 28px #27241f24}
+.gq-h{display:flex;align-items:center;gap:6px;font-weight:650;color:var(--text)}
+.gq-h select{flex:1;min-width:0;font:inherit;color:inherit;background:var(--card-2);border:1px solid var(--line-strong);border-radius:6px;padding:4px}
+.gq-old{margin:3px 0;color:var(--muted);font-size:11px}
+.gq-c{margin-top:8px}.gq-n{font-weight:650;color:var(--text)}
+.gq-r{display:grid;grid-template-columns:20px 1fr 36px 44px;gap:0 6px;align-items:center;margin-top:3px}
+.gq-l,.gq-rs{color:var(--muted);font-size:11px}.gq-r .gq-p,.gq-rs{text-align:right}
 .gq-b{height:5px;border-radius:3px;background:var(--card-2);border:1px solid var(--line);overflow:hidden}
 .gq-b i{display:block;height:100%;background:var(--green);border-radius:3px}
-.gq-r.mid .gq-b i{background:var(--amber)}.gq-r.hi .gq-b i{background:var(--red)}.gq-r.hi .gq-p{color:var(--red);font-weight:700}
-.gq-rs{font-size:10.5px;color:var(--faint);text-align:right;white-space:nowrap}
-.gq-e{color:var(--faint)}
+.gq-tight.mid .gq-b i,.gq-r.mid .gq-b i{background:var(--amber)}
+.gq-tight.hi .gq-b i,.gq-r.hi .gq-b i{background:var(--red)}
+.gq-tight.hi .gq-p,.gq-r.hi .gq-p{color:var(--red);font-weight:700}
+.gq-e{color:var(--muted)}
+.gq-devs{width:100%;border-collapse:collapse;margin-top:10px;border-top:1px solid var(--line);text-align:left}
+.gq-devs th,.gq-devs td{padding:4px 0 0;font-weight:400;overflow-wrap:anywhere}
+.gq-devs th:not(:first-child),.gq-devs td{text-align:right;padding-left:8px;font-variant-numeric:tabular-nums}
+@media (prefers-reduced-motion:reduce){
+  .gq-frames{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .gq-frames .gq-frame{grid-area:auto;display:grid;grid-template-columns:auto 1fr;gap:1px 4px;line-height:1.15;
+    padding:3px 0;font-size:11px;opacity:1;visibility:visible;transition:none}
+  .gq-frame + .gq-frame{border-left:1px solid var(--line);padding-left:8px}
+  .gq-frame .gq-sep{display:none}.gq-tight{grid-column:1/-1}.gq-ar{transition:none}
+}
 .dot.err{background:#d97706}
 #scrim{display:none}
 @media (max-width:760px){
@@ -1164,67 +1188,140 @@ function renderTree() {
   ds.value = devF() || ''; ds.hidden = DEVS.length < 2;
   const l = $('#list'), lh = listHtml();
   if (l._html !== lh) { l.innerHTML = lh; l._html = lh; }
-  const qb = $('#quota'), qh = footHtml();
-  if (qb._html !== qh) { qb.innerHTML = qh; qb._html = qh; qb.hidden = !qh; }
+  renderFoot();
 }
 
-// 左下角第一行（用户 12-13）：当前账号自己的在线设备上有几个 agent 在跑（麻薯主脑 + bot + worker），右边箭头收起/展开下面的 AI 额度；收起后只留这一行
-let QUOTA_FOLD = !!load('mg_quota_fold', false);
-function runningAgents() {
-  return DEVS.filter(d => d.mine && live(d)).map(d => {
-    const a = d.assistant && RUN.includes(d.assistant.state) ? 1 : 0;
-    return [devName(d), (d.projects || []).reduce((n, p) => n + projBots(p).filter(b => RUN.includes(b.state)).length
-      + (p.sessions || []).filter(s => RUN.includes(s.state)).length, a)];
+const FOOT_CLIS = [['claude', 'Claude'], ['codex', 'Codex']];
+let QUOTA_FOLD = !!load('mg_quota_fold', true);
+let quotaChoice = '', footCli = 'claude', footPinned = '', footTimer = null, footMotion;
+const ownRunningDevices = () => DEVS.filter(d => d.mine && live(d));
+const cliCount = (d, cli) => d.running_by_cli?.[cli] ?? 0;
+
+// 点开浮层可单独选额度设备，默认跟随原有的对话 / 设备选择。
+function quotaDev() {
+  return DEVS.find(x => x.name === quotaChoice) || (SEL && DEVS.find(x => x.name === SEL.dev))
+    || DEVS.find(x => x.name === devF()) || mashuDev() || DEVS.find(live) || DEVS[0] || null;
+}
+function cliQuotas(d, cli, now, keepExpired = false) {
+  const items = Array.isArray(d.quota?.items) ? d.quota.items : [];
+  return items.filter(it => it.cli === cli).map(it => ({
+    label: it.label,
+    windows: [['5h', it.h5], ['周', it.wk]].flatMap(([label, w]) => {
+      if (!w || !Number.isFinite(w.used) || (!keepExpired && w.resets_at && w.resets_at <= now)) return [];
+      return [{ label, used: w.used, resetsAt: w.resets_at }];
+    }),
+  }));
+}
+
+function footFrames(d, per, now) {
+  return FOOT_CLIS.map(([cli, label]) => {
+    const count = per.reduce((n, x) => n + cliCount(x, cli), 0);
+    const tight = cliQuotas(d, cli, now).flatMap(it => it.windows)
+      .reduce((max, w) => !max || w.used > max.used ? w : max, null);
+    return { cli, label, count, tight };
   });
 }
-function footHtml() {
-  const per = runningAgents(), q = quotaHtml();
-  if (!per.length && !q) return '';
-  const n = per.reduce((t, x) => t + x[1], 0), tip = per.map(x => `${x[0]}：${x[1]} 个`).join('\n') || '没有在线的设备';
-  const fold = q ? `<button class="gq-fold" data-qfold aria-expanded="${!QUOTA_FOLD}" title="${QUOTA_FOLD ? '展开' : '收起'} AI 额度">${QUOTA_FOLD ? 'AI 额度' : ''}<svg class="gq-ar ${QUOTA_FOLD ? 'up' : ''}" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>` : '';
-  return `<div class="gq-top"><span class="gq-run" title="${esc('当前账号在跑的 agent（麻薯、bot、worker）\n' + tip)}">${sdot(n ? 'busy' : 'idle')}<b>${n}</b> 个 agent 在跑</span>${fold}</div>`
-    + (q && !QUOTA_FOLD ? `<div class="gq-body">${q}</div>` : '');
-}
+const quotaTone = used => used >= 95 ? 'hi' : used >= 80 ? 'mid' : '';
+const quotaBar = used => `<span class="gq-b" aria-hidden="true"><i style="width:${used}%"></i></span>`;
 
-// 左下角额度（#66）：所选设备（没选就用设备筛选里那台，再不然是麻薯所在的设备）的 AI 额度。数据来自设备 /api/state 的白名单摘要（只有百分比和刷新时间）
-function quotaDev() {
-  return (SEL && DEVS.find(x => x.name === SEL.dev)) || DEVS.find(x => x.name === devF()) || mashuDev() || DEVS.find(live) || null;
-}
 function resetShort(ts, now) {
-  const m = Math.round((ts - now) / 60);
+  const m = Math.ceil((ts - now) / 60);
   return m <= 0 ? '' : m < 60 ? `${m}分` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}天`;
 }
 function resetIn(ts, now) {
-  const m = Math.round((ts - now) / 60);
+  const m = Math.ceil((ts - now) / 60);
   if (m <= 0) return '';
   if (m < 60) return `${m} 分钟后重置`;
   if (m < 1440) return `${Math.floor(m / 60)} 小时${m % 60 ? ` ${m % 60} 分` : ''}后重置`;
   const h = Math.floor((m % 1440) / 60);
   return `${Math.floor(m / 1440)} 天${h ? ` ${h} 小时` : ''}后重置`;
 }
-function quotaRow(l, w, stale, now) {
-  if (!w || typeof w.used !== 'number') return '';
-  if (!stale && w.resets_at && w.resets_at < now) return '';          // 窗口已经过期的旧数，在线时不显示（和麻薯网页一样）
-  const u = Math.max(0, Math.min(100, Math.round(w.used)));
-  const rs = w.resets_at ? resetIn(w.resets_at, now) : '';
-  return `<div class="gq-r ${u >= 85 ? 'hi' : u >= 70 ? 'mid' : ''}" title="${esc(`${l === '5h' ? '5 小时' : '每周'}额度已用 ${u}%${rs ? '，' + rs : ''}`)}"><span class="gq-l">${l === '5h' ? '5h' : '周'}</span>
-    <span class="gq-b"><i style="width:${u}%"></i></span><span class="gq-p">${u}%</span><span class="gq-rs">${rs ? esc(resetShort(w.resets_at, now)) : ''}</span></div>`;
+function quotaRow(w, now) {
+  const rs = w.resetsAt ? [resetIn(w.resetsAt, now) || '已到重置时间',
+    new Date(w.resetsAt * 1000).toLocaleString('zh-CN')].join(' · ') : '';
+  return `<div class="gq-r ${quotaTone(w.used)}"><span class="gq-l">${w.label}</span>${quotaBar(w.used)}
+    <span class="gq-p">${w.used}%</span><span class="gq-rs" title="${esc(rs)}">${rs ? esc(resetShort(w.resetsAt, now) || '已到期') : '—'}</span></div>`;
 }
-function quotaHtml() {
-  const d = quotaDev();
-  if (!d) return '';
-  const q = d.quota, items = q && Array.isArray(q.items) ? q.items : [];
-  if (!items.length) return '';
-  const now = Date.now() / 1000, stale = d.status !== 'ok';
-  const seen = stale ? d.quota_seen_at : q.at;
-  const old = stale ? `<span class="gq-old" title="设备${d.status === 'offline' ? '离线' : '暂时取不到'}，这是最后一次拿到的数据">最后数据 ${esc(ago(seen))}</span>`
-    : (seen && now - seen > 900 ? `<span class="gq-old" title="额度由设备上的会话报上来，这个数据不是最新的">${esc(ago(seen))}更新</span>` : '');
-  const cards = items.map(it => {
-    if (it.cli === 'opencode') return `<div class="gq-c"><div class="gq-n">${esc(it.label)}</div><div class="gq-e">今日 $${Number(it.cost_today || 0).toFixed(2)} · 本周 $${Number(it.cost_week || 0).toFixed(2)}</div></div>`;
-    const rows = quotaRow('5h', it.h5, stale, now) + quotaRow('wk', it.wk, stale, now);
-    return `<div class="gq-c"><div class="gq-n">${esc(it.label)}</div>${rows || '<div class="gq-e">等会话报上来</div>'}</div>`;
+function quotaHtml(d, per, now) {
+  const stale = !live(d);
+  const seen = stale ? d.quota_seen_at : d.quota?.at;
+  const old = stale ? (seen ? `最后数据 · ${ago(seen)}` : '暂时取不到额度')
+    : (seen && now - seen > 900 ? `${ago(seen)}更新` : '');
+  const cards = FOOT_CLIS.map(([cli, label]) => {
+    const items = cliQuotas(d, cli, now, stale).filter(it => it.windows.length);
+    if (!items.length) return `<div class="gq-c"><div class="gq-n">${label}</div><div class="gq-e">暂无额度</div></div>`;
+    return items.map(it => `<div class="gq-c"><div class="gq-n">${esc(it.label)}</div>${it.windows.map(w => quotaRow(w, now)).join('')}</div>`).join('');
   }).join('');
-  return `<div class="gq-h">AI 额度 · <b title="${esc(devName(d))}">${esc(devName(d))}</b>${old}</div>${cards}`;
+  const running = per.length ? `<table class="gq-devs"><thead><tr><th scope="col">在跑设备</th>
+    <th scope="col">Claude</th><th scope="col">Codex</th></tr></thead><tbody>${per.map(x =>
+    `<tr><th scope="row">${esc(devName(x))}</th><td>${cliCount(x, 'claude')}</td><td>${cliCount(x, 'codex')}</td></tr>`).join('')}</tbody></table>`
+    : '<div class="gq-devs gq-e">没有在线的自有设备</div>';
+  return (old ? `<div class="gq-old">${esc(old)}</div>` : '') + cards + running;
+}
+
+function scheduleFoot() {
+  clearTimeout(footTimer);
+  footTimer = null;
+  const bar = $('#quota');
+  if (bar.hidden || !QUOTA_FOLD || footPinned || footMotion.matches || document.hidden ||
+      bar.matches(':hover') || $('[data-qfold]').matches(':focus-visible')) return;
+  footTimer = setTimeout(() => {
+    footCli = footCli === 'claude' ? 'codex' : 'claude';
+    $('.gq-frames').dataset.cli = footCli;
+    scheduleFoot();
+  }, 6000);
+}
+function renderFoot() {
+  if (!footMotion) return;
+  const bar = $('#quota'), d = quotaDev();
+  bar.hidden = !d;
+  if (!d) return scheduleFoot();
+  const now = Date.now() / 1000, per = ownRunningDevices();
+  const frames = footFrames(d, per, now);
+  const pin = frames.reduce((max, f) => f.tight?.used >= 95 && (!max || f.tight.used > max.tight.used) ? f : max, null);
+  const wasPinned = footPinned;
+  footPinned = pin?.cli || '';
+  if (footPinned) footCli = footPinned;
+  const row = $('.gq-frames', bar);
+  row.dataset.cli = footCli;
+  const html = frames.map(({ cli, label, count, tight }) => `<span class="gq-frame" data-cli="${cli}">
+    <span class="gq-cli">${sdot(count ? 'busy' : 'idle')}${label}</span><span class="gq-sep" aria-hidden="true">·</span>
+    <span class="gq-count">${count} 个在跑</span><span class="gq-sep" aria-hidden="true">·</span>
+    ${tight ? `<span class="gq-tight ${quotaTone(tight.used)}"><span class="gq-p">${tight.label} ${tight.used}%</span>${quotaBar(tight.used)}</span>` :
+      '<span class="gq-tight gq-e">暂无额度</span>'}</span>`).join('');
+  if (row._html !== html) { row.innerHTML = html; row._html = html; }
+  $('[data-qfold]', bar).setAttribute('aria-expanded', !QUOTA_FOLD);
+  $('#quota-panel').hidden = QUOTA_FOLD;
+  if (!QUOTA_FOLD) {
+    const pick = $('#quota-device');
+    const options = DEVS.map(x => `<option value="${esc(x.name)}">${esc(devOptLabel(x))}</option>`).join('');
+    if (pick._html !== options) { pick.innerHTML = options; pick._html = options; }
+    pick.value = d.name;
+    const body = $('#quota-body'), detail = quotaHtml(d, per, now);
+    if (body._html !== detail) { body.innerHTML = detail; body._html = detail; }
+  }
+  if (wasPinned !== footPinned || footTimer === null) scheduleFoot();
+}
+function foldQuota() {
+  QUOTA_FOLD = !QUOTA_FOLD;
+  store('mg_quota_fold', QUOTA_FOLD);
+  renderFoot();
+  scheduleFoot();
+}
+function initFoot() {
+  const bar = $('#quota'), toggle = $('[data-qfold]', bar);
+  footMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  toggle.addEventListener('click', foldQuota);
+  $('#quota-device').addEventListener('change', ev => { quotaChoice = ev.target.value; renderFoot(); });
+  bar.addEventListener('pointerenter', scheduleFoot);
+  bar.addEventListener('pointerleave', scheduleFoot);
+  toggle.addEventListener('focus', scheduleFoot);
+  toggle.addEventListener('blur', scheduleFoot);
+  bar.addEventListener('keydown', ev => {
+    if (ev.key === 'Escape' && !QUOTA_FOLD) { foldQuota(); toggle.focus(); }
+  });
+  footMotion.addEventListener('change', scheduleFoot);
+  document.addEventListener('visibilitychange', scheduleFoot);
 }
 
 // ---------- 顶栏（#71）：「麻薯远程」+ 面包屑（设备 › 项目 › 会话，可点回上级）、发布状态胶囊、↻、⧉、头像菜单 ----------
@@ -1549,6 +1646,7 @@ function setDevF(n) { DEVF = n || null; store(ukey('mg_devf'), DEVF); renderTree
 function setMashu(n) { MASHU = n; store(ukey('mg_mashu'), MASHU); select(n, MAIN, true); }
 
 document.addEventListener('DOMContentLoaded', () => {
+  initFoot();
   $('#tree').addEventListener('click', ev => {
     const fb = ev.target.closest('[data-sfilter]');
     if (fb) return setFilter(fb.dataset.sfilter);
@@ -1564,7 +1662,6 @@ document.addEventListener('DOMContentLoaded', () => {
       if (dv.perm === 'read') return toast('这台设备是只读分享的，不能添加 bot');
       return select(dn, defBotOf(pr).channel, true, 'addbot');
     }
-    if (ev.target.closest('[data-qfold]')) { QUOTA_FOLD = !QUOTA_FOLD; store('mg_quota_fold', QUOTA_FOLD); return renderTree(); }
     if (ev.target.closest('[data-ws-sec]')) { WS_OPEN = !WS_OPEN; store(ukey('mg_ws_open'), WS_OPEN); return renderTree(); }
     if (ev.target.closest('.side-done > summary')) {
       const k = ev.target.closest('.side-done').dataset.done;
@@ -1645,7 +1742,14 @@ APP_PAGE = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <select id="dsel" aria-label="按设备筛选"></select><select id="fsel" aria-label="按状态筛选"></select></div>
 <div class="dev-board" id="devboard" role="group" aria-label="按设备筛选"></div>
 <div class="status-board" id="board" role="group" aria-label="worker 状态筛选"></div></div>
-<div id="list"><div class="empty">加载中…</div></div><div class="gs-quota" id="quota" hidden></div></nav><div id="scrim"></div><section id="stage"></section></div>
+<div id="list"><div class="empty">加载中…</div></div>
+<div class="gs-quota" id="quota" hidden>
+<button type="button" class="gq-fold" data-qfold aria-controls="quota-panel" aria-expanded="false" title="在跑会话与 AI 额度详情">
+<span class="gq-frames" data-cli="claude"></span>
+<svg class="gq-ar" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+<section class="gq-panel" id="quota-panel" aria-label="在跑会话与 AI 额度详情" hidden>
+<label class="gq-h" for="quota-device">AI 额度 · <select id="quota-device"></select></label><div id="quota-body"></div></section>
+</div></nav><div id="scrim"></div><section id="stage"></section></div>
 <div id="toast" hidden style="position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1f2328;color:#fff;
 padding:10px 16px;border-radius:8px;font-size:14px;max-width:90vw;z-index:9"></div>
 <script>{APP_SCRIPT}</script></body></html>"""

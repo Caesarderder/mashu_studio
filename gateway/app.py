@@ -211,6 +211,15 @@ def summarize_state(st):
     """把设备麻薯的 /api/state 提炼成设备树要的几个字段（白名单），其余一律丢掉。"""
     st = st if isinstance(st, dict) else {}
     inbox = [r for r in (st.get('inbox') or []) if isinstance(r, dict)]
+    running = dict(claude=0, codex=0)
+
+    def count_running(camera, state):
+        # 和原侧栏 RUN 口径一致。设备状态已经带有会话 provider。
+        if isinstance(camera, dict) and state in ('busy', 'followup', 'relay', 'queued', 'waiting', 'peer'):
+            cli = camera.get('provider')
+            if cli in ('claude', 'codex'):
+                running[cli] += 1
+
     projects = []
     for f in st.get('films') or []:
         if not isinstance(f, dict):
@@ -228,8 +237,10 @@ def summarize_state(st):
                 continue
             sin = [r for r in fin if r.get('seq_key') == s.get('key')]
             num = s.get('num')
+            state = _need(sin) or SEQ_ST.get(s.get('status'), 'off')
+            count_running(s.get('crew'), state)
             sessions.append({'key': _s(s.get('key'), 200), 'num': num if isinstance(num, int) else None,
-                             'title': _s(s.get('title')), 'state': _need(sin) or SEQ_ST.get(s.get('status'), 'off'),
+                             'title': _s(s.get('title')), 'state': state,
                              'pending': len(sin), 'detail': _s(s.get('detail')),
                              'detail_since': _since(s.get('detail_since')),
                              **_ctx_f(s.get('crew')),
@@ -256,19 +267,25 @@ def summarize_state(st):
                 bstate = _cam_state(bprod)
                 if bstate == 'idle' and b.get('waits'):
                     bstate = 'peer'
+            count_running(bprod, bstate)
             bots.append({'id': bid, 'name': _s(b.get('name') or bid, 60), 'is_default': bool(b.get('is_default')),
                          'channel': _s(fid, 200) if bid == 'main' else f'{_s(fid, 200)}@{bid}',
                          'state': bstate, 'pending': len(bin_), **_ctx_f(bprod),
                          'detail': _s(b.get('detail') or (bprod.get('detail') if isinstance(bprod, dict) else '')),
                          'detail_since': _since(b.get('detail_since') or (bprod.get('detail_since') if isinstance(bprod, dict) else None))})
+        if not bots:
+            count_running(prod, state)
         projects.append({'id': _s(fid, 200), 'title': _s(f.get('title') or fid), 'state': state, 'pending': len(fin),
                          'detail': _s(f.get('detail') or prod_detail), 'detail_since': _since(f.get('detail_since') or prod_since),
                          **_ctx_f(prod), 'sessions': sessions, 'archived': archived, **({'bots': bots} if bots else {})})
     main_in = [r for r in inbox if not r.get('film_id')]
-    return {'assistant': {'state': _need(main_in) or _cam_state(st.get('assistant')), 'pending': len(main_in),
+    assistant_state = _need(main_in) or _cam_state(st.get('assistant'))
+    count_running(st.get('assistant'), assistant_state)
+    return {'assistant': {'state': assistant_state, 'pending': len(main_in),
                           'detail': _s(st.get('assistant_detail')),
                           'detail_since': _since(st.get('assistant_detail_since')), **_ctx_f(st.get('assistant'))},
-            'projects': projects, 'pending': len(inbox), 'quota': summarize_quota(st.get('limits'))}
+            'projects': projects, 'pending': len(inbox), 'quota': summarize_quota(st.get('limits')),
+            'running_by_cli': running}
 
 
 def _int(v, what='编号'):

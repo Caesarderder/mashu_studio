@@ -124,10 +124,10 @@ related:
 
 ## 额度与花费来源（#3 3-quota-all）
 
-网页左下角纯数字展示各家额度与花费：
+本机网页左下角展示各家额度与花费。网关左下角的轮换条与详情浮层显示 Claude、Codex 的在跑会话数和额度。
 
 - **Claude**：来自受管会话状态栏回报的 `rate_limits`，写入 `state/ratelimits.json`；包含 5 小时（`five_hour`）与本周（`seven_day`）的百分比及重置时间。
-- **Codex**：来自 rollout 会话记录（`state/codex-home/sessions` 与 `~/.codex/sessions`）中 `token_count` 事件携带的 `rate_limits` 字段（`primary` 为 5 小时 300 分钟窗口，`secondary` 为周 10080 分钟窗口）。只读扫描最新 rollout 文件。
+- **Codex**：只读扫描最新 rollout 会话记录（`state/codex-home/sessions` 与 `~/.codex/sessions`），读取 `token_count` 事件里的 `rate_limits`。根据 `window_minutes` 分类，360 分钟以内显示为 5 小时，1440 分钟及以上显示为周额度。只有一个 10080 分钟 `primary` 窗口时，显示周额度。早期日志缺少时长时，`primary` 按 300 分钟处理，`secondary` 按 10080 分钟处理。
 - **OpenCode**：按量付费，从本地 `~/.local/share/opencode/opencode.db` 只读汇总今日（0 点起）与本周（周一 0 点起）的会话花费（`cost`）。
 - **Gemini（agy）**：模型池里有本机 Gemini 号时，麻薯优先跑 `agy -p /quota --output-format json`（不耗 token，超时 30 秒），从 `command.data.groups[].buckets[]` 按模型组解析 5 小时与每周两个窗口（1970 重置时间表示未用过，记为空），左下角显示 Gemini 组的「5 小时剩 X% · 周剩 Y%」，模型池卡片按「各组剩余额度」展示各窗口；`agy /quota` 失败或超时时保留上一次真实值并标注时间；旧的 Code Assist `fetchAvailableModels` 对个人号仅返回 100% 占位值，仅作兜底（标 `source: "api_placeholder"`），没有真实值时显示「额度未知」，不显示 100%。
 - **模型池**：Codex 显示默认号的数字，多号时名字后面标「N号」，悬停列出所有号；Gemini 只有本机当前登录这一个号。

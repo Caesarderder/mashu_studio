@@ -116,35 +116,6 @@ class PortalMarkupTest(unittest.TestCase):
         for field in ('b.ctx', 's.ctx', 'a.ctx', 'd.quota', 'quota_seen_at'):
             self.assertIn(field, page)
 
-    @unittest.skipUnless(shutil.which('node'), '需要 node 渲染左下角额度')
-    def test_quota_footer_follows_selected_device_and_keeps_last_data_offline(self):
-        src = portal.APP_SCRIPT
-        code = src[src.index('function quotaDev('):src.index('function curTitle(')]
-        script = """
-const assert = require('node:assert/strict');
-const esc = s => String(s ?? ''); const devName = d => d.label || d.name; const ago = t => t ? '3 分钟前' : '从未';
-const mashuDev = () => null; const live = d => d.status === 'ok'; const devF = () => null;
-let SEL = null, DEVS = [];
-""" + code + """
-const now = Math.floor(Date.now() / 1000);
-const q = { at: now, items: [{ cli: 'claude', label: 'Claude', h5: { used: 90, resets_at: now + 7200 }, wk: { used: 20, resets_at: now - 5 } },
-  { cli: 'opencode', label: 'OpenCode', cost_today: 1.5, cost_week: 3 }] };
-DEVS = [{ name: 'a', status: 'ok', quota: q }, { name: 'b', status: 'ok', quota: { at: now, items: [{ cli: 'codex', label: 'Codex', h5: { used: 5 } }] } },
-        { name: 'c', status: 'offline', quota: q, quota_seen_at: now - 600 }, { name: 'd', status: 'ok' }];
-SEL = { dev: 'a' };
-let h = quotaHtml();
-assert.match(h, /AI 额度 · <b[^>]*>a</); assert.match(h, /gq-r hi/); assert.match(h, /90%/);
-assert.ok(!h.includes('20%'));
-assert.match(h, /今日 \\$1\\.50/);
-SEL = { dev: 'b' };
-h = quotaHtml(); assert.match(h, /Codex/); assert.ok(!h.includes('Claude'));
-SEL = { dev: 'c' };
-h = quotaHtml(); assert.match(h, /最后数据 3 分钟前/); assert.match(h, /20%/);
-SEL = { dev: 'd' }; assert.equal(quotaHtml(), '');
-"""
-        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
     @unittest.skipUnless(shutil.which('node'), '需要 node 渲染侧栏占比')
     def test_ctx_chip_levels(self):
         src = portal.APP_SCRIPT
@@ -152,37 +123,6 @@ SEL = { dev: 'd' }; assert.equal(quotaHtml(), '');
         script = 'const assert = require("node:assert/strict");' + code + """
 assert.equal(ctxChip(undefined), ''); assert.equal(ctxChip(null), '');
 assert.match(ctxChip(30), /class="ctx "[^>]*>30%/); assert.match(ctxChip(61), /ctx mid/); assert.match(ctxChip(80), /ctx hi/);
-"""
-        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=10)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-
-class FootRunningTest(unittest.TestCase):
-    """用户 12-13：左下角第一行数当前账号自己在线设备上在跑的 agent（主脑 + bot + worker），箭头收起后只留这一行。"""
-
-    @unittest.skipUnless(shutil.which('node'), '需要 node 渲染左下角')
-    def test_running_count_and_fold(self):
-        src = portal.APP_SCRIPT
-        code = src[src.index('let QUOTA_FOLD'):src.index('// 左下角额度（#66）')]
-        script = """
-const assert = require('node:assert/strict');
-const esc = s => String(s ?? ''); const devName = d => d.name; const live = d => d.status === 'ok';
-const load = (k, d) => d; const sdot = k => `<i class="${k}"></i>`;
-const RUN = ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'];
-const projBots = p => p.bots || [];
-let QH = '<div>Q</div>'; const quotaHtml = () => QH;
-let DEVS = [];
-""" + code + """
-DEVS = [{ name: 'a', mine: true, status: 'ok', assistant: { state: 'busy' },
-          projects: [{ bots: [{ state: 'busy' }, { state: 'idle' }], sessions: [{ state: 'queued' }, { state: 'done' }] }] },
-        { name: 'b', mine: true, status: 'offline', projects: [{ sessions: [{ state: 'busy' }] }] },
-        { name: 'c', mine: false, status: 'ok', projects: [{ sessions: [{ state: 'busy' }] }] }];
-let h = footHtml();
-assert.match(h, /<b>3<\/b> 个 agent 在跑/); assert.match(h, /data-qfold/); assert.match(h, /<div>Q<\/div>/);
-QUOTA_FOLD = true; h = footHtml();
-assert.match(h, /<b>3<\/b> 个 agent 在跑/); assert.ok(!h.includes('<div>Q</div>')); assert.match(h, /AI 额度<svg class="gq-ar up"/);
-QH = ''; h = footHtml(); assert.ok(!h.includes('data-qfold')); assert.match(h, /个 agent 在跑/);
-DEVS = []; assert.equal(footHtml(), '');
 """
         result = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)

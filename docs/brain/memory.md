@@ -30,8 +30,8 @@ related:
 - 2026-12-12 发布检查碰到偶发失败，先看是不是测试竞态，不要急着回滚功能。（来源：#2530，网关先打印「监听」后装 SIGTERM 处理器，修复见 50baa69）
 - 2026-11-30 旧的项目笔记在 /Users/hortor/workspace2/mashu_studio/.mashu/producer-notes.md：复盘时把仍然有用的条目按主题并进来，并到哪条删哪条，全部并完后在那个文件开头写一句「已并入 brain/memory.md」。
 - 2026-12-13 Codex CLI 升级后麻薯会停用 Codex：先在隔离环境实测五项安全拦截，再在 studio.json 的 platform_versions 加版本前缀；还要用新版跑一次，刷新 state/codex-home/models_cache.json，模型列表才会出现新模型。（来源：12-13 对话、decide「Codex 0.177」）
-- 2026-12-13 模型分工由用户拍板：执行者默认 Codex 6.3 astra（p-7），前端、界面、管理用 Opus；派工按预设的「适用场景」选 --preset，并写 --preset-why。细节见 [模型分工](memory/model-allocation.md)。（来源：12-13 用户「就按你说的来吧」、#67）
-- 2026-12-13 开工后要核对执行者实际用的模型（events 里的 session-exec / kickoff-exec-in），和卡上不一致就 pref + new-session 换回。#67–#70 四次被换成 p-9；#69 修了两个根因，换成 p-9 本身没复现。（来源：#2887/#2898/#2901/#2920、#69 report.md）
+- 2026-12-13 模型分工由用户拍板：执行者默认 Codex 6.2 sol（p-9）；普通任务用 Sonnet / sol，严谨、创造性、底层、通用架构用 Opus / astra，高 token 文本或低重要性用 Haiku / terra；派工按预设的「适用场景」选 --preset，并写 --preset-why。细节见 [模型分工](memory/model-allocation.md)。（来源：12-13 用户「就按你说的来吧」、#67、#2958 用户细化）
+- 2026-12-13 开工卡上的预设被换成 p-9（6.2 sol），是用户自己在卡上手动选的（#2958），不是 bug。#69 修掉的是另外两个真问题（卡片缺少 speed 字段；批量区读不到卡片配置）。开工后看 events 里的 kickoff-exec-in：source=edited 表示用户改过，照用户的来，不要换回去。（来源：#2958、#69 report.md）
 - 2026-12-13 往 origin 推的不止本机：mashuHome（caesar）、renxinyu（coderRenxy）都直接推 main。合 origin 用 git merge（不 rebase、不强推），发布前 #68 会拦分叉。仓库是公开的，真实地址这类信息只放本机 *.local.* 文件，权限详情见 producer-notes 12-13 段。（来源：主脑指示、#2923、6c05deb）
 - 2026-12-13 这个环境里 AskUserQuestion 拿回的可能不是用户的回答（会被上报插进来），问用户一律用 `mashu ask`。（来源：12-13 询问 #67 模型时拿回的是 #2889 上报）
 - 2026-12-13 usage、cameras 表的 seq_key 跨项目会撞号（caesar-games 也有 #67），查用量和会话时一定加 film_id。（来源：12-13 误把 caesar-games #67 的 Opus 用量算成本项目的）
