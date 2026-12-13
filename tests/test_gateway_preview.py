@@ -222,6 +222,24 @@ class PreviewTest(Fixture):
         self.assertEqual(self.read(token)[0], 401)
         type(self).administrator = self.login(self.env.admin_id)
 
+    def test_status_reports_fixed_remaining_lifetime(self):
+        def status(token):
+            return self.post('/__preview/read', {'op': 'status'}, **{'X-Preview-Session': token})[:2]
+
+        pid = self.register(ttl=600)
+        short, long = self.launch(pid), self.launch(self.register(), mode='document')
+        expires = self.connectors['alpha'].previews.get(pid)['expires']
+        before = self.env.clock()
+        try:
+            self.assertEqual(status(short)[1]['remaining_ms'], int((expires - before) * 1000))
+            self.assertEqual(status(long)[1]['remaining_ms'], 1800000)
+            self.env.clock.advance(100)
+            self.assertEqual(status(long)[1]['remaining_ms'], 1700000)
+            self.env.clock.advance(1700)
+            self.assertEqual(status(long)[0], 410)
+        finally:
+            self.env.clock.t = before
+
     def test_registration_and_config(self):
         self.assertFalse(config.load().preview_enabled)
         with self.assertRaises(ValueError):

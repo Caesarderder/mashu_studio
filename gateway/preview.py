@@ -91,7 +91,8 @@ class Previews:
         if not isinstance(pid, str) or not policy.ID.fullmatch(pid) or mode not in ('iframe', 'document'):
             raise HTTPError(400, '试玩参数无效')
         info = await self._lookup(t, pid)
-        grant = Grant(s['id_hash'], u['id'], dev['id'], t, pid, info['revision'], mode, info['expires'])
+        grant = Grant(s['id_hash'], u['id'], dev['id'], t, pid, info['revision'], mode,
+                      min(s['expires'], info['expires']))
         ticket = self._issue(self.tickets, grant, 30)
         return json_response({'ticket': ticket, 'name': info['name']}, headers=NO_STORE)
 
@@ -158,7 +159,12 @@ class Previews:
         if data.get('op') == 'status':
             info = await self._lookup(grant.tunnel, grant.pid, grant.revision)
             check()
-            return json_response({'entry': info['entry']}, headers=DENY)
+            # 以签发时固定的会话上限和当前登记的较早到期时间为准，心跳不续期。
+            deadline = min(self.sessions[key][1], info['expires'])
+            remaining = int((deadline - self.g.clock()) * 1000)
+            if remaining <= 0:
+                raise HTTPError(410, EXPIRED)
+            return json_response({'entry': info['entry'], 'remaining_ms': remaining}, headers=DENY)
         path, method = data.get('path'), data.get('method')
         if not policy.valid_target(path) or method not in ('GET', 'HEAD'):
             raise HTTPError(400, '无效资源')
