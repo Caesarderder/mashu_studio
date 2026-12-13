@@ -568,6 +568,22 @@ background:var(--card-2);border-radius:4px;padding:0 5px}
 .side-done>summary::-webkit-details-marker{display:none}.side-done>summary:hover{color:var(--muted)}
 .empty{padding:16px;color:var(--muted);font-size:13px}
 .foot{padding:12px 8px;font-size:12px;color:var(--muted)}
+.ctx{flex:none;font-size:10.5px;line-height:16px;padding:0 5px;border-radius:5px;color:var(--muted);background:var(--card-2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.ctx.mid{color:color-mix(in srgb,var(--amber) 78%,var(--text));background:color-mix(in srgb,var(--amber) 14%,transparent)}
+.ctx.hi{color:var(--red);background:color-mix(in srgb,var(--red) 12%,transparent);font-weight:600}
+/* 左下角额度（#66）：所选设备的各 CLI 5 小时 / 周用量，设备离线显示最后一次数据 */
+.gs-quota{flex:none;border-top:1px solid var(--line);padding:8px 10px 10px;background:var(--side);font-size:11.5px;color:var(--text-2);max-height:34vh;overflow-y:auto}
+.gq-h{display:flex;align-items:center;gap:6px;margin-bottom:4px;color:var(--muted);font-size:11px}
+.gq-h b{color:var(--text-2);font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gq-h .gq-old{margin-left:auto;color:var(--faint);white-space:nowrap}
+.gq-c{margin-top:5px}.gq-n{font-weight:600;color:var(--text);font-size:11.5px}
+.gq-r{display:grid;grid-template-columns:22px 1fr 34px;gap:0 6px;align-items:center;margin-top:2px}
+.gq-l{color:var(--muted);font-size:11px}.gq-p{text-align:right;font-variant-numeric:tabular-nums;font-size:11px}
+.gq-b{height:5px;border-radius:3px;background:var(--card-2);border:1px solid var(--line);overflow:hidden}
+.gq-b i{display:block;height:100%;background:var(--green);border-radius:3px}
+.gq-r.mid .gq-b i{background:var(--amber)}.gq-r.hi .gq-b i{background:var(--red)}.gq-r.hi .gq-p{color:var(--red);font-weight:700}
+.gq-rs{grid-column:2/4;font-size:10.5px;color:var(--faint)}
+.gq-e{color:var(--faint)}
 .dot.err{background:#d97706}
 #scrim{display:none}
 @media (max-width:760px){
@@ -748,12 +764,18 @@ function devBoardHtml() {
 const isSel = (d, ch) => !!(SEL && SEL.dev === d.name && SEL.ch === ch);
 const shareTag = d => d.mine ? '' : `<span class="tag" title="来自 ${esc(d.owner)}">分享来的 · ${PERM[d.perm] || ''}</span>`;
 // worker 卡：两行，第一行编号 + 标题 + 状态，第二行状态说明 + 已持续时长（照 #47）
+// 会话上下文占比（#66）：小号百分比，>=60% 变黄、>=75% 变红（75% 会被要求交接）；会话没在跑（ctx 为空）不显示
+function ctxChip(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return '';
+  const n = Math.max(0, Math.min(100, Math.round(v)));
+  return `<span class="ctx ${n >= 75 ? 'hi' : n >= 60 ? 'mid' : ''}" title="上下文已用 ${n}%">${n}%</span>`;
+}
 function seqHtml(d, p, s) {
   const ch = p.id + '/' + s.key, k = s.state, det = compactDetail(s.detail, s.detail_since, k);
   const tip = `${devName(d)} · ${p.title} ${s.num != null ? '#' + s.num + ' ' : ''}${s.title || s.key}${det.full ? '\n' + det.full : ''}`;
   return `<div class="row seq-row ${isSel(d, ch) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(ch)}" title="${esc(tip)}">
     ${s.num != null ? `<span class="seq-num">${esc(s.num)}</span>` : ''}
-    <div class="meta"><div class="t-line"><span class="t">${esc(s.title || s.key)}</span>${pill(k)}${badge(s.pending)}</div>
+    <div class="meta"><div class="t-line"><span class="t">${esc(s.title || s.key)}</span>${ctxChip(s.ctx)}${pill(k)}${badge(s.pending)}</div>
     <div class="st-detail ${det.text ? detailTone(k) : 'dim'}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div></div>`;
 }
 // 主脑行（Bots 段末尾的「主脑 · 设备名」，照麻薯侧栏的 mashu-box）
@@ -764,7 +786,7 @@ function mainHtml(d, showTag) {
   const err = d.status === 'error' ? `取不到状态：${d.error || ''}（仍可打开）` : '';
   return `<div class="mashu-box"><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(devName(d) + ' 的主脑' + (det.full ? '\n' + det.full : ''))}">
     <span class="av">${esc(Array.from(devName(d))[0] || '麻')}</span>
-    <div class="meta"><div class="t-line"><span class="t">主脑 · ${esc(devName(d))}</span>${shareTag(d)}${hid && showTag ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${hideBtn}</div>
+    <div class="meta"><div class="t-line"><span class="t">主脑 · ${esc(devName(d))}</span>${shareTag(d)}${hid && showTag ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${ctxChip(a.ctx)}${hideBtn}</div>
     <div class="st-line ${err ? 'bad' : detailTone(a.state)}">${sdot(err ? 'apierr' : a.state)}<span class="st-t">${esc(err || det.text || ST[a.state] || '')}</span>${!err && det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div>
     ${badge(a.pending)}</div></div>`;
 }
@@ -785,7 +807,7 @@ function mashuHtml() {
     : `<span class="mashu-pick" style="cursor:default" title="麻薯所在的设备">${esc(devName(d))}</span>`;
   return `<div class="mashu-box mashu-top"><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" data-mashu="1" title="${esc('麻薯（' + devName(d) + '）' + (det.full ? '\n' + det.full : ''))}">
     <span class="av">麻</span>
-    <div class="meta"><div class="t-line"><span class="t">麻薯</span>${pick}</div>
+    <div class="meta"><div class="t-line"><span class="t">麻薯</span>${pick}${ctxChip(a.ctx)}</div>
     <div class="st-line ${tone}">${sdot(k)}<span class="st-t">${esc(text)}</span>${age ? `<span class="st-age">${esc(age)}</span>` : ''}</div></div>
     ${d.status === 'ok' ? badge(a.pending) : ''}</div></div>`;
 }
@@ -800,7 +822,7 @@ function botRank(b, sessions) {
 // 工作区的 bot 列表（#58）：设备摘要里的 bots；老版本设备没有这个字段时当成一个默认 bot（频道就是项目 id）
 function projBots(p) {
   if (p.bots && p.bots.length) return p.bots;
-  return [{id: 'main', name: p.title, is_default: true, channel: p.id, state: p.state, pending: p.pending, detail: p.detail, detail_since: p.detail_since}];
+  return [{id: 'main', name: p.title, is_default: true, channel: p.id, state: p.state, pending: p.pending, ctx: p.ctx, detail: p.detail, detail_since: p.detail_since}];
 }
 const defBotOf = p => { const bs = projBots(p); return bs.find(b => b.is_default) || bs[0]; };
 // 一个 bot 名下的 worker：只有一个 bot 时就是全部
@@ -833,7 +855,7 @@ function botHtml(d, p, b, seqs, showing, fixed) {
   let h = `<div class="bot-card ${inBot ? 'cur' : ''} ${open ? 'open' : ''}${hid ? ' is-hid' : ''}" data-dkind="${fixed ? 'hbot' : 'bot'}" data-dev="${esc(d.name)}" data-bch="${esc(b.channel)}">
     <div class="bot-head ${isSel(d, b.channel) ? 'active' : ''}"${showing || fixed ? '' : ' draggable="true"'} data-dev="${esc(d.name)}" data-ch="${esc(b.channel)}" title="${esc(`${label}${multi ? ' · ' + p.title : ''} · ${devName(d)} 的 bot${multi ? '' : '（子脑）'}${det.full ? '\n' + det.full : ''}`)}">
     <div class="bh-top">${caret}<span class="bav st-${esc(k)}">${esc(Array.from(label || p.id)[0] || 'b')}${sdot(k)}</span>
-      <span class="bt">${esc(label)}</span>${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${hid && showing ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${badge(b.pending)}${pill(k)}${hideBtn}</div>
+      <span class="bt">${esc(label)}</span>${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${hid && showing ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${badge(b.pending)}${ctxChip(b.ctx)}${pill(k)}${hideBtn}</div>
     <div class="bh-sub"><span class="bd">${esc(multi ? p.title : '')}</span>${shareTag(d)}<span class="wk">${all.length ? `${all.length} worker${nRun ? ` · ${nRun} 在跑` : ''}` : '没有 worker'}</span></div>
     ${det.text ? `<div class="bh-detail ${detailTone(k)}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div>` : ''}</div>`;
   if (open) {
@@ -977,6 +999,45 @@ function renderTree() {
   ds.value = devF() || ''; ds.hidden = DEVS.length < 2;
   const l = $('#list'), lh = listHtml();
   if (l._html !== lh) { l.innerHTML = lh; l._html = lh; }
+  const qb = $('#quota'), qh = quotaHtml();
+  if (qb._html !== qh) { qb.innerHTML = qh; qb._html = qh; qb.hidden = !qh; }
+}
+
+// 左下角额度（#66）：所选设备（没选就用设备筛选里那台，再不然是麻薯所在的设备）的 AI 额度。数据来自设备 /api/state 的白名单摘要（只有百分比和刷新时间）
+function quotaDev() {
+  return (SEL && DEVS.find(x => x.name === SEL.dev)) || DEVS.find(x => x.name === devF()) || mashuDev() || DEVS.find(live) || null;
+}
+function resetIn(ts, now) {
+  const m = Math.round((ts - now) / 60);
+  if (m <= 0) return '';
+  if (m < 60) return `${m} 分钟后重置`;
+  if (m < 1440) return `${Math.floor(m / 60)} 小时${m % 60 ? ` ${m % 60} 分` : ''}后重置`;
+  const h = Math.floor((m % 1440) / 60);
+  return `${Math.floor(m / 1440)} 天${h ? ` ${h} 小时` : ''}后重置`;
+}
+function quotaRow(l, w, stale, now) {
+  if (!w || typeof w.used !== 'number') return '';
+  if (!stale && w.resets_at && w.resets_at < now) return '';          // 窗口已经过期的旧数，在线时不显示（和麻薯网页一样）
+  const u = Math.max(0, Math.min(100, Math.round(w.used)));
+  const rs = w.resets_at ? resetIn(w.resets_at, now) : '';
+  return `<div class="gq-r ${u >= 85 ? 'hi' : u >= 70 ? 'mid' : ''}" title="${esc(`${l === '5h' ? '5 小时' : '每周'}额度已用 ${u}%${rs ? '，' + rs : ''}`)}"><span class="gq-l">${l === '5h' ? '5h' : '周'}</span>
+    <span class="gq-b"><i style="width:${u}%"></i></span><span class="gq-p">${u}%</span>${rs ? `<span class="gq-rs">${esc(rs)}</span>` : ''}</div>`;
+}
+function quotaHtml() {
+  const d = quotaDev();
+  if (!d) return '';
+  const q = d.quota, items = q && Array.isArray(q.items) ? q.items : [];
+  if (!items.length) return '';
+  const now = Date.now() / 1000, stale = d.status !== 'ok';
+  const seen = stale ? d.quota_seen_at : q.at;
+  const old = stale ? `<span class="gq-old" title="设备${d.status === 'offline' ? '离线' : '暂时取不到'}，这是最后一次拿到的数据">最后数据 ${esc(ago(seen))}</span>`
+    : (seen && now - seen > 900 ? `<span class="gq-old" title="额度由设备上的会话报上来，这个数据不是最新的">${esc(ago(seen))}更新</span>` : '');
+  const cards = items.map(it => {
+    if (it.cli === 'opencode') return `<div class="gq-c"><div class="gq-n">${esc(it.label)}</div><div class="gq-e">今日 $${Number(it.cost_today || 0).toFixed(2)} · 本周 $${Number(it.cost_week || 0).toFixed(2)}</div></div>`;
+    const rows = quotaRow('5h', it.h5, stale, now) + quotaRow('wk', it.wk, stale, now);
+    return `<div class="gq-c"><div class="gq-n">${esc(it.label)}</div>${rows || '<div class="gq-e">等会话报上来</div>'}</div>`;
+  }).join('');
+  return `<div class="gq-h">AI 额度 · <b title="${esc(devName(d))}">${esc(devName(d))}</b>${old}</div>${cards}`;
 }
 
 function curTitle() {
@@ -1260,7 +1321,7 @@ APP_PAGE = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <select id="dsel" aria-label="按设备筛选"></select><select id="fsel" aria-label="按状态筛选"></select></div>
 <div class="dev-board" id="devboard" role="group" aria-label="按设备筛选"></div>
 <div class="status-board" id="board" role="group" aria-label="worker 状态筛选"></div></div>
-<div id="list"><div class="empty">加载中…</div></div></nav><div id="scrim"></div><section id="stage"></section></div>
+<div id="list"><div class="empty">加载中…</div></div><div class="gs-quota" id="quota" hidden></div></nav><div id="scrim"></div><section id="stage"></section></div>
 <div id="toast" hidden style="position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1f2328;color:#fff;
 padding:10px 16px;border-radius:8px;font-size:14px;max-width:90vw;z-index:9"></div>
 <script>{APP_SCRIPT}</script></body></html>"""

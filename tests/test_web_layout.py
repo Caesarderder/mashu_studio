@@ -209,18 +209,45 @@ class WebMobileAdaptTests(unittest.TestCase):
         self.assertIn('if (isMobile()) return;   // 手机上标签不拖拽', self.js)
         self.assertIn('bar.scrollTo({ left:', self.js)
 
-    def test_chat_head_collapses_details(self):
+    def test_chat_head_keeps_name_and_dot_and_model_bar_is_persistent(self):
+        # #66：头部只留名字 + 状态点；模型设置挪到头部下面的常驻条，不再是折叠的 <details>
         self.assertIn('data-head-more', self.js)
-        session_controls = self.js.split('function sessCtl(', 1)[1].split('function headStatus(', 1)[0]
-        model_settings = session_controls.split('<details class="sess-prefs"', 1)[1].split('</details>', 1)[0]
-        self.assertIn('模型设置</summary>', model_settings)
-        self.assertIn('data-pref="provider"', model_settings)
-        self.assertIn('.chat-head .proj-mode { display: none; }', self.mobile)
+        self.assertIn('id="modelBar"', self.html)
+        self.assertNotIn('class="sess-prefs"', self.js)
+        pill = self.js.split('function sessModelPill(', 1)[1].split('function sessCtl(', 1)[0]
+        for pref in ('preset', 'provider', 'effort'):
+            self.assertIn(f'data-pref="{pref}"', pill)
+        head = self.js.split('function renderHeadInner(', 1)[1].split('// ---------- 消息 ----------', 1)[0]
+        self.assertNotIn('bot-tag', head)          # 头部不再带「默认」标签
+        self.assertEqual(head.count('modelBarHtml('), 3)          # 主脑 / bot / worker 对话都有常驻条
+        self.assertIn('data-projmode="wf"', head.split('id="headActions"', 1)[1])    # 对话 / 工作流切换在 ⌄ 菜单里
         self.assertIn('.chat-head .head-acts { display: none; }', self.css)
         self.assertIn('.chat-head.more-open .head-acts', self.mobile)
 
+    @unittest.skipUnless(shutil.which('node'), '需要 Node.js 渲染模型条')
+    def test_model_bar_context_meter(self):
+        # 常驻条的上下文占比：在跑显示进度条 + 百分比并随占比变色，没在跑显示「—」
+        start = self.js.index('function ctxLvl(p)')
+        end = self.js.index('\n', start)
+        meter = self.js[self.js.index('function ctxMeterHtml('):self.js.index('function modelBarHtml(')]
+        script = """
+const assert = require('node:assert/strict');
+const esc = (x) => String(x ?? ''); const pct = (p) => Math.round(p * 100) + '%';
+""" + self.js[start:end] + meter + """
+const off = ctxMeterHtml(null);
+assert.match(off, /mb-v">—</); assert.ok(!off.includes('mb-meter'));
+assert.ok(!ctxMeterHtml({ alive: true, context_pct: null }).includes('mb-meter'));
+const ok = ctxMeterHtml({ alive: true, context_pct: 0.42 });
+assert.match(ok, /width:42%/); assert.match(ok, />42%</); assert.ok(!/ (mid|hi)"/.test(ok));
+assert.match(ctxMeterHtml({ alive: true, context_pct: 0.65 }), /mb-ctx mid/);
+const hi = ctxMeterHtml({ alive: true, context_pct: 0.8 });
+assert.match(hi, /mb-ctx hi/); assert.match(hi, /i class="hi" style="width:80%"/);
+"""
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     @unittest.skipUnless(shutil.which('node'), '需要 Node.js 验证页头折叠')
-    def test_model_settings_remember_click_before_native_toggle(self):
+    def test_fold_remembers_click_before_native_toggle(self):
         start = self.js.index('const openDetails = new Set();')
         end = self.js.index('function goLink(', start)
         script = '''
@@ -228,9 +255,9 @@ const assert = require('node:assert/strict');
 const events = {};
 const document = { addEventListener: (name, fn) => { events[name] = fn; } };
 ''' + self.js[start:end] + '''
-const key = 'sess-prefs:assistant';
+const key = 'chat-fold:demo';
 const fold = { open: false, dataset: { dkey: key }, matches: () => false };
-const target = { closest: (selector) => selector.includes('.sess-prefs > summary')
+const target = { closest: (selector) => selector.includes('.chat-fold > summary')
     ? { parentElement: fold } : null };
 
 // 下一次重画可能发生在浏览器通知 toggle 之前，必须已经记住这次点击。

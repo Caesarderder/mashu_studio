@@ -934,14 +934,35 @@ body.panel-off .pg-btn::before { content: "‹"; }
 .chat-head.more-open .head-more { color: var(--accent); }
 .chat-head.more-open .head-more .ic { transform: rotate(180deg); }
 .chat-head.more-open .sess-ctl { margin-left: 0; min-width: 0; max-width: 100%; flex-wrap: wrap; }
-.sess-prefs { min-width: 0; max-width: 100%; }
-.sess-prefs[open] { flex: 1 1 100%; }
-.sess-prefs > summary { width: fit-content; list-style: none; }
-.sess-prefs > summary::-webkit-details-marker { display: none; }
-.sess-prefs > .sess-pill { margin-top: 6px; }
-.chat-head.more-open .sess-pill { height: auto; min-height: 30px; min-width: 0; max-width: 100%; flex-wrap: wrap; gap: 4px; padding: 3px 6px; }
-.chat-head.more-open .sess-pill .sp-sep { display: none; }
-.chat-head.more-open .sess-pill .sel { border: 1px solid var(--line); border-radius: 5px; background: var(--card); }
+/* #66 头部只留名字 + 状态点；路径、阶段等信息进 ⌄ 菜单；模型设置挪到头部下面的常驻条 */
+.chat-head .t .ht { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.chat-head .head-dot { display: inline-flex; flex: none; align-items: center; padding: 4px; margin-left: 4px; cursor: default; }
+.chat-head .head-dot .sdot { width: 9px; height: 9px; }
+.chat-head .xfer-tag { margin-left: 6px; flex: none; }
+.chat-head .head-info { display: flex; flex: 1 1 100%; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-width: 0; color: var(--muted); font-size: 12px; }
+.chat-head .head-info:not(:has(*)) { display: none; }
+.chat-head .head-acts .proj-mode { flex: none; }
+.model-bar { display: flex; align-items: center; min-width: 0; padding: 6px 22px; border-bottom: 1px solid var(--line); background: var(--main); }
+.model-bar[hidden] { display: none; }
+.mb-in { display: flex; flex: 1; align-items: center; flex-wrap: wrap; gap: 6px 14px; min-width: 0; }
+.model-bar .sess-pill { flex: 0 1 auto; height: auto; min-height: 30px; min-width: 0; max-width: 100%; flex-wrap: wrap; padding: 2px 8px 2px 4px; }
+.mb-ctx { display: inline-flex; flex: none; align-items: center; gap: 6px; margin-left: auto; font-size: 12px; color: var(--muted); }
+.mb-ctx .mb-v { min-width: 30px; text-align: right; font-weight: 650; font-variant-numeric: tabular-nums; color: var(--text); }
+.mb-ctx.mid .mb-v { color: var(--amber); }
+.mb-ctx.hi .mb-v { color: var(--red); }
+.mb-meter { width: 96px; height: 6px; border-radius: 3px; background: var(--card-2); border: 1px solid var(--line); overflow: hidden; }
+.mb-meter i { display: block; height: 100%; border-radius: 3px; background: var(--green); transition: width .6s var(--ease); }
+.mb-meter i.mid { background: var(--amber); }
+.mb-meter i.hi { background: var(--red); }
+#view-chat.wf-mode > .model-bar { display: none !important; }
+@container chat (max-width: 720px) {
+  .model-bar { padding: 5px 14px; }
+  .mb-in { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .model-bar .sess-pill { flex: none; flex-wrap: nowrap; }
+  .mb-ctx { margin-left: 0; }
+  .mb-meter { width: 64px; }
+}
+body[data-chat-display="landscape"] .model-bar { padding: 2px 8px; }
 .head-acts .btn { white-space: nowrap; }
 @container chat (max-width: 820px) {
   .head-acts .bt { display: none; }
@@ -2920,13 +2941,9 @@ body.is-tab-dragging * {
   .chat-head .t { font-size: 15px; }
   .chat-head .s { margin-top: 1px; }
   .chat-head .s > :not(.sdot):not(.st-t):not(.pill):not(.dot) { display: none; }
-  .chat-head .proj-mode { display: none; }
-  .chat-head.more-open .proj-mode { display: inline-flex; order: 3; }
   .chat-head.more-open .head-acts { display: flex; order: 4; flex: 1 1 100%; width: 100%; justify-content: flex-start; margin-left: 0; gap: 6px; }
   .chat-head.more-open .head-acts .sess-ctl { display: contents; }
-  .chat-head.more-open .sess-pill { flex: 1 1 100%; height: auto; min-height: 30px; flex-wrap: wrap; padding: 3px 8px; max-width: 100%; }
   .chat-head.more-open .head-acts .bt { display: inline; }
-  .chat-head.more-open .sess-pill { overflow-x: auto; scrollbar-width: none; }
 
   /* 消息：气泡占满可用宽度，长代码 / 表格在气泡内横向滚动 */
   .messages { padding: 12px 10px 8px; overflow-x: hidden; }

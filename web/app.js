@@ -2370,7 +2370,18 @@ function chRole(ch) { return ch === MAIN ? 'assistant' : (seqOf(ch)[1] ? 'crew' 
 // 这个对话下次新会话用哪家
 function chProvider(ch) { return effectiveExec(ch, chRole(ch)).cli; }
 function shortModel(x) { return String(x || '').replace(/^claude-/, '').replace(/-(\d+)-(\d+)(?:-\d{8})?$/, ' $1.$2').replace(/^\w/, (c) => c.toUpperCase()); }
-function sessCtl(ch, role, cam, buttons) {
+// 头部下面的常驻模型条（#66）：CLI / 模型 / 思考 / 速度等直接在条上改（change 事件走同一个 data-pref 接口），右边是上下文占比
+function ctxMeterHtml(cam) {
+  const live = cam && cam.alive && cam.context_pct != null;
+  if (!live) return `<span class="mb-ctx" title="会话没在运行，没有上下文数据"><span class="mb-l">上下文</span><span class="mb-v">—</span></span>`;
+  const p = cam.context_pct, lvl = ctxLvl(p);
+  return `<span class="mb-ctx ${lvl}" title="上下文已用 ${esc(pct(p))}（到 75% 会要求交接）${cam.model ? ` · ${esc(cam.model)}` : ''}"><span class="mb-l">上下文</span>`
+    + `<span class="mb-meter"><i class="${lvl}" style="width:${Math.min(100, Math.round(p * 100))}%"></i></span><span class="mb-v">${Math.round(p * 100)}%</span></span>`;
+}
+function modelBarHtml(ch, role, cam) {
+  return `<div class="mb-in">${sessModelPill(ch, role, cam)}${ctxMeterHtml(cam)}</div>`;
+}
+function sessModelPill(ch, role, cam) {
   const p = (state.prefs || {})[ch] || {};
   const eff = effectiveExec(ch, role);
   const opts = (list, cur, now, none) => `<option value="">${now ? esc(now) : none}</option>`
@@ -2382,11 +2393,7 @@ function sessCtl(ch, role, cam, buttons) {
   const defPr = (ex && presetById(ex.preset)) || rolePreset(role);
   const showCustom = eff.customized || (!p.preset && ex && !ex.preset && !execSame(eff, roleDefaultExec(role)));
   const full = `${eff.preset_name && !showCustom ? `预设：${eff.preset_name} · ` : ''}${PROV_CN[prov] || prov} · ${eff.model || nowModel || '默认模型'} · 思考 ${eff.effort || (cam && cam.effort) || '默认'}${['codex', 'claude'].includes(prov) ? ` · 速度 ${{fast: '快速', standard: '标准'}[eff.speed] || 'CLI 默认'}` : ''}`;
-  const prefsKey = `sess-prefs:${ch}`;
-  return `<div class="sess-ctl">
-    <details class="sess-prefs" data-dkey="${esc(prefsKey)}" ${detailsOpen(prefsKey)}>
-      <summary class="btn">${icon('gear', 15)}模型设置</summary>
-    <div class="sess-pill" title="${esc(full)}">
+  return `<div class="sess-pill" title="${esc(full)}">
       <label class="sel preset" title="模型池预设：选了自动填好其余几格；单独改任意一格后显示「自定义」">
         <select data-pref="preset" data-ch="${esc(ch)}">${presetSelectOpts(p.preset || '', defPr, showCustom)}</select></label>
       <span class="sp-sep">·</span>
@@ -2408,20 +2415,29 @@ ${esc(pl.label)} 模型${nowModel ? `（现在：${esc(nowModel)}）` : ''}。�
       <label class="sel" title="Claude Code 实验性 Code Mode（用 JavaScript 一次跑多个工具）。开了以后 Chrome 浏览器、computer use 用不了；只对新会话（新会话 / 交接）生效，恢复会话沿用原模式">
         <select data-pref="code" data-ch="${esc(ch)}">
           <option value="off" ${!eff.code ? 'selected' : ''}>Code 关</option><option value="on" ${eff.code ? 'selected' : ''}>Code 开</option></select></label>`}
-    </div>
-    </details>
+    </div>`;
+}
+function sessCtl(ch, role, cam, buttons) {
+  return `<div class="sess-ctl">
     <button class="btn ${detailOn ? 'on' : ''}" data-detail aria-pressed="${detailOn}" title="切换会话诊断：模型状态、工具参数、后台任务和待办">${icon('terminal', 15)}<span class="bt">会话诊断</span></button>
     ${buttons ? `<button class="btn" data-sess="handoff" title="交接：让它整理交接文档（handoff.md），然后在原窗格换新会话接着做" ${cam && cam.alive ? '' : 'disabled'}>${icon('swap', 15)}<span class="bt">交接</span></button>
       <button class="btn" data-sess="new-session" title="新会话：选择预设并新开一个会话，不带上一段对话、不读交接">${icon('sparkle', 15)}<span class="bt">新会话</span></button>` : ''}</div>`;
 }
-function headStatus(ch, k, extra = '', detail = '') {
+// 头部只留名字 + 一个状态小圆点：颜色表示在跑 / 待回复 / 空闲，悬停是原来状态行的文字
+function headDot(ch, k, detail = '') {
   const isLive = liveBusy(ch);
   const full = detail || (isLive ? liveText(ch) : ST[k]);
-  const active = live[ch];
-  const compact = isMobile() && isLive && !active.health && !(active.stalled_min >= STALL_HINT_MIN);
-  const txt = compact ? (active.text ? '正在回复' : '正在处理') : full;
-  const tone = detailTone(k, isLive);
-  return `<div class="s">${sdot(isLive ? liveKey(ch) : k)}<span class="st-t ${tone}" title="${esc(full)}">${esc(txt)}</span>${extra}</div>`;
+  return `<span class="head-dot ${detailTone(k, isLive)}" role="img" title="${esc(full)}" aria-label="${esc(full)}">${sdot(isLive ? liveKey(ch) : k)}</span>`;
+}
+// 头部下面的常驻模型条：每次重画 renderHead 时一起刷新；正在选模型 / 思考程度时不重画，免得下拉框被关掉
+function setModelBar(html) {
+  const bar = $('#modelBar');
+  if (!bar) return;
+  const focused = document.activeElement;
+  if (bar._html === html || (bar.contains(focused) && focused.tagName === 'SELECT' && focused.dataset.ch === current)) return;
+  bar.innerHTML = html;
+  bar._html = html;
+  bar.hidden = !html;
 }
 function renderProjectBoard(project) {
   let board = $('#projectBoard');
@@ -2429,7 +2445,7 @@ function renderProjectBoard(project) {
   if (!board) {
     board = document.createElement('details');
     board.id = 'projectBoard';
-    $('#chatHead').after(board);
+    ($('#modelBar') || $('#chatHead')).after(board);
   }
   if (board.dataset.film !== project.id) board.open = false;
   board.dataset.film = project.id;
@@ -2439,7 +2455,8 @@ function renderProjectBoard(project) {
   if (board._html !== html) { board.innerHTML = html; board._html = html; }
 }
 
-function renderHead() {
+function renderHead() { setModelBar(renderHeadInner() || ''); }
+function renderHeadInner() {
   renderProjectBoard(isFilmCh(current) ? filmOf(current) : null);
   const real = $('#chatHead');
   if (real.dataset.channel !== current) {
@@ -2469,34 +2486,33 @@ function renderHead() {
     const ak = needOf(inboxOf(null)) || camState(a, 'off');
     const aDet = formatStatusDetail(a?.detail || state.assistant_detail || '', a?.detail_since ?? state.assistant_detail_since, ak, MAIN);
     el.innerHTML = `${mashuAv('av')}
-      <div class="meta"><div class="t">麻薯 · 主脑</div>
-        ${headStatus(MAIN, ak, '<span class="sub">· 主对话 · 项目管理</span>', aDet)}</div>
+      <div class="meta"><div class="t"><span class="ht">麻薯 · 主脑</span>${headDot(MAIN, ak, aDet)}</div></div>
       <div class="head-acts" id="headActions">${sessCtl(MAIN, 'assistant', a, true)}</div>`;
     input.placeholder = '和麻薯说点什么…';
-    return;
+    return modelBarHtml(MAIN, 'assistant', a);
   }
   const [f, s] = seqOf(current);
-  if (!f) { el.innerHTML = '<div class="meta"><div class="t">频道不存在</div></div>'; return; }
+  if (!f) { el.innerHTML = '<div class="meta"><div class="t">频道不存在</div></div>'; return ''; }
   if (!s) {
     if (chBotId(current) && !botsOf(f).some((x) => x.id === chBotId(current))) {
       el.innerHTML = `<div class="meta"><div class="t"><a class="crumb" data-go="${MAIN}">麻薯</a><span class="crumb-sep">${icon('chev-r', 14)}</span>${esc(f.title)}</div><div class="s">这个 bot 已经被删除了，点左边的 bot 或项目回到对话。</div></div>`;
-      return;
+      return '';
     }
     const b = botOfCh(f, current), multi = botsOf(f).length > 1;
     const p = b.producer;
     const bk = brainStateBot(f, b);
     const fDet = formatStatusDetail(b.detail || p?.detail || '', b.detail_since ?? p?.detail_since, bk, b.channel, b.waits);
     el.innerHTML = `${mashuAv('av')}
-      <div class="meta"><div class="t"><a class="crumb" data-go="${MAIN}">麻薯</a><span class="crumb-sep">${icon('chev-r', 14)}</span>${esc(f.title)}${multi ? `<span class="crumb-sep">${icon('chev-r', 14)}</span>${esc(b.name)}${b.is_default ? '<span class="bot-tag">默认</span>' : ''}` : ''}</div>
-        ${headStatus(b.channel, bk, `<span class="sub">· ${multi ? 'bot' : '子脑'}</span><span class="path">${esc(b.scope_text || f.path)}</span>`, fDet)}</div>
+      <div class="meta"><div class="t"><span class="ht" title="${esc(f.title)}${multi ? ` · ${esc(b.name)}` : ''}${b.scope_text || f.path ? `\n${esc(b.scope_text || f.path)}` : ''}">${esc(f.title)}${multi ? ` · ${esc(b.name)}` : ''}</span>${headDot(b.channel, bk, fDet)}</div></div>
+      <div class="head-acts" id="headActions">
       <div class="seg proj-mode" role="tablist"><button class="${projMode[f.id] === 'wf' ? '' : 'active'}" data-projmode="chat">${icon('chat', 14)}对话</button><button class="${projMode[f.id] === 'wf' ? 'active' : ''}" data-projmode="wf">${icon('board', 14)}工作流</button></div>
-      <div class="head-acts" id="headActions">${sessCtl(b.channel, 'producer', p, true)}
+      ${sessCtl(b.channel, 'producer', p, true)}
       ${p ? `<button class="btn" data-cam="producer-off" data-film="${esc(f.id)}" data-bot="${esc(b.id)}" title="关掉${multi ? ' bot ' : '子脑'}会话，有事会自动叫醒">${icon('moon', 15)}<span class="bt">休息</span></button>` :
         `<button class="btn" data-cam="producer-call" data-film="${esc(f.id)}" data-bot="${esc(b.id)}" title="叫醒${multi ? ' bot' : '子脑'}">${icon('sun', 15)}<span class="bt">叫醒</span></button>`}
       <button class="btn" data-botedit="${esc(f.id)}" data-bot="${esc(b.id)}" title="改名、改负责范围和用途，或删除这个 bot">${icon('gear', 15)}<span class="bt">bot 设置</span></button>
       <button class="btn primary" data-pitch="${esc(f.id)}" data-bot="${esc(b.id)}" title="给这个${multi ? ' bot ' : '项目'}开新功能">${icon('plus', 15)}<span class="bt">新功能</span></button></div>`;
     input.placeholder = multi ? `给 ${b.name} 发消息…` : '给子脑发消息…';
-    return;
+    return modelBarHtml(b.channel, 'producer', p);
   }
   const c = s.crew;
   const ref = `${f.id}/${s.key}`;
@@ -2504,16 +2520,18 @@ function renderHead() {
   const k = seqStateKey(f, s);
   const sDet = formatStatusDetail(s.detail || '', s.detail_since, k, ref, s.waits, s.waited_by);
   el.innerHTML = `<div class="av seq-av" style="background:hsl(${hue(s.key)} 42% 58%)">${esc(who ? [...who][0] : String(s.num ?? '·'))}</div>
-    <div class="meta"><div class="t">${esc(seqLabel(f, s))} · ${esc(s.title)}</div>
-      ${headStatus(ref, k, `${s.stages.length > 1 && s.stage ? `<span class="sub">· 阶段 ${s.stage.id} ${esc(stageName(s.stage.id, s.stage_defs))} · ${esc(s.stage.status)}</span>${behaviorLinks(((s.stage_defs || [])[s.stage.id - 1] || {}).behavior, f.id)}` : ''}
+    <div class="meta"><div class="t"><span class="ht">${esc(seqLabel(f, s))} · ${esc(s.title)}</span>${headDot(ref, k, sDet)}${xferTag(s)}</div></div>
+    <div class="head-acts" id="headActions">
+    <div class="head-info">${s.stages.length > 1 && s.stage ? `<span class="sub">阶段 ${s.stage.id} ${esc(stageName(s.stage.id, s.stage_defs))} · ${esc(s.stage.status)}</span>${behaviorLinks(((s.stage_defs || [])[s.stage.id - 1] || {}).behavior, f.id)}` : ''}
       ${segBar(s)}
       ${s.stages.length > 1 && s.playbook && s.playbook.name ? `<span class="tag">工作流 ${esc(s.playbook.name)} v${esc(s.playbook.version)}</span>` : ''}
-      ${c ? `<span class="sub">${esc(roleName(c.crew_role))}「${esc(c.name)}」</span>` : ''}${botsOf(f).length > 1 ? `<span class="sub">· 归 ${esc((botsOf(f).find((x) => x.id === botOfSeq(f, s)) || defBot(f)).name)}</span>` : ''}${xferTag(s)}`, sDet)}</div>
-    <div class="head-acts" id="headActions">${sessCtl(ref, 'crew', c, false)}
+      ${c ? `<span class="sub">${esc(roleName(c.crew_role))}「${esc(c.name)}」</span>` : ''}${botsOf(f).length > 1 ? `<span class="sub">· 归 ${esc((botsOf(f).find((x) => x.id === botOfSeq(f, s)) || defBot(f)).name)}</span>` : ''}</div>
+    ${sessCtl(ref, 'crew', c, false)}
     ${botsOf(f).length > 1 && k !== 'archived' ? `<button class="btn" data-wxfer="${esc(ref)}" title="把这个 worker 转给本项目的另一个 bot：同一个会话接着干，之后通报和请示发给新 bot">${icon('swap', 14)}<span class="bt">转交给…</span></button>` : ''}
     ${k === 'archived' ? `<button class="btn" data-cam="unarchive" data-ref="${esc(ref)}" title="移回左栏列表">${icon('undo', 14)}<span class="bt">取消归档</span></button>` : `<button class="btn" data-cam="archive" data-ref="${esc(ref)}" title="收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 14)}<span class="bt">归档</span></button>`}
     <button class="btn" data-cam="retake" data-ref="${esc(ref)}" title="换一个新执行者重来">${icon('restart', 14)}<span class="bt">重启</span></button></div>`;
   input.placeholder = '给执行者发消息…';
+  return modelBarHtml(ref, 'crew', c);
 }
 
 // ---------- 消息 ----------
@@ -2826,7 +2844,7 @@ document.addEventListener('toggle', (ev) => {
   if (ev.target.open && ev.target.isConnected && ev.target.dataset?.processRef) loadChatProcess(ev.target);
 }, true);
 document.addEventListener('click', (ev) => {
-  const fold = ev.target.closest('.chat-fold > summary, .sess-prefs > summary')?.parentElement;
+  const fold = ev.target.closest('.chat-fold > summary')?.parentElement;
   if (!fold) return;
   // 原生 toggle 事件可能晚于下一次刷新，先记住这次点击的展开状态。
   if (fold.open) openDetails.delete(fold.dataset.dkey);
