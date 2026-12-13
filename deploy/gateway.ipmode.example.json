@@ -1,5 +1,5 @@
 {
-  "base_domain": "47.93.141.241",
+  "base_domain": "203.0.113.10",
   "route_by": "port",
   "public_scheme": "https",
   "public_port": 9443,
