@@ -1,6 +1,6 @@
 # 麻薯电脑管家工程法典
 
-> 子脑维护。最后更新 2026-12-12（星期六）。这个工程就是正在运行的麻薯系统本身，规则见 `.mashu/rules.md`（不重启服务、不动 `state/`、测试只用 `python3 -m unittest discover -s tests`）。
+> 子脑维护。最后更新 2026-12-13（星期日）。这个工程就是正在运行的麻薯系统本身，规则见 `.mashu/rules.md`（不重启服务、不动 `state/`、测试只用 `python3 -m unittest discover -s tests`）。
 ## 共同目标与验收
 
 **目标**：麻薯 agent team（麻薯 → bot → worker，见 `.mashu/drafts/account-brain-design.md`）。眼下的重点有两个：一是让多台设备、多个账号的 bot 能可靠地互相通信；二是让「完成」由系统核对，不靠 agent 自觉。
@@ -9,7 +9,7 @@
 
 已结束功能的分工记录在 `.mashu/codex-archive.md`，不再注入会话。
 
-> **main 冻结（2026-12-12 星期六 10:10 起，主脑定）：这批发布上线前，只合 #53 评审修复。其他功能做完先停在自己的 worktree 里，不要 land，也不要 mashu finish 触发合回；子脑也不再手动合回。上线后由子脑解除。**
+> main 冻结已解除（2026-12-13 星期日，子脑）：#53 评审修复已随 8d0c620 上线。其他功能按常规合回，合回前先 `git merge main`。
 
 ## 在跑功能的分工（2026-12-12）
 
@@ -25,9 +25,9 @@
 | #36、#37 补合回（12-02/12-03 做完却一直没合进 main） | 各自 worktree | 只把原提交（#36 e6a2b16、e9d17a7；#37 6b5c539）合上最新 main 并解冲突，不加新功能。冲突时 #38、#51、#54 已在 main 上的开工卡、`answer_report`、卡片渲染以 main 为准 | 原方案 |
 | #57 重叠提醒去噪（已开工） | worktree | `mashu/studio.py`：`scope_conflicts`、启动排队循环里发重叠消息的那几行、收尾后追加中提醒、`edit_guard` 写入提醒、tick 新增真冲突检查（只在 tick 调用列表加一行）；`mashu/worktrees.py` 加 merge-tree 封装；`tests/test_overlap_alert_denoise.py` | `.mashu/plans/overlap-alert-denoise.md` |
 | #58 工作区 bot（已开工） | worktree | `mashu/studio.py` 里 `role="producer"` 的调用点（先交清单给子脑看过再改）、新表迁移、地址解析里的 `bot:` 和 `dev:…/<bot>`、`cmd_bot`；`mashu/server.py` bot 接口；`mashu/prompts/producer.md` bot 身份段；`mashu/brain_memory.py`；`web/app.js`、`web/style.css` 侧栏 bot 层级和添加框；`gateway/app.py` 只改 `summarize_state`；`gateway/portal.py` `APP_*` | `.mashu/plans/workspace-bots.md` |
-| 本机 #12 重启按钮拦截（自迭代 #192+#200，等开工） | worktree | `mashu/studio.py`：新增 `pending_release_info`、`notify_release_requesters`；`release_runtime` 的 same 分支（web 入口）加拦截；发布成功收尾处加一行通知调用（不碰 #53 的重试段）；`/api/state` 的 runtime 字段；`mashu/server.py` `/api/restart-server` 409 分支；`web/app.js`、`web/style.css` 只改 `restartServer` 与侧栏重启按钮提示；`tests/test_restart_pending_guard.py`。不得违反 `.mashu/invariants.json` web-restart-same | `.mashu/plans/restart-pending-guard.md` |
-| 本机 #13 caesar-docs 漂移修复（自迭代 #194，等开工） | worktree | `mashu/skill_sync.py` 新增 `fix()`；`mashu/studio.py` 只改 `cmd_skills` 与 argparse 的 `docs-sync`/`skills sync --fix`；`mashu/selfiter.py` 只改漂移节与 5 天通知；`docs/references/commands.md`；`tests/test_docs_sync_fix.py` | `.mashu/plans/docs-drift-fix.md` |
-| 本机 #14 执行者进度心跳（自迭代 #197，等开工） | worktree | `mashu/studio.py`：新增 `crew_heartbeat_tick`，`_tick` 调用列表只加一行，默认配置加 `crew_heartbeat_minutes`；`mashu/prompts/crew.md` 一句；`tests/test_crew_progress_heartbeat.py`。不改 `idle_nudge_tick`、`progress_reply` | `.mashu/plans/crew-progress-heartbeat.md` |
+| 本机 #12 重启按钮拦截（自迭代 #192+#200，已开工） | worktree | `mashu/studio.py`：新增 `pending_release_info`、`notify_release_requesters`；`release_runtime` 的 same 分支（web 入口）加拦截；发布成功收尾处加一行通知调用（不碰 #53 的重试段）；`/api/state` 的 runtime 字段；`mashu/server.py` `/api/restart-server` 409 分支；`web/app.js`、`web/style.css` 只改 `restartServer` 与侧栏重启按钮提示；`tests/test_restart_pending_guard.py`。不得违反 `.mashu/invariants.json` web-restart-same | `.mashu/plans/restart-pending-guard.md` |
+| 本机 #13 caesar-docs 漂移修复（自迭代 #194，已开工） | 主目录 | `mashu/skill_sync.py` 新增 `fix()`；`mashu/studio.py` 只改 `cmd_skills` 与 argparse 的 `docs-sync`/`skills sync --fix`；`mashu/selfiter.py` 只改漂移节与 5 天通知；`docs/references/commands.md`；`tests/test_docs_sync_fix.py` | `.mashu/plans/docs-drift-fix.md` |
+| 本机 #14 执行者进度心跳（自迭代 #197，已开工） | 主目录 | `mashu/studio.py`：新增 `crew_heartbeat_tick`，`_tick` 调用列表只加一行，默认配置加 `crew_heartbeat_minutes`；`mashu/prompts/crew.md` 一句；`tests/test_crew_progress_heartbeat.py`。不改 `idle_nudge_tick`、`progress_reply` | `.mashu/plans/crew-progress-heartbeat.md` |
 
 **交叉点**
 - #58 ↔ #56：`gateway/portal.py` 里 #56 只加埋点，#58 改 Bots 段渲染；`web/app.js` 里 #56 只加埋点模块，#58 改侧栏。#58 ↔ #57：`studio.py` 启动排队循环里 #57 只改发重叠消息那几行，#58 改按 bot 拉起会话。#58 ↔ #55：互不相干（selfiter.py 归 #55）。地址解析 `resolve_address` 已在 main 上（#50），#58 只加分支。
