@@ -497,10 +497,10 @@ background:var(--card-2);border:1px solid var(--line);border-radius:6px;cursor:p
 .dev-grp-h .gh-off{flex:none;font-size:11px;font-weight:500;color:var(--faint)}
 .dev-grp-h b{margin-left:auto;font-weight:500;color:var(--faint);font-size:11.5px;font-variant-numeric:tabular-nums}
 .dev-grp.off .gh-t{color:var(--muted)}
-.dev-grp.dragging,.bot-card.dragging{opacity:.45}
-.dev-grp.drop-before,.bot-card.drop-before{box-shadow:0 -2px 0 0 var(--accent)}
-.dev-grp.drop-after,.bot-card.drop-after{box-shadow:0 2px 0 0 var(--accent)}
-.bot-head[draggable=true],.dev-grp-h[draggable=true]{cursor:grab}
+.dev-grp.dragging,.bot-card.dragging,[data-dkind=pin].dragging{opacity:.45}
+.dev-grp.drop-before,.bot-card.drop-before,[data-dkind=pin].drop-before{box-shadow:0 -2px 0 0 var(--accent)}
+.dev-grp.drop-after,.bot-card.drop-after,[data-dkind=pin].drop-after{box-shadow:0 2px 0 0 var(--accent)}
+.bot-head[draggable=true],.dev-grp-h[draggable=true],.main-row[draggable=true]{cursor:grab}
 .bot-card{margin:0 2px 7px;padding:3px;border:1px solid var(--line);border-radius:13px;background:var(--card);box-shadow:var(--shadow-card)}
 .bot-card:hover{border-color:var(--line-strong)}.bot-card.cur{border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
 .bot-head{position:relative;display:flex;flex-direction:column;gap:3px;padding:8px 8px 8px 6px;border-radius:10px;cursor:pointer}
@@ -534,12 +534,20 @@ background:color-mix(in srgb,var(--c,var(--accent)) 15%,var(--card));color:color
 cursor:pointer;white-space:nowrap}
 .add-bot:hover{border-color:var(--accent);color:var(--accent);border-style:solid}
 .bot-hide{flex:none;font-size:11px;line-height:17px;padding:0 6px;border:1px solid var(--line-strong);border-radius:6px;color:var(--muted);cursor:pointer;white-space:nowrap;opacity:0;transition:opacity .12s}
-.bot-head:hover .bot-hide,.bot-hide:focus-visible,.bot-card.is-hid .bot-hide{opacity:1}
+.bot-head:hover .bot-hide,.main-row:hover .bot-hide,.bot-hide:focus-visible,.bot-card.is-hid .bot-hide,.pin-gone .bot-hide{opacity:1}
 .bot-hide:hover{border-color:var(--accent);color:var(--accent)}
 /* 隐藏按钮悬停时才出现，浮在卡片右上角不占第一行的位置（名字不被挤成「Build…」）；触屏没有悬停，常显并回到行内 */
-.bot-head .bot-hide{position:absolute;right:8px;top:7px;background:var(--card)}
+.bot-acts{display:flex;flex:none;align-items:center;gap:4px}
+.bot-head .bot-acts{position:absolute;right:8px;top:7px}.bot-head .bot-hide{background:var(--card)}
 .bh-r{display:flex;flex:none;align-items:center;gap:6px;margin-left:auto}
-@media (hover:none){.bot-hide{opacity:1}.bot-head .bot-hide{position:static}}
+@media (hover:none){.bot-hide{opacity:1}.bot-head .bot-acts{position:static}}
+/* 置顶段（#70）：卡片同 Bots 段，名字后的设备名标签用灰底；离线变灰、失效是一行虚线框 */
+.bot-tag.dev-tag{background:var(--card-2);color:var(--muted)}
+.bot-card.pin-off{opacity:.6}.bot-card.pin-off .bot-head{cursor:pointer}
+.pin-all{padding:2px 8px 6px 26px;color:var(--faint)}
+.pin-gone{display:flex;align-items:center;gap:6px;margin:0 2px 7px;padding:7px 10px;border:1px dashed var(--line-strong);border-radius:13px;color:var(--faint);font-size:12.5px;min-width:0}
+.pin-gone .pg-t{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pin-gone .pg-st{flex:none;font-size:11px}
 .hid-sec .hid-need{margin-left:6px;padding:0 6px;border-radius:8px;background:var(--accent-soft);color:var(--accent);font-weight:600;letter-spacing:0}
 .hid-dev{padding:6px 8px 2px}.bot-card.is-hid{opacity:.88}
 .bot-tag{flex:none;font-size:10.5px;line-height:15px;padding:0 5px;margin-left:4px;border-radius:5px;background:var(--accent-soft);color:var(--accent);font-weight:500}
@@ -637,6 +645,7 @@ const OPEN_PJ = new Set(load('mg_tree_pj_open', []));        // 展开了 worker
 const GRP_CLOSED = new Set();                                 // 折叠的设备组（按网关用户名分键存，boot 里读）
 let ORDER = {devices: [], bots: {}}, DRAG = null;             // 侧栏排序（#63）：设备顺序 + 每台设备内 bot 频道顺序，按账号存在网关
 let HIDDEN = {}, HID_OPEN = false;                            // #65：被隐藏的 bot {设备名: [bot 频道…]}（按账号存在网关，和排序分开存分开写）；「已隐藏」栏是否展开
+let PINNED = [], PIN_LAST = {};                               // #70：置顶的 bot [{dev, ch}…]（有序，按账号存在网关）；置顶 bot 最后一次在线时的名字（设备离线 / bot 没了时照样画得出来，存本浏览器）
 const OPEN_DONE = new Set();                                  // 展开了「已完成」折叠的 bot
 // #48：设备筛选、麻薯用哪台设备、工作区段折叠。按网关用户名分键存，同一浏览器换账号不串（boot 里拿到用户后再读）
 let DEVF = null, MASHU = null, WS_OPEN = false, WS_ITEMS = new Set();
@@ -648,6 +657,8 @@ function loadUserPrefs() {
   GRP_CLOSED.clear(); load(ukey('mg_grp_closed'), []).forEach(x => GRP_CLOSED.add(x));
   ORDER = cleanOrder(load(ukey('mg_order'), null));
   HIDDEN = cleanHidden(load(ukey('mg_hidden'), null)); HID_OPEN = !!load(ukey('mg_hid_open'), false);
+  PINNED = cleanPinned(load(ukey('mg_pinned'), null));
+  const pl = load(ukey('mg_pin_last'), {}); PIN_LAST = pl && typeof pl === 'object' && !Array.isArray(pl) ? pl : {};
 }
 // 侧栏顺序：{devices: [设备名…], bots: {设备名: [bot 频道…]}}；坏数据一律当没排过
 function cleanOrder(o) {
@@ -663,9 +674,24 @@ function cleanHidden(o) {
   return out;
 }
 const isHidden = (d, ch) => !!(HIDDEN[d.name] && HIDDEN[d.name].includes(ch));
+// 置顶（#70）：[{dev: 设备名, ch: bot 频道}…]，顺序就是置顶段的顺序；坏项丢掉、重复的留第一个、最多 PIN_MAX 个（网关同样限制）
+const PIN_MAX = 50;
+const pinKey = (dev, ch) => dev + '\n' + ch;
+function cleanPinned(v) {
+  const out = [], seen = new Set();
+  for (const x of Array.isArray(v) ? v : []) {
+    if (!x || typeof x.dev !== 'string' || !x.dev || typeof x.ch !== 'string' || !x.ch) continue;
+    const k = pinKey(x.dev, x.ch);
+    if (!seen.has(k)) { seen.add(k); out.push({dev: x.dev, ch: x.ch}); }
+  }
+  return out.slice(0, PIN_MAX);
+}
+const pinsFromKeys = keys => keys.map(k => { const i = k.indexOf('\n'); return {dev: k.slice(0, i), ch: k.slice(i + 1)}; });
+const isPinned = (d, ch) => PINNED.some(x => x.dev === d.name && x.ch === ch);
 async function loadOrder() {
   try { const r = await api('/api/my/sidebar-order'); ORDER = cleanOrder(r); store(ukey('mg_order'), ORDER);
-    if (r && typeof r.hidden === 'object') { HIDDEN = cleanHidden(r.hidden); store(ukey('mg_hidden'), HIDDEN); } } catch (e) { /* 老网关没有这个接口：用本浏览器记的 */ }
+    if (r && typeof r.hidden === 'object') { HIDDEN = cleanHidden(r.hidden); store(ukey('mg_hidden'), HIDDEN); }
+    if (r && Array.isArray(r.pinned)) { PINNED = cleanPinned(r.pinned); store(ukey('mg_pinned'), PINNED); } } catch (e) { /* 老网关没有这个接口：用本浏览器记的 */ }
 }
 let orderSaving = null;
 function saveOrder() {
@@ -674,17 +700,36 @@ function saveOrder() {
   orderSaving = setTimeout(() => api('/api/my/sidebar-order', {devices: ORDER.devices, bots: ORDER.bots}).catch(e => toast('顺序没存到网关，只在这个浏览器里生效：' + e.message)), 300);
 }
 
+// 隐藏和置顶互斥（#70）：两个字段在同一个请求里一起写，不会出现一个写成了另一个没写
 let hiddenSaving = null;
 function saveHidden() {
-  store(ukey('mg_hidden'), HIDDEN);
+  store(ukey('mg_hidden'), HIDDEN); store(ukey('mg_pinned'), PINNED);
   clearTimeout(hiddenSaving);
-  hiddenSaving = setTimeout(() => api('/api/my/sidebar-order', {hidden: HIDDEN}).catch(e => toast('隐藏状态没存到网关，只在这个浏览器里生效：' + e.message)), 300);
+  hiddenSaving = setTimeout(() => api('/api/my/sidebar-order', {hidden: HIDDEN, pinned: PINNED}).catch(e => toast('隐藏 / 置顶没存到网关，只在这个浏览器里生效：' + e.message)), 300);
 }
+const unpin = (dev, ch) => { PINNED = PINNED.filter(x => !(x.dev === dev && x.ch === ch)); };
 function toggleHidden(dev, ch) {
   const a = HIDDEN[dev] || [], i = a.indexOf(ch);
-  if (i < 0) HIDDEN[dev] = [...a, ch]; else a.splice(i, 1);
+  if (i < 0) { HIDDEN[dev] = [...a, ch]; unpin(dev, ch); } else a.splice(i, 1);
   if (!(HIDDEN[dev] || []).length) delete HIDDEN[dev];
   saveHidden(); $('#list')._html = null; renderTree();
+}
+// 钉住加在置顶段末尾，并从隐藏里拿出来；取消置顶后回到 Bots 段（ORDER 没动，所以回到原来的位置）
+function togglePin(dev, ch) {
+  if (PINNED.some(x => x.dev === dev && x.ch === ch)) unpin(dev, ch);
+  else {
+    if (PINNED.length >= PIN_MAX) return toast(`最多置顶 ${PIN_MAX} 个 bot`);
+    PINNED.push({dev, ch});
+    const a = HIDDEN[dev];
+    if (a && a.includes(ch)) { a.splice(a.indexOf(ch), 1); if (!a.length) delete HIDDEN[dev]; }
+  }
+  saveHidden(); $('#list')._html = null; renderTree();
+}
+let pinSaving = null;
+function savePins() {          // 拖拽换序只写 pinned
+  store(ukey('mg_pinned'), PINNED);
+  clearTimeout(pinSaving);
+  pinSaving = setTimeout(() => api('/api/my/sidebar-order', {pinned: PINNED}).catch(e => toast('置顶顺序没存到网关，只在这个浏览器里生效：' + e.message)), 300);
 }
 
 function inFilter(k, f = FILTER) { const x = FILTERS.find(y => y[0] === f); return !x || !x[2] || x[2].includes(k); }
@@ -787,15 +832,20 @@ function seqHtml(d, p, s) {
     <div class="meta"><div class="t-line"><span class="t">${esc(s.title || s.key)}</span>${ctxChip(s.ctx)}${pill(k)}${badge(s.pending)}</div>
     <div class="st-detail ${det.text ? detailTone(k) : 'dim'}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div></div>`;
 }
-// 主脑行（Bots 段末尾的「主脑 · 设备名」，照麻薯侧栏的 mashu-box）
-function mainHtml(d, showTag) {
+// 置顶 / 取消置顶小按钮（#70），外观和交互同「隐藏」（悬停出现，触屏常显）
+function pinBtn(dev, ch, pinned, gone) {
+  return `<span class="bot-hide bot-pin" role="button" data-bpin="1" data-bdev="${esc(dev)}" data-bch2="${esc(ch)}" title="${
+    gone ? '从置顶里移除' : pinned ? '取消置顶，回到 Bots 里原来的位置' : '置顶到侧栏上方（跨设备、跨工作区，只影响你的侧栏）'}">${gone ? '移除' : pinned ? '取消置顶' : '置顶'}</span>`;
+}
+// 主脑行（Bots 段末尾的「主脑 · 设备名」，照麻薯侧栏的 mashu-box）；pin：画在置顶段（可拖、只有「取消置顶」）
+function mainHtml(d, showTag, pin) {
   const hid = isHidden(d, MAIN);
-  const hideBtn = `<span class="bot-hide" role="button" data-bhide="1" data-bdev="${esc(d.name)}" data-bch2="${MAIN}" title="${hid ? '取消隐藏，回到 Bots 里原来的位置' : '隐藏这台设备的主脑（只影响你的侧栏；有待处理的事照常提醒）'}">${hid ? '显示' : '隐藏'}</span>`;
+  const hideBtn = pin ? '' : `<span class="bot-hide" role="button" data-bhide="1" data-bdev="${esc(d.name)}" data-bch2="${MAIN}" title="${hid ? '取消隐藏，回到 Bots 里原来的位置' : '隐藏这台设备的主脑（只影响你的侧栏；有待处理的事照常提醒）'}">${hid ? '显示' : '隐藏'}</span>`;
   const a = d.assistant || {state: 'rest', pending: 0}, det = compactDetail(a.detail, a.detail_since, a.state);
   const err = d.status === 'error' ? `取不到状态：${d.error || ''}（仍可打开）` : '';
-  return `<div class="mashu-box"><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(devName(d) + ' 的主脑' + (det.full ? '\n' + det.full : ''))}">
+  return `<div class="mashu-box"${pin ? ` data-dkind="pin" data-dev="${esc(d.name)}" data-bch="${MAIN}"` : ''}><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}"${pin && !showTag ? ' draggable="true"' : ''} data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(devName(d) + ' 的主脑' + (det.full ? '\n' + det.full : ''))}">
     <span class="av">${esc(Array.from(devName(d))[0] || '麻')}</span>
-    <div class="meta"><div class="t-line"><span class="t">主脑 · ${esc(devName(d))}</span>${shareTag(d)}${hid && showTag ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${ctxChip(a.ctx)}${hideBtn}</div>
+    <div class="meta"><div class="t-line"><span class="t">主脑 · ${esc(devName(d))}</span>${shareTag(d)}${hid && showTag ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${ctxChip(a.ctx)}<span class="bot-acts">${pinBtn(d.name, MAIN, pin)}${hideBtn}</span></div>
     <div class="st-line ${err ? 'bad' : detailTone(a.state)}">${sdot(err ? 'apierr' : a.state)}<span class="st-t">${esc(err || det.text || ST[a.state] || '')}</span>${!err && det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div>
     ${badge(a.pending)}</div></div>`;
 }
@@ -850,7 +900,8 @@ function pjKey(d, ch) {
   return d.name + '|' + pid0;
 }
 // bot 卡：头（方形头像 + 项目名 · 设备名 + 状态 + 待处理）+ 状态说明 + worker 数；展开是它的 worker
-function botHtml(d, p, b, seqs, showing, fixed) {
+// kind：bot = Bots 段（可拖）、hbot =「已隐藏」栏（不可拖）、pin = 置顶段（可拖，名字后带设备名，第二行带工作区名，只有「取消置顶」）
+function botHtml(d, p, b, seqs, showing, kind = 'bot') {
   const multi = projBots(p).length > 1;
   const all = botSessions(p, b), pk = d.name + '|' + b.channel, k = b.state, det = compactDetail(b.detail, b.detail_since, k);
   const open = seqs.length > 0 && (showing || OPEN_PJ.has(pk));
@@ -859,12 +910,12 @@ function botHtml(d, p, b, seqs, showing, fixed) {
     ? (SEL.ch === b.channel || all.some(s => SEL.ch === p.id + '/' + s.key))
     : (SEL.ch === p.id || SEL.ch.startsWith(p.id + '/'))));
   const caret = seqs.length && !showing ? `<span class="caret ${open ? 'open' : ''}" data-pj="${esc(pk)}" title="${open ? '收起' : '展开'} worker">▶</span>` : '<span class="caret"></span>';
-  const label = multi ? b.name : p.title, hid = isHidden(d, b.channel);
-  const hideBtn = `<span class="bot-hide" role="button" data-bhide="1" data-bdev="${esc(d.name)}" data-bch2="${esc(b.channel)}" title="${hid ? '取消隐藏，回到 Bots 里原来的位置' : '隐藏这个 bot（只影响你的侧栏；有待处理的事照常提醒）'}">${hid ? '显示' : '隐藏'}</span>`;
-  let h = `<div class="bot-card ${inBot ? 'cur' : ''} ${open ? 'open' : ''}${hid ? ' is-hid' : ''}" data-dkind="${fixed ? 'hbot' : 'bot'}" data-dev="${esc(d.name)}" data-bch="${esc(b.channel)}">
-    <div class="bot-head ${isSel(d, b.channel) ? 'active' : ''}"${showing || fixed ? '' : ' draggable="true"'} data-dev="${esc(d.name)}" data-ch="${esc(b.channel)}" title="${esc(`${label}${multi ? ' · ' + p.title : ''} · ${devName(d)} 的 bot${multi ? '' : '（子脑）'}${det.full ? '\n' + det.full : ''}`)}">
+  const label = multi ? b.name : p.title, pin = kind === 'pin', hid = !pin && isHidden(d, b.channel);
+  const hideBtn = pin ? '' : `<span class="bot-hide" role="button" data-bhide="1" data-bdev="${esc(d.name)}" data-bch2="${esc(b.channel)}" title="${hid ? '取消隐藏，回到 Bots 里原来的位置' : '隐藏这个 bot（只影响你的侧栏；有待处理的事照常提醒）'}">${hid ? '显示' : '隐藏'}</span>`;
+  let h = `<div class="bot-card ${inBot ? 'cur' : ''} ${open ? 'open' : ''}${hid ? ' is-hid' : ''}" data-dkind="${kind}" data-dev="${esc(d.name)}" data-bch="${esc(b.channel)}">
+    <div class="bot-head ${isSel(d, b.channel) ? 'active' : ''}"${showing || kind === 'hbot' ? '' : ' draggable="true"'} data-dev="${esc(d.name)}" data-ch="${esc(b.channel)}" title="${esc(`${label}${multi ? ' · ' + p.title : ''} · ${devName(d)} 的 bot${multi ? '' : '（子脑）'}${det.full ? '\n' + det.full : ''}`)}">
     <div class="bh-top">${caret}<span class="bav st-${esc(k)}">${esc(Array.from(label || p.id)[0] || 'b')}${sdot(k)}</span>
-      <span class="bt">${esc(label)}</span>${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${hid && showing ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${badge(b.pending)}${pill(k)}${hideBtn}</div>
+      <span class="bt">${esc(label)}</span>${pin ? `<span class="bot-tag dev-tag">${esc(devName(d))}</span>` : ''}${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${hid && showing ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${badge(b.pending)}${pill(k)}<span class="bot-acts">${pinBtn(d.name, b.channel, pin)}${hideBtn}</span></div>
     <div class="bh-sub"><span class="bd">${esc(multi ? p.title : '')}</span>${shareTag(d)}<span class="bh-r">${ctxChip(b.ctx)}<span class="wk">${all.length ? `${all.length} worker${nRun ? ` · ${nRun} 在跑` : ''}` : '没有 worker'}</span></span></div>
     ${det.text ? `<div class="bh-detail ${detailTone(k)}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div>` : ''}</div>`;
   if (open) {
@@ -878,6 +929,14 @@ function botHtml(d, p, b, seqs, showing, fixed) {
 
 // Bots 段（#63）：按设备分组。组 = 一台设备：组标题（设备名 + bot 数 + 状态点，可折叠、可拖）+ 组内这台设备的 bot（可拖）+ 主脑（非麻薯那台，排组尾）。
 // 默认顺序：在线在前、有待处理的在前；用户拖过之后按用户存在网关的顺序（新 bot / 新设备排末尾）
+// 一个 bot 在当前状态筛选 / 搜索下的命中（Bots 段和置顶段共用）：mine = 它名下全部 worker，seqs = 命中的 worker（按状态排），selfHit = bot 自己命中
+// 状态胶囊作用在 worker 上；「需要我」也算 bot 自己的待处理（bot 等你回）
+function botMatch(p, b, mm) {
+  const mine = botSessions(p, b);
+  const seqs = mine.filter(s => inFilter(s.state) && hitSeq(mm, p, s)).sort((x, y) => (ST_RANK[x.state] ?? 9) - (ST_RANK[y.state] ?? 9));
+  const selfHit = (!FILTER || (FILTER === 'need' && inFilter(b.state))) && (!mm || (mm.num == null && hitText(mm, p.title, p.id, b.name)));
+  return {mine, seqs, selfHit};
+}
 function orderIdx(list, key) { const i = list.indexOf(key); return i < 0 ? 1e9 : i; }
 function devGroupHtml(g, showing) {
   const d = g.d, off = d.status === 'offline', closed = !showing && GRP_CLOSED.has(d.name);
@@ -886,14 +945,15 @@ function devGroupHtml(g, showing) {
   let h = `<div class="dev-grp ${off ? 'off' : ''}" data-dkind="grp" data-gdev="${esc(d.name)}">
     <div class="dev-grp-h" ${showing ? '' : `draggable="true" data-gtoggle="${esc(d.name)}" role="button" aria-expanded="${!closed}"`} title="${esc(devName(d) + (off ? ' · ' + offlineText(d) : '') + (showing ? '' : '\n点击折叠 / 展开，拖动调整顺序'))}">
     ${showing ? '' : `<span class="car ${closed ? '' : 'open'}">▶</span>`}${dot}<span class="gh-t">${esc(devName(d))}</span>${shareTag(d)}${sub}${g.total > g.items.length ? `<b title="显示 ${g.items.length} 个，另有 ${g.total - g.items.length} 个已隐藏">${g.items.length}/${g.total}</b>` : `<b>${g.items.length}</b>`}</div>`;
-  if (!closed) h += g.items.map(x => botHtml(x.d, x.p, x.b, x.seqs, showing)).join('') + g.rows.join('');
+  if (!closed) h += (!showing && g.pinned && !g.total ? '<div class="dv-sub pin-all">已全部置顶</div>' : '')
+    + g.items.map(x => botHtml(x.d, x.p, x.b, x.seqs, showing)).join('') + g.rows.join('');
   return h + '</div>';
 }
 function botsHtml(m) {
   const showing = !!(m || FILTER), md = mashuDev(), groups = [], hidItems = [];
   DEVS.filter(inScope).forEach((d, di) => {
     const devHit = hitDev(m, d), mm = devHit ? null : m;
-    const g = {d, di, items: [], rows: [], rank: 2, total: 0};
+    const g = {d, di, items: [], rows: [], rank: 2, total: 0, pinned: 0};
     if (d.status === 'offline') {
       if (FILTER || (m && !devHit)) return;
       g.rows.push(`<div class="row off-dev ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(d.url || '')}">
@@ -901,7 +961,7 @@ function botsHtml(m) {
       groups.push(g);
       return;
     }
-    if (d !== md) {         // 麻薯那台的主脑已经置顶；其他设备的主脑列在组尾，保证还能点进去
+    if (d !== md && !isPinned(d, MAIN)) {         // 麻薯那台的主脑已经在最上面；其他设备的主脑列在组尾，保证还能点进去（钉进置顶段的只在置顶段出现）
       const a = d.assistant || {state: 'rest'};
       const byState = !FILTER || (FILTER === 'need' && inFilter(a.state));
       if (!showing && isHidden(d, MAIN)) hidItems.push({d, main: true});          // 被藏的主脑也进「已隐藏」栏
@@ -909,11 +969,8 @@ function botsHtml(m) {
     }
     for (const p of d.projects || []) {
       for (const b of projBots(p)) {
-        const mine = botSessions(p, b);
-        const seqs = mine.filter(s => inFilter(s.state) && hitSeq(mm, p, s))
-          .sort((x, y) => (ST_RANK[x.state] ?? 9) - (ST_RANK[y.state] ?? 9));
-        // 状态胶囊作用在 worker 上；「需要我」也算 bot 自己的待处理（bot 等你回）
-        const selfHit = (!FILTER || (FILTER === 'need' && inFilter(b.state))) && (!mm || (mm.num == null && hitText(mm, p.title, p.id, b.name)));
+        if (isPinned(d, b.channel)) { g.pinned++; continue; }      // #70：置顶的 bot 只在置顶段出现
+        const {mine, seqs, selfHit} = botMatch(p, b, mm);
         if (showing && !seqs.length && !selfHit) continue;
         g.total++;
         // 搜索 / 筛选时被藏的 bot 照常列出（卡上标「已隐藏」），「需要我」里也不会漏；平时收进底部「已隐藏」栏
@@ -939,6 +996,62 @@ function botsHtml(m) {
   return `<div class="sec-h">Bots<b>${n}</b></div>` + body + hiddenSecHtml(hidItems);
 }
 
+// 置顶段（#70）：麻薯卡和 Bots 段之间，任意设备、任意工作区的 bot 按 PINNED 的顺序排，可拖拽换序、可展开 worker。
+// 设备筛选不管这一段（它就是用来跨设备盯的）；状态筛选 / 搜索和 Bots 段同一套规则。没有置顶的 bot 时整段不画
+function findPin(x) {
+  const d = DEVS.find(y => y.name === x.dev);
+  if (!d) return {};
+  if (x.ch === MAIN) return {d, main: true};
+  for (const p of d.projects || []) for (const b of projBots(p)) if (b.channel === x.ch) return {d, p, b};
+  return {d};
+}
+const pinLabel = f => f.main ? '主脑 · ' + devName(f.d) : (projBots(f.p).length > 1 ? f.b.name : f.p.title);
+// 设备在线时记下置顶 bot 的名字和工作区，离线 / 失效时照样显示（只存本浏览器）
+function rememberPins() {
+  const next = {};
+  for (const x of PINNED) {
+    const k = pinKey(x.dev, x.ch), f = findPin(x);
+    next[k] = f.d && f.d.status === 'ok' && (f.main || f.b) ? {name: pinLabel(f), proj: f.main || projBots(f.p).length < 2 ? '' : f.p.title, dname: devName(f.d)} : PIN_LAST[k];
+    if (!next[k]) delete next[k];
+  }
+  if (JSON.stringify(next) !== JSON.stringify(PIN_LAST)) { PIN_LAST = next; store(ukey('mg_pin_last'), PIN_LAST); }
+}
+// 设备离线 / 取不到状态：灰卡，留最后一次的名字，标「离线」，点开和 Bots 段的离线设备一样；bot 已经没了（删了或设备被移除）：一行灰的「已失效」+「移除」
+function pinStaleHtml(x, d) {
+  const last = PIN_LAST[pinKey(x.dev, x.ch)] || {}, name = last.name || x.ch, dn = d ? devName(d) : (last.dname || x.dev);
+  const attrs = `data-dkind="pin" data-dev="${esc(x.dev)}" data-bch="${esc(x.ch)}"`;
+  if (d && d.status !== 'ok') {
+    const why = d.status === 'offline' ? offlineText(d) : `取不到状态：${d.error || ''}`;
+    return `<div class="bot-card pin-off" ${attrs}><div class="bot-head ${isSel(d, x.ch) ? 'active' : ''}" draggable="true" data-dev="${esc(x.dev)}" data-ch="${esc(x.ch)}" title="${esc(name + ' · ' + dn + '\n' + why)}">
+    <div class="bh-top"><span class="caret"></span><span class="bav st-off">${esc(Array.from(name)[0] || 'b')}${sdot('off')}</span>
+      <span class="bt">${esc(name)}</span><span class="bot-tag dev-tag">${esc(dn)}</span><span class="pill st-off">${d.status === 'offline' ? '离线' : '出错'}</span><span class="bot-acts">${pinBtn(x.dev, x.ch, true)}</span></div>
+    <div class="bh-sub"><span class="bd">${esc(last.proj || '')}</span></div>
+    <div class="bh-detail"><span class="st-dt">${esc(why)}</span></div></div></div>`;
+  }
+  return `<div class="pin-gone" ${attrs} title="${esc(name + ' · ' + dn + '：这个 bot 已经不在了（被删除，或设备被移除）')}"><span class="pg-t">${esc(name)}</span><span class="bot-tag dev-tag">${esc(dn)}</span><span class="pg-st">已失效</span>${pinBtn(x.dev, x.ch, true, true)}</div>`;
+}
+function pinnedHtml(m) {
+  if (!PINNED.length) return '';
+  const showing = !!(m || FILTER), md = mashuDev(), out = [];
+  for (const x of PINNED) {
+    const f = findPin(x), d = f.d;
+    if (f.main && d === md) continue;                     // 麻薯那台的主脑本来就在最上面
+    if (!d || d.status !== 'ok' || !(f.main || f.b)) { if (!showing) out.push(pinStaleHtml(x, d)); continue; }
+    const mm = hitDev(m, d) ? null : m;
+    if (f.main) {
+      const a = d.assistant || {state: 'rest'};
+      if (showing && !((!FILTER || (FILTER === 'need' && inFilter(a.state))) && (!mm || hitText(mm, '主脑', '麻薯')))) continue;
+      out.push(mainHtml(d, showing, true));
+      continue;
+    }
+    const r = botMatch(f.p, f.b, mm);
+    if (showing && !r.seqs.length && !r.selfHit) continue;
+    out.push(botHtml(d, f.p, f.b, r.seqs, showing, 'pin'));
+  }
+  if (!out.length) return '';
+  return `<div class="sec-h pin-sec" data-pin-sec>置顶<b>${out.length}</b></div>` + out.join('');
+}
+
 // 「已隐藏」栏（#65）：Bots 段最底部，默认收起；标题带待处理件数（bot 自己等你回 + 它的 worker 里「需要我」的），展开后按设备列出，每张卡有「显示」
 function hiddenSecHtml(items) {
   if (!items.length) return '';
@@ -951,7 +1064,7 @@ function hiddenSecHtml(items) {
   items.forEach(x => { if (!byDev.has(x.d.name)) byDev.set(x.d.name, []); byDev.get(x.d.name).push(x); });
   for (const [, xs] of byDev) {
     h += `<div class="dv-sub hid-dev">${esc(devName(xs[0].d))}</div>`;
-    h += xs.map(x => x.main ? mainHtml(x.d, false) : botHtml(x.d, x.p, x.b, x.mine.slice().sort((a, c) => (ST_RANK[a.state] ?? 9) - (ST_RANK[c.state] ?? 9)), false, true)).join('');
+    h += xs.map(x => x.main ? mainHtml(x.d, false) : botHtml(x.d, x.p, x.b, x.mine.slice().sort((a, c) => (ST_RANK[a.state] ?? 9) - (ST_RANK[c.state] ?? 9)), false, 'hbot')).join('');
   }
   return h;
 }
@@ -989,7 +1102,7 @@ function listHtml() {
       : '你现在是访客，请把用户名告诉设备主人，请 TA 把麻薯分享给你。'}</div>`;
   }
   const m = matcher(Q);
-  return mashuHtml() + botsHtml(m) + wsHtml(m)
+  return mashuHtml() + pinnedHtml(m) + botsHtml(m) + wsHtml(m)
     + `<div class="foot">每 10 秒刷新状态。<a href="/?tab=mydev">管理设备、分享和访客链接</a></div>`;
 }
 
@@ -1171,7 +1284,7 @@ async function refresh() {
   try {
     const r = await api('/api/overview');
     const prev = Object.fromEntries(DEVS.map(d => [d.name, d.status]));
-    DEVS = r.devices;
+    DEVS = r.devices; rememberPins();
     for (const d of DEVS) {
       if (prev[d.name] === 'offline' && d.status !== 'offline' && FRAMES[d.name]) reloadDevice(d.name);   // 断线重连后重新进入
     }
@@ -1204,7 +1317,7 @@ async function boot() {
 // 拖拽排序（#63）：HTML5 拖放。组内拖 bot、拖设备组；bot 不能拖进别的设备组。搜索 / 筛选时没有 draggable 属性，手机（触屏）不触发 dragstart，也就不提供
 function dragTarget(ev) {
   if (!DRAG) return null;
-  const sel = DRAG.kind === 'bot' ? '.bot-card[data-dkind="bot"]' : '.dev-grp[data-dkind="grp"]';
+  const sel = DRAG.kind === 'bot' ? '.bot-card[data-dkind="bot"]' : DRAG.kind === 'pin' ? '[data-dkind="pin"]' : '.dev-grp[data-dkind="grp"]';
   const t = ev.target instanceof Element ? ev.target.closest(sel) : null;
   if (!t || t === DRAG.el || (DRAG.kind === 'bot' && t.dataset.dev !== DRAG.dev)) return null;
   const r = t.getBoundingClientRect();
@@ -1218,7 +1331,10 @@ function moveOrder(cur, dragged, target, after, old) {
   out.splice(at + (after ? 1 : 0), 0, dragged);
   return out.concat((old || []).filter(x => !out.includes(x)));
 }
+// 置顶段（#70）用「设备名\n频道」当键：不同设备可能有同名频道
+const dragId = el => el.dataset.dkind === 'pin' ? pinKey(el.dataset.dev, el.dataset.bch) : el.dataset.dkind === 'bot' ? el.dataset.bch : el.dataset.gdev;
 function dropOrder(kind, dev, dragged, target, after) {
+  if (kind === 'pin') return moveOrder([...document.querySelectorAll('[data-dkind="pin"]')].map(dragId), dragged, target, after, PINNED.map(x => pinKey(x.dev, x.ch)));
   const sel = kind === 'bot' ? '.bot-card[data-dkind="bot"]' : '.dev-grp[data-dkind="grp"]';
   const att = kind === 'bot' ? 'bch' : 'gdev';
   const cur = [...document.querySelectorAll(sel)].filter(e => kind === 'grp' || e.dataset.dev === dev).map(e => e.dataset[att]);
@@ -1229,8 +1345,8 @@ function initDrag(tree) {
     const h = ev.target instanceof Element ? ev.target.closest('[draggable="true"]') : null;       // 只有 bot 头和组标题能起手，worker 行、主脑行不算
     const el = h && h.closest('[data-dkind]');
     if (!el) return;
-    const bot = el.dataset.dkind === 'bot';
-    DRAG = {kind: el.dataset.dkind, el, dev: bot ? el.dataset.dev : '', id: bot ? el.dataset.bch : el.dataset.gdev};
+    const bot = el.dataset.dkind === 'bot';            // 置顶段的卡（pin）可以跨设备排，不记 dev
+    DRAG = {kind: el.dataset.dkind, el, dev: bot ? el.dataset.dev : '', id: dragId(el)};
     ev.dataTransfer.effectAllowed = 'move';
     try { ev.dataTransfer.setData('text/plain', DRAG.id); } catch (e) {}
     ev.stopPropagation();
@@ -1248,8 +1364,9 @@ function initDrag(tree) {
     if (!t) return;
     ev.preventDefault();
     const kind = DRAG.kind, dev = DRAG.dev;
-    const next = dropOrder(kind, dev, DRAG.id, kind === 'bot' ? t.el.dataset.bch : t.el.dataset.gdev, t.after);
+    const next = dropOrder(kind, dev, DRAG.id, dragId(t.el), t.after);
     if (!next) return;
+    if (kind === 'pin') { PINNED = pinsFromKeys(next); return savePins(); }
     if (kind === 'bot') ORDER.bots[dev] = next; else ORDER.devices = next;
     saveOrder();
   });
@@ -1288,6 +1405,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (el && el.open) OPEN_DONE.add(k); else OPEN_DONE.delete(k); $('#list')._html = null; }, 0);
       return;
     }
+    const bp = ev.target.closest('[data-bpin]');
+    if (bp) { ev.stopPropagation(); return togglePin(bp.dataset.bdev, bp.dataset.bch2); }
     const bh = ev.target.closest('[data-bhide]');
     if (bh) { ev.stopPropagation(); return toggleHidden(bh.dataset.bdev, bh.dataset.bch2); }
     if (ev.target.closest('[data-hid-sec]')) { HID_OPEN = !HID_OPEN; store(ukey('mg_hid_open'), HID_OPEN); return renderTree(); }

@@ -455,7 +455,7 @@ class Gateway:
         route('POST', r'/auth/guest/redeem', self.api_guest_redeem)
         route('GET', r'/api/devices', self.api_devices)
         route('GET', r'/api/overview', self.api_overview)
-        route('GET', r'/api/my/sidebar-order', self.api_sidebar_order)               # #63：侧栏 Bots 的设备顺序 / 组内 bot 顺序；#65：被隐藏的 bot（按账号存，POST 按字段合并）
+        route('GET', r'/api/my/sidebar-order', self.api_sidebar_order)               # #63：侧栏 Bots 的设备顺序 / 组内 bot 顺序；#65：被隐藏的 bot；#70：置顶的 bot（按账号存，POST 按字段合并）
         route('POST', r'/api/my/sidebar-order', self.api_sidebar_order_set)
         route('POST', r'/api/devices/([a-z0-9-]+)/open', self.api_device_open)
         route('GET', r'/api/admin/users', self.api_users)
@@ -740,7 +740,27 @@ class Gateway:
     async def api_sidebar_order(self, req):
         s, u = self.require(req)
         d = self.store.sidebar_order(u['id'])
-        return json_response({'devices': d.get('devices') or [], 'bots': d.get('bots') or {}, 'hidden': d.get('hidden') or {}})
+        return json_response({'devices': d.get('devices') or [], 'bots': d.get('bots') or {}, 'hidden': d.get('hidden') or {},
+                              'pinned': d.get('pinned') or []})
+
+    PIN_MAX = 50
+
+    @classmethod
+    def _pin_list(cls, v):
+        """#70 置顶：有序的 [{dev: 设备名, ch: bot 频道}…]，按 (dev, ch) 去重，最多 PIN_MAX 项（超出 400，不悄悄截断）。"""
+        if not isinstance(v, list) or len(v) > cls.PIN_MAX:
+            raise HTTPError(400, f'pinned 需要是最多 {cls.PIN_MAX} 项的数组')
+        out, seen = [], set()
+        for x in v:
+            if not isinstance(x, dict):
+                raise HTTPError(400, 'pinned 每项需要是 {dev, ch} 对象')
+            dev, ch = x.get('dev'), x.get('ch')
+            if not isinstance(dev, str) or not dev or len(dev) > 64 or not isinstance(ch, str) or not ch or len(ch) > 200:
+                raise HTTPError(400, 'pinned 里的设备名或 bot 频道不对')
+            if (dev, ch) not in seen:
+                seen.add((dev, ch))
+                out.append({'dev': dev, 'ch': ch})
+        return out
 
     @classmethod
     def _dev_lists(cls, v, what):
@@ -754,8 +774,8 @@ class Gateway:
         return clean
 
     async def api_sidebar_order_set(self, req):
-        """只能写自己账号的侧栏偏好：设备名顺序 devices、每台设备内 bot 频道顺序 bots、被隐藏的 bot hidden（#65）。
-        按字段合并：请求里带了哪个字段就只覆盖哪个，没带的保持原样（只改排序不清隐藏，只改隐藏不清排序）；不看设备权限（只是显示偏好，不泄露什么）。"""
+        """只能写自己账号的侧栏偏好：设备名顺序 devices、每台设备内 bot 频道顺序 bots、被隐藏的 bot hidden（#65）、置顶的 bot pinned（#70）。
+        置顶和隐藏互斥由前端保证（同一个请求里一起写两个字段）。按字段合并：请求里带了哪个字段就只覆盖哪个，没带的保持原样（只改排序不清隐藏，只改隐藏不清排序）；不看设备权限（只是显示偏好，不泄露什么）。"""
         s, u = self.require(req)
         body = req.json()
         if not isinstance(body, dict):
@@ -767,6 +787,8 @@ class Gateway:
             upd['bots'] = self._dev_lists(body['bots'], 'bots')
         if 'hidden' in body:
             upd['hidden'] = self._dev_lists(body['hidden'], 'hidden')
+        if 'pinned' in body:
+            upd['pinned'] = self._pin_list(body['pinned'])
         cur = self.store.sidebar_order(u['id'])
         cur.update(upd)
         self.store.set_sidebar_order(u['id'], cur)
