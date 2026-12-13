@@ -4,7 +4,7 @@ km_type: reference
 domain: mashu
 status: active
 owner: mashu
-last_verified: 2026-12-13
+last_verified: 2026-11-30
 source_of_truth:
   - mashu/prompts/producer.md
 validated_by:

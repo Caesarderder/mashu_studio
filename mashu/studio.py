@@ -14148,7 +14148,8 @@ def preset_quick_reference():
         return f'{week_text} · {status}'
 
     extra = f'，其余 {len(presets) - 14} 个见 mashu preset list' if len(presets) > 14 else ''
-    lines = [f'【预设速查】额度阈值 {threshold:g}%（任一已知窗口）{extra}']
+    lines = ['【预设速查】派工时按任务和适用场景选 --preset，用 --preset-why 说明理由。'
+             f'已知额度达 {threshold:g}%（任一窗口）时优先考虑适合的另一家{extra}。']
     for p in presets[:14]:
         name = ' '.join(p['name'].split())
         model = ' '.join(p['model'].split()) or '默认模型'
