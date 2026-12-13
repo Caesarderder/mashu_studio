@@ -68,7 +68,7 @@ class FootRotatorTest(unittest.TestCase):
         code = APP_SCRIPT[APP_SCRIPT.index('const FOOT_CLIS'):APP_SCRIPT.index('function scheduleFoot(')]
         script = """
 const assert = require('node:assert/strict');
-const matchMedia = () => ({}), load = (k, d) => d;
+const load = (k, d) => d;
 const esc = String, ago = String, live = d => d.status === 'ok', devName = d => d.name;
 const devF = () => null, mashuDev = () => DEVS[0];
 const now = 1796170000;

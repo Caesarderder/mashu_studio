@@ -1149,9 +1149,8 @@ function renderTree() {
 }
 
 const FOOT_CLIS = [['claude', 'Claude'], ['codex', 'Codex']];
-const FOOT_MOTION = matchMedia('(prefers-reduced-motion: reduce)');
 let QUOTA_FOLD = !!load('mg_quota_fold', true);
-let quotaChoice = '', footCli = 'claude', footPinned = '', footTimer = null;
+let quotaChoice = '', footCli = 'claude', footPinned = '', footTimer = null, footMotion;
 const ownRunningDevices = () => DEVS.filter(d => d.mine && live(d));
 const cliCount = (d, cli) => d.running_by_cli?.[cli] ?? 0;
 
@@ -1221,7 +1220,7 @@ function scheduleFoot() {
   clearTimeout(footTimer);
   footTimer = null;
   const bar = $('#quota');
-  if (bar.hidden || !QUOTA_FOLD || footPinned || FOOT_MOTION.matches || document.hidden ||
+  if (bar.hidden || !QUOTA_FOLD || footPinned || footMotion.matches || document.hidden ||
       bar.matches(':hover') || $('[data-qfold]').matches(':focus-visible')) return;
   footTimer = setTimeout(() => {
     footCli = footCli === 'claude' ? 'codex' : 'claude';
@@ -1267,6 +1266,7 @@ function foldQuota() {
 }
 function initFoot() {
   const bar = $('#quota'), toggle = $('[data-qfold]', bar);
+  footMotion = matchMedia('(prefers-reduced-motion: reduce)');
   toggle.addEventListener('click', foldQuota);
   $('#quota-device').addEventListener('change', ev => { quotaChoice = ev.target.value; renderFoot(); });
   bar.addEventListener('pointerenter', scheduleFoot);
@@ -1276,7 +1276,7 @@ function initFoot() {
   bar.addEventListener('keydown', ev => {
     if (ev.key === 'Escape' && !QUOTA_FOLD) { foldQuota(); toggle.focus(); }
   });
-  FOOT_MOTION.addEventListener('change', scheduleFoot);
+  footMotion.addEventListener('change', scheduleFoot);
   document.addEventListener('visibilitychange', scheduleFoot);
 }
 
