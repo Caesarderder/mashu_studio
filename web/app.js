@@ -2430,6 +2430,15 @@ function headDot(ch, k, detail = '') {
   return `<span class="head-dot ${detailTone(k, isLive)}" role="img" title="${esc(full)}" aria-label="${esc(full)}">${sdot(isLive ? liveKey(ch) : k)}</span>`;
 }
 // 头部下面的常驻模型条：每次重画 renderHead 时一起刷新；正在选模型 / 思考程度时不重画，免得下拉框被关掉
+// worker 头部不再单独占一行：阶段、工作流、执行者、归哪个 bot 都收进状态点的悬停提示
+function headExtra(f, s, c, det) {
+  const bots = botsOf(f);
+  return [det,
+    s.stages.length > 1 && s.stage ? `阶段 ${s.stage.id} ${stageName(s.stage.id, s.stage_defs)} · ${s.stage.status}` : '',
+    s.stages.length > 1 && s.playbook && s.playbook.name ? `工作流 ${s.playbook.name} v${s.playbook.version}` : '',
+    c ? `${roleName(c.crew_role)}「${c.name}」` : '',
+    bots.length > 1 ? `归 ${(bots.find((x) => x.id === botOfSeq(f, s)) || defBot(f)).name}` : ''].filter(Boolean).join('\n');
+}
 function setModelBar(html) {
   const bar = $('#modelBar');
   if (!bar) return;
@@ -2503,7 +2512,7 @@ function renderHeadInner() {
     const bk = brainStateBot(f, b);
     const fDet = formatStatusDetail(b.detail || p?.detail || '', b.detail_since ?? p?.detail_since, bk, b.channel, b.waits);
     el.innerHTML = `${mashuAv('av')}
-      <div class="meta"><div class="t"><span class="ht" title="${esc(f.title)}${multi ? ` · ${esc(b.name)}` : ''}${b.scope_text || f.path ? `\n${esc(b.scope_text || f.path)}` : ''}">${esc(f.title)}${multi ? ` · ${esc(b.name)}` : ''}</span>${headDot(b.channel, bk, fDet)}</div></div>
+      <div class="meta"><div class="t"><span class="ht" title="${esc(`${f.title} · ${b.name}`)}${b.scope_text || f.path ? `\n${esc(b.scope_text || f.path)}` : ''}">${esc(b.name || f.title)}</span>${headDot(b.channel, bk, fDet)}</div></div>
       <div class="head-acts" id="headActions">
       <div class="seg proj-mode" role="tablist"><button class="${projMode[f.id] === 'wf' ? '' : 'active'}" data-projmode="chat">${icon('chat', 14)}对话</button><button class="${projMode[f.id] === 'wf' ? 'active' : ''}" data-projmode="wf">${icon('board', 14)}工作流</button></div>
       ${sessCtl(b.channel, 'producer', p, true)}
@@ -2520,12 +2529,9 @@ function renderHeadInner() {
   const k = seqStateKey(f, s);
   const sDet = formatStatusDetail(s.detail || '', s.detail_since, k, ref, s.waits, s.waited_by);
   el.innerHTML = `<div class="av seq-av" style="background:hsl(${hue(s.key)} 42% 58%)">${esc(who ? [...who][0] : String(s.num ?? '·'))}</div>
-    <div class="meta"><div class="t"><span class="ht">${esc(seqLabel(f, s))} · ${esc(s.title)}</span>${headDot(ref, k, sDet)}${xferTag(s)}</div></div>
+    <div class="meta"><div class="t"><span class="ht" title="${esc(seqLabel(f, s))}">#${esc(s.num ?? s.key)} ${esc(s.title)}</span>${headDot(ref, k, headExtra(f, s, c, sDet))}${xferTag(s)}</div></div>
     <div class="head-acts" id="headActions">
-    <div class="head-info">${s.stages.length > 1 && s.stage ? `<span class="sub">阶段 ${s.stage.id} ${esc(stageName(s.stage.id, s.stage_defs))} · ${esc(s.stage.status)}</span>${behaviorLinks(((s.stage_defs || [])[s.stage.id - 1] || {}).behavior, f.id)}` : ''}
-      ${segBar(s)}
-      ${s.stages.length > 1 && s.playbook && s.playbook.name ? `<span class="tag">工作流 ${esc(s.playbook.name)} v${esc(s.playbook.version)}</span>` : ''}
-      ${c ? `<span class="sub">${esc(roleName(c.crew_role))}「${esc(c.name)}」</span>` : ''}${botsOf(f).length > 1 ? `<span class="sub">· 归 ${esc((botsOf(f).find((x) => x.id === botOfSeq(f, s)) || defBot(f)).name)}</span>` : ''}</div>
+    ${s.stages.length > 1 && s.stage ? `<div class="head-info">${segBar(s)}${behaviorLinks(((s.stage_defs || [])[s.stage.id - 1] || {}).behavior, f.id)}</div>` : ''}
     ${sessCtl(ref, 'crew', c, false)}
     ${botsOf(f).length > 1 && k !== 'archived' ? `<button class="btn" data-wxfer="${esc(ref)}" title="把这个 worker 转给本项目的另一个 bot：同一个会话接着干，之后通报和请示发给新 bot">${icon('swap', 14)}<span class="bt">转交给…</span></button>` : ''}
     ${k === 'archived' ? `<button class="btn" data-cam="unarchive" data-ref="${esc(ref)}" title="移回左栏列表">${icon('undo', 14)}<span class="bt">取消归档</span></button>` : `<button class="btn" data-cam="archive" data-ref="${esc(ref)}" title="收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 14)}<span class="bt">归档</span></button>`}

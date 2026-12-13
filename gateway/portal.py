@@ -576,13 +576,13 @@ background:var(--card-2);border-radius:4px;padding:0 5px}
 .gq-h{display:flex;align-items:center;gap:6px;margin-bottom:4px;color:var(--muted);font-size:11px}
 .gq-h b{color:var(--text-2);font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gq-h .gq-old{margin-left:auto;color:var(--faint);white-space:nowrap}
-.gq-c{margin-top:5px}.gq-n{font-weight:600;color:var(--text);font-size:11.5px}
-.gq-r{display:grid;grid-template-columns:22px 1fr 34px;gap:0 6px;align-items:center;margin-top:2px}
+.gq-c{margin-top:4px}.gq-n{font-weight:600;color:var(--text);font-size:11.5px}
+.gq-r{display:grid;grid-template-columns:18px 1fr 30px 34px;gap:0 6px;align-items:center;margin-top:2px}
 .gq-l{color:var(--muted);font-size:11px}.gq-p{text-align:right;font-variant-numeric:tabular-nums;font-size:11px}
 .gq-b{height:5px;border-radius:3px;background:var(--card-2);border:1px solid var(--line);overflow:hidden}
 .gq-b i{display:block;height:100%;background:var(--green);border-radius:3px}
 .gq-r.mid .gq-b i{background:var(--amber)}.gq-r.hi .gq-b i{background:var(--red)}.gq-r.hi .gq-p{color:var(--red);font-weight:700}
-.gq-rs{grid-column:2/4;font-size:10.5px;color:var(--faint)}
+.gq-rs{font-size:10.5px;color:var(--faint);text-align:right;white-space:nowrap}
 .gq-e{color:var(--faint)}
 .dot.err{background:#d97706}
 #scrim{display:none}
@@ -1007,6 +1007,10 @@ function renderTree() {
 function quotaDev() {
   return (SEL && DEVS.find(x => x.name === SEL.dev)) || DEVS.find(x => x.name === devF()) || mashuDev() || DEVS.find(live) || null;
 }
+function resetShort(ts, now) {
+  const m = Math.round((ts - now) / 60);
+  return m <= 0 ? '' : m < 60 ? `${m}分` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}天`;
+}
 function resetIn(ts, now) {
   const m = Math.round((ts - now) / 60);
   if (m <= 0) return '';
@@ -1021,7 +1025,7 @@ function quotaRow(l, w, stale, now) {
   const u = Math.max(0, Math.min(100, Math.round(w.used)));
   const rs = w.resets_at ? resetIn(w.resets_at, now) : '';
   return `<div class="gq-r ${u >= 85 ? 'hi' : u >= 70 ? 'mid' : ''}" title="${esc(`${l === '5h' ? '5 小时' : '每周'}额度已用 ${u}%${rs ? '，' + rs : ''}`)}"><span class="gq-l">${l === '5h' ? '5h' : '周'}</span>
-    <span class="gq-b"><i style="width:${u}%"></i></span><span class="gq-p">${u}%</span>${rs ? `<span class="gq-rs">${esc(rs)}</span>` : ''}</div>`;
+    <span class="gq-b"><i style="width:${u}%"></i></span><span class="gq-p">${u}%</span><span class="gq-rs">${rs ? esc(resetShort(w.resets_at, now)) : ''}</span></div>`;
 }
 function quotaHtml() {
   const d = quotaDev();
