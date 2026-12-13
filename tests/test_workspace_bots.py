@@ -111,6 +111,13 @@ class BotLifecycleTest(BotBase):
         self.assertEqual(studio.handoff_path(self.conn, cam), studio.film_docs(f) / 'bots' / 'web' / 'handoff.md')
         self.assertEqual(studio.handoff_path(self.conn, main), studio.film_docs(f) / 'handoff.md')
 
+    def test_collab_context_keeps_bot_profile(self):
+        """#552：首条消息的 hook 不能把非默认 bot 的人格换回默认 bot 的。"""
+        b = studio.bot_add(self.conn, 'demo', 'web', scope_text='官网', purpose='维护官网')
+        cam = studio.create_camera(self.conn, 'producer', 'demo', None, 'p', bot=b['id'])
+        studio.system_prompt(self.conn, cam)
+        self.assertNotIn('人格与守则已更新', studio.collaboration_context(self.conn, cam))
+
     def test_brain_memory_paths_per_bot(self):
         root = Path(tempfile.mkdtemp(prefix='mashu-bot-brain-'))
         self.assertEqual(bm.brain_dir(root, 'main'), bm.brain_dir(root))
