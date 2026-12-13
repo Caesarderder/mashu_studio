@@ -10324,8 +10324,14 @@ def resume_prompts(conn):
 
 # ---------- 会话健康：API 报错、卡住、掉线（2026-11-22 用户：「AI 卡住的时候及时提醒我，标注一下状态」） ----------
 
-API_ERROR_RE = re.compile(r'API Error|Connection lost mid-response|overloaded_error|Overloaded|Request timed out|'
+# 引用的 401 也不能落到普通 API 报错分支，否则静止 45 秒后会误发“继续”。
+API_ERROR_RE = re.compile(r'API Error(?!:[ \t]*401\b)|Connection lost mid-response|overloaded_error|Overloaded|Request timed out|'
                           r'rate_limit_error|Internal server error|ECONNRESET|socket hang up|fetch failed|Unable to connect to API', re.I)
+# 只认 CLI 独立报错行。回复正文、用户输入和带 └ 的工具输出都可能引用同样的错误。
+AUTH_ERROR_RE = re.compile(
+    r'^[ \t]*(?:[■⚠✖⎿][ \t]*)?(?:Failed to authenticate\.[ \t]*)?'
+    r'(?:API Error:[ \t]*401\b|401 Invalid credentials[ \t]*$|unexpected status 401 Unauthorized\b)',
+    re.I | re.M)
 RETRYING_RE = re.compile(r'Retrying in|attempt \d+/\d+', re.I)
 # 余额 / 额度用完：重试没用，直接提醒用户（2026-11-25 cysj #11 OpenCode 的 DeepSeek 余额不足，用户问话没人回）
 BILLING_RE = re.compile(r'Insufficient Balance|insufficient_quota|credit balance is too low|Payment Required|'
@@ -10401,6 +10407,7 @@ def login_restart(conn, c, title, err_text):
 
 def health_guard(conn):
     """每 20 秒看一次在运行的会话：
+    - 模型接口返回 401：提醒更新凭证，暂停自动续跑；
     - 屏幕上出现登录过期（Login reached its time limit / Please run /login）且不再动：自动重开会话、能接回就 --resume，30 分钟内最多 2 次，再过期提醒用户 /login；
     - 屏幕上出现 API 报错且不再动：标「API 报错」，自动发“继续”（最多 api_retry_max 次，间隔 2 分钟），第一次和重试用完时提醒用户；
       重试次数只在 transcript 真有新进展时清零（自动“继续”的粘贴本身会改屏幕，不算进展）；
@@ -10421,12 +10428,20 @@ def health_guard(conn):
         sig = hash(re.sub(r'[\d\s·.]+', '', '\n'.join(steady)))
         tmt = transcript_mtime(conn, c)
         seen = _health_seen.get(c['id'])
+        recent = '\n'.join(lines[-12:])
+        if AUTH_ERROR_RE.search(recent):
+            # 401 的重试输出也会改变屏幕，凭证更新前不把这种变化当作恢复。
+            _health_seen[c['id']] = [sig, tmt, now]
+            note = '模型鉴权失败（HTTP 401），请更新凭证后重试'
+            if set_health(conn, c, 'apierr', note):
+                health_alert(conn, f'{camera_title(conn, c)}：{note}；麻薯已停止自动续跑')
+            continue
         if not seen or seen[0] != sig or seen[1] != tmt:
             _health_seen[c['id']] = [sig, tmt, now]
             if seen:
                 # 报错还挂在屏幕上就不算恢复。自动“继续”的粘贴本身会改屏幕，以前一改就清标记和重试次数，
                 # caesar-games 两个会话因此空转 1.5 小时（events「恢复正常了」每 1.5 分钟一次，813 + 623 次）。
-                shown = bool(API_ERROR_RE.search('\n'.join(lines[-12:])) or LOGIN_EXPIRED_RE.search('\n'.join(lines[-6:])))
+                shown = bool(API_ERROR_RE.search(recent) or LOGIN_EXPIRED_RE.search('\n'.join(lines[-6:])))
                 # 重试次数只在 transcript 真有新进展（过了最近一次“继续” 30 秒之后有写入）且报错已消失时清零
                 retry = _health_retry.get(c['id'])
                 if retry and not shown and tmt > retry[1] + 30:
@@ -10437,7 +10452,7 @@ def health_guard(conn):
             continue
         stalled = now - max(seen[2], c['last_active'] or 0)   # 从这一轮开始算：长时间没聊、刚发新消息不算卡
         title = camera_title(conn, c)
-        bill = BILLING_RE.search('\n'.join(lines[-12:]))
+        bill = BILLING_RE.search(recent)
         if bill and stalled >= 45:
             note = f'模型余额 / 额度不足（{bill.group(0)}），需要充值或换模型'
             if set_health(conn, c, 'apierr', note):
@@ -10452,7 +10467,7 @@ def health_guard(conn):
             if set_health(conn, c, 'apierr', note):
                 health_alert(conn, f'{title}：{note}；它停在这里，不会再自动重试')
             continue
-        err = API_ERROR_RE.search('\n'.join(lines[-12:]))
+        err = API_ERROR_RE.search(recent)
         if err and stalled >= 45:
             if RETRYING_RE.search(tail):
                 if set_health(conn, c, 'apierr', 'API 报错，Claude 正在自动重试') and stalled >= 600:
