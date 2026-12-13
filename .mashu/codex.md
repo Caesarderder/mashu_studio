@@ -17,7 +17,7 @@
 
 | 功能 | 隔离 | 负责的范围 | 方案 |
 | --- | --- | --- | --- |
-| #73 网关侧栏 UI/UX 优化（已开工） | worktree | `gateway/portal.py` 只改侧栏（筛选、麻薯卡、置顶/Bots/工作区行、⋯ 菜单、键盘）；不碰顶栏（#71）与左下轮换条（#72）；`tests/test_gateway_sidebar_polish.py` | `.mashu/plans/gateway-sidebar-polish.md` |
+| #74 网关内试玩设备本机网页（已开工，第一天） | worktree | `gateway/` 独立试玩路由、权限与主壳 iframe，`connector/` 本机登记及专用转发，`web/app.js` 与 `web/style.css` 聊天入口，`deploy/` 可选配置及专项测试。独立安全评审通过后才触发合回，主脑负责 DNS 和生产部署。 | `.mashu/plans/gateway-local-web-preview.md` |
 
 **交叉点**
 - 所有功能都在 worktree 里做，后合回的一方先 `git merge main`（不要 rebase）再解冲突。

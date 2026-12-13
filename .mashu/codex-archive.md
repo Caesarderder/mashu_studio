@@ -181,3 +181,9 @@
 - #63 ↔ #64：`web/app.js` 各改各的函数（#63 bot 展开，#64 worker 头部/卡片）；网关侧栏只归 #63，#64 不改 `gateway/`。
 - #58 ↔ #56：`gateway/portal.py` 里 #56 只加埋点，#58 改 Bots 段渲染；`web/app.js` 里 #56 只加埋点模块，#58 改侧栏。#58 ↔ #57：`studio.py` 启动排队循环里 #57 只改发重叠消息那几行，#58 改按 bot 拉起会话。#58 ↔ #55：互不相干（selfiter.py 归 #55）。地址解析 `resolve_address` 已在 main 上（#50），#58 只加分支。
 - #55 ↔ #56：接口是 `mashu/selfiter_sources.sections(conn, since, since_iso)`。#55 先建返回空列表的占位并在 `collect_material` 调用；#56 写实现，合回时以 #56 的函数体为准。`self-iterate propose` 的参数解析由 #56 加，条目 `scope` 字段由 #55 加，改前互相 `mashu send`。
+
+## 网关侧栏优化（已上线）
+
+| 功能 | 隔离 | 负责的范围 | 方案 |
+| --- | --- | --- | --- |
+| #73 网关侧栏 UI/UX 优化（已完成） | worktree | `gateway/portal.py` 只改侧栏（筛选、麻薯卡、置顶/Bots/工作区行、⋯ 菜单、键盘）；不碰顶栏（#71）与左下轮换条（#72）；`tests/test_gateway_sidebar_polish.py` | `.mashu/plans/gateway-sidebar-polish.md` |
