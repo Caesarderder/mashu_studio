@@ -2209,12 +2209,11 @@ function renderSide() {
   const trKey = `${tmuxCmd}|${shortSha}|${headSha}|${ahead}|${requested}|${dirty}|${stale}|${busy}|${btnText}|${resKey}|${rb ? rb.at : ''}|${gwKey}|${pend ? `p${pend.commits}-${pend.request_id || ''}` : ''}`;
   if (tr._cmd !== trKey) {
     tr._cmd = trKey;
-    tr.innerHTML = `<button class="ghost-btn service-btn" popovertarget="serviceTools" title="版本、重启与终端">${icon('terminal', 14)}服务${stale || busy || resView?.cls === 'bad' ? ' •' : ''}</button>
-      <div id="serviceTools" popover>${GW_ME ? `<a class="ghost-btn gw-user" href="${esc(GW_ME.main_origin)}/?tab=me" target="_blank" rel="noopener" title="${esc(`当前网关账号：${GW_ME.username}（${GW_ROLE[GW_ME.role] || GW_ME.role}）· 对「${GW_ME.device}」${GW_ME.perm === 'control' ? '可控制' : '只读'}\n点击进入网关账号管理（改密码、设备、分享、账号）`)}"><span class="gw-user-name">${esc(GW_ME.username)}</span><span class="gw-user-role">${esc(GW_ROLE[GW_ME.role] || GW_ME.role)}</span></a>` : ''}${verText ? `<span class="runtime-ver${unreleased ? ' ahead' : ''}" title="${esc(verTitle)}">${esc(verText)}</span>` : ''}
+    tr.innerHTML = `${GW_ME ? `<a class="ghost-btn gw-user" href="${esc(GW_ME.main_origin)}/?tab=me" target="_blank" rel="noopener" title="${esc(`当前网关账号：${GW_ME.username}（${GW_ROLE[GW_ME.role] || GW_ME.role}）· 对「${GW_ME.device}」${GW_ME.perm === 'control' ? '可控制' : '只读'}\n点击进入网关账号管理（改密码、设备、分享、账号）`)}"><span class="gw-user-name">${esc(GW_ME.username)}</span><span class="gw-user-role">${esc(GW_ROLE[GW_ME.role] || GW_ME.role)}</span></a>` : ''}${verText ? `<span class="runtime-ver${unreleased ? ' ahead' : ''}" title="${esc(verTitle)}">${esc(verText)}</span>` : ''}
       ${resView ? `<span class="runtime-res ${esc(resView.cls)}" title="${esc(resView.title)}">${esc(resView.text)}</span>` : ''}
       <button class="ghost-btn restart-btn ${stale ? 'stale' : ''}${busy ? ' busy' : ''}" data-restart ${busy ? 'disabled' : ''} title="${esc(btnTitle)}">${icon('restart', 14)}<span>${esc(btnText)}</span></button>
       <span class="tmux" data-copy="${esc(tmuxCmd)}" title="点击复制：${esc(tmuxCmd)}">${icon('terminal', 13)}<span class="tmux-text">${esc(tmuxCmd)}</span></span>
-      </div><button class="ghost-btn" data-palette title="跳转 / 命令（⌘K）"><span class="kbd">⌘K</span></button>
+      <button class="ghost-btn" data-palette title="跳转 / 命令（⌘K）"><span class="kbd">⌘K</span></button>
       <button class="ghost-btn layout-btn${layout.right.length || layout.bottom.length ? ' active' : ''}" data-layout-menu title="网页布局 / 分屏（也可直接拖动顶部标签到右侧或底部；⌘\\ 开关右侧栏）">${icon('layout', 16)}</button>`;
   }
   const modalSame = $('#restartSameBtn');
@@ -2388,21 +2387,11 @@ function ctxMeterHtml(cam) {
     + `<span class="mb-meter"><i class="${lvl}" style="width:${Math.min(100, Math.round(p * 100))}%"></i></span><span class="mb-v">${Math.round(p * 100)}%</span></span>`;
 }
 function modelBarHtml(ch, role, cam) {
-  // 会话还在运行时，以实际模型为准，避免把下次启动的预设当作当前模型。
-  const eff = effectiveExec(ch, role);
-  const provider = cam?.alive ? cam.provider || 'claude' : eff.cli;
-  const model = cam?.alive ? cam.model : eff.model;
-  const key = 'model:' + ch;
-  return `<details class="chat-fold mb-in" data-dkey="${esc(key)}" ${detailsOpen(key)}>
-    <summary>${icon('chev-r', 14)}<span>${cam?.alive ? '当前' : '预设值'}</span>
-      <strong>${esc(model || PROV_CN[provider] || provider)}${model ? '' : cam?.alive ? ' · 模型未上报' : ' · 默认模型'}</strong>
-      <span class="mb-edit">设置</span>${ctxMeterHtml(cam)}</summary>
-    ${sessModelPill(ch, role, cam, eff)}
-    <small>更改后自动保存。平台、账号与 Code 模式在新会话生效。</small>
-  </details>`;
+  return `<div class="mb-in">${sessModelPill(ch, role, cam)}${ctxMeterHtml(cam)}</div>`;
 }
-function sessModelPill(ch, role, cam, eff) {
+function sessModelPill(ch, role, cam) {
   const p = (state.prefs || {})[ch] || {};
+  const eff = effectiveExec(ch, role);
   const opts = (list, cur, now, none) => `<option value="">${now ? esc(now) : none}</option>`
     + (cur && !list.includes(cur) ? `<option value="${esc(cur)}" selected>${esc(cur)}</option>` : '')
     + list.map((x) => `<option value="${esc(x)}" ${x === cur ? 'selected' : ''}>${esc(x)}</option>`).join('');
@@ -2414,22 +2403,25 @@ function sessModelPill(ch, role, cam, eff) {
   const full = `${eff.preset_name && !showCustom ? `预设：${eff.preset_name} · ` : ''}${PROV_CN[prov] || prov} · ${eff.model || nowModel || '默认模型'} · 思考 ${eff.effort || (cam && cam.effort) || '默认'}${['codex', 'claude'].includes(prov) ? ` · 速度 ${{fast: '快速', standard: '标准'}[eff.speed] || 'CLI 默认'}` : ''}`;
   return `<div class="sess-pill" title="${esc(full)}">
       <label class="sel preset" title="模型池预设：选了自动填好其余几格；单独改任意一格后显示「自定义」">
-        <span>预设</span><select data-pref="preset" data-ch="${esc(ch)}">${presetSelectOpts(p.preset || '', defPr, showCustom)}</select></label>
+        <select data-pref="preset" data-ch="${esc(ch)}">${presetSelectOpts(p.preset || '', defPr, showCustom)}</select></label>
+      <span class="sp-sep">·</span>
       <label class="sel prov" title="用哪家 CLI（Claude / Gemini / Codex / OpenCode）。只对新会话（点「新会话」或交接后）生效，恢复会话沿用原来那家；灰掉的是现在不能用的（悬停看原因）${camProv ? `；现在的会话：${PROV_CN[camProv] || camProv}` : ''}">
-        <span>平台</span><select data-pref="provider" data-ch="${esc(ch)}">${provOpts(prov)}</select></label>
+        <select data-pref="provider" data-ch="${esc(ch)}">${provOpts(prov)}</select></label>
       ${camProv && camProv !== prov ? `<span class="sp-pend" title="现在的会话还是 ${PROV_CN[camProv]}，点「新会话」或交接后换成 ${PROV_CN[prov]}">待新会话</span>` : ''}
+      <span class="sp-sep">·</span>
       <label class="sel" title="${esc(full)}
 ${esc(pl.label)} 模型${nowModel ? `（现在：${esc(nowModel)}）` : ''}。第一项 = CLI 默认。切换时会话在原窗格重开，对话不丢${prov === 'opencode' && !(pl.models || []).length ? '。还没有 OpenCode 模型列表：到「模型池」点刷新' : ''}">
-        <span>模型</span><select data-pref="${esc(pl.model_key)}" data-ch="${esc(ch)}">${opts(modelsFor(prov, eff.account), eff.model, prov === 'claude' ? shortModel(nowModel) : nowModel, '默认模型')}</select></label>
+        <select data-pref="${esc(pl.model_key)}" data-ch="${esc(ch)}">${opts(modelsFor(prov, eff.account), eff.model, prov === 'claude' ? shortModel(nowModel) : nowModel, '默认模型')}</select></label>
+      <span class="sp-sep">·</span>
       <label class="sel eff" title="思考程度${cam && cam.effort ? `（现在：${esc(cam.effort)}）` : ''}。Codex / OpenCode 会换成这个模型支持的最接近一档。切换时会话在原窗格重开，对话不丢">
-        <span>思考程度</span><select data-pref="effort" data-ch="${esc(ch)}">${opts(state.effort_choices || [], eff.effort, cam && cam.effort, '默认思考')}</select></label>
-      ${['codex', 'claude'].includes(prov) ? `<label class="sel" title="响应速度由 CLI 和账号决定，切换后恢复会话"><span>响应速度</span><select data-pref="speed" data-ch="${esc(ch)}"><option value="" ${!p.speed ? 'selected' : ''}>跟随预设（${{fast: '快速', standard: '标准'}[prov === eff.base.cli ? eff.base.speed : ''] || 'CLI 默认'}）</option><option value="standard" ${p.speed === 'standard' ? 'selected' : ''}>标准</option><option value="fast" ${p.speed === 'fast' ? 'selected' : ''}>快速</option></select></label>` : ''}
-      ${ACCT_PREF[prov] && cliAccts(prov).length ? `
+        <select data-pref="effort" data-ch="${esc(ch)}">${opts(state.effort_choices || [], eff.effort, cam && cam.effort, '默认思考')}</select></label>
+      ${['codex', 'claude'].includes(prov) ? `<span class="sp-sep">·</span><label class="sel" title="响应速度由 CLI 和账号决定，切换后恢复会话"><select data-pref="speed" data-ch="${esc(ch)}"><option value="" ${!p.speed ? 'selected' : ''}>速度：跟随预设（${{fast: '快速', standard: '标准'}[prov === eff.base.cli ? eff.base.speed : ''] || 'CLI 默认'}）</option><option value="standard" ${p.speed === 'standard' ? 'selected' : ''}>速度：标准</option><option value="fast" ${p.speed === 'fast' ? 'selected' : ''}>速度：快速</option></select></label>` : ''}
+      ${ACCT_PREF[prov] && cliAccts(prov).length ? `<span class="sp-sep">·</span>
       <label class="sel acct" title="用模型池里哪个号：第一项 = 自动（状态正常、额度剩得最多的）。只对新会话（新会话 / 交接）生效，会话中途不换号${cam && cam.alive && cam.account ? `；现在的会话用的是 ${esc(acctName(cliAccts().find((a) => a.id === cam.account)) || cam.account)}` : ''}">
-        <span>账号</span><select data-pref="${ACCT_PREF[prov]}" data-ch="${esc(ch)}">${acctOpts(prov, eff.account || '')}</select></label>` : ''}
-      ${prov !== 'claude' ? '' : `
+        <select data-pref="${ACCT_PREF[prov]}" data-ch="${esc(ch)}">${acctOpts(prov, eff.account || '')}</select></label>` : ''}
+      ${prov !== 'claude' ? '' : `<span class="sp-sep">·</span>
       <label class="sel" title="Claude Code 实验性 Code Mode（用 JavaScript 一次跑多个工具）。开了以后 Chrome 浏览器、computer use 用不了；只对新会话（新会话 / 交接）生效，恢复会话沿用原模式">
-        <span>Code 模式</span><select data-pref="code" data-ch="${esc(ch)}">
+        <select data-pref="code" data-ch="${esc(ch)}">
           <option value="off" ${!eff.code ? 'selected' : ''}>Code 关</option><option value="on" ${eff.code ? 'selected' : ''}>Code 开</option></select></label>`}
     </div>`;
 }
@@ -2499,7 +2491,7 @@ function renderHeadInner() {
     const expanded = real.classList.contains('more-open');
     const label = expanded ? '收起会话设置' : '展开会话设置';
     h += `<div class="chat-display-actions">${displayButtons}</div>`;
-    if (h.includes('id="headActions"')) h += `<button type="button" class="head-more" data-head-more title="${label}" aria-label="${label}" aria-controls="headActions" aria-expanded="${expanded}"><span>会话设置</span>${icon('chev-d', 14)}</button>`;
+    if (h.includes('id="headActions"')) h += `<button type="button" class="head-more" data-head-more title="${label}" aria-label="${label}" aria-controls="headActions" aria-expanded="${expanded}">${icon('chev-d', 14)}</button>`;
     if (real._html === h || (real.contains(focused) && focused.tagName === 'SELECT' && focused.dataset.ch === current)) return;
     real.innerHTML = h;
     real._html = h;
@@ -5231,11 +5223,8 @@ function acctJobHtml() {
 }
 function vendCard(id, title, sub, body, acts = '') {
   const key = `acct-platform:${id}`;
-  return `<section class="vd-card" id="vd-${id}"><div class="vd-h"><b>${title}</b>
-      ${id === 'codex' ? `<details class="add-account" data-dkey="acct-add-codex" ${detailsOpen('acct-add-codex')}>
-        <summary class="btn small">${icon('plus', 14)}添加账号</summary>
-        <div class="ac-adds">${acts}</div></details>` : ''}</div>
-    ${body}${acts && id !== 'codex' ? `<div class="ac-adds">${acts}</div>` : ''}
+  return `<section class="vd-card" id="vd-${id}"><div class="vd-h"><b>${title}</b></div>
+    ${body}${acts ? `<div class="ac-adds">${acts}</div>` : ''}
     <details class="chat-fold item-fold" data-dkey="${key}" ${detailsOpen(key)}>
       <summary>${icon('chev-r', 12)}平台说明</summary><div class="hint">${sub}</div>
     </details></section>`;
@@ -5273,16 +5262,16 @@ function presetsSectionHtml() {
       <div class="pr-main">
         <div class="pr-name">
           <b>${esc(pr.name)}</b>
-          ${rs.length ? `<span class="pr-roles" title="默认用于${esc(rs.join('、'))}">${rs.length === Object.keys(ROLE_CN).length ? '默认' : esc(rs.join('、')) + '默认'}</span>` : ''}
+          ${rs.length ? `<span class="pr-roles">默认 · ${esc(rs.join('、'))}</span>` : ''}
           ${!pl.ok ? `<span class="ac-tag bad" title="${esc(pl.reason || '')}">CLI 不可用</span>` : ''}
         </div>
         <dl class="pr-meta">
           <div class="pr-model"><dt>模型</dt><dd>${esc(PROV_CN[pr.cli] || pr.cli)} · ${esc(pr.model || 'CLI 默认')}</dd></div>
-          <div><dt>思考</dt><dd>${esc(({low:'低',medium:'中',high:'高',xhigh:'极高'})[pr.effort] || pr.effort || '默认')}</dd></div>
+          <div><dt>思考</dt><dd>${esc(pr.effort || '默认')}</dd></div>
           ${['codex', 'claude'].includes(pr.cli) ? `<div><dt>速度</dt><dd>${esc(speed)}</dd></div>` : ''}
-          ${pr.cli === 'claude' && pr.code_mode ? '<div><dt>模式</dt><dd>Code</dd></div>' : ''}
+          ${pr.cli === 'claude' && pr.code_mode ? '<div><dt>Code</dt><dd>开启</dd></div>' : ''}
           ${pr.cli === 'codex' ? `<div class="pr-account"><dt>账号</dt><dd>${esc(acctName(account) || pr.account || '自动')}</dd></div>` : ''}
-          ${fb ? `<div class="pr-account" data-fallback><dt>备选</dt><dd>${esc(fb.name)}</dd></div>` : ''}
+          ${fb ? `<div class="pr-account"><dt>备选</dt><dd>${esc(fb.name)}</dd></div>` : ''}
           ${pr.use ? `<div class="pr-use"><dt>适用场景</dt><dd>${esc(pr.use)}</dd></div>` : ''}
         </dl>
       </div>
@@ -5299,7 +5288,6 @@ function presetsSectionHtml() {
     </div>`;
   }).join('');
   return `<section class="vd-card pr-card" id="vd-presets" aria-label="模型预设">
-    ${rows ? '<div class="pool-labels" aria-hidden="true"><span>预设与模型</span><span>思考</span><span>速度</span><span>账号 / 模式</span><span>操作</span></div>' : ''}
     <div class="pr-list">${rows || '<div class="hint">还没有预设：点右上角「新建预设」创建一个</div>'}</div>
   </section>`;
 }
@@ -5313,12 +5301,12 @@ function roleDefaultsSectionHtml() {
     ${ps.map((p) => `<option value="${esc(p.id)}" ${rp[role] === p.id ? 'selected' : ''}>${esc(p.name)}（${esc(PROV_CN[p.cli] || p.cli)}${p.model ? ` · ${esc(p.model)}` : ''}）</option>`).join('')}
   </select></label>`;
   return `<details class="chat-fold page-fold" id="vd-roles" data-dkey="acct-roles" ${detailsOpen('acct-roles')}>
-    <summary>${icon('chev-r', 13)}角色默认设置 <span class="role-current">主脑 · ${esc(rolePreset('assistant')?.name || 'CLI 默认')}</span></summary>
+    <summary>${icon('chev-r', 13)}角色默认设置</summary>
     <div class="vd-card">
-    <div class="hint">对话单独设置优先。开新会话时 CLI 不可用、号异常或额度 ≥ ${esc(String(pctLim))}% 时自动切换备选预设。</div>
+    <div class="hint">各角色默认使用的预设。对话里单独改过的优先。开新会话时 CLI 不可用、号异常或额度 ≥ ${esc(String(pctLim))}% 时自动切换备选预设。</div>
     <div class="rp-grid">${Object.keys(ROLE_CN).map(roleSel).join('')}</div>
     <div class="df-acts">
-      <label><input type="checkbox" id="dfClear"> 同时清除所有对话的单独设置${nOver ? `（现有 ${nOver} 个）` : ''}</label>
+      <label><input type="checkbox" id="dfClear"> 同时清除各对话单独设置${nOver ? `（现有 ${nOver} 个）` : ''}</label>
       <button class="btn primary" data-rolesave>${icon('check', 14)}保存并切换</button>
       <span class="hint-inline">空闲会话会在原窗格重开（对话不丢），忙的这一轮做完再切</span>
     </div>
@@ -5394,7 +5382,7 @@ function acctPageHtml() {
       ${showingProviders ? `<button class="btn small" data-acct-checkall title="马上给所有号体检一次（续期 + 查额度）">${icon('refresh', 13)}全部体检</button>`
         : `<button class="btn small primary" data-preset-new>${icon('plus', 13)}新建预设</button>`}
     </div><div id="acctJob">${acctJobHtml()}</div>`;
-  if (!showingProviders) return `<div id="acctPage">${header}${roleDefaultsSectionHtml()}${presetsSectionHtml()}
+  if (!showingProviders) return `<div id="acctPage">${header}${presetsSectionHtml()}${roleDefaultsSectionHtml()}
     <details class="chat-fold page-fold" data-dkey="acct-preset-help" ${detailsOpen('acct-preset-help')}>
       <summary>${icon('chev-r', 13)}预设怎么用</summary>
       <p class="hint">把 CLI、模型、思考、账号和 Code Mode 存成预设，可在对话设置、新会话、新功能和开工卡里选用。指定备选预设后，新会话遇到 CLI、账号或额度问题时会自动尝试备选。</p>
@@ -5411,13 +5399,13 @@ function acctPageHtml() {
                   ['本周', cl.seven_day ? cl.seven_day.used_percentage : null, cl.seven_day ? rst(cl.seven_day) : '等受管会话的状态栏报上来']])}`);
   const cx = cliAccts('codex');
   const codex = vendCard('codex', 'Codex', '每个号一个独立的 CODEX_HOME，几个执行者可以同时用不同的号；本机号和 ~/.codex 共用登录（不复制，避免 RT 轮换掉登录）',
-    (cx.length ? cx.map((a) => acctRow(a) + (a.quota && a.kind !== 'api' ? quotaBars([
+    (cx.length ? cx.map(acctRow).join('') : '<div class="hint">还没有 Codex 号：先「登记本机登录」，再加别的号</div>')
+    + cx.filter((a) => a.quota && a.kind !== 'api').map((a) => (cx.length > 1 ? `<div class="vd-sub">${esc(acctName(a))}</div>` : '') + quotaBars([
       ['5 小时', a.quota.five_hour ? a.quota.five_hour.used_percentage : null, rst(a.quota.five_hour)],
-      ['本周', a.quota.seven_day ? a.quota.seven_day.used_percentage : null, rst(a.quota.seven_day)]]) : '')).join('')
-      : '<div class="hint">还没有 Codex 账号，点「添加账号」登记本机登录。</div>'),
-    `<button class="btn small primary" data-acct-add="codex-api">${icon('plus', 13)}使用 API 密钥</button>
-     <button class="btn small primary" data-acct-add="codex-device" title="打开 OpenAI 的设备登录页，输入一次性码（码在点了以后才生成，15 分钟有效）">${icon('plus', 13)}设备码登录</button>
-     <button class="btn small" data-acct-add="codex-browser" title="在本机浏览器里打开 OpenAI 登录页（codex login）">${icon('plus', 13)}本机浏览器登录</button>
+      ['本周', a.quota.seven_day ? a.quota.seven_day.used_percentage : null, rst(a.quota.seven_day)]])).join(''),
+    `<button class="btn small primary" data-acct-add="codex-api">${icon('plus', 13)}加 API 号</button>
+     <button class="btn small primary" data-acct-add="codex-device" title="打开 OpenAI 的设备登录页，输入一次性码（码在点了以后才生成，15 分钟有效）">${icon('plus', 13)}加号（设备码）</button>
+     <button class="btn small" data-acct-add="codex-browser" title="在本机浏览器里打开 OpenAI 登录页（codex login）">${icon('plus', 13)}加号（本机浏览器）</button>
      <button class="btn small" data-acct-add="codex-local" title="把 ~/.codex 里你自己的登录登记成默认号（只登记，不复制）">登记本机登录</button>`);
   const gm = cliAccts('gemini'), g = gm[0], gq = (g && g.quota) || {};
   const gmReal = geminiQuotaReal(gq);
@@ -5548,8 +5536,6 @@ document.addEventListener('click', async (ev) => {
   }
 });
 document.addEventListener('click', async (ev) => {
-  const opened = $('#acctPage .add-account[open]');
-  if (opened && !opened.contains(ev.target)) opened.open = false;
   const add = ev.target.closest('[data-acct-add]'), act = ev.target.closest('[data-acct-act]');
   const jc = ev.target.closest('[data-acct-jobcancel]'), jx = ev.target.closest('[data-acct-jobclose]'), ca = ev.target.closest('[data-acct-checkall]');
   if (!add && !act && !jc && !jx && !ca) return;
@@ -5561,8 +5547,6 @@ document.addEventListener('click', async (ev) => {
     if (ca) { b.textContent = '体检中…'; await acctApi({ action: 'check-all' }); await acctRefresh(); return; }
     if (add) {
       const k = add.dataset.acctAdd;
-      const menu = add.closest('.add-account');
-      if (menu) menu.open = false;
       if (k === 'codex-api') {
         openModal(`<h2>加 Codex API 号</h2><div class="form api-form acct-dialog"><label>名称<input id="apiName" autocomplete="off"></label><label>请求地址<input id="apiBase" placeholder="https://example.com/v1" autocomplete="off"></label><label>API key<input id="apiKey" type="password" autocomplete="off"></label><p class="hint">保存前会检查模型列表；使用此号按量计费。</p><div class="api-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="apiSave">测试并保存</button></div></div>`);
         $('#modalBox').classList.add('api-dialog');
@@ -7667,16 +7651,11 @@ document.addEventListener('click', (ev) => {
   if (displayBtn) return toggleChatDisplay(displayBtn.dataset.chatDisplay);
   const headMore = ev.target.closest('[data-head-more]');
   if (headMore) {
-    // 只在已经贴底时跟随设置区高度变化，翻看历史时保留位置。
-    const box = $('#messages');
-    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 3;
     const expanded = $('#chatHead').classList.toggle('more-open');
     headMore.setAttribute('aria-expanded', expanded);
     const label = expanded ? '收起会话设置' : '展开会话设置';
     headMore.setAttribute('aria-label', label);
     headMore.title = label;
-    if (atBottom) box.scrollTop = box.scrollHeight;
-    syncToBottom();
     return;
   }
   const undockBtn = ev.target.closest('[data-undock]');
@@ -7778,11 +7757,6 @@ $('#palette').addEventListener('keydown', (ev) => {
 document.addEventListener('keydown', (ev) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(ev.target.tagName) || ev.target.isContentEditable;
   const mod = ev.metaKey || ev.ctrlKey;
-  if (ev.key === 'Escape' && $('#acctPage .add-account[open]')) {
-    const menu = $('#acctPage .add-account[open]');
-    menu.open = false;
-    menu.querySelector('summary').focus();
-  }
   if (ev.key === 'Escape' && $('#layoutPop')) closeLayoutPop();
   if (mod && ev.key.toLowerCase() === 'k') { ev.preventDefault(); return $('#palette').hidden ? openPalette() : closePalette(); }
   const inNotes = isViewVisible('notes') && (ev.target.closest?.('#view-notes') || layout.mainActive === 'notes');
@@ -8075,7 +8049,7 @@ function refreshState(force) {
     if (isViewVisible('wall') && renderWall() && $('#wallTerminals').open) refreshScreens();
     if (isViewVisible('accounts')) {
       const ap = $('#view-accounts'), h = acctPageHtml();
-      if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('#vd-roles[open], .add-account[open]')) { ap.innerHTML = h; acctPageLast = h; }
+      if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('#vd-roles[open]')) { ap.innerHTML = h; acctPageLast = h; }
     }
     renderAll(false);
     if (isViewVisible('board')) renderBoard();
