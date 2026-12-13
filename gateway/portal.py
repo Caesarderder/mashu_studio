@@ -533,6 +533,12 @@ background:color-mix(in srgb,var(--c,var(--accent)) 15%,var(--card));color:color
 .add-bot{flex:none;font-size:11px;line-height:17px;padding:0 6px;border:1px dashed var(--line-strong);border-radius:6px;color:var(--muted);
 cursor:pointer;white-space:nowrap}
 .add-bot:hover{border-color:var(--accent);color:var(--accent);border-style:solid}
+.bot-hide{flex:none;font-size:11px;line-height:17px;padding:0 6px;border:1px solid var(--line-strong);border-radius:6px;color:var(--muted);cursor:pointer;white-space:nowrap;opacity:0;transition:opacity .12s}
+.bot-head:hover .bot-hide,.bot-hide:focus-visible,.bot-card.is-hid .bot-hide{opacity:1}
+.bot-hide:hover{border-color:var(--accent);color:var(--accent)}
+@media (hover:none){.bot-hide{opacity:1}}
+.hid-sec .hid-need{margin-left:6px;padding:0 6px;border-radius:8px;background:var(--accent-soft);color:var(--accent);font-weight:600;letter-spacing:0}
+.hid-dev{padding:6px 8px 2px}.bot-card.is-hid{opacity:.88}
 .bot-tag{flex:none;font-size:10.5px;line-height:15px;padding:0 5px;margin-left:4px;border-radius:5px;background:var(--accent-soft);color:var(--accent);font-weight:500}
 .ws-b{padding:0 0 4px 20px}
 .ws-b .row{padding:5px 8px}.ws-b .row .t{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -605,6 +611,7 @@ const FRAMES = {};          // 设备名 → iframe：每台设备一个，切�
 const OPEN_PJ = new Set(load('mg_tree_pj_open', []));        // 展开了 worker 的 bot：设备名|bot 频道（#63：默认全部收起，只有点三角或跳到某个 worker 才展开）
 const GRP_CLOSED = new Set();                                 // 折叠的设备组（按网关用户名分键存，boot 里读）
 let ORDER = {devices: [], bots: {}}, DRAG = null;             // 侧栏排序（#63）：设备顺序 + 每台设备内 bot 频道顺序，按账号存在网关
+let HIDDEN = {}, HID_OPEN = false;                            // #65：被隐藏的 bot {设备名: [bot 频道…]}（按账号存在网关，和排序分开存分开写）；「已隐藏」栏是否展开
 const OPEN_DONE = new Set();                                  // 展开了「已完成」折叠的 bot
 // #48：设备筛选、麻薯用哪台设备、工作区段折叠。按网关用户名分键存，同一浏览器换账号不串（boot 里拿到用户后再读）
 let DEVF = null, MASHU = null, WS_OPEN = false, WS_ITEMS = new Set();
@@ -615,6 +622,7 @@ function loadUserPrefs() {
   WS_OPEN = !!load(ukey('mg_ws_open'), false); WS_ITEMS = new Set(load(ukey('mg_ws_items'), []));
   GRP_CLOSED.clear(); load(ukey('mg_grp_closed'), []).forEach(x => GRP_CLOSED.add(x));
   ORDER = cleanOrder(load(ukey('mg_order'), null));
+  HIDDEN = cleanHidden(load(ukey('mg_hidden'), null)); HID_OPEN = !!load(ukey('mg_hid_open'), false);
 }
 // 侧栏顺序：{devices: [设备名…], bots: {设备名: [bot 频道…]}}；坏数据一律当没排过
 function cleanOrder(o) {
@@ -623,14 +631,35 @@ function cleanOrder(o) {
   if (o && typeof o.bots === 'object' && o.bots) for (const [k, v] of Object.entries(o.bots)) bots[k] = arr(v);
   return {devices: arr(o && o.devices), bots};
 }
+function cleanHidden(o) {
+  const out = {};
+  const h = o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+  for (const [k, v] of Object.entries(h)) { const a = Array.isArray(v) ? [...new Set(v.filter(x => typeof x === 'string' && x))] : []; if (a.length) out[k] = a; }
+  return out;
+}
+const isHidden = (d, ch) => !!(HIDDEN[d.name] && HIDDEN[d.name].includes(ch));
 async function loadOrder() {
-  try { const r = await api('/api/my/sidebar-order'); ORDER = cleanOrder(r); store(ukey('mg_order'), ORDER); } catch (e) { /* 老网关没有这个接口：用本浏览器记的 */ }
+  try { const r = await api('/api/my/sidebar-order'); ORDER = cleanOrder(r); store(ukey('mg_order'), ORDER);
+    if (r && typeof r.hidden === 'object') { HIDDEN = cleanHidden(r.hidden); store(ukey('mg_hidden'), HIDDEN); } } catch (e) { /* 老网关没有这个接口：用本浏览器记的 */ }
 }
 let orderSaving = null;
 function saveOrder() {
   store(ukey('mg_order'), ORDER);
   clearTimeout(orderSaving);
-  orderSaving = setTimeout(() => api('/api/my/sidebar-order', ORDER).catch(e => toast('顺序没存到网关，只在这个浏览器里生效：' + e.message)), 300);
+  orderSaving = setTimeout(() => api('/api/my/sidebar-order', {devices: ORDER.devices, bots: ORDER.bots}).catch(e => toast('顺序没存到网关，只在这个浏览器里生效：' + e.message)), 300);
+}
+
+let hiddenSaving = null;
+function saveHidden() {
+  store(ukey('mg_hidden'), HIDDEN);
+  clearTimeout(hiddenSaving);
+  hiddenSaving = setTimeout(() => api('/api/my/sidebar-order', {hidden: HIDDEN}).catch(e => toast('隐藏状态没存到网关，只在这个浏览器里生效：' + e.message)), 300);
+}
+function toggleHidden(dev, ch) {
+  const a = HIDDEN[dev] || [], i = a.indexOf(ch);
+  if (i < 0) HIDDEN[dev] = [...a, ch]; else a.splice(i, 1);
+  if (!(HIDDEN[dev] || []).length) delete HIDDEN[dev];
+  saveHidden(); $('#list')._html = null; renderTree();
 }
 
 function inFilter(k, f = FILTER) { const x = FILTERS.find(y => y[0] === f); return !x || !x[2] || x[2].includes(k); }
@@ -788,7 +817,7 @@ function pjKey(d, ch) {
   return d.name + '|' + pid0;
 }
 // bot 卡：头（方形头像 + 项目名 · 设备名 + 状态 + 待处理）+ 状态说明 + worker 数；展开是它的 worker
-function botHtml(d, p, b, seqs, showing) {
+function botHtml(d, p, b, seqs, showing, fixed) {
   const multi = projBots(p).length > 1;
   const all = botSessions(p, b), pk = d.name + '|' + b.channel, k = b.state, det = compactDetail(b.detail, b.detail_since, k);
   const open = seqs.length > 0 && (showing || OPEN_PJ.has(pk));
@@ -797,11 +826,12 @@ function botHtml(d, p, b, seqs, showing) {
     ? (SEL.ch === b.channel || all.some(s => SEL.ch === p.id + '/' + s.key))
     : (SEL.ch === p.id || SEL.ch.startsWith(p.id + '/'))));
   const caret = seqs.length && !showing ? `<span class="caret ${open ? 'open' : ''}" data-pj="${esc(pk)}" title="${open ? '收起' : '展开'} worker">▶</span>` : '<span class="caret"></span>';
-  const label = multi ? b.name : p.title;
-  let h = `<div class="bot-card ${inBot ? 'cur' : ''} ${open ? 'open' : ''}" data-dkind="bot" data-dev="${esc(d.name)}" data-bch="${esc(b.channel)}">
-    <div class="bot-head ${isSel(d, b.channel) ? 'active' : ''}"${showing ? '' : ' draggable="true"'} data-dev="${esc(d.name)}" data-ch="${esc(b.channel)}" title="${esc(`${label}${multi ? ' · ' + p.title : ''} · ${devName(d)} 的 bot${multi ? '' : '（子脑）'}${det.full ? '\n' + det.full : ''}`)}">
+  const label = multi ? b.name : p.title, hid = isHidden(d, b.channel);
+  const hideBtn = `<span class="bot-hide" role="button" data-bhide="1" data-bdev="${esc(d.name)}" data-bch2="${esc(b.channel)}" title="${hid ? '取消隐藏，回到 Bots 里原来的位置' : '隐藏这个 bot（只影响你的侧栏；有待处理的事照常提醒）'}">${hid ? '显示' : '隐藏'}</span>`;
+  let h = `<div class="bot-card ${inBot ? 'cur' : ''} ${open ? 'open' : ''}${hid ? ' is-hid' : ''}" data-dkind="${fixed ? 'hbot' : 'bot'}" data-dev="${esc(d.name)}" data-bch="${esc(b.channel)}">
+    <div class="bot-head ${isSel(d, b.channel) ? 'active' : ''}"${showing || fixed ? '' : ' draggable="true"'} data-dev="${esc(d.name)}" data-ch="${esc(b.channel)}" title="${esc(`${label}${multi ? ' · ' + p.title : ''} · ${devName(d)} 的 bot${multi ? '' : '（子脑）'}${det.full ? '\n' + det.full : ''}`)}">
     <div class="bh-top">${caret}<span class="bav st-${esc(k)}">${esc(Array.from(label || p.id)[0] || 'b')}${sdot(k)}</span>
-      <span class="bt">${esc(label)}</span>${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${badge(b.pending)}${pill(k)}</div>
+      <span class="bt">${esc(label)}</span>${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${hid && showing ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${badge(b.pending)}${pill(k)}${hideBtn}</div>
     <div class="bh-sub"><span class="bd">${esc(multi ? p.title : '')}</span>${shareTag(d)}<span class="wk">${all.length ? `${all.length} worker${nRun ? ` · ${nRun} 在跑` : ''}` : '没有 worker'}</span></div>
     ${det.text ? `<div class="bh-detail ${detailTone(k)}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div>` : ''}</div>`;
   if (open) {
@@ -822,15 +852,15 @@ function devGroupHtml(g, showing) {
   const sub = off ? `<span class="gh-off" title="${esc(offlineText(d))}">离线</span>` : '';
   let h = `<div class="dev-grp ${off ? 'off' : ''}" data-dkind="grp" data-gdev="${esc(d.name)}">
     <div class="dev-grp-h" ${showing ? '' : `draggable="true" data-gtoggle="${esc(d.name)}" role="button" aria-expanded="${!closed}"`} title="${esc(devName(d) + (off ? ' · ' + offlineText(d) : '') + (showing ? '' : '\n点击折叠 / 展开，拖动调整顺序'))}">
-    ${showing ? '' : `<span class="car ${closed ? '' : 'open'}">▶</span>`}${dot}<span class="gh-t">${esc(devName(d))}</span>${shareTag(d)}${sub}<b>${g.items.length}</b></div>`;
+    ${showing ? '' : `<span class="car ${closed ? '' : 'open'}">▶</span>`}${dot}<span class="gh-t">${esc(devName(d))}</span>${shareTag(d)}${sub}${g.total > g.items.length ? `<b title="显示 ${g.items.length} 个，另有 ${g.total - g.items.length} 个已隐藏">${g.items.length}/${g.total}</b>` : `<b>${g.items.length}</b>`}</div>`;
   if (!closed) h += g.items.map(x => botHtml(x.d, x.p, x.b, x.seqs, showing)).join('') + g.rows.join('');
   return h + '</div>';
 }
 function botsHtml(m) {
-  const showing = !!(m || FILTER), md = mashuDev(), groups = [];
+  const showing = !!(m || FILTER), md = mashuDev(), groups = [], hidItems = [];
   DEVS.filter(inScope).forEach((d, di) => {
     const devHit = hitDev(m, d), mm = devHit ? null : m;
-    const g = {d, di, items: [], rows: [], rank: 2};
+    const g = {d, di, items: [], rows: [], rank: 2, total: 0};
     if (d.status === 'offline') {
       if (FILTER || (m && !devHit)) return;
       g.rows.push(`<div class="row off-dev ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(d.url || '')}">
@@ -851,6 +881,9 @@ function botsHtml(m) {
         // 状态胶囊作用在 worker 上；「需要我」也算 bot 自己的待处理（bot 等你回）
         const selfHit = (!FILTER || (FILTER === 'need' && inFilter(b.state))) && (!mm || (mm.num == null && hitText(mm, p.title, p.id, b.name)));
         if (showing && !seqs.length && !selfHit) continue;
+        g.total++;
+        // 搜索 / 筛选时被藏的 bot 照常列出（卡上标「已隐藏」），「需要我」里也不会漏；平时收进底部「已隐藏」栏
+        if (!showing && isHidden(d, b.channel)) { hidItems.push({d, p, b, mine}); continue; }
         g.items.push({d, p, b, seqs, rank: botRank(b, mine)});
       }
     }
@@ -869,7 +902,23 @@ function botsHtml(m) {
   if (!body) body = `<div class="empty">${showing ? '没有符合条件的 bot 或 worker' : (devF() ? '这台设备还没有项目' : '还没有 bot：在设备的麻薯里建项目后，这里会出现它的子脑')}</div>`;
   const offN = DEVS.filter(d => inScope(d) && d.status === 'offline').length;
   if (FILTER && offN) body += `<div class="dv-sub" style="padding-left:8px">另有 ${offN} 台设备离线，未计入</div>`;
-  return `<div class="sec-h">Bots<b>${n}</b></div>` + body;
+  return `<div class="sec-h">Bots<b>${n}</b></div>` + body + hiddenSecHtml(hidItems);
+}
+
+// 「已隐藏」栏（#65）：Bots 段最底部，默认收起；标题带待处理件数（bot 自己等你回 + 它的 worker 里「需要我」的），展开后按设备列出，每张卡有「显示」
+function hiddenSecHtml(items) {
+  if (!items.length) return '';
+  const need = items.reduce((c, x) => c + x.mine.filter(s => NEED.includes(s.state)).length + (NEED.includes(x.b.state) ? 1 : 0), 0);
+  const open = HID_OPEN;
+  let h = `<div class="sec-h fold hid-sec" data-hid-sec role="button" aria-expanded="${open}"><span class="car ${open ? 'open' : ''}">▶</span>已隐藏（${items.length}）${need ? `<span class="hid-need" title="被隐藏的 bot 里有待你处理的事">${need} 件待处理</span>` : ''}</div>`;
+  if (!open) return h;
+  const byDev = new Map();
+  items.forEach(x => { if (!byDev.has(x.d.name)) byDev.set(x.d.name, []); byDev.get(x.d.name).push(x); });
+  for (const [, xs] of byDev) {
+    h += `<div class="dv-sub hid-dev">${esc(devName(xs[0].d))}</div>`;
+    h += xs.map(x => botHtml(x.d, x.p, x.b, x.mine.slice().sort((a, c) => (ST_RANK[a.state] ?? 9) - (ST_RANK[c.state] ?? 9)), false, true)).join('');
+  }
+  return h;
 }
 
 // 工作区段：每台设备上的项目（分享来的标记权限），默认整段折叠；展开是它的 bots，「+ 添加 bot」跳到那台设备的麻薯网页添加框
@@ -1142,6 +1191,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (el && el.open) OPEN_DONE.add(k); else OPEN_DONE.delete(k); $('#list')._html = null; }, 0);
       return;
     }
+    const bh = ev.target.closest('[data-bhide]');
+    if (bh) { ev.stopPropagation(); return toggleHidden(bh.dataset.bdev, bh.dataset.bch2); }
+    if (ev.target.closest('[data-hid-sec]')) { HID_OPEN = !HID_OPEN; store(ukey('mg_hid_open'), HID_OPEN); return renderTree(); }
     const pj = ev.target.closest('[data-pj]');
     if (pj) { ev.stopPropagation(); const k = pj.dataset.pj; OPEN_PJ.has(k) ? OPEN_PJ.delete(k) : OPEN_PJ.add(k); saveSets(); renderTree(); return; }
     const gt = ev.target.closest('[data-gtoggle]');

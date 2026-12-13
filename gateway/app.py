@@ -365,7 +365,7 @@ class Gateway:
         route('POST', r'/auth/guest/redeem', self.api_guest_redeem)
         route('GET', r'/api/devices', self.api_devices)
         route('GET', r'/api/overview', self.api_overview)
-        route('GET', r'/api/my/sidebar-order', self.api_sidebar_order)               # #63：侧栏 Bots 的设备顺序 / 组内 bot 顺序（按账号存）
+        route('GET', r'/api/my/sidebar-order', self.api_sidebar_order)               # #63：侧栏 Bots 的设备顺序 / 组内 bot 顺序；#65：被隐藏的 bot（按账号存，POST 按字段合并）
         route('POST', r'/api/my/sidebar-order', self.api_sidebar_order_set)
         route('POST', r'/api/devices/([a-z0-9-]+)/open', self.api_device_open)
         route('GET', r'/api/admin/users', self.api_users)
@@ -650,22 +650,36 @@ class Gateway:
     async def api_sidebar_order(self, req):
         s, u = self.require(req)
         d = self.store.sidebar_order(u['id'])
-        return json_response({'devices': d.get('devices') or [], 'bots': d.get('bots') or {}})
+        return json_response({'devices': d.get('devices') or [], 'bots': d.get('bots') or {}, 'hidden': d.get('hidden') or {}})
 
-    async def api_sidebar_order_set(self, req):
-        """只能写自己账号的顺序：设备名顺序 + 每台设备内 bot 频道顺序；整份覆盖，不看设备权限（只是排列偏好，不泄露什么）。"""
-        s, u = self.require(req)
-        body = req.json()
-        devices = self._order_list(body.get('devices', []), 200, 64)
-        bots = body.get('bots', {})
-        if not isinstance(bots, dict) or len(bots) > 200:
-            raise HTTPError(400, 'bots 需要是 {设备名: [频道…]} 对象')
+    @classmethod
+    def _dev_lists(cls, v, what):
+        if not isinstance(v, dict) or len(v) > 200:
+            raise HTTPError(400, f'{what} 需要是 {{设备名: [频道…]}} 对象')
         clean = {}
-        for k, v in bots.items():
+        for k, x in v.items():
             if not isinstance(k, str) or not k or len(k) > 64:
                 raise HTTPError(400, '设备名不对')
-            clean[k] = self._order_list(v, 500, 200)
-        self.store.set_sidebar_order(u['id'], {'devices': devices, 'bots': clean})
+            clean[k] = cls._order_list(x, 500, 200)
+        return clean
+
+    async def api_sidebar_order_set(self, req):
+        """只能写自己账号的侧栏偏好：设备名顺序 devices、每台设备内 bot 频道顺序 bots、被隐藏的 bot hidden（#65）。
+        按字段合并：请求里带了哪个字段就只覆盖哪个，没带的保持原样（只改排序不清隐藏，只改隐藏不清排序）；不看设备权限（只是显示偏好，不泄露什么）。"""
+        s, u = self.require(req)
+        body = req.json()
+        if not isinstance(body, dict):
+            raise HTTPError(400, '请求格式不对')
+        upd = {}
+        if 'devices' in body:
+            upd['devices'] = self._order_list(body['devices'], 200, 64)
+        if 'bots' in body:
+            upd['bots'] = self._dev_lists(body['bots'], 'bots')
+        if 'hidden' in body:
+            upd['hidden'] = self._dev_lists(body['hidden'], 'hidden')
+        cur = self.store.sidebar_order(u['id'])
+        cur.update(upd)
+        self.store.set_sidebar_order(u['id'], cur)
         return json_response({'ok': True})
 
     async def device_summary(self, d):

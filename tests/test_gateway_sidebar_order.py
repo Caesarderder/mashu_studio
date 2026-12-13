@@ -25,7 +25,7 @@ class SidebarOrderApiTest(unittest.TestCase):
         self.assertEqual(st, 200, js)
         other = self.env.login_admin(self.env.client())          # 换一个浏览器登录同账号
         st, js, _, _ = other.req(BASE, 'GET', URL)
-        self.assertEqual(js, {'devices': ['home', 'studio'], 'bots': {'studio': ['idlep', 'mashu'], 'home': []}})   # 重复项去掉
+        self.assertEqual(js, {'devices': ['home', 'studio'], 'bots': {'studio': ['idlep', 'mashu'], 'home': []}, 'hidden': {}})   # 重复项去掉
 
     def test_auth_and_isolation(self):
         self.assertEqual(self.env.client().req(BASE, 'GET', URL)[0], 401)
@@ -34,7 +34,7 @@ class SidebarOrderApiTest(unittest.TestCase):
         g = self.env.client()
         st, js, _, _ = g.req(BASE, 'POST', '/auth/register', {'username': 'viewer', 'password': 'viewer-password-1'})
         self.assertEqual(st, 200, js)
-        self.assertEqual(g.req(BASE, 'GET', URL)[1], {'devices': [], 'bots': {}})         # 看不到别人的
+        self.assertEqual(g.req(BASE, 'GET', URL)[1], {'devices': [], 'bots': {}, 'hidden': {}})         # 看不到别人的
         self.assertEqual(g.req(BASE, 'POST', URL, {'devices': ['theirs']})[0], 200)
         self.assertEqual(self.admin.req(BASE, 'GET', URL)[1]['devices'], ['mine'])         # 也写不到别人的
         self.assertEqual(g.req(BASE, 'POST', URL, {'devices': ['a']}, origin=False)[0], 403)   # 来源校验
