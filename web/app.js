@@ -637,8 +637,56 @@ function inChat(m) {
   return !MAIL_ONLY.includes(m.kind) && !(m.kind === 'notice' && m.text.startsWith('（记入简报）'));
 }
 function channelMessages(ch) { return messages.filter((m) => m.channel === ch && inChat(m)); }
+// 首屏只拉全局最近 3000 条，被别的频道挤出去的老频道靠 /api/messages?ch= 按频道补拉。补拉来的老消息打 _old 标：不算未读、不进缓存。
+const TAIL_SIZE = 3000;
+const CHAN_PAGE = 200;
+let tailFull = true;      // 首屏 tail 是否装满：没装满说明库里所有消息都已在本地，不用补拉
+let chanPage = {};        // 频道 → { loading, tried, more, failed }
+function chanLoading(ch) { return !messagesSynced || (tailFull && !!chanPage[ch]?.loading) || (tailFull && !chanPage[ch]?.tried && !chanPage[ch]?.failed && messages.filter((m) => m.channel === ch).length < CHAN_PAGE); }
+function ensureBackfill(ch) {
+  if (!messagesSynced || !tailFull || !ch) return;
+  const st = chanPage[ch] || (chanPage[ch] = {});
+  if (st.tried || st.loading || st.failed) return;
+  if (messages.reduce((n, m) => n + (m.channel === ch), 0) >= CHAN_PAGE) { st.tried = true; return; }   // 本地已够一页
+  loadEarlier(ch);
+}
+async function loadEarlier(ch) {
+  const st = chanPage[ch] || (chanPage[ch] = {});
+  if (st.loading) return;
+  st.loading = true; st.failed = false;
+  renderLoadEarlier();
+  const own = messages.find((m) => m.channel === ch);
+  try {
+    const data = await api(`/api/messages?ch=${encodeURIComponent(ch)}${own ? `&before=${own.id}` : ''}&limit=${CHAN_PAGE}`, undefined, 25000);
+    const have = new Set(messages.map((m) => m.id));
+    const fresh = data.messages.filter((m) => !have.has(m.id));
+    for (const m of fresh) m._old = true;
+    st.more = data.more; st.tried = true;
+    if (fresh.length) {
+      const box = $('#messages');
+      const wasEmpty = ch === current && !channelMessages(ch).length;
+      const prevH = box.scrollHeight, prevTop = box.scrollTop;
+      messages = messages.concat(fresh).sort((a, b) => a.id - b.id);
+      if (ch === current) {
+        renderMessages(wasEmpty);
+        if (!wasEmpty) box.scrollTop = prevTop + (box.scrollHeight - prevH);   // 往上补老消息，视线停在原来那条
+        refreshReports();
+      }
+    }
+  } catch (error) { st.failed = true; console.error(error); }
+  finally { st.loading = false; if (ch === current) { renderMessages(false); } }
+}
+function renderLoadEarlier() {
+  const bar = $('#loadEarlier');
+  if (!bar) return;
+  const st = chanPage[current] || {};
+  const show = messagesSynced && tailFull && st.more !== false && channelMessages(current).length > 0;
+  bar.hidden = !show;
+  if (!show) return;
+  bar.innerHTML = st.loading ? '<span>加载中…</span>' : `<button type="button" class="btn small" data-load-earlier>${st.failed ? '加载失败，点此重试' : '加载更早'}</button>`;
+}
 function unreadList(ch) {
-  return messages.filter((m) => m.channel === ch && m.id > (seen[m.channel] || 0) && m.sender !== 'executive' && inChat(m) &&
+  return messages.filter((m) => m.channel === ch && !m._old && m.id > (seen[m.channel] || 0) && m.sender !== 'executive' && inChat(m) &&
     !['notice', 'forward', 'report'].includes(m.kind));
 }
 // 红点：点了跳到这几个频道里最早的一条未读
@@ -3117,10 +3165,13 @@ function renderMessages(stick) {
   const box = $('#messages');
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
   const list = channelMessages(current);
+  setTimeout(() => ensureBackfill(current), 0);
+  renderLoadEarlier();
   if (!list.length) {
     box.innerHTML = current === MAIN
       ? '<div class="empty">这里是主对话，麻薯在这里管项目。<br>麻薯主导所有项目；各项目的阶段完成、会话异常、需要你帮忙的事都会出现在这里。<br>跟麻薯说说您想做什么，比如“把 ~/workspace/xxx 登记成项目，加一个导出功能”。</div>'
-      : '<div class="empty">还没有消息</div>';
+      : `<div class="empty">${chanLoading(current) ? '加载中…' : '还没有消息'}</div>`;
+    box._html = '';
   } else {
     const html = list.map(renderMsg).join('');
     if (html === box._html && !stick) return renderLive();   // 没变化就不动 DOM，免得打断输入
@@ -6868,6 +6919,7 @@ function syncToBottom() {
   if (far) btn.style.bottom = `${box.offsetParent.clientHeight - (box.offsetTop + box.clientHeight) + 14}px`;
 }
 $('#messages').addEventListener('scroll', syncToBottom, { passive: true });
+$('#loadEarlier').addEventListener('click', (ev) => { if (ev.target.closest('[data-load-earlier]')) loadEarlier(current); });
 window.addEventListener('resize', syncToBottom);
 new MutationObserver(syncToBottom).observe($('#messages'), { childList: true });
 $('#toBottom').addEventListener('click', () => { const box = $('#messages'); box.scrollTop = box.scrollHeight; syncToBottom(); });
@@ -7833,11 +7885,12 @@ function saveChatCache() {
     cacheTimer = null;
     if (!cacheOwner) return;
     const { films, cameras, assistant, stages, desks, reads, stage_names } = state;
+    const base = messages.filter((m) => !m._old);   // 补拉来的老消息不进缓存
     const snapshot = { owner: cacheOwner, savedAt: Date.now(), state: { films, cameras, assistant, stages, desks, reads, stage_names },
-      messages, complete: messagesSynced || !!lastId };
+      messages: base, complete: messagesSynced || !!lastId };
     try {
       let data = JSON.stringify(snapshot);
-      if (data.length > CHAT_CACHE_MAX) data = JSON.stringify({ ...snapshot, messages: messages.slice(-120), complete: false });
+      if (data.length > CHAT_CACHE_MAX) data = JSON.stringify({ ...snapshot, messages: base.slice(-120), complete: false });
       if (data.length <= CHAT_CACHE_MAX) sessionStorage.setItem(CHAT_CACHE_KEY, data);
     } catch { /* 浏览器限制存储时仍照常联网 */ }
   }, 200);
@@ -7919,6 +7972,7 @@ function refreshMessages(force) {
         syncStatus('messages', '');
         if (!after || count) {
           const stick = first && !messages.length;
+          if (!after) { tailFull = data.messages.length >= TAIL_SIZE; chanPage = {}; }
           messages = after ? messages.concat(data.messages) : data.messages;
           lastId = messages[messages.length - 1]?.id || 0;
           renderAll(stick);

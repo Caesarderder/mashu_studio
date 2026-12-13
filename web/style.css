@@ -257,6 +257,8 @@ details.bubble[open] summary { margin-bottom: 6px; }
 .card .done-line.wait { color: var(--muted); }
 .pending-bar { display: flex; align-items: center; gap: 10px; padding: 8px 22px; background: #fbf3e8; border-bottom: 1px solid #efdcc3; font-size: 13px; }
 .pending-bar[hidden] { display: none; }
+.load-earlier { display: flex; justify-content: center; padding: 6px 0 0; font-size: 12px; color: var(--muted); }
+.load-earlier[hidden] { display: none; }
 .pb-title { white-space: nowrap; color: #8a5d0f; }
 .pb-list { display: flex; gap: 6px; flex: 1; min-width: 0; overflow-x: auto; }
 .pb-item { display: inline-flex; align-items: center; max-width: 280px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: var(--card); border: 1px solid #efdcc3; border-radius: 999px; padding: 3px 10px 3px 4px; font-size: 12.5px; }

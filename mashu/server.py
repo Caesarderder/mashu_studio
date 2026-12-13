@@ -52,6 +52,18 @@ SCHEDULER_AFTER_STATE_WAIT = 1.0       # 首条 /api/state 完成后留短暂窗
 LOCK_STATE = {'holder': None, 'acquired_at': None}     # #97：当前持有 Handler.lock 的入口与时间戳
 FIRST_TICK = {'start': None, 'end': None, 'secs': None}  # #97：进程启动后首拍 studio.tick() 起止时间
 MSG_COLS = 'id, ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id, images'
+CHANNEL_PAGE_DEFAULT, CHANNEL_PAGE_MAX = 200, 500
+
+
+def channel_messages_page(conn, channel, before='', limit=''):
+    """某个频道 id < before 的最近 limit 条（按 id 升序）。more 表示这个频道还有更早的。
+    首屏只带全局最近 3000 条，被别的频道挤出去的老频道靠这里补拉。"""
+    n = min(max(int(limit), 1), CHANNEL_PAGE_MAX) if str(limit).strip() else CHANNEL_PAGE_DEFAULT
+    cap = int(before) if str(before).strip() else 2**62
+    data = studio.rows(conn, f'SELECT {MSG_COLS} FROM messages WHERE channel=? AND id<? ORDER BY id DESC LIMIT ?',
+                       channel, cap, n + 1)
+    more = len(data) > n
+    return {'messages': data[:n][::-1], 'more': more}
 
 
 def web_version():
@@ -351,6 +363,9 @@ class Handler(BaseHTTPRequestHandler):
             FIRST_STATE_READY.set()
             return self.send_json(d, compress=True)
         if url.path == '/api/messages':
+            if 'ch' in q:
+                return self.send_json(channel_messages_page(conn, q['ch'][0], q.get('before', [''])[0], q.get('limit', [''])[0]),
+                                      compress=True)
             if 'tail' in q:
                 data = studio.rows(conn, f'SELECT * FROM (SELECT {MSG_COLS} FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id',
                                    min(int(q['tail'][0]), 3000))

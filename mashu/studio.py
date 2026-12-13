@@ -307,6 +307,7 @@ CREATE TABLE IF NOT EXISTS messages(
 CREATE TABLE IF NOT EXISTS reply_process(
   reply_id INTEGER PRIMARY KEY, turn_key TEXT UNIQUE, source TEXT, status TEXT NOT NULL,
   retry_at REAL, stats TEXT);
+CREATE INDEX IF NOT EXISTS messages_channel_id ON messages(channel, id);
 CREATE INDEX IF NOT EXISTS reply_process_retry ON reply_process(retry_at) WHERE retry_at IS NOT NULL;
 CREATE TABLE IF NOT EXISTS reply_process_events(
   reply_id INTEGER, position INTEGER, event TEXT NOT NULL, PRIMARY KEY(reply_id, position));
