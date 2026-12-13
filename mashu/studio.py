@@ -330,6 +330,10 @@ CREATE TABLE IF NOT EXISTS stage_watch(film_id TEXT, seq_key TEXT, statuses TEXT
 CREATE TABLE IF NOT EXISTS bots(
   film_id TEXT, id TEXT, name TEXT, scope_dirs TEXT, scope_text TEXT, purpose TEXT, is_default INTEGER DEFAULT 0,
   created_by TEXT, created_at TEXT, PRIMARY KEY(film_id, id));
+CREATE TABLE IF NOT EXISTS worker_transfers(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, film_id TEXT, seq_key TEXT, ts TEXT, from_bot TEXT, from_name TEXT,
+  to_bot TEXT, to_name TEXT, by TEXT, note TEXT);
+CREATE INDEX IF NOT EXISTS worker_transfers_seq ON worker_transfers(film_id, seq_key);
 """
 
 
@@ -1043,6 +1047,136 @@ def bot_remove(conn, film_id, ref, to=None, new_default=None, by='user'):
            f'—— 用户删除了 bot「{b["name"]}」，它名下的 {len(feats)} 个功能（未完成 {len(open_feats)} 个）转给了「{dest["name"]}」——')
     return dict(removed=b['id'], moved_features=len(feats), moved_open_features=len(open_feats), moved_reports=n_rep,
                 to=dest['id'], new_default=nd['id'] if nd else None)
+
+
+# ---------- #64 worker 转交：同一个 worker（功能）从 bot A 转给同工作区的 bot B，会话和历史不动 ----------
+def transfers_of(conn, film_id, key):
+    """一个 worker 的流转记录（旧的在前）；没转过就是空列表。"""
+    return rows(conn, 'SELECT ts, from_bot, from_name, to_bot, to_name, by, note FROM worker_transfers '
+                      'WHERE film_id=? AND seq_key=? ORDER BY id', film_id, key)
+
+
+def _bot_name_of(conn, film_id, bid):
+    b = find_bot(conn, film_id, bid) if bid else None
+    return b['name'] if b else (bid or '')
+
+
+def worker_transfer_text(conn, f, s, state_data, note, who, a_name, b_name):
+    """给接手 bot 的「承接」消息：worker 编号、标题、当前阶段、交接说明、最近进展。"""
+    cur = current_stage(state_data) if state_data else None
+    stage = (f'阶段 {cur["id"]} {stage_def(state_data, cur["id"])["name"]}（{cur["status"]}）' if cur
+             else ('已全部完成' if seq_done(state_data) else '直接做（不分阶段）'))
+    ho = (state_data or {}).get('handoff') if isinstance((state_data or {}).get('handoff'), dict) else {}
+    prog = _clean_bot_text((ho.get('now') or (state_data or {}).get('summary') or ''), 300)
+    num = s.get('num') if s.get('num') is not None else s['key']
+    return (f'[承接] {who}把 worker #{num}「{s.get("title") or s["key"]}」从 {a_name} 转给了你（{b_name}）。\n'
+            f'当前：{stage}。' + (f'\n最近进展：{prog}' if prog else '') + f'\n交接说明：{note or "（没写）"}\n'
+            f'它的通报、请示、send up 之后都发给你；它手上的活没有被打断，接下来做什么用 `mashu send #{num} "…"` 安排；'
+            '想再转给别的 bot：`mashu worker transfer #' + str(num) + ' --to bot:<名字> "说明"`。')
+
+
+def worker_transfer(conn, film_id, ref, to, note='', by='user', by_cam=None):
+    """把 worker（功能）转给同工作区的另一个 bot。by_cam：发起的机位（bot 只能转自己名下的，worker 不能自己转）；
+    网页 / 终端用户本人 by_cam=None。返回 dict(film, key, num, from_bot, to_bot, moved_reports, ...)。ValueError 的中文原因直接给人看。"""
+    f = require_film(conn, film_id)
+    s = find_seq(conn, f, str(ref or '').strip().lstrip('#'))
+    key = s['key']
+    num = s.get('num') if s.get('num') is not None else key
+    raw = str(to or '').strip()
+    if raw.lower().startswith('bot:'):
+        raw = raw[4:].strip()
+    if not raw:
+        _bot_error('要写转给哪个 bot：--to bot:<名字>')
+    if '/' in raw or raw.lower().startswith('dev:'):
+        pre = raw.split('/', 1)[0]
+        if raw.lower().startswith('dev:') or pre != f['id']:
+            _bot_error(f'不能跨工作区转交：worker #{num} 绑在项目 {f["id"]} 的代码目录上，只能转给同项目的 bot。'
+                       '需要别的项目接手，请那个项目的 bot 新开一个 worker，并引用原编号')
+        raw = raw.split('/', 1)[1]
+    dest = find_bot(conn, f['id'], raw)
+    if not dest:
+        names = '、'.join(b['name'] for b in bots_of(conn, f['id']))
+        _bot_error(f'项目 {f["id"]} 里没有 bot「{raw}」（或已删除）。现有的 bot：{names}')
+    cur_id = seq_bot(conn, f['id'], key)
+    src = find_bot(conn, f['id'], cur_id)
+    a_name = src['name'] if src else cur_id
+    if dest['id'] == cur_id:
+        _bot_error(f'worker #{num} 已经在「{dest["name"]}」名下了')
+    who = '用户'
+    if by_cam:
+        if by_cam.get('role') == 'crew':
+            _bot_error('worker 不能自己转交：用 `mashu send up` 把建议告诉你所属的 bot，由它来转')
+        if by_cam.get('role') == 'producer':
+            mine = cam_bot(by_cam)
+            if by_cam.get('film_id') != f['id'] or mine != cur_id:
+                _bot_error(f'bot 只能转自己名下的 worker：#{num} 现在归「{a_name}」')
+            who = f'bot「{a_name}」'
+        else:
+            who = '主脑'
+    state_data = seq_state(f, key) or {}
+    note = _clean_bot_text(note, 400)
+    ts = now_iso()
+    _materialize_default(conn, f['id'], default_bot(conn, f['id'])['id'])
+    conn.execute('UPDATE sequences SET bot=? WHERE film_id=? AND key=?', (dest['id'], f['id'], key))
+    n_rep = conn.execute('UPDATE reports SET bot=? WHERE film_id=? AND seq_key=? AND status="open"', (dest['id'], f['id'], key)).rowcount
+    old_t, new_t = bot_target(f['id'], cur_id), bot_target(f['id'], dest['id'])
+    conn.execute('UPDATE messages SET target=? WHERE delivered=0 AND target=? AND report_id IN '
+                 '(SELECT id FROM reports WHERE film_id=? AND seq_key=? AND status="open")', (new_t, old_t, f['id'], key))
+    conn.execute('INSERT INTO worker_transfers(film_id, seq_key, ts, from_bot, from_name, to_bot, to_name, by, note) VALUES(?,?,?,?,?,?,?,?,?)',
+                 (f['id'], key, ts, cur_id, a_name, dest['id'], dest['name'], who, note))
+    conn.commit()
+    audit(conn, who, 'worker-transfer', f['id'], key, f'{cur_id} → {dest["id"]}；上报 {n_rep} 张随转' + (f'；{note}' if note else ''))
+    line = f'—— {who}把这个 worker 从 {a_name} 转给了 {dest["name"]}' + (f'：{note}' if note else '') + ' ——'
+    # 接手的 bot：一条「承接」消息（会话没起来就拉起）
+    post_to_producer(conn, 'system', f['id'], 'notice', worker_transfer_text(conn, f, s, state_data, note, who, a_name, dest['name']),
+                     key=key, bot=dest['id'])
+    # 原来的 bot：它自己转的不用再叫它；会话在线才投递，休息中的只在对话里留一行（不为一条通报拉起会话）
+    a_live = src and active_producer(conn, f['id'], src['id'])
+    a_text = f'[转交] worker #{num}「{s.get("title") or key}」已转给 {dest["name"]}，之后它的通报和请示不再发给你。' + (f'说明：{note}' if note else '')
+    if src and a_live and a_live['state'] in LIVE and not (by_cam and by_cam.get('role') == 'producer'):
+        post(conn, 'system', bot_channel(f['id'], src['id']), 'notice', a_text, target=bot_target(f['id'], src['id']))
+    elif src:
+        notice(conn, bot_channel(f['id'], src['id']), line)
+    # worker 自己：在跑就插话，不在跑只在对话里留一行（下次启动的系统提示里有「归 X 管」）
+    w_live = active_crew(conn, f['id'], key)
+    w_text = (line + f'\n你现在归 bot「{dest["name"]}」管，之后 `mashu send up` 发给它；手上的活不用停，接下来的安排听它的。')
+    if w_live and w_live['state'] in LIVE:
+        post(conn, 'system', f'{f["id"]}/{key}', 'notice', w_text, target=f'crew:{f["id"]}/{key}')
+    else:
+        notice(conn, f'{f["id"]}/{key}', line)
+    return dict(film=f['id'], key=key, num=num, title=s.get('title') or key, from_bot=cur_id, from_name=a_name, to_bot=dest['id'],
+                to_name=dest['name'], by=who, note=note, moved_reports=n_rep, worker_live=bool(w_live and w_live['state'] in LIVE))
+
+
+def worker_transfer_api(conn, data, peer_pid=None):
+    """网页 /api/worker-transfer（用户本人）：film、seq（key 或编号）、to（bot id 或名字）、note。
+    agent 会话里读到网页令牌也不能用这个接口转（和 /api/bots 一样查请求方进程）。"""
+    if peer_pid and agent_depth(peer_pid) > 0:
+        raise ValueError('网页上的转交只给用户本人：这个请求来自 agent 会话，bot 请用 `mashu worker transfer`')
+    return worker_transfer(conn, data.get('film'), data.get('seq'), data.get('to'), data.get('note') or '', by='用户（网页）')
+
+
+def cmd_worker(args):
+    """#64 mashu worker transfer #N --to bot:<名> "交接说明"：用户本人、麻薯主脑、worker 当前所属的 bot 能转；worker 自己不能转。"""
+    conn = db()
+    cam = caller(conn)
+    as_json = getattr(args, 'json', False)
+    if not cam and agent_depth() > 0:
+        fail('permission_denied', '转交只能用户本人或 bot 做：这条命令是从 agent 会话里（去掉 MASHU_SESSION 也算）发起的', exit_code=EXIT_RULE)
+    fid = getattr(args, 'film', None) or (cam['film_id'] if cam else None)
+    if not fid:
+        fs = films(conn)
+        fid = fs[0]['id'] if len(fs) == 1 else None
+    if not fid:
+        fail('usage_error', '要指明项目：--film <项目id>', fix='mashu status', exit_code=EXIT_USAGE)
+    if not getattr(args, 'to', None):
+        fail('usage_error', '要写转给哪个 bot', fix=f'mashu worker transfer {args.ref or "#N"} --to bot:<名字> "交接说明"', exit_code=EXIT_USAGE)
+    try:
+        res = worker_transfer(conn, fid, args.ref, args.to, getattr(args, 'note', '') or '', by='用户（终端）', by_cam=cam)
+    except ValueError as exc:
+        fail('transfer_failed', str(exc), fix=f'mashu bot list --film {fid}', exit_code=EXIT_RULE)
+    out_ok(res, f'已把 worker #{res["num"]} 从 {res["from_name"]} 转给 {res["to_name"]}：它的通报、请示、send up 之后都发给 {res["to_name"]}'
+           f'（随转未结上报 {res["moved_reports"]} 张）。{res["to_name"]}已收到承接消息。', as_json=as_json)
 
 
 def bot_view(conn, b, film_id):
@@ -4750,6 +4884,13 @@ def system_prompt(conn, cam):
                 text += f'| {d["id"]} {d["name"]}（{d["plain"]}） | {d["role"]} | {d["do"]} | {d["exit"]}{need} |\n'
         if extra.get('text') and not extra.get('replace'):
             text += '\n\n' + extra['text']
+        tr = transfers_of(conn, f['id'], cam['seq_key']) if cam.get('seq_key') else []
+        if tr:      # #64：转交过的 worker 才有这一段；没转过的提示词一个字不变
+            t = tr[-1]
+            now_b = find_bot(conn, f['id'], seq_bot(conn, f['id'], cam['seq_key']))
+            text += (f'\n\n## 你现在归 bot「{(now_b or {}).get("name") or t["to_name"]}」管\n\n你是被转交过的 worker（最近一次 {t["ts"][:16]}，'
+                     f'{t["from_name"]} → {t["to_name"]}，{t["by"]}转的' + (f'，说明：{t["note"]}' if t['note'] else '') +
+                     '）。`mashu send up` 发给现在的 bot；之前发给原来 bot 的请示如果还没回，已随转到现在的 bot。')
     if cam['role'] in ('producer', 'crew') and f:
         rules = film_docs(f) / 'rules.md'
         if rules.exists():
@@ -16623,6 +16764,12 @@ def status_data(conn, *, background=False):
     }
     all_open_reports = rows(conn, 'SELECT id, film_id, seq_key, holder, kind, gate, confirm_stage, summary, holder_since, created_at, bot '
                                   'FROM reports WHERE status="open" AND holder!="digest" ORDER BY id')
+    transfers_by = {}
+    try:
+        for t in rows(conn, 'SELECT film_id, seq_key, ts, from_bot, from_name, to_bot, to_name, by, note FROM worker_transfers ORDER BY id'):
+            transfers_by.setdefault((t['film_id'], t['seq_key']), []).append(t)
+    except sqlite3.OperationalError:
+        pass
     all_waits = active_peer_waits(conn)
     waits_by_cam = {}
     waited_by_seq = {}
@@ -16664,7 +16811,7 @@ def status_data(conn, *, background=False):
             cur = current_stage(data)
             seqs.append(dict(
                 key=s['key'], num=s.get('num'), title=(data or {}).get('title') or s.get('title') or s['key'],
-                bot=s.get('bot') or f_default,
+                bot=s.get('bot') or f_default, transfers=transfers_by.get((f['id'], s['key']), [])[-8:],
                 account=feature_account(f, acc, s['key'], data),
                 stages=[x['status'] for x in (data or {}).get('stages', [])] or [None] * len(STAGES),
                 stage=dict(id=cur['id'], name=stage_def(data, cur['id'])['name'], plain=stage_def(data, cur['id'])['plain'],
@@ -20781,6 +20928,7 @@ CMD_EXAMPLES = {
     'bot': ['mashu bot list', 'mashu bot show 网站 bot', 'mashu bot propose 网站 bot --scope "官网前后端" --purpose "维护官网" --why "官网的活越来越多"',
             'mashu bot add 网站 bot --film mashu --scope "官网前后端" --dirs web,site（只有用户本人能用）',
             'mashu bot remove 网站 bot --film mashu --to 默认（删默认 bot 要加 --new-default <名>）'],
+    'worker': ['mashu worker transfer #64 --to bot:PM "问题已确认，请排期"（bot 转自己名下的；worker 不能自己转，用 send up 建议）'],
     'brain': ['mashu brain status', 'mashu brain status mashu --json', 'mashu brain active mashu --hours 24', 'mashu brain init mashu'],
     'schedule': ['mashu schedule list',
                  'mashu schedule add --id triage --name "工作日早上分拣" --when "weekdays 09:00" --to mashu --prompt "看一遍收件箱和过时卡片" --precheck "git log --since=1.day --oneline | grep -q ."',
@@ -21036,6 +21184,12 @@ def build_parser(include_selfiter=True):
     s.add_argument('--to', help='remove：名下功能转给哪个 bot（默认转给默认 bot）')
     s.add_argument('--new-default', dest='new_default', help='remove：删默认 bot 时指定新的默认 bot')
     s.add_argument('--dry-run', action='store_true', help='migrate：只预览')
+    s = add('worker', help='worker 转交（#64）：mashu worker transfer #N --to bot:<名字> "交接说明"，同一个 worker 接着干，归新 bot 管')
+    s.add_argument('action', choices=['transfer'])
+    s.add_argument('ref', help='worker 编号，例如 #64 或 64')
+    s.add_argument('note', nargs='?', default='', help='交接说明（一行）')
+    s.add_argument('--to', help='转给哪个 bot（同项目）：bot:<名字> 或 bot id')
+    s.add_argument('--film', help='项目 id（受管会话里默认是自己的项目）')
     s = add('brain', help='子脑的人格与记忆：status / active / init（#23）')
     s.add_argument('action', nargs='?', default='status', choices=['status', 'active', 'init'])
     s.add_argument('project', nargs='?'); s.add_argument('--hours', type=int, default=24)
@@ -21248,7 +21402,7 @@ def main(argv=None):
         'stop': cmd_cut, 'restart': cmd_retake, 'note': cmd_note, 'memo': cmd_memo, 'say': cmd_say, 'ask': cmd_ask,
         'tell': cmd_tell, 'report': cmd_report, 'pass': cmd_pass, 'answer': cmd_answer, 'decide': cmd_decide, 'browser': cmd_browser,
         'finish': cmd_finish, 'handoff': cmd_handoff, 'reports': cmd_reports, 'priority': cmd_priority, 'feature': cmd_seq, 'tick': cmd_tick,
-        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'schedule': cmd_schedule, 'brain': cmd_brain, 'bot': cmd_bot, 'context': cmd_context, 'waive': cmd_waive, 'digest': cmd_digest,
+        'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'schedule': cmd_schedule, 'brain': cmd_brain, 'bot': cmd_bot, 'worker': cmd_worker, 'context': cmd_context, 'waive': cmd_waive, 'digest': cmd_digest,
         'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills,
         'statusline': cmd_statusline, 'hook-prompt': cmd_hook_prompt, 'hook-stop': cmd_hook_stop, 'hook-notify': cmd_hook_notify,
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,

@@ -3052,6 +3052,7 @@ html.embedded #side, html.embedded #sideGrip, html.embedded #sideToggle, html.em
 .bot-row .fh-detail .st-dt { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bot-row .fh-detail.em { color: var(--text-2); }
 .bot-row .fh-detail.bad { color: var(--red); }
+.xfer-tag { flex: none; display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; line-height: 15px; padding: 0 5px; margin-left: 4px; border-radius: 5px; background: var(--accent-soft); color: var(--accent); font-weight: 500; vertical-align: middle; max-width: 160px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .bot-tag { flex: none; font-size: 10.5px; line-height: 15px; padding: 0 5px; margin-left: 4px; border-radius: 5px; background: var(--accent-soft); color: var(--accent); font-weight: 500; vertical-align: middle; }
 .film-card.multi-bot .row.seq-row { padding-left: 38px; }
 .film-card.multi-bot .chat-fold.side-done { margin-left: 18px; }

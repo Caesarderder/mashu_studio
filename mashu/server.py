@@ -888,6 +888,8 @@ class Handler(BaseHTTPRequestHandler):
             return {'key': key, 'crew': cam['name']}
         if path == '/api/bots':        # #58 工作区 bot：新建 / 改 / 删只给网页上的用户本人
             return studio.bots_api(conn, data, peer_pid=self.peer_pid())
+        if path == '/api/worker-transfer':      # #64 worker 转给同工作区的另一个 bot（用户本人）
+            return studio.worker_transfer_api(conn, data, peer_pid=self.peer_pid())
         if path == '/api/reveal':      # 聊天里的文件 / 文件夹：在访达里打开（文件选中显示，文件夹直接打开）
             import subprocess
             p = Path(str(data.get('path') or '')).expanduser().resolve()

@@ -607,6 +607,10 @@ function reportCh(r) {
   return (bs.find((b) => b.id === bid) || defBot(f)).channel;
 }
 function botOfSeq(f, s) { return (s && s.bot) || defBot(f).id; }
+// #64 worker 转交：流转显示「QA → PM」（只在转过的 worker 上出现），悬停看完整记录
+function xferTrail(s) { const t = (s && s.transfers) || []; return t.length ? `${t[0].from_name} → ${t.map((x) => x.to_name).join(' → ')}` : ''; }
+function xferTitle(s) { return ((s && s.transfers) || []).map((t) => `${(t.ts || '').slice(5, 16).replace('T', ' ')} ${t.by}：${t.from_name} → ${t.to_name}${t.note ? `（${t.note}）` : ''}`).join('\n'); }
+function xferTag(s) { const tr = xferTrail(s); return tr ? `<span class="xfer-tag" title="${esc(xferTitle(s))}">${icon('swap', 11)}${esc(tr)}</span>` : ''; }
 function inboxOfBot(f, b) { const d = defBot(f).id; return inboxOf(f.id).filter((r) => (r.bot || d) === b.id); }
 function brainStateBot(f, b) {
   const need = needOf(inboxOfBot(f, b));
@@ -1995,13 +1999,13 @@ function renderSide() {
       const sTone = detailTone(k, busy);
       const fallback = who ? `「${who}」` : (s.num != null ? `#${s.num}` : '');
       const subTxt = sDet.text || (mobile ? '' : fallback);
-      const rowTip = `${f.title} #${s.num ?? ''} ${s.title}${who ? ` · 「${who}」` : ''}${sDet.full ? `\n${sDet.full}` : ''}`;
+      const rowTip = `${f.title} #${s.num ?? ''} ${s.title}${who ? ` · 「${who}」` : ''}${sDet.full ? `\n${sDet.full}` : ''}${s.transfers?.length ? `\n流转：${xferTitle(s)}` : ''}`;
       const act = k !== 'archived' ? `<button class="row-act" data-cam="archive" data-ref="${esc(ch)}" aria-label="归档" title="归档：收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 13)}</button>`
         : `<button class="row-act" data-cam="unarchive" data-ref="${esc(ch)}" aria-label="取消归档" title="取消归档">${icon('undo', 13)}</button>`;
       html.push(`<div class="row seq-row ${s.num != null ? 'has-num' : ''} ${current === ch ? 'active' : ''} ${busy ? 'is-busy' : ''} ${fresh ? 'fresh' : ''}" data-go="${esc(ch)}" title="${esc(rowTip)}">
         ${fresh ? '<span class="fresh-dot" title="已完成，还没看结果"></span>' : ''}
         ${s.num != null ? `<span class="seq-num">${esc(s.num)}</span>` : ''}
-        <div class="meta"><div class="t-line"><span class="t">${esc(s.title)}</span>${busy && !['busy', 'stuck', 'apierr'].includes(k) ? pill(liveKey(ch)) : pill(k)}${k === 'archived' ? '' : unreadBadge([ch])}${act}</div>
+        <div class="meta"><div class="t-line"><span class="t">${esc(s.title)}</span>${xferTag(s)}${busy && !['busy', 'stuck', 'apierr'].includes(k) ? pill(liveKey(ch)) : pill(k)}${k === 'archived' ? '' : unreadBadge([ch])}${act}</div>
           <div class="st-detail ${sDet.text ? sTone : 'dim'}" title="${esc(sDet.full || fallback)}">${busy ? '<span class="dots"><i></i><i></i><i></i></span>' : ''}${subTxt ? `<span class="st-dt">${esc(subTxt)}</span>` : ''}${segBar(s)}${ctxChip(c)}${sDet.age ? `<span class="st-age">${esc(sDet.age)}</span>` : ''}</div></div></div>`);
     };
     if (archived.length && !sideFilter) {
@@ -2503,8 +2507,9 @@ function renderHead() {
       ${headStatus(ref, k, `${s.stages.length > 1 && s.stage ? `<span class="sub">· 阶段 ${s.stage.id} ${esc(stageName(s.stage.id, s.stage_defs))} · ${esc(s.stage.status)}</span>${behaviorLinks(((s.stage_defs || [])[s.stage.id - 1] || {}).behavior, f.id)}` : ''}
       ${segBar(s)}
       ${s.stages.length > 1 && s.playbook && s.playbook.name ? `<span class="tag">工作流 ${esc(s.playbook.name)} v${esc(s.playbook.version)}</span>` : ''}
-      ${c ? `<span class="sub">${esc(roleName(c.crew_role))}「${esc(c.name)}」</span>` : ''}`, sDet)}</div>
+      ${c ? `<span class="sub">${esc(roleName(c.crew_role))}「${esc(c.name)}」</span>` : ''}${botsOf(f).length > 1 ? `<span class="sub">· 归 ${esc((botsOf(f).find((x) => x.id === botOfSeq(f, s)) || defBot(f)).name)}</span>` : ''}${xferTag(s)}`, sDet)}</div>
     <div class="head-acts" id="headActions">${sessCtl(ref, 'crew', c, false)}
+    ${botsOf(f).length > 1 && k !== 'archived' ? `<button class="btn" data-wxfer="${esc(ref)}" title="把这个 worker 转给本项目的另一个 bot：同一个会话接着干，之后通报和请示发给新 bot">${icon('swap', 14)}<span class="bt">转交给…</span></button>` : ''}
     ${k === 'archived' ? `<button class="btn" data-cam="unarchive" data-ref="${esc(ref)}" title="移回左栏列表">${icon('undo', 14)}<span class="bt">取消归档</span></button>` : `<button class="btn" data-cam="archive" data-ref="${esc(ref)}" title="收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 14)}<span class="bt">归档</span></button>`}
     <button class="btn" data-cam="retake" data-ref="${esc(ref)}" title="换一个新执行者重来">${icon('restart', 14)}<span class="bt">重启</span></button></div>`;
   input.placeholder = '给执行者发消息…';
@@ -6279,6 +6284,24 @@ const BOT_ACTIONS = {
     } catch (e) { toast(e.message); }
   },
 };
+function xferModal(ref) {
+  const [f, s] = seqOf(ref);
+  if (!f || !s) return;
+  const cur = botOfSeq(f, s), others = botsOf(f).filter((b) => b.id !== cur);
+  const curName = (botsOf(f).find((b) => b.id === cur) || defBot(f)).name;
+  if (!others.length) { toast('项目里没有别的 bot 可转'); return; }
+  openModal(`<h2>转交 #${esc(s.num ?? s.key)} ${esc(s.title)}</h2><div class="form">
+    <p class="hint" style="margin:0">现在归「${esc(curName)}」。转交后还是同一个 worker、同一个会话接着干，不会被打断；它的通报、请示、send up 之后都发给新 bot，没回的请示也一起转过去。</p>
+    <label>转给<select id="wxTo">${others.map((b) => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('')}</select></label>
+    <input id="wxNote" placeholder="交接说明（一行，例如：问题已确认，请排期）" maxlength="200">
+    <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="wxGo" data-film="${esc(f.id)}" data-seq="${esc(s.key)}">确认转交</button></div></div>`);
+}
+async function xferGo(t) {
+  try {
+    const d = await api('/api/worker-transfer', { film: t.dataset.film, seq: t.dataset.seq, to: $('#wxTo').value, note: $('#wxNote').value.trim() });
+    closeModal(); toast(`已转给「${d.to_name}」`); await refresh();
+  } catch (e) { toast(e.message); }
+}
 function pitchModal(fid, botId) {
   const f = filmOf(fid);
   const defPr = rolePreset('crew'), defEx = roleDefaultExec('crew');
@@ -6749,7 +6772,7 @@ document.addEventListener('click', async (ev) => {
   }
   const ol = ev.target.closest('[data-open-lib]');
   if (ol) return openLib(ol.dataset.openLib, ol.dataset.path);
-  const t = ev.target.closest('[data-device-avatar],[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-q-pick],[data-q-submit],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-addbot],[data-botedit],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn,#botAddGo,#botSave,#botSetDefault,#botDelAsk,#botDelGo,[data-bm]');
+  const t = ev.target.closest('[data-device-avatar],[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-q-pick],[data-q-submit],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-addbot],[data-botedit],[data-wxfer],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn,#botAddGo,#botSave,#botSetDefault,#botDelAsk,#botDelGo,#wxGo,[data-bm]');
   if (!t) { if (ev.target.id === 'modal') closeModal(); return; }
   if ('deviceAvatar' in t.dataset) {
     openModal(`<h2>设备头像</h2><div class="form" id="deviceAvatarForm">
@@ -6819,6 +6842,8 @@ document.addEventListener('click', async (ev) => {
   }
   if (t.dataset.reply) { const i = (t.closest('.card') || document).querySelector(`[data-reply-input="${t.dataset.reply}"]`); return answer(t.dataset.reply, i.value.trim(), t.closest('.card')); }
   if (t.dataset.pitch) return pitchModal(t.dataset.pitch, t.dataset.bot);
+  if (t.dataset.wxfer) return xferModal(t.dataset.wxfer);
+  if (t.id === 'wxGo') return xferGo(t);
   if (t.dataset.addbot) return addBotModal(t.dataset.addbot);
   if (t.dataset.botedit) return botEditModal(t.dataset.botedit, t.dataset.bot);
   if (t.dataset.bm) return BM_ACTIONS[t.dataset.bm]?.(t);
