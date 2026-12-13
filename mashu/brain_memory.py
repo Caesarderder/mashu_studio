@@ -178,3 +178,122 @@ def lint(root, bot_id=None):
     if undated:
         warns.append(f'{len(undated)} 条没写日期，例如：{undated[0]}')
     return warns
+
+
+# ---------- #61 网页查看和修改 bot 的人格与记忆：只认 soul.md、memory.md、memory/*.md ----------
+TOPIC_NAME = re.compile(r'^[a-z0-9_\-一-龥]+\.md$')
+MAX_BYTES = 512 * 1024
+
+
+class Conflict(ValueError):
+    """磁盘上的文件在网页打开后被改过：拒绝保存，不静默覆盖。"""
+
+
+def _version(data):
+    import hashlib
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
+def resolve_file(root, bot_id, name):
+    """网页给的文件名 → 磁盘路径。只许 soul.md、memory.md、memory/<主题>.md；拒绝 ..、绝对路径、子目录、符号链接逃逸。"""
+    p = paths(root, bot_id)
+    name = str(name or '').strip()
+    if name == 'soul.md':
+        target = p['soul']
+    elif name == 'memory.md':
+        target = p['memory']
+    elif name.startswith('memory/') and TOPIC_NAME.match(name[len('memory/'):]):
+        target = p['topics'] / name[len('memory/'):]
+    else:
+        raise ValueError(f'只能看和改 soul.md、memory.md、memory/<主题>.md（主题名只许小写字母、数字、-、_、汉字）：{name or "（空）"}')
+    if target.is_symlink() or p['dir'].is_symlink() or p['topics'].is_symlink():
+        raise ValueError('不能通过符号链接读写人格与记忆文件')
+    base = p['dir'].resolve()
+    real = target.resolve()
+    if real != base / name:      # 兜底：上级目录里混进了符号链接也拦
+        raise ValueError('文件不在这个 bot 的人格与记忆目录里')
+    return target
+
+
+def _meta(root, name, f):
+    st = f.stat()
+    return dict(name=name, path=str(f), mtime=st.st_mtime, size=st.st_size,
+                rel=f.relative_to(Path(root)).as_posix() if Path(root) in f.parents else str(f))
+
+
+def topic_template(root, bot_id, name, today=None):
+    """新建主题文件的默认内容：带 frontmatter（km_id 接在记忆索引的 id 后面），caesar-docs 校验才过。"""
+    import hashlib
+    today = today or datetime.date.today().isoformat()
+    p = paths(root, bot_id)
+    stem = name.rsplit('/', 1)[-1][:-3]
+    m = re.search(r'^km_id:\s*(\S+)', p['memory'].read_text(errors='replace'), re.M) if p['memory'].is_file() else None
+    prefix = m.group(1).removesuffix('-memory') if m else 'memory.brain'
+    tail = _slug(stem) if re.fullmatch(r'[a-z0-9_\-]+', stem) else 'topic-' + hashlib.sha1(stem.encode()).hexdigest()[:8]
+    rel = p['dir'].relative_to(Path(root)).as_posix()
+    return _frontmatter(f'{prefix}-{tail}', f'{rel}/{name}', [m.group(1)] if m else [], today) + f'# {stem}\n\n'
+
+
+def list_files(root, bot_id=None):
+    """弹窗左栏：人格、记忆索引、主题文件（archive.md 排最后）。只列存在的、不是符号链接的。"""
+    p = paths(root, bot_id)
+    out = []
+    for name, f in (('soul.md', p['soul']), ('memory.md', p['memory'])):
+        if f.is_file() and not f.is_symlink():
+            out.append(_meta(root, name, f))
+    if p['topics'].is_dir() and not p['topics'].is_symlink():
+        topics = sorted((x for x in p['topics'].iterdir() if x.is_file() and not x.is_symlink() and TOPIC_NAME.match(x.name)),
+                        key=lambda x: (x.name == 'archive.md', x.name))
+        out += [_meta(root, f'memory/{x.name}', x) for x in topics]
+    return out
+
+
+def read_file(root, bot_id, name):
+    f = resolve_file(root, bot_id, name)
+    if not f.is_file():
+        raise FileNotFoundError(f'{name} 不存在')
+    data = f.read_bytes()
+    out = dict(_meta(root, name, f), text=data.decode('utf-8', errors='replace'), version=_version(data))
+    if name == 'memory.md':
+        out.update(items=len([x for x in memory_items(out['text']) if '（还没有' not in x]), cap=INDEX_CAP)
+    return out
+
+
+def write_file(root, bot_id, name, text, base_version=None, create=False):
+    """保存。base_version 是打开时拿到的版本（内容哈希）：磁盘上的已经变了就抛 Conflict。
+    create=True 只新建主题文件：已存在就抛 Conflict。临时文件 + rename 原子替换。返回新的文件信息 + lint 提醒。"""
+    import os
+    import tempfile
+    f = resolve_file(root, bot_id, name)
+    data = str(text if text is not None else '').replace('\r\n', '\n').encode('utf-8')
+    if len(data) > MAX_BYTES:
+        raise ValueError(f'文件太大（{len(data) // 1024} KB），上限 {MAX_BYTES // 1024} KB')
+    if create:
+        if not name.startswith('memory/'):
+            raise ValueError('只能新建 memory/ 下的主题文件')
+        if f.exists():
+            raise Conflict(f'{name} 已经存在，换个名字或直接打开它')
+        if not data.strip():
+            data = topic_template(root, bot_id, name).encode('utf-8')
+    else:
+        if not f.is_file():
+            raise FileNotFoundError(f'{name} 不存在，请刷新')
+        if not base_version or _version(f.read_bytes()) != base_version:
+            raise Conflict('文件已被改动，请刷新后再改')
+    f.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=f.parent, prefix='.' + f.name + '.', suffix='.tmp')
+    try:
+        with os.fdopen(fd, 'wb') as fh:
+            fh.write(data)
+        if f.exists():
+            os.chmod(tmp, f.stat().st_mode & 0o777)
+        else:
+            os.chmod(tmp, 0o644)
+        os.replace(tmp, f)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    out = read_file(root, bot_id, name)
+    out['warnings'] = (lint(root, bot_id) if name == 'memory.md' else []) + (
+        [] if out['text'].startswith('---\n') else ['文件开头没有 frontmatter（--- 包起来的 km_id 等字段），caesar-docs 校验会报错'])
+    return out

@@ -58,6 +58,39 @@ def web_version():
     return str(max(p.stat().st_mtime_ns for p in WEB.rglob('*') if p.is_file()))
 
 
+def bot_memory_api(conn, data, write=False, peer_pid=None):
+    """#61 网页 bot 设置弹窗的「人格」「记忆」：GET 列文件 / 读文件，POST 写文件。
+    只认本项目存在的 bot、只认它目录下的 soul.md、memory.md、memory/*.md；写只给网页上的用户本人（请求方进程上有 agent CLI 就拒）。
+    返回 (状态码, 数据)：冲突 409，文件不存在 404，其余错误抛 ValueError（400）。"""
+    if write and peer_pid and studio.agent_depth(peer_pid) > 0:
+        raise PermissionError('人格和记忆只能用户本人在网页上改：这个请求来自 agent 会话（agent 请用 caesar-docs 改文件并在复盘里说明）')
+    f = studio.require_film(conn, data.get('film'))
+    ref = str(data.get('bot') or '').strip()
+    b = studio.find_bot(conn, f['id'], ref) if ref else None
+    if not b:
+        raise ValueError(f'项目 {f["id"]} 里没有 bot {ref or "（没写）"}')
+    root = f['path']
+    p = studio.brainmem.paths(root, b['id'])
+    if not (p['soul'].is_file() and p['memory'].is_file()):
+        studio.ensure_brain(f, b)        # 新 bot 还没初始化：先按模板生成
+    name = str(data.get('file') or '').strip()
+    try:
+        if write:
+            res = studio.brainmem.write_file(root, b['id'], name, data.get('text'), base_version=data.get('base'),
+                                             create=bool(data.get('create')))
+            studio.audit(conn, 'executive', 'bot-memory-edit', f['id'], None, f'用户在网页改了 bot「{b["name"]}」的 {name}')
+            return 200, res
+        if not name:
+            items = studio.brainmem.memory_items(p['memory'].read_text(errors='replace')) if p['memory'].is_file() else []
+            return 200, dict(bot=b['id'], dir=str(p['dir']), files=studio.brainmem.list_files(root, b['id']),
+                             items=len([x for x in items if '（还没有' not in x]), cap=studio.brainmem.INDEX_CAP)
+        return 200, studio.brainmem.read_file(root, b['id'], name)
+    except studio.brainmem.Conflict as exc:
+        return 409, {'error': str(exc), 'conflict': True}
+    except FileNotFoundError as exc:
+        return 404, {'error': str(exc)}
+
+
 @contextlib.contextmanager
 def _hold_lock(owner):
     """持有 Handler.lock 时登记持有者，便于 /api/state 与 release-health 诊断撞锁（#97）。"""
@@ -277,6 +310,9 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/api/notes/asset':
             return self.notes_get_asset(q.get('path', [''])[0])
         conn = studio.db()
+        if url.path == '/api/bot-memory':      # #61 bot 的人格与记忆：读不占全局锁
+            code, res = bot_memory_api(conn, {k: v[0] for k, v in q.items()})
+            return self.send_json(res, code)
         if url.path == '/api/state':
             # 调度器一拍或别的写操作占着全局锁时最多等 STATE_LOCK_WAIT 秒，等不到就先回上一份状态（标 snapshot），
             # 页面不会因为锁被长时间占用而整页空白；冷启动还没有快照时照常等锁；同时记锁等待时长与持有者（#97）
@@ -578,6 +614,16 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if not self.api_ok():
             return self.send_json({'error': 'forbidden'}, 403)
+        if url.path == '/api/bot-memory':      # #61 改 bot 的人格与记忆：只给网页上的用户本人，不占全局锁
+            try:
+                code, res = bot_memory_api(studio.db(), self.body() or {}, write=True, peer_pid=self.peer_pid())
+                return self.send_json(res, code)
+            except PermissionError as exc:
+                return self.send_json({'error': str(exc)}, 403)
+            except ValueError as exc:
+                return self.send_json({'error': str(exc)}, 400)
+            except OSError as exc:
+                return self.send_json({'error': f'保存失败：{exc}'}, 500)
         if url.path == '/api/ui-events':       # #56 网页使用埋点：只收白名单操作类型，不占全局锁，不进 status_data
             return self._ui_events()
         if url.path == '/api/notes/file':

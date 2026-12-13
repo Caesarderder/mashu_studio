@@ -5973,7 +5973,7 @@ async function renderSelfIter() {
 
 // ---------- 弹窗 ----------
 function openModal(html) { $('#modalBox').innerHTML = html; $('#modal').hidden = false; }
-function closeModal() { $('#modal').hidden = true; zoomCam = null; $('#modalBox').innerHTML = ''; $('#modalBox').classList.remove('wide', 'api-dialog'); if (isViewVisible('wall')) refreshScreens(); }
+function closeModal() { $('#modal').hidden = true; zoomCam = null; $('#modalBox').innerHTML = ''; $('#modalBox').classList.remove('wide', 'api-dialog', 'bm-wide'); if (isViewVisible('wall')) refreshScreens(); }
 function greenlightModal() {
   openModal(`<h2>登记项目：把一个工程文件夹交给麻薯电脑秘书</h2>
     <div class="form"><input id="glPath" placeholder="工程文件夹路径，例如 ~/workspace/my-app"><input id="glTitle" placeholder="项目名（可选，默认用文件夹名）">
@@ -6097,12 +6097,92 @@ function addBotModal(fid) {
 function botEditModal(fid, botId) {
   const f = filmOf(fid), b = f && botsOf(f).find((x) => x.id === botId);
   if (!b) return;
-  openModal(`<h2>${esc(f.title)} · ${esc(b.name)}${b.is_default ? '（默认 bot）' : ''}</h2><div class="form" data-film="${esc(fid)}" data-bot="${esc(b.id)}">${botFormHtml(b)}
+  BM.fid = fid; BM.bot = b.id; BM.tab = 'info'; BM.cur = null; BM.dirty = false;
+  openModal(`<h2>${esc(f.title)} · ${esc(b.name)}${b.is_default ? '（默认 bot）' : ''}</h2>
+    <div class="bm-tabs" role="tablist"><button class="bm-tab on" data-bm="tab" data-tab="info">基本信息</button><button class="bm-tab" data-bm="tab" data-tab="soul">人格</button><button class="bm-tab" data-bm="tab" data-tab="memory">记忆</button></div>
+    <div class="bm-pane" id="bmPane" hidden></div>
+    <div id="bmInfo"><div class="form" data-film="${esc(fid)}" data-bot="${esc(b.id)}">${botFormHtml(b)}
     <div style="display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap">
       <span style="display:flex;gap:8px"><button class="btn" id="botDelAsk" data-film="${esc(fid)}" data-bot="${esc(b.id)}">删除</button>${b.is_default ? '' : `<button class="btn" id="botSetDefault" data-film="${esc(fid)}" data-bot="${esc(b.id)}" title="没有指定 bot 的消息和新功能默认归默认 bot">设为默认</button>`}</span>
       <span style="display:flex;gap:8px"><button class="btn" data-close>取消</button><button class="btn primary" id="botSave" data-film="${esc(fid)}" data-bot="${esc(b.id)}">保存</button></span></div></div>
-    <p class="hint" style="margin-top:14px">地址：<code>bot:${esc(b.id)}</code>（别的 bot 和执行者之间用 <code>mashu send</code> 联系）。改名不影响它的对话和记忆。</p>`);
+    <p class="hint" style="margin-top:14px">地址：<code>bot:${esc(b.id)}</code>（别的 bot 和执行者之间用 <code>mashu send</code> 联系）。改名不影响它的对话和记忆。</p></div>`);
 }
+// ---------- bot 的人格与记忆（#61）：设置弹窗里查看、编辑 soul.md、memory.md、memory/*.md；打开后文件被 agent 改过就拒绝保存 ----------
+const BM = { fid: '', bot: '', tab: 'info', cur: null, dirty: false, files: [], preview: false };
+const bmGet = (file) => api('/api/bot-memory?' + new URLSearchParams({ film: BM.fid, bot: BM.bot, ...(file ? { file } : {}) }));
+function bmWhen(ts) { const d = new Date(ts * 1000); return `${dayText(ts)} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}（${ago(ts)}前）`; }
+function bmLeaveOk() {
+  if (!BM.dirty) return true;
+  if (BM.warned) { BM.warned = false; BM.dirty = false; return true; }
+  BM.warned = true; toast('有没保存的改动：先点「保存」，或再点一次放弃改动');
+  return false;
+}
+function bmEditorHtml(d) {
+  const label = d.name === 'soul.md' ? '人格' : d.name === 'memory.md' ? '记忆索引' : d.name.replace(/^memory\//, '');
+  return `<div class="bm-head"><div class="bm-title"><b>${esc(label)}</b>${d.items != null ? `<span class="bm-count ${d.items > d.cap ? 'over' : ''}">${d.items}/${d.cap} 条</span>` : ''}
+      <span class="bm-path" title="${esc(d.path)}">${esc(d.rel || d.path)} · 改于 ${esc(bmWhen(d.mtime))}</span></div>
+    <span class="bm-btns"><button class="btn" data-bm="preview">${BM.preview ? '编辑' : '预览'}</button><button class="btn" data-bm="reload" title="从磁盘重新读取（丢掉没保存的改动）">刷新</button><button class="btn primary" data-bm="save">保存</button></span></div>
+    <div class="bm-msg" id="bmMsg" hidden></div>
+    ${BM.preview ? `<div class="bm-preview md">${md(String(d.text).replace(/^---\n[\s\S]*?\n---\n/, ''))}</div>` : `<textarea class="bm-text" id="bmText" spellcheck="false">${esc(d.text)}</textarea>`}`;
+}
+function bmMsg(text, kind = '') { const m = $('#bmMsg'); if (!m) return; m.hidden = !text; m.className = `bm-msg ${kind}`; m.innerHTML = text; }
+function bmWire() { const ta = $('#bmText'); if (ta) ta.oninput = () => { BM.dirty = true; BM.cur.text = ta.value; }; }
+function bmFileList() {
+  return `<div class="bm-files">${BM.files.map((x) => `<button class="bm-file ${BM.cur?.name === x.name ? 'on' : ''}" data-bm="open" data-file="${esc(x.name)}" title="${esc(x.path)}">${x.name === 'memory.md' ? `记忆索引 <span class="bm-count ${BM.items > BM.cap ? 'over' : ''}">${BM.items}/${BM.cap}</span>` : esc(x.name.replace(/^memory\//, ''))}</button>`).join('')}
+    <div class="bm-new"><input id="bmNewName" placeholder="新主题，例如 发布踩坑" maxlength="60"><button class="btn" data-bm="create">新建</button></div>
+    <p class="hint">主题文件放细节，索引里只留一句和链接。文件名只能用小写字母、数字、-、_、汉字。</p></div>`;
+}
+async function bmShow(file) {
+  const pane = $('#bmPane');
+  if (!pane) return;
+  try {
+    if (BM.tab === 'memory') {
+      const l = await bmGet('');
+      BM.files = l.files.filter((x) => x.name !== 'soul.md'); BM.items = l.items; BM.cap = l.cap;
+    }
+    const tab = BM.tab, d = await bmGet(file);
+    if (!$('#bmPane') || tab !== BM.tab) return;        // 读的时候切了页或关了弹窗
+    BM.cur = d; BM.dirty = false; BM.warned = false;
+    pane.innerHTML = BM.tab === 'memory' ? `<div class="bm-split">${bmFileList()}<div class="bm-edit">${bmEditorHtml(BM.cur)}</div></div>` : `<div class="bm-edit">${bmEditorHtml(BM.cur)}</div>`;
+    bmWire();
+  } catch (e) { pane.innerHTML = `<p class="hint">读不出来：${esc(e.message)}</p>`; }
+}
+function bmRerender() {
+  const box = $('#bmPane .bm-edit');
+  if (box) { box.innerHTML = bmEditorHtml(BM.cur); bmWire(); }
+}
+const BM_ACTIONS = {
+  tab(t) {
+    if (t.dataset.tab === BM.tab || !bmLeaveOk()) return;
+    BM.tab = t.dataset.tab; BM.preview = false;
+    document.querySelectorAll('.bm-tab').forEach((x) => x.classList.toggle('on', x.dataset.tab === BM.tab));
+    $('#bmInfo').hidden = BM.tab !== 'info';
+    $('#bmPane').hidden = BM.tab === 'info';
+    $('#modalBox').classList.toggle('bm-wide', BM.tab !== 'info');
+    if (BM.tab !== 'info') { $('#bmPane').innerHTML = '<p class="hint">读取中…</p>'; bmShow(BM.tab === 'soul' ? 'soul.md' : 'memory.md'); }
+  },
+  open(t) { if (t.dataset.file !== BM.cur?.name && bmLeaveOk()) { BM.preview = false; bmShow(t.dataset.file); } },
+  preview() { BM.preview = !BM.preview; bmRerender(); },
+  reload() { if (bmLeaveOk()) bmShow(BM.cur.name); },
+  async save() {
+    if (!BM.cur) return;
+    try {
+      const d = await api('/api/bot-memory', { film: BM.fid, bot: BM.bot, file: BM.cur.name, text: BM.cur.text, base: BM.cur.version });
+      BM.cur = d; BM.dirty = false; BM.warned = false;
+      if (d.items != null) BM.items = d.items;
+      if (BM.tab === 'memory') { const l = await bmGet(''); BM.files = l.files.filter((x) => x.name !== 'soul.md'); $('#bmPane .bm-files').outerHTML = bmFileList(); }
+      bmRerender();
+      bmMsg(d.warnings?.length ? `已保存。提醒：${d.warnings.map(esc).join('；')}` : '已保存', d.warnings?.length ? 'warn' : 'ok');
+    } catch (e) { bmMsg(esc(e.message) + (e.status === 409 ? '（你的改动还在编辑框里：先复制出来，点「刷新」读最新的再改）' : ''), 'err'); }
+  },
+  async create() {
+    const raw = ($('#bmNewName')?.value || '').trim().toLowerCase().replace(/\.md$/, '').replace(/\s+/g, '-');
+    if (!raw) return toast('先写主题名');
+    if (!/^[a-z0-9_\-\u4e00-\u9fa5]+$/.test(raw)) return toast('主题名只能用小写字母、数字、-、_、汉字');
+    if (!bmLeaveOk()) return;
+    try { const d = await api('/api/bot-memory', { film: BM.fid, bot: BM.bot, file: `memory/${raw}.md`, text: '', create: true }); toast(`已新建 ${raw}.md`); bmShow(d.name); } catch (e) { toast(e.message); }
+  },
+};
 function botDelModal(fid, botId) {
   const f = filmOf(fid), bs = botsOf(f), b = bs.find((x) => x.id === botId);
   const others = bs.filter((x) => x.id !== b.id);
@@ -6614,7 +6694,7 @@ document.addEventListener('click', async (ev) => {
   }
   const ol = ev.target.closest('[data-open-lib]');
   if (ol) return openLib(ol.dataset.openLib, ol.dataset.path);
-  const t = ev.target.closest('[data-device-avatar],[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-q-pick],[data-q-submit],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-addbot],[data-botedit],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn,#botAddGo,#botSave,#botSetDefault,#botDelAsk,#botDelGo');
+  const t = ev.target.closest('[data-device-avatar],[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-q-pick],[data-q-submit],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-addbot],[data-botedit],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn,#botAddGo,#botSave,#botSetDefault,#botDelAsk,#botDelGo,[data-bm]');
   if (!t) { if (ev.target.id === 'modal') closeModal(); return; }
   if ('deviceAvatar' in t.dataset) {
     openModal(`<h2>设备头像</h2><div class="form" id="deviceAvatarForm">
@@ -6686,6 +6766,7 @@ document.addEventListener('click', async (ev) => {
   if (t.dataset.pitch) return pitchModal(t.dataset.pitch, t.dataset.bot);
   if (t.dataset.addbot) return addBotModal(t.dataset.addbot);
   if (t.dataset.botedit) return botEditModal(t.dataset.botedit, t.dataset.bot);
+  if (t.dataset.bm) return BM_ACTIONS[t.dataset.bm]?.(t);
   if (t.id && t.id.startsWith('bot') && BOT_ACTIONS[t.id]) return BOT_ACTIONS[t.id](t);
   if (t.dataset.zoom) return zoom(t.dataset.zoom);
   if ('close' in t.dataset) return closeModal();

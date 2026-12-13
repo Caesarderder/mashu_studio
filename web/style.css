@@ -3059,5 +3059,34 @@ html.embedded #side, html.embedded #sideGrip, html.embedded #sideToggle, html.em
 .bot-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); font-weight: 500; }
 .bot-field > span { padding-left: 2px; }
 .bot-field textarea { min-height: 64px; }
+/* #61 bot 设置弹窗：基本信息 / 人格 / 记忆 */
+.bm-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: -4px 0 14px; }
+.bm-tab { background: none; border: 0; border-bottom: 2px solid transparent; padding: 6px 12px; font-size: 13px; color: var(--muted); cursor: pointer; margin-bottom: -1px; }
+.bm-tab:hover { color: var(--text); }
+.bm-tab.on { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
+.modal-box.bm-wide { width: min(1100px, 94vw); }
+.bm-split { display: grid; grid-template-columns: 220px 1fr; gap: 14px; align-items: start; }
+.bm-files { display: flex; flex-direction: column; gap: 2px; }
+.bm-file { text-align: left; background: none; border: 1px solid transparent; border-radius: 8px; padding: 6px 9px; font-size: 12.5px; color: var(--text); cursor: pointer; display: flex; justify-content: space-between; gap: 6px; word-break: break-all; }
+.bm-file:hover { background: var(--card-2); }
+.bm-file.on { background: var(--accent-soft); border-color: var(--line); font-weight: 600; }
+.bm-new { display: flex; gap: 6px; margin-top: 10px; }
+.bm-new input { flex: 1; min-width: 0; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 5px 8px; font-size: 12px; }
+.bm-files .hint { font-size: 11.5px; margin: 6px 2px 0; }
+.bm-edit { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.bm-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; flex-wrap: wrap; }
+.bm-title { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.bm-path { font-family: var(--mono); font-size: 11.5px; color: var(--faint); word-break: break-all; }
+.bm-count { font-family: var(--mono); font-size: 11.5px; color: var(--muted); font-weight: 400; }
+.bm-count.over { color: var(--red); font-weight: 600; }
+.bm-btns { display: flex; gap: 6px; }
+.bm-text { width: 100%; box-sizing: border-box; min-height: 52vh; resize: vertical; font-family: var(--mono); font-size: 12.5px; line-height: 1.55; background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 10px 12px; outline: none; color: var(--text); tab-size: 2; }
+.bm-text:focus { border-color: var(--line-strong); }
+.bm-preview { min-height: 52vh; max-height: 64vh; overflow: auto; background: var(--card); border: 1px solid var(--line); border-radius: 9px; padding: 10px 16px; font-size: 13.5px; }
+.bm-msg { font-size: 12.5px; padding: 6px 10px; border-radius: 8px; background: var(--card-2); }
+.bm-msg.ok { color: var(--green); }
+.bm-msg.warn { color: var(--amber); }
+.bm-msg.err { color: var(--red); background: rgba(196, 72, 58, .08); }
+@media (max-width: 720px) { .bm-split { grid-template-columns: 1fr; } }
 /* #36 终端确认卡：终端原文原样显示（不走 Markdown） */
 .ct pre.term-raw { white-space: pre-wrap; word-break: break-all; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; margin: 0; }
