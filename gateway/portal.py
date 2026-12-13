@@ -1229,6 +1229,7 @@ function scheduleFoot() {
   }, 6000);
 }
 function renderFoot() {
+  if (!footMotion) return;
   const bar = $('#quota'), d = quotaDev();
   bar.hidden = !d;
   if (!d) return scheduleFoot();
