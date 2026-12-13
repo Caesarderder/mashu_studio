@@ -123,11 +123,65 @@ def resolve_feature(conn, ref):
     return dict(film=f, key=seq['key'], data=studio.seq_state(f, seq['key']), label=f'{film_id} #{num}')
 
 
-def commit_exists(sha):
+# #60 E：跨项目挂号。--commit / --guard 可以写「<项目>:<sha>」「<项目>:<路径>」，项目按 mashu status 的项目 key 解析
+# （也认 _ / - 互换和仓库目录名，如 caesar_games → caesar-games）；不带前缀仍按麻薯仓库。存储时保留前缀（项目 key 规范化）。
+_PROJ_PREFIX = re.compile(r'([A-Za-z0-9][A-Za-z0-9_.-]*):(?!:)(.+)', re.S)
+
+
+def resolve_project(name):
+    """项目名 → films 行（id 精确、_/- 互换、仓库目录名都认）；找不到返回 None。"""
+    name = str(name or '').strip()
+    if not name:
+        return None
+    conn = studio.db()
+    try:
+        fs = rows(conn, 'SELECT * FROM films')
+    finally:
+        conn.close()
+    norm = lambda t: str(t or '').lower().replace('_', '-')
+    for f in fs:
+        if f['id'] == name:
+            return f
+    for f in fs:
+        if norm(f['id']) == norm(name) or norm(Path(f.get('path') or '').name) == norm(name):
+            return f
+    return None
+
+
+def split_project(text):
+    """「项目:其余」→ (films 行 / None, 其余, 前缀原文)。没有项目前缀返回 (None, 原文, '')；
+    前缀像项目名但没登记过抛 ValueError（不当成麻薯仓库里的路径，免得挂到错的仓库）。"""
+    t = str(text or '').strip()
+    m = _PROJ_PREFIX.fullmatch(t)
+    if not m or '/' in m.group(1):
+        return None, t, ''
+    f = resolve_project(m.group(1))
+    if not f:
+        raise ValueError(f'找不到项目 {m.group(1)}（写 mashu status 里的项目 key，如 caesar-games:<sha>）')
+    return f, m.group(2).strip(), m.group(1)
+
+
+def project_root(f):
+    """项目仓库根；麻薯自己（或没给项目）用 repo_root()。"""
+    if not f or _same_repo(f.get('path') or ''):
+        return repo_root()
+    return Path(f['path'])
+
+
+def _commit_in(repo, sha):
     if not re.fullmatch(r'[0-9a-fA-F]{7,40}', str(sha or '')):
         return None
-    rc, out, _ = _git(repo_root(), 'rev-parse', '--verify', '--quiet', f'{sha}^{{commit}}')
+    rc, out, _ = _git(repo, 'rev-parse', '--verify', '--quiet', f'{sha}^{{commit}}')
     return out if rc == 0 and out else None
+
+
+def commit_exists(sha):
+    """提交号 → 完整 sha（不带前缀）或「项目:完整 sha」（跨项目）；找不到返回 None，项目没登记抛 ValueError。"""
+    f, rest, _ = split_project(sha)
+    full = _commit_in(project_root(f), rest)
+    if not full:
+        return None
+    return f'{f["id"]}:{full}' if f and not _same_repo(f.get('path') or '') else full
 
 
 def is_ancestor(sha, tip, repo=None):
@@ -190,9 +244,19 @@ def landing(conn, x, now=None):
         if not _same_repo(f['path']):            # 别的项目：做完即落实，没有线上快照可比
             return dict(landed=True, at=done_ts, sha=sha, reason='')
         return _land_in_main(sha, done_ts, now, f'功能 {r["label"]}')
-    full = commit_exists(commit)
+    try:
+        pf, rest, _ = split_project(commit)
+    except ValueError as exc:
+        return dict(landed=False, at=None, sha='', reason=str(exc))
+    root = project_root(pf)
+    full = _commit_in(root, rest)
     if not full:
         return dict(landed=False, at=None, sha='', reason=f'找不到提交 {commit}')
+    if root != repo_root():                        # #60 E：别的项目的提交——进了那个仓库的 HEAD（主分支）即落实，没有线上快照可比
+        head = _git(root, 'rev-parse', 'HEAD')[1]
+        if head and not is_ancestor(full, head, repo=root):
+            return dict(landed=False, at=None, sha=full, reason=f'提交 {pf["id"]}:{rest[:8]} 还没进 {pf["id"]} 的主分支')
+        return dict(landed=True, at=_commit_time(root, full) or now, sha=full, reason='')
     return _land_in_main(full, _commit_time(repo_root(), full), now, f'提交 {commit[:8]}')
 
 
@@ -245,8 +309,24 @@ def guard_required(x):
 
 
 def guard_path(x):
+    """守护的仓库内相对路径（去掉项目前缀和 ::用例）。"""
     g = (x.get('guard') or '').strip()
-    return g.split('::', 1)[0].strip() if g else ''
+    if not g:
+        return ''
+    try:
+        _, g, _ = split_project(g)
+    except ValueError:
+        pass
+    return g.split('::', 1)[0].strip()
+
+
+def guard_root(x):
+    """守护所在仓库根（#60 E：带「项目:」前缀的到那个项目的仓库查）；项目没登记返回 None。"""
+    try:
+        f, _, _ = split_project((x.get('guard') or '').strip())
+    except ValueError:
+        return None
+    return project_root(f)
 
 
 def gate_applies(conn, x):
@@ -257,22 +337,23 @@ def gate_applies(conn, x):
 
 def guard_ok(x):
     """守护是否到位：文件存在；非调度器 / 规则类还可以写了人工确认方法。"""
-    p = guard_path(x)
-    if p and (repo_root() / p).exists():
+    p, root = guard_path(x), guard_root(x)
+    if p and root and (root / p).exists():
         return True
     if guard_required(x) == 'any' and (x.get('guard_note') or '').strip():
         return True
     return False
 
 
-def _guard_cmd(path):
+def _guard_cmd(path, root=None):
     p = guard_path({'guard': path})
-    full = repo_root() / p
+    root = Path(root) if root else (guard_root({'guard': path}) or repo_root())
+    full = root / p
     if full.is_dir():
         scene = full / 'scene.json'
         if scene.exists():
             return None            # 回归场景目录：交给 selfiter_regress
-        return [sys.executable, '-m', 'unittest', 'discover', '-s', str(full), '-t', str(repo_root() / 'tests')]
+        return [sys.executable, '-m', 'unittest', 'discover', '-s', str(full), '-t', str(root / 'tests')]
     if p.endswith('.py') and (full.parent.name == 'tests' or 'tests/' in p):
         return [sys.executable, '-m', 'unittest', '-q', full.stem]
     if p.endswith('.sh'):
@@ -282,14 +363,16 @@ def _guard_cmd(path):
 
 def run_guard(guard, timeout=180, root=None):
     """跑一次守护，返回 (通过?, 输出末尾)。看不出怎么跑的（hook、lint 配置等）返回 (None, 说明)。"""
-    root = Path(root) if root else repo_root()
+    root = Path(root) if root else guard_root({'guard': guard})
+    if root is None:
+        return None, f'守护 {guard} 的项目没登记'
     p = guard_path({'guard': guard})
     full = root / p
     if (full / 'scene.json').exists():
         import selfiter_regress
         res = selfiter_regress.run_scene(full, times=1, root=root)
         return res['ok'], res['out']
-    cmd = _guard_cmd(guard)
+    cmd = _guard_cmd(guard, root)
     if not cmd:
         return None, f'不知道怎么执行 {guard}（只会跑 tests/ 下的 .py、.sh、回归场景目录）；请人工确认'
     if full.is_file() and p.endswith('.py'):
@@ -307,7 +390,11 @@ def run_guard(guard, timeout=180, root=None):
 
 def verify_guard_red(guard, fix_sha, timeout=180):
     """守护要能复现原问题：把守护文件放进「修复提交的父提交」检出里跑，必须失败。返回 (红?, 说明)。"""
-    root = repo_root()
+    root = guard_root({'guard': guard}) or repo_root()
+    try:
+        _, fix_sha, _ = split_project(fix_sha)
+    except ValueError as exc:
+        return False, str(exc)
     rc, base, err = _git(root, 'rev-parse', f'{fix_sha}^')
     if rc != 0:
         return False, f'找不到 {fix_sha[:8]} 的父提交：{err}'
@@ -349,7 +436,10 @@ def check_guard(conn, x, red_at=None):
     else:
         state, msg = '通过', out
         if red_at:
-            sha = commit_exists(red_at) or red_at
+            try:
+                sha = commit_exists(red_at) or red_at
+            except ValueError:
+                sha = red_at
             red, why = verify_guard_red(g, sha)
             state, msg = ('通过+复现' if red else '通过（没复现原问题）'), why
     conn.execute('UPDATE self_iterate_items SET guard_state=? WHERE id=?', (state, x['id']))
@@ -671,8 +761,19 @@ def fill_missing_routes(conn):
     return n
 
 
-def handled_by_brain(conn, since_ts):
-    """近一周主脑（不是用户）决定的条目：周卡末尾列给用户看，可推翻。"""
+USER_CARD_RE = re.compile(r'#\d{4,}')            # 卡号目前四位数；条目号、功能号都小于 1000
+USER_CARD_NEAR_RE = re.compile(r'用户[^#]{0,12}#\d{3,}|#\d{3,}[^#]{0,12}用户')
+
+
+def approved_by_user(x):
+    """这条是用户批了、主脑只是执行：note 里带用户卡号（#2571 这类），或决定人记录里带「用户」（不是用户自己点的那种）。"""
+    note = x.get('note') or ''
+    by = x.get('decided_by') or ''
+    return bool(USER_CARD_RE.search(note) or USER_CARD_NEAR_RE.search(note) or '用户' in by)
+
+
+def week_decided_by_others(conn, since_ts):
+    """近一周非用户本人点的、已结案的条目（不含并入别的条目的）。"""
     out = []
     for x in rows(conn, 'SELECT * FROM self_iterate_items WHERE status IN ("采纳","不采纳","已覆盖","过时") AND decided_by!="" '
                         'AND decided_by NOT LIKE "用户%" AND superseded_by IS NULL ORDER BY id'):     # 并入别的条目的不算「主脑处理」
@@ -680,6 +781,16 @@ def handled_by_brain(conn, since_ts):
         if t and t >= since_ts:
             out.append(x)
     return out
+
+
+def handled_by_brain(conn, since_ts):
+    """近一周主脑自己拍板的条目：周卡末尾列给用户看，可推翻。用户已批、主脑只是执行的不在这里，见 executed_for_user。"""
+    return [x for x in week_decided_by_others(conn, since_ts) if not approved_by_user(x)]
+
+
+def executed_for_user(conn, since_ts):
+    """近一周用户已批、主脑执行的条目：单独一类，不算主脑自己处理，也不进「可推翻」那一题。"""
+    return [x for x in week_decided_by_others(conn, since_ts) if approved_by_user(x)]
 
 
 def recommend_action(x):
@@ -716,8 +827,9 @@ def build_questions(conn, pending, handled, limit):
     return qs, ids
 
 
-def weekly_text(week, pending_n, shown, handled, backlog, subtraction_n):
-    lines = [f'本周自迭代（{week}）：{shown} 条要你定，每条已带推荐；主脑本周自己处理了 {len(handled)} 条。']
+def weekly_text(week, pending_n, shown, handled, backlog, subtraction_n, executed=()):
+    lines = [f'本周自迭代（{week}）：{shown} 条要你定，每条已带推荐；主脑本周自己处理了 {len(handled)} 条'
+             + (f'，另有 {len(executed)} 条是你批过、主脑照办的。' if executed else '。')]
     if backlog:
         lines.append(f'另有 {backlog} 条留在待定里，按「复发 > 优先级 > 先来先到」排队，下周接着问。')
     if subtraction_n:
@@ -729,6 +841,13 @@ def weekly_text(week, pending_n, shown, handled, backlog, subtraction_n):
                          + (f'（{si().short(x["note"], 40)}）' if x.get('note') else ''))
         if len(handled) > 15:
             lines.append(f'- …另 {len(handled) - 15} 条')
+    if executed:
+        lines.append('\n用户已批，主脑执行（不算主脑自己拍板，不用复核）：')
+        for x in executed[:15]:
+            lines.append(f'- #{x["id"]} {x["status"]}：{si().short(strip_recur_prefix(x["title"]), 50)}'
+                         + (f'（{si().short(x["note"], 40)}）' if x.get('note') else ''))
+        if len(executed) > 15:
+            lines.append(f'- …另 {len(executed) - 15} 条')
     return '\n'.join(lines)
 
 
@@ -748,17 +867,18 @@ def make_weekly(conn, now=None, force=False, dry=False):
                          'AND (card_id IS NULL OR card_id=0) ORDER BY id')
     pending.sort(key=lambda x: (-int(x.get('recur_count') or 0), _prio_rank(x.get('priority')), x['id']))
     handled = handled_by_brain(conn, now.timestamp() - 7 * 86400)
+    executed = executed_for_user(conn, now.timestamp() - 7 * 86400)
     limit = max(2, int(cfg('self_iterate_weekly_max_questions') or 4))
     qs, ids = build_questions(conn, pending, handled, limit)
     if not qs:
         return None
     shown = [i for i in ids if i]
     backlog = len(pending) - len(shown)
-    text = weekly_text(week, len(pending), len(shown), handled, backlog, len([i for i in shown if (one(conn, 'SELECT source FROM self_iterate_items WHERE id=?', i) or {}).get('source') == '减法']))
+    text = weekly_text(week, len(pending), len(shown), handled, backlog, len([i for i in shown if (one(conn, 'SELECT source FROM self_iterate_items WHERE id=?', i) or {}).get('source') == '减法']), executed)
     recs = {str(i): q['recommend'] for i, q in zip(ids, qs) if i}
-    meta = dict(selfiter_weekly=dict(week=week, items=ids, handled=[x['id'] for x in handled], recs=recs, applied=False))
+    meta = dict(selfiter_weekly=dict(week=week, items=ids, handled=[x['id'] for x in handled], executed=[x['id'] for x in executed], recs=recs, applied=False))
     if dry:
-        return dict(report=None, text=text, questions=qs, items=shown, handled=[x['id'] for x in handled], week=week)
+        return dict(report=None, text=text, questions=qs, items=shown, handled=[x['id'] for x in handled], executed=[x['id'] for x in executed], week=week)
     multi = hasattr(studio, 'check_questions')
     if multi:
         meta['questions'] = [dict(header=q['header'], question=q['question'], options=q['options'], recommend=q['recommend']) for q in qs]
@@ -776,8 +896,8 @@ def make_weekly(conn, now=None, force=False, dry=False):
         conn.execute('UPDATE self_iterate_items SET card_id=? WHERE id=?', (r['id'], i))
     conn.commit()
     studio.meta_set(conn, 'selfiter_weekly_week', week)
-    studio.log_event(conn, 'selfiter-weekly', week=week, report=r['id'], items=shown, handled=len(handled))
-    return dict(report=r, text=text, questions=qs, items=shown, handled=[x['id'] for x in handled], week=week)
+    studio.log_event(conn, 'selfiter-weekly', week=week, report=r['id'], items=shown, handled=len(handled), executed=len(executed))
+    return dict(report=r, text=text, questions=qs, items=shown, handled=[x['id'] for x in handled], executed=[x['id'] for x in executed], week=week)
 
 
 def weekly_tick(conn, now=None):

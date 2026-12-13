@@ -13,6 +13,7 @@ import studio
 
 
 class TestReleaseStatusProbe(StableRuntimeBase):
+    REAL_PROBE = True          # 这里测的就是真测速（临时副本里起 studio.py 跑 status_data）
     def test_slow_status_rejects_release_and_keeps_online_sha(self):
         restarts = []
         studio.release_runtime(self.conn, actor='executive', restart_fn=lambda: restarts.append('v1'))
@@ -59,6 +60,7 @@ class TestReleaseStatusProbe(StableRuntimeBase):
 
     def test_74_both_slow_verdict_still_rejects_without_relaxing_limit(self):
         """#74：新旧版本在同份数据上都超限时，结论写「新旧都慢」，但上限不放宽、依然拒发。"""
+        studio._run_probe_once = self._fake_probe_once      # #59：测的是结论和拒发，用假测速（读注入的慢版本）；真测速见上一个用例
         src = (self.repo / 'mashu' / 'studio.py').read_text()
         src_slow = src.replace('def status_data(conn, *, background=False):\n',
                                'def status_data(conn, *, background=False):\n    time.sleep(1.2)\n', 1)

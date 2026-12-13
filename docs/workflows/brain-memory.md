@@ -4,12 +4,13 @@ km_type: workflow
 domain: mashu
 status: active
 owner: mashu
-last_verified: 2026-11-30
+last_verified: 2026-12-12
 source_of_truth:
   - mashu/brain_memory.py
   - mashu/studio.py
 validated_by:
   - tests/test_brain_memory.py
+  - tests/test_selfiter_coverage.py
 tags:
   - domain:mashu
 related:
@@ -47,6 +48,10 @@ related:
 5. 改了哪个文件，就更新它的 `last_verified`。有知识地图的工程在工程根目录跑一次 `python3 <caesar-docs>/scripts/caesar_docs.py validate`（项目有 check 时，跑 check 也行）。
 6. 运行 `mashu brain status` 自查：条数不超限、每条有日期。
 7. 只提交这几个文件，提交说明带 `[<项目>] 子脑记忆复盘`。没什么可记的就不改文件，只回一句「今天没有要记的」。
+8. 自迭代提建议（#56）：针对自己负责的范围（本项目的流程、提示词、规则、执行者做法），过去 24 小时里「反复出现、有证据」的问题，用
+   `mashu self-iterate propose --scope "bot:<项目>" --title "…" --evidence "编号 / 日期 / 原话" --change "改哪里怎么改" --signal "怎么看出改好了（写不出写 无）"`
+   提，最多 3 条（同一 scope 每天上限 3 条，同标题待定条目不重复提）。涉及麻薯本身或跨项目的用 `--scope 麻薯`。条目进同一张自迭代表（`source=bot:<scope>`，待定），由主脑 `adopt / reject` 决定；
+   挂在当天的日报上，网页「自迭代」页能看到。没有证据的不提。
 
 ## 停止条件
 
@@ -58,6 +63,7 @@ related:
 ## 验证
 
 - `mashu brain status <项目>`：查看位置、条数和健康检查，以及复盘任务下次运行和上次结果。
+- `mashu self-iterate list --status 待定`：看 bot 提的建议（`来源：bot:…`）。
 - `mashu schedule list`：看 `brain-<项目>` 的运行记录。`skipped_precheck` 表示当天没动静，属于正常。
 - 单测：`tests/test_brain_memory.py`。
 

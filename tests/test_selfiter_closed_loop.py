@@ -239,6 +239,34 @@ class TestRouting(LoopBase):
         self.assertEqual(sorted(i for i in meta['selfiter_weekly']['items'] if i), sorted(u))
         self.assertIsNone(loop.weekly_tick(self.conn, datetime.datetime.now()))           # 同一周不会再发第二张
 
+    def test_weekly_splits_brain_decided_user_approved_and_merged(self):
+        """周卡口径：主脑自己定、用户已批由主脑执行、并入的三类各算各的；用户已批的不进「可推翻」那一题。"""
+        u = self.item('方向类', route='用户', priority='高')
+        t = time.time() - DAY
+        brain = [self.item(f'主脑自己判过时 {i}', route='主脑', status='过时', decided=t, decided_by='麻薯（主脑）', note='前提不在了')
+                 for i in range(2)]
+        brain.append(self.item('主脑判已覆盖', route='主脑', status='已覆盖', decided=t, decided_by='麻薯（主脑）', note='已被 #135 覆盖'))   # 条目号不是卡号
+        approved = [self.item('用户批的 A', route='主脑', status='采纳', decided=t, decided_by='麻薯（主脑）', note='用户在 #2571 选 A，并进 #55'),
+                    self.item('用户批的 B', route='主脑', status='采纳', decided=t, decided_by='麻薯（主脑）', note='#2593 批准，挂 #53'),
+                    self.item('用户批的 C', route='主脑', status='采纳', decided=t, decided_by='麻薯（主脑，用户批复）', note='挂 #53')]
+        base = self.item('并入的原条目', route='主脑', status='待定')
+        merged = self.item('并入的', route='主脑', status='采纳', decided=t, decided_by='麻薯（主脑）', note='并入原条目', superseded_by=base)
+        since = time.time() - 7 * DAY
+        self.assertEqual(sorted(x['id'] for x in loop.handled_by_brain(self.conn, since)), sorted(brain))
+        self.assertEqual(sorted(x['id'] for x in loop.executed_for_user(self.conn, since)), sorted(approved))
+        with mock.patch.object(studio, 'check_questions', lambda d: d, create=True):
+            res = loop.make_weekly(self.conn, datetime.datetime.now())
+        self.assertEqual(sorted(res['handled']), sorted(brain))
+        self.assertEqual(sorted(res['executed']), sorted(approved))
+        self.assertNotIn(merged, res['handled'] + res['executed'])
+        self.assertIn(f'主脑本周自己处理了 {len(brain)} 条', res['text'])
+        self.assertIn(f'另有 {len(approved)} 条是你批过、主脑照办的', res['text'])
+        self.assertIn('用户已批，主脑执行', res['text'])
+        last = res['questions'][-1]
+        self.assertEqual(last['header'], '主脑本周已处理')
+        self.assertIn(f'直接处理了 {len(brain)} 条', last['question'])               # 推翻那题只数主脑自己定的
+        self.assertEqual(studio.report_meta(res['report'])['selfiter_weekly']['executed'], res['executed'])
+
     def test_weekly_card_falls_back_to_options_without_multi_question_support(self):
         u, h1 = self.weekly_setup()
         if hasattr(studio, 'check_questions'):
@@ -643,12 +671,19 @@ class TestRegressionScenes(LoopBase):
         self.assertFalse(res['flaky']['ok'])                                         # 第 2 次失败 → 不算通过
         self.assertEqual(res['flaky']['passed'], 1)
 
-    def test_every_declared_scene_passes_once(self):
-        """场景指向的测试没被改名 / 删掉：每个场景跑一次必须过（整组 pass^3 用 mashu self-iterate regress 跑，交接里记结果）。"""
-        for s in selfiter_regress.load_scenes(Path(__file__).resolve().parents[1]):
-            with self.subTest(scene=s['id']):
-                r = selfiter_regress.run_scene(s, times=1, root=Path(__file__).resolve().parents[1])
-                self.assertTrue(r['ok'], r['out'])
+    def test_every_declared_scene_points_at_existing_tests(self):
+        """场景指向的测试没被改名 / 删掉：每个 id 都能加载成至少一个用例。
+        #59：不再在子进程里把它们重跑一遍（全量里本来就跑；连跑 pass^3 用 mashu self-iterate regress，交接里记结果）。"""
+        root = Path(__file__).resolve().parents[1]
+        loader = unittest.TestLoader()
+        for s in selfiter_regress.load_scenes(root):
+            ids = list(s.get('tests') or [])
+            self.assertTrue(ids or s.get('replay'), s['id'])
+            for tid in ids:
+                with self.subTest(scene=s['id'], test=tid):
+                    suite = loader.loadTestsFromName(tid)
+                    self.assertEqual(suite.countTestCases(), 1)
+                    self.assertFalse(loader.errors, loader.errors)
 
     def test_red_scene_marks_linked_item_as_recurred(self):
         sig = dict(kind='event', query='x', expect='下降')
@@ -665,7 +700,12 @@ class TestRegressionScenes(LoopBase):
 class TestSourcesPlaceholderAndApi(LoopBase):
     def test_sources_placeholder_returns_empty_and_failures_do_not_break_material(self):
         import selfiter_sources
-        self.assertEqual(selfiter_sources.sections(self.conn, 0, ''), [])
+        secs = selfiter_sources.sections(self.conn, 0, '')     # #56 合回后是真实现：返回 [(优先级, 文字, 最大字数)]
+        self.assertIsInstance(secs, list)
+        for pri, txt, cap in secs:
+            self.assertIsInstance(pri, int)
+            self.assertTrue(txt.startswith('## '))
+            self.assertGreater(cap, 0)
         self.seed()
         with mock.patch.object(selfiter_sources, 'sections', side_effect=RuntimeError('boom')):
             text, active = selfiter.collect_material(self.conn)

@@ -69,8 +69,8 @@ class AddressTest(unittest.TestCase):
         a = mailbox.parse_addr('dev:mbp2/mashu#12')
         self.assertEqual((a['device'], a['film'], a['num'], a['kind']), ('mbp2', 'mashu', 12, 'crew'))
         self.assertEqual(mailbox.parse_addr('dev:mbp2/mashu')['kind'], 'producer')
-        with self.assertRaisesRegex(ValueError, '第 2 期'):
-            mailbox.parse_addr('dev:mbp2/mashu/engine')
+        b = mailbox.parse_addr('dev:mbp2/mashu/engine')         # #58：dev:<设备>/<项目>/<bot> 放开
+        self.assertEqual((b['kind'], b['film'], b['bot']), ('bot', 'mashu', 'engine'))
         with self.assertRaises(ValueError):
             mailbox.parse_addr('dev:MBP/boss')
 
@@ -291,6 +291,25 @@ class MailTestBase(unittest.TestCase):
     def wait_inbox(self, d, n, timeout=15):
         self.assertTrue(self.env.wait(lambda: d.inbox_count() >= n, timeout), f'{d.name} 没收到第 {n} 条')
 
+    def settle(self, *devs, timeout=15):
+        """#59：代替「sleep 一会儿再看有没有多收」——等发件方 outbox 没有待发、网关给这些设备排着的信都取走，
+        这时候再有重复或漏拦的信也已经落进 inbox 了。"""
+        def done():
+            for d in devs:
+                if self.env.lt.call(self.env.gw.mail_queued, d.id):
+                    return False
+                s = d.mailstore()
+                try:
+                    if s._one("SELECT COUNT(*) n FROM outbox WHERE state='pending'")['n']:
+                        return False
+                finally:
+                    s.close()
+            return True
+        self.assertTrue(self.env.wait(done, timeout), '信没投完')
+
+    def rejected(self, name):
+        return [a for a in self.env.audit() if (a['type'], a['decision']) == ('device_auth', 'rejected') and a['from_device'] == name]
+
 
 class RoundTripTest(MailTestBase):
     def test_ask_to_shared_device_and_reply_back(self):
@@ -390,8 +409,8 @@ class RoundTripTest(MailTestBase):
         self.assertEqual(cm.exception.code, 'not_found')
         self.assertIn('dev:d2/boss', cm.exception.message)
         with d1.use():
-            with self.assertRaisesRegex(studio.MashuError, '第 2 期'):
-                studio.send_message(d1.conn, d1.producer, 'dev:d2/proj/engine', 'hi', msg_type='ask')
+            dest = studio.resolve_address(d1.conn, d1.producer, 'dev:d2/proj/engine')         # #58：bot 地址能解析
+            self.assertEqual(dest['parsed']['kind'], 'bot')
 
     def test_local_addresses_unchanged(self):
         d1 = self.dev('d1', self.env.admin, project='alpha')
@@ -411,7 +430,7 @@ class ReliabilityTest(MailTestBase):
         self.assertEqual(res['state'], 'pending')
         d1.start()
         self.wait_inbox(d2, 1)
-        time.sleep(1.0)
+        self.settle(d1, d2)
         self.assertEqual(d2.inbox_count(), 1)
         d2.land()
         self.assertEqual(len(d2.reports(film_id='proj')), 1)
@@ -425,7 +444,7 @@ class ReliabilityTest(MailTestBase):
         self.assertTrue(a['ok'] and b['ok'])
         self.assertTrue(b.get('duplicate'))
         self.wait_inbox(d2, 1)
-        time.sleep(0.8)
+        self.settle(d2)
         self.assertEqual(d2.inbox_count(), 1)
 
     def test_receiver_offline_and_crash_before_ack(self):
@@ -459,7 +478,7 @@ class ReliabilityTest(MailTestBase):
         res = d1.send(d1.producer, 'dev:d2/proj', '网关重启后发的', 'ask')
         self.assertEqual(res['state'], 'sent')
         self.wait_inbox(d2, 2)
-        time.sleep(0.8)
+        self.settle(d1, d2)
         self.assertEqual(d2.inbox_count(), 2)
 
 
@@ -481,8 +500,11 @@ class ExpiryTest(MailTestBase):
         self.assertIn('对方没收到', r[0]['text'])
         self.assertIn('这条会过期', r[0]['text'])
         d2.start()
-        time.sleep(1.0)
-        self.assertEqual(d2.inbox_count(), 0)
+        # 屏障：过期之后再发一条，d2 收到它时，排在前面的过期信如果漏拦也早该到了
+        d1.send(d1.producer, 'dev:d2/proj', '过期之后的新消息', 'fyi')
+        self.wait_inbox(d2, 1)
+        self.settle(d1, d2)
+        self.assertEqual(d2.inbox_count(), 1)
         self.assertIn('expired', [a['decision'] for a in self.env.audit()])
 
 
@@ -514,9 +536,8 @@ class IdentityTest(MailTestBase):
         mailbox.key_path(d.rhome).unlink()
         mailbox.load_or_create_key(d.rhome)
         d.start(wait=False)
-        time.sleep(2.5)
+        self.assertTrue(self.env.wait(lambda: self.rejected('d3')), '网关没记拒绝')
         self.assertFalse(self.env.lt.call(self.env.gw.hub.online, d.id))
-        self.assertIn(('device_auth', 'rejected'), [(a['type'], a['decision']) for a in self.env.audit()])
 
     def test_legacy_device_without_key_still_connects_and_upgrade_registers_key(self):
         d = self.dev('old', self.env.admin, pubkey=False)
@@ -529,9 +550,13 @@ class IdentityTest(MailTestBase):
         self.assertEqual(dev['pubkey'], mailbox.public_hex(mailbox.load_key(d.rhome)))
         self.assertEqual(dev['sig_required'], 1)
         d.stop()
-        d.start(mail=False, wait=False)      # 登记后再用不签名的老 connector：连不上
-        time.sleep(1.5)
+        n = len(self.rejected('old'))
+        from gateway import app as gwapp
+        with mock.patch.object(gwapp, 'AUTH_TIMEOUT', 0.5):    # 老 connector 不回挑战：缩短网关等签名的时限，等它真拒绝
+            d.start(mail=False, wait=False)      # 登记后再用不签名的老 connector：连不上
+            self.assertTrue(self.env.wait(lambda: len(self.rejected('old')) > n), '网关没记拒绝')
         self.assertFalse(self.env.lt.call(self.env.gw.hub.online, d.id))
+        self.assertIn('没有在时限内回答签名挑战', self.rejected('old')[-1]['reason'])
 
 
 class PermissionAuditTest(MailTestBase):
@@ -691,9 +716,9 @@ class SecurityReviewTest(MailTestBase):
         self.env.lt.call(self.env.store.set_grant, self.env.admin['id'], d2.id, 'read')
         self.env.lt.call(self.env.store.delete_grant, self.env.admin['id'], d2.id)
         d2.start()
-        time.sleep(1.5)
+        self.assertTrue(self.env.wait(lambda: len([a for a in self.env.audit() if a['decision'] == 'revoked']) >= 2))
+        self.settle(d2)
         self.assertEqual(d2.inbox_count(), 0)
-        self.assertEqual(self.env.lt.call(self.env.gw.mail_queued, d2.id), 0)
         revoked = [a for a in self.env.audit() if a['decision'] == 'revoked']
         self.assertEqual(len(revoked), 2)
         self.assertTrue(all('撤销' in a['reason'] for a in revoked))
@@ -711,7 +736,7 @@ class SecurityReviewTest(MailTestBase):
         self.env.lt.call(self.env.store.set_grant, self.env.admin['id'], d2.id, 'read')
         d2.start()
         self.wait_inbox(d2, 1)
-        time.sleep(0.5)
+        self.settle(d2)
         self.assertEqual(d2.inbox_count(), 1)
         d2.land()
         self.assertIn('只读后还能送的提问', d2.reports(film_id='proj')[0]['text'])
@@ -787,7 +812,7 @@ class SecurityReviewTest(MailTestBase):
         # 真 connector：注册信息里的网关地址和挑战对不上，就不签，网关那边连不上
         d = self.dev('d5', self.env.admin)
         d.start(wait=False, gateway_origin='https://not-this-gateway.example')
-        time.sleep(2.5)
+        self.assertTrue(self.env.wait(lambda: '不签网关挑战' in ((mailbox.status(d.rhome) or {}).get('last_error') or '')))
         self.assertFalse(self.env.lt.call(self.env.gw.hub.online, d.id))
         self.assertIn('不签网关挑战', (mailbox.status(d.rhome) or {}).get('last_error', ''))
         d.stop()
@@ -802,8 +827,10 @@ class CompatTest(MailTestBase):
         async def no_hello(tunnel):
             return None
         self.env.gw._mail_hello = no_hello          # 模拟老网关：没有邮箱 hello
-        d1.start(wait=False)
-        self.assertTrue(self.env.wait(lambda: (mailbox.status(d1.rhome) or {}).get('mail_note'), 15))
+        from connector import client as cclient
+        with mock.patch.object(cclient, 'MAIL_HELLO_WAIT', 0.3):   # 等 hello 的时限缩短，判定逻辑不变
+            d1.start(wait=False)
+            self.assertTrue(self.env.wait(lambda: (mailbox.status(d1.rhome) or {}).get('mail_note'), 15))
         with d1.use():
             with self.assertRaises(studio.MashuError) as cm:
                 studio.send_message(d1.conn, d1.producer, 'dev:d1/boss', 'hi', msg_type='ask')

@@ -75,6 +75,15 @@ console.log(JSON.stringify(pendingCardTarget({ id: 1080, film_id: null, seq_key:
         self.assertEqual(out, {'ch': 'assistant', 'focus': 'card-1080'})
 
 
+    def test_merged_card_jumps_to_open_head_else_itself(self):
+        """cysj #2800：被并入的卡点卡号跳到头卡；头卡已不在待处理里就跳它自己。"""
+        out = run_node("""
+const head = { id: 2789, film_id: 'cysj', seq_key: null };
+const m = { id: 2790, film_id: 'cysj', seq_key: null, merged_into: 2789 };
+console.log(JSON.stringify([pendingCardTarget(m, pendingCardMap([head, m])), pendingCardTarget(m, pendingCardMap([m]))]));
+""")
+        self.assertEqual(out, [{'ch': 'cysj', 'focus': 'card-2789'}, {'ch': 'cysj', 'focus': 'card-2790'}])
+
 class LinkCardRefsTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

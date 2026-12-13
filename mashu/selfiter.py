@@ -1446,7 +1446,10 @@ def assemble(parts, limit):
             notes.append(f'省略「{title}」（{len(t)} 字）')
     text = '\n\n'.join(t for t in keep if t)
     if notes:
-        text += f'\n\n## 已截断 / 省略的节（总长上限 {limit} 字，按「用户原话与操作 > 事故与复发 > 异常 > 其余」保留）\n' + '\n'.join(f'- {n}' for n in notes)
+        tail = f'\n\n## 已截断 / 省略的节（总长上限 {limit} 字，按「用户原话与操作 > 事故与复发 > 异常 > 其余」保留）\n' + '\n'.join(f'- {n}' for n in notes)
+        if len(text) + len(tail) > limit:                # #56：来源多了，说明本身会超出预留的 600 字，正文让位保证总长不超上限
+            text = clip(text, max(0, limit - len(tail)))
+        text += tail
     return text
 
 
@@ -1969,7 +1972,7 @@ def item_line(x):
             + (f'\n    改法：{x["change"]}' if x['change'] else '')
             + (f'\n    生效信号：{signal_text(load_signal(x["signal"]))}' if x.get('signal') else '')
             + (f'\n    接替：由 #{x["superseded_by"]} 接替' if x.get('superseded_by') else '')
-            + (f'\n    落实：{x.get("feature") or ""} {(x.get("commit_sha") or "")[:8]}'.rstrip() + (f'，上线 {hm(x["landed_at"])}' if x.get('landed_at') else '，还没落实上线')
+            + (f'\n    落实：{x.get("feature") or ""} {_short_commit(x.get("commit_sha"))}'.rstrip() + (f'，上线 {hm(x["landed_at"])}' if x.get('landed_at') else '，还没落实上线')
                if (x.get('feature') or x.get('commit_sha')) else '')
             + (f'\n    守护：{x["guard"]}（{x.get("guard_state") or "未验证"}）' if x.get('guard') else '')
             + (f'\n    人工确认：{x["guard_note"]}' if x.get('guard_note') else '')
@@ -2027,6 +2030,12 @@ def _stage_of(conn, x):
     return _loop().item_stage(conn, x, dict(verdict=last[str(x['id'])]) if str(x['id']) in last else None)
 
 
+def _short_commit(sha):
+    """显示用：「项目:sha」保留项目前缀（#60 E），sha 取 8 位。"""
+    proj, _, rest = str(sha or '').rpartition(':')
+    return f'{proj}:{rest[:8]}' if proj else rest[:8]
+
+
 ADOPT_HELP = ('采纳必须挂功能号或提交号（没人落实的采纳不算数）：--feature "#N"（改法并进的功能）或 --commit <sha>（主脑直接小修的提交）。'
               '调度器 / 规则类落实时还要 --guard <守护文件>（修复前必须能复现问题），其余可 --guard-note 写人工确认方法')
 
@@ -2045,15 +2054,24 @@ def _link_args(conn, args, x):
             raise SystemExit(str(exc))
         out['feature'] = L.feature_text(*ref)
     if getattr(args, 'commit', None):
-        full = L.commit_exists(args.commit)
+        try:
+            full = L.commit_exists(args.commit)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
         if not full:
-            raise SystemExit(f'找不到提交 {args.commit}（要是麻薯仓库里的提交号，至少 7 位）')
+            raise SystemExit(f'找不到提交 {args.commit}（麻薯仓库的提交号至少 7 位；别的项目写 <项目>:<sha>，如 caesar-games:8bcf479）')
         out['commit_sha'] = full
     if getattr(args, 'guard', None):
-        gp = args.guard.split('::', 1)[0].strip()
-        if not (L.repo_root() / gp).exists():
-            raise SystemExit(f'守护文件 {gp} 不存在（要在麻薯仓库里：测试、hook、lint 或检查脚本，或 tests/regressions/<场景>）')
-        out['guard'] = args.guard.strip()
+        try:
+            gf, rest, _ = L.split_project(args.guard)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
+        root = L.project_root(gf)
+        gp = rest.split('::', 1)[0].strip()
+        if not (root / gp).exists():
+            raise SystemExit(f'守护文件 {gp} 不存在（在 {root} 里找的：测试、hook、lint 或检查脚本，或 tests/regressions/<场景>；'
+                             '别的项目写 <项目>:<路径>）')
+        out['guard'] = (f'{gf["id"]}:{rest}' if root != L.repo_root() else rest).strip()
     if getattr(args, 'guard_note', None):
         out['guard_note'] = args.guard_note.strip()
     if getattr(args, 'scope', None):

@@ -16,6 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
 import secrets
+import subprocess
 import shutil
 import sys
 import tempfile
@@ -51,10 +52,55 @@ SCHEDULER_AFTER_STATE_WAIT = 1.0       # 首条 /api/state 完成后留短暂窗
 LOCK_STATE = {'holder': None, 'acquired_at': None}     # #97：当前持有 Handler.lock 的入口与时间戳
 FIRST_TICK = {'start': None, 'end': None, 'secs': None}  # #97：进程启动后首拍 studio.tick() 起止时间
 MSG_COLS = 'id, ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id, images'
+CHANNEL_PAGE_DEFAULT, CHANNEL_PAGE_MAX = 200, 500
+
+
+def channel_messages_page(conn, channel, before='', limit=''):
+    """某个频道 id < before 的最近 limit 条（按 id 升序）。more 表示这个频道还有更早的。
+    首屏只带全局最近 3000 条，被别的频道挤出去的老频道靠这里补拉。"""
+    n = min(max(int(limit), 1), CHANNEL_PAGE_MAX) if str(limit).strip() else CHANNEL_PAGE_DEFAULT
+    cap = int(before) if str(before).strip() else 2**62
+    data = studio.rows(conn, f'SELECT {MSG_COLS} FROM messages WHERE channel=? AND id<? ORDER BY id DESC LIMIT ?',
+                       channel, cap, n + 1)
+    more = len(data) > n
+    return {'messages': data[:n][::-1], 'more': more}
 
 
 def web_version():
     return str(max(p.stat().st_mtime_ns for p in WEB.rglob('*') if p.is_file()))
+
+
+def bot_memory_api(conn, data, write=False, peer_pid=None):
+    """#61 网页 bot 设置弹窗的「人格」「记忆」：GET 列文件 / 读文件，POST 写文件。
+    只认本项目存在的 bot、只认它目录下的 soul.md、memory.md、memory/*.md；写只给网页上的用户本人（请求方进程上有 agent CLI 就拒）。
+    返回 (状态码, 数据)：冲突 409，文件不存在 404，其余错误抛 ValueError（400）。"""
+    if write and peer_pid and studio.agent_depth(peer_pid) > 0:
+        raise PermissionError('人格和记忆只能用户本人在网页上改：这个请求来自 agent 会话（agent 请用 caesar-docs 改文件并在复盘里说明）')
+    f = studio.require_film(conn, data.get('film'))
+    ref = str(data.get('bot') or '').strip()
+    b = studio.find_bot(conn, f['id'], ref) if ref else None
+    if not b:
+        raise ValueError(f'项目 {f["id"]} 里没有 bot {ref or "（没写）"}')
+    root = f['path']
+    p = studio.brainmem.paths(root, b['id'])
+    if not (p['soul'].is_file() and p['memory'].is_file()):
+        studio.ensure_brain(f, b)        # 新 bot 还没初始化：先按模板生成
+    name = str(data.get('file') or '').strip()
+    try:
+        if write:
+            res = studio.brainmem.write_file(root, b['id'], name, data.get('text'), base_version=data.get('base'),
+                                             create=bool(data.get('create')))
+            studio.audit(conn, 'executive', 'bot-memory-edit', f['id'], None, f'用户在网页改了 bot「{b["name"]}」的 {name}')
+            return 200, res
+        if not name:
+            items = studio.brainmem.memory_items(p['memory'].read_text(errors='replace')) if p['memory'].is_file() else []
+            return 200, dict(bot=b['id'], dir=str(p['dir']), files=studio.brainmem.list_files(root, b['id']),
+                             items=len([x for x in items if '（还没有' not in x]), cap=studio.brainmem.INDEX_CAP)
+        return 200, studio.brainmem.read_file(root, b['id'], name)
+    except studio.brainmem.Conflict as exc:
+        return 409, {'error': str(exc), 'conflict': True}
+    except FileNotFoundError as exc:
+        return 404, {'error': str(exc)}
 
 
 @contextlib.contextmanager
@@ -195,6 +241,21 @@ class Handler(BaseHTTPRequestHandler):
         host = (self.headers.get('Host') or '').lower()
         return host in (f'127.0.0.1:{self.port}', f'localhost:{self.port}')
 
+    def peer_pid(self):
+        """发起这次请求的本机进程（按 127.0.0.1 连接的客户端端口查 lsof）；查不到返回 None（不拦，只在用户专属接口上用）。"""
+        try:
+            port = int(self.client_address[1])
+            out = subprocess.run(['lsof', '-nP', f'-iTCP:{port}', '-sTCP:ESTABLISHED', '-Fpn'], capture_output=True, text=True, timeout=3).stdout
+        except Exception:
+            return None
+        pid = None
+        for line in out.splitlines():
+            if line.startswith('p'):
+                pid = int(line[1:]) if line[1:].isdigit() else None
+            elif line.startswith('n') and pid and f':{port}->' in line and pid != os.getpid():
+                return pid
+        return None
+
     def api_ok(self, query=None):
         given = self.headers.get('X-Mashu-Token') or ((query or {}).get('token') or [''])[0]
         return self.host_ok() and secrets.compare_digest(given, self.token)
@@ -261,6 +322,9 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/api/notes/asset':
             return self.notes_get_asset(q.get('path', [''])[0])
         conn = studio.db()
+        if url.path == '/api/bot-memory':      # #61 bot 的人格与记忆：读不占全局锁
+            code, res = bot_memory_api(conn, {k: v[0] for k, v in q.items()})
+            return self.send_json(res, code)
         if url.path == '/api/state':
             # 调度器一拍或别的写操作占着全局锁时最多等 STATE_LOCK_WAIT 秒，等不到就先回上一份状态（标 snapshot），
             # 页面不会因为锁被长时间占用而整页空白；冷启动还没有快照时照常等锁；同时记锁等待时长与持有者（#97）
@@ -299,6 +363,9 @@ class Handler(BaseHTTPRequestHandler):
             FIRST_STATE_READY.set()
             return self.send_json(d, compress=True)
         if url.path == '/api/messages':
+            if 'ch' in q:
+                return self.send_json(channel_messages_page(conn, q['ch'][0], q.get('before', [''])[0], q.get('limit', [''])[0]),
+                                      compress=True)
             if 'tail' in q:
                 data = studio.rows(conn, f'SELECT * FROM (SELECT {MSG_COLS} FROM messages ORDER BY id DESC LIMIT ?) ORDER BY id',
                                    min(int(q['tail'][0]), 3000))
@@ -562,6 +629,18 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if not self.api_ok():
             return self.send_json({'error': 'forbidden'}, 403)
+        if url.path == '/api/bot-memory':      # #61 改 bot 的人格与记忆：只给网页上的用户本人，不占全局锁
+            try:
+                code, res = bot_memory_api(studio.db(), self.body() or {}, write=True, peer_pid=self.peer_pid())
+                return self.send_json(res, code)
+            except PermissionError as exc:
+                return self.send_json({'error': str(exc)}, 403)
+            except ValueError as exc:
+                return self.send_json({'error': str(exc)}, 400)
+            except OSError as exc:
+                return self.send_json({'error': f'保存失败：{exc}'}, 500)
+        if url.path == '/api/ui-events':       # #56 网页使用埋点：只收白名单操作类型，不占全局锁，不进 status_data
+            return self._ui_events()
         if url.path == '/api/notes/file':
             return self._handle_notes_write(url)
         if url.path == '/api/notes/op':
@@ -704,6 +783,23 @@ class Handler(BaseHTTPRequestHandler):
                              tb=traceback.format_exc()[-1500:])
             self.send_json({'error': f'{type(exc).__name__}: {exc}'}, 500)
 
+    def _ui_events(self):
+        import selfiter_sources
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+            if n > selfiter_sources.MAX_BODY:
+                self.close_connection = True
+                return self.send_json({'error': '埋点内容太大'}, 413)
+            payload = json.loads(self.rfile.read(n) or b'{}')
+            res = selfiter_sources.ingest_ui_events(studio.db(), payload, self.headers.get('User-Agent') or '')
+            return self.send_json(res)
+        except selfiter_sources.RateLimited as exc:
+            return self.send_json({'error': str(exc)}, 429)
+        except ValueError as exc:
+            return self.send_json({'error': str(exc)}, 400)
+        except Exception:
+            return self.send_json({'error': '埋点写入失败'}, 500)     # 埋点出什么错都不能影响页面，也不往错误日志里灌
+
     def route(self, conn, path, data):
         if path == '/api/send':
             text = (data.get('text') or '').strip()
@@ -713,9 +809,15 @@ class Handler(BaseHTTPRequestHandler):
             if channel == 'assistant':
                 target = 'assistant'
             else:
-                film_id, seq = studio.split_channel(channel)
+                film_id, seq, bot_ref = studio.parse_channel(channel)
                 f = studio.require_film(conn, film_id)
-                target = f'crew:{f["id"]}/{studio.find_seq(conn, f, seq)["key"]}' if seq else f'producer:{f["id"]}'
+                if seq:
+                    target = f'crew:{f["id"]}/{studio.find_seq(conn, f, seq)["key"]}'
+                else:
+                    bid = studio.channel_bot_id(conn, f['id'], bot_ref)
+                    if not studio.find_bot(conn, f['id'], bid):
+                        raise ValueError(f'项目 {f["id"]} 里没有 bot「{bid}」')
+                    target = studio.bot_target(f['id'], bid)
             if channel == 'assistant':
                 return {'id': studio.post(conn, 'executive', channel, 'chat', text, target=target)}
             return {'id': studio.user_chat(conn, channel, text, target)}
@@ -731,11 +833,12 @@ class Handler(BaseHTTPRequestHandler):
             return {'ok': True, 'status': r['status']}
         if path == '/api/answer':
             text = (data.get('text') or '').strip()
-            if not text:
+            answers = data.get('answers')          # 多问题请示：整套作答 {题号: 选项或其他文字}，一次提交
+            if answers is None and not text:
                 raise ValueError('批复内容为空')
             r = studio.answer_report(conn, int(data['report_id']), None, text,
                                      exec_cfg=data.get('exec') or None,
-                                     note=data.get('note') or None)      # 开工卡备注（12-03）；token 预算已取消，不再读 budget
+                                     note=data.get('note') or None, answers=answers)      # 开工卡备注（12-03）；多题卡作答 answers（#37）
             return {'ok': True, 'status': r['status']}
         if path == '/api/batch-kickoff':
             return studio.batch_approve_kickoff(conn, data.get('items') or [])
@@ -783,8 +886,12 @@ class Handler(BaseHTTPRequestHandler):
                 aid = (data.get('cli_account') or '').strip()
                 ex = studio.check_exec({'cli': 'codex', 'account': aid}) if aid else None
             f, key, cam = studio.pitch(conn, data['film'], data['slug'], data['brief'], data.get('title') or None,
-                                          workflow=bool(data.get('workflow')), exec_cfg=ex)
+                                          workflow=bool(data.get('workflow')), exec_cfg=ex, bot=data.get('bot') or None)
             return {'key': key, 'crew': cam['name']}
+        if path == '/api/bots':        # #58 工作区 bot：新建 / 改 / 删只给网页上的用户本人
+            return studio.bots_api(conn, data, peer_pid=self.peer_pid())
+        if path == '/api/worker-transfer':      # #64 worker 转给同工作区的另一个 bot（用户本人）
+            return studio.worker_transfer_api(conn, data, peer_pid=self.peer_pid())
         if path == '/api/reveal':      # 聊天里的文件 / 文件夹：在访达里打开（文件选中显示，文件夹直接打开）
             import subprocess
             p = Path(str(data.get('path') or '')).expanduser().resolve()
@@ -885,16 +992,20 @@ class Handler(BaseHTTPRequestHandler):
             return studio.archive_all_done(conn, data['film'])
         if action in ('producer-call', 'producer-off'):
             f = studio.require_film(conn, data['film'])
-            p = studio.active_producer(conn, f['id'])
+            bot = studio.find_bot(conn, f['id'], data.get('bot'))
+            if not bot:
+                raise ValueError(f'项目 {f["id"]} 里没有 bot「{data.get("bot")}」')
+            p = studio.active_producer(conn, f['id'], bot['id'])
             if action == 'producer-off':
                 if p:
                     studio.end_camera(conn, p['id'], 'offduty', '用户在网页停止子脑')
-                    studio.post(conn, 'system', f['id'], 'handover', f'—— 负责人「{p["name"]}」被用户叫停止 ——')
+                    studio.post(conn, 'system', studio.channel_of(p), 'handover', f'—— 负责人「{p["name"]}」被用户叫停止 ——')
                 return '已停止'
             if p:
                 return f'负责人「{p["name"]}」已运行中'
-            studio.create_camera(conn, 'producer', f['id'], None, studio.producer_prompt(f, '[用户] 叫你启动，先看看本项目的状态总览，简短汇报现状。'))
-            return f'负责人「{f["producer_name"]}」启动中'
+            studio.create_camera(conn, 'producer', f['id'], None,
+                                 studio.producer_prompt(f, '[用户] 叫你启动，先看看本项目的状态总览，简短汇报现状。', bot), bot=bot['id'])
+            return f'负责人「{bot["name"] if bot["id"] != studio.MAIN_BOT else f["producer_name"]}」启动中'
         f, s = studio.resolve_ref(conn, data['ref'])
         key = s['key']
         if action == 'action':
@@ -1414,12 +1525,19 @@ def main():
         studio.ensure_commit_trailer_hook()   # 麻薯会话里的提交自动带会话 trailer（#68）
     except Exception:
         pass
+    try:
+        import devpush
+        if studio.is_git(studio.CONTENT):
+            devpush.install_hook(studio.CONTENT)  # 推到 main 的只能是线上版本（#60 A / 自迭代 #128）
+    except Exception:
+        pass
     conn = studio.db()
     studio.ensure_agy_hooks(conn)
     for f in studio.films(conn):
         studio.ensure_film_docs(f)
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     server.daemon_threads = True
+    threading.Thread(target=lambda: studio.prewarm_feature_commits(studio.db()), daemon=True, name='commits-prewarm').start()   # #53 #241：重启后第一次打开网页直接命中提交缓存
     if not args.no_scheduler:
         threading.Thread(target=scheduler, args=(args.interval,), daemon=True).start()
     print(f'麻薯电脑秘书：http://127.0.0.1:{port}/  （调度器{"关闭" if args.no_scheduler else "每 %.0fs 跑一轮" % args.interval}）', flush=True)

@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / 'mashu'))
 sys.path.insert(0, str(ROOT / 'tests'))
 
 import studio  # noqa: E402
-from test_selfiter_1201_harness import Base  # noqa: E402
+from test_scheduler import HarnessBase as Base  # noqa: E402
 
 
 class TestBlockerKind(Base):
@@ -141,7 +141,7 @@ class TestBlockerKind(Base):
         js = (ROOT / 'web' / 'app.js').read_text(encoding='utf-8')
         self.assertIn("wait: '等待'", js)
         self.assertIn("blocked: 'blocked', wait: 'wait'", js)
-        self.assertIn("['need', '需要我', ['approve', 'answer', 'blocked']]", js)     # 需要我不含 wait
+        self.assertIn("['need', '需要我', ['approve', 'answer', 'blocked', 'terminal']]", js)     # 需要我不含 wait（含终端确认框）
         self.assertIn("'peer', 'wait', 'close_pending']", js)                         # 执行中含 wait
         self.assertIn("s.blocker_kind !== 'wait'", js)                                # KPI 阻塞只数 user
         css = (ROOT / 'web' / 'style.css').read_text(encoding='utf-8')

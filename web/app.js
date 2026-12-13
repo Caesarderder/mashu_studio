@@ -72,6 +72,84 @@ async function api(path, body, timeoutMs = 0) {
     throw e;
   } finally { clearTimeout(timer); }
 }
+
+// ---------- 使用埋点（#56 自迭代覆盖面）：只记操作类型，不记输入框内容、聊天文字 ----------
+// 记什么：面板切换（view）、按钮的动作名（click）、前端报错（error）、超过 2 秒的 /api/*（slow）、同一处短时间连点（repeat）、
+// 搜索框到点开结果的秒数（search）。攒着，每 30 秒或页面隐藏时批量发到 /api/ui-events；发不出去就丢，不重试、不影响页面。
+const uiTrack = (() => {
+  const q = [];
+  const SKIP_DATA = new Set(['go', 'focus', 'path', 'ref', 'text', 'cam', 'id', 'film', 'ch', 'doc', 'sess', 'label', 'dkey', 'reveal', 'copy', 'process-ref', 'kick-note', 'reject-input', 'reply-input']);
+  let burst = { name: '', n: 0, t: 0, sent: false, ev: null }, searchAt = 0, lastInput = 0;
+  const clean = (t) => String(t || '').replace(/[^A-Za-z0-9_:./-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  const page = () => { try { return clean(view).slice(0, 24).toLowerCase(); } catch { return ''; } };
+  const remote = () => { try { return !!REMOTE; } catch { return false; } };
+  function add(type, name, value = 0) {
+    name = type === 'error' ? String(name || '').slice(0, 200) : clean(name);
+    if (!name || q.length >= 200) return;
+    q.push({ type, name, value: Math.round(value) || 0, page: page(), remote: remote() });
+  }
+  function flush() {
+    if (!q.length || typeof TOKEN === 'undefined') return;
+    const events = q.splice(0, 50);
+    try {
+      fetch('/api/ui-events', { method: 'POST', keepalive: true, headers: { 'X-Mashu-Token': TOKEN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ events }) }).catch(() => {});
+    } catch { /* 埋点不影响页面 */ }
+  }
+  function clickName(el) {
+    if (el.id) return `id:${el.id}`;
+    for (const a of el.attributes) {
+      if (!a.name.startsWith('data-')) continue;
+      const k = a.name.slice(5);
+      if (k === 'go') return `go:${a.value === MAIN ? 'main' : a.value.includes('/') ? 'feature' : 'project'}`;
+      return SKIP_DATA.has(k) || !/^[a-z][a-z0-9-]{0,23}$/.test(a.value) ? `data:${k}` : `data:${k}:${a.value}`;
+    }
+    const cls = [...el.classList].find((c) => /^[a-z][a-z0-9-]{0,30}$/.test(c));
+    return cls ? `${el.tagName.toLowerCase()}.${cls}` : el.tagName.toLowerCase();
+  }
+  document.addEventListener('click', (ev) => {
+    const el = ev.target instanceof Element ? ev.target.closest('button, a, [role="button"], summary, [data-go], [data-ch], [data-cam]') : null;
+    if (!el) return;
+    const name = clickName(el);
+    const now = Date.now();
+    if (burst.name === name && now - burst.t < 2000) {
+      burst.n += 1; burst.t = now;
+      if (burst.n === 3 && !burst.sent) { burst.sent = true; add('repeat', name, 3); burst.ev = q[q.length - 1]; }
+      else if (burst.ev) burst.ev.value = burst.n;
+    } else burst = { name, n: 1, t: now, sent: false, ev: null };
+    add('click', name);
+    if (searchAt && el.closest('#sideScroll') && el.closest('[data-go]')) { add('search', 'sidebar', (now - searchAt) / 1000); searchAt = 0; }
+  }, true);
+  document.addEventListener('input', (ev) => {
+    if (ev.target && ev.target.id === 'search') {                     // 只记「开始找」的时刻，不记输入了什么
+      const now = Date.now();
+      if (!searchAt || now - lastInput > 60000) searchAt = now;
+      lastInput = now;
+    }
+  }, true);
+  window.addEventListener('error', (ev) => {
+    const file = String(ev.filename || '').split('/').pop().split('?')[0];
+    add('error', `${ev.message || 'error'} @ ${file}:${ev.lineno || 0}`, 1);
+  });
+  window.addEventListener('unhandledrejection', (ev) => add('error', `unhandledrejection: ${(ev.reason && ev.reason.message) || ev.reason || ''}`, 1));
+  const rawFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    const t0 = performance.now();
+    const p = rawFetch(input, init);
+    try {
+      const u = new URL(typeof input === 'string' ? input : input.url, location.href);
+      if (u.pathname.startsWith('/api/') && !['/api/ui-events', '/api/events'].includes(u.pathname)) {
+        p.then(() => { const ms = performance.now() - t0; if (ms >= 2000) add('slow', u.pathname, ms); }, () => {});
+      }
+    } catch { /* 地址解析失败就不记 */ }
+    return p;
+  };
+  setInterval(flush, 30000);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
+  window.addEventListener('pagehide', flush);
+  return (type, name, value) => add(type, name, value);
+})();
+
 function toast(text, action = null, label = '去处理') {
   let el = $('.toast');
   if (!el) { el = document.createElement('div'); el.className = 'toast'; document.body.appendChild(el); }
@@ -505,7 +583,44 @@ function stageName(id, defs = null) {
   return s.name;
 }
 function timeText(ts) { return ts ? ts.slice(5, 16).replace('T', ' ') : ''; }
-function filmOf(id) { return state.films.find((f) => f.id === id); }
+function filmOf(id) { const fid = String(id || '').split('@')[0]; return state.films.find((f) => f.id === fid); }
+// ---------- bot（#58）：频道 <项目> 是默认的老频道，<项目>@<bot id> 是别的 bot 的对话 ----------
+function chFilmOf(ch) { return String(ch || '').split('/')[0].split('@')[0]; }
+function chBotId(ch) { return String(ch || '').split('/')[0].split('@')[1] || null; }
+function botsOf(f) {
+  if (f.bots && f.bots.length) return f.bots;     // 老服务没有 bots 字段时，当成只有一个默认 bot
+  return [{ id: 'main', name: `${f.title} 默认 bot`, is_default: true, channel: f.id, producer: f.producer, detail: f.detail,
+    detail_since: f.detail_since, waits: f.waits, seqs: (f.sequences || []).map((s) => s.key), reports: f.reports, scope_dirs: [], scope_text: '', purpose: '' }];
+}
+function defBot(f) { const bs = botsOf(f); return bs.find((b) => b.is_default) || bs[0]; }
+// 频道对应的 bot：<项目> 是 main（main 被删了就是默认 bot）；<项目>@id 是 id
+function botOfCh(f, ch) {
+  const bs = botsOf(f), id = chBotId(ch);
+  return (id ? bs.find((b) => b.id === id) : (bs.find((b) => b.channel === f.id) || defBot(f))) || defBot(f);
+}
+// 一张卡出现在哪个对话里：项目里的卡落在所属 bot 的对话（没建过新 bot 就是项目频道）
+function reportCh(r) {
+  if (!r.film_id) return MAIN;
+  const f = filmOf(r.film_id);
+  if (!f) return r.film_id;
+  const bs = botsOf(f), bid = r.bot || defBot(f).id;
+  return (bs.find((b) => b.id === bid) || defBot(f)).channel;
+}
+function botOfSeq(f, s) { return (s && s.bot) || defBot(f).id; }
+// #64 worker 转交：流转显示「QA → PM」（只在转过的 worker 上出现），悬停看完整记录
+function xferTrail(s) { const t = (s && s.transfers) || []; return t.length ? `${t[0].from_name} → ${t.map((x) => x.to_name).join(' → ')}` : ''; }
+function xferTitle(s) { return ((s && s.transfers) || []).map((t) => `${(t.ts || '').slice(5, 16).replace('T', ' ')} ${t.by}：${t.from_name} → ${t.to_name}${t.note ? `（${t.note}）` : ''}`).join('\n'); }
+// 侧栏窄：只显示「⇆ 现在归谁」放在第二行，完整「A → B」留给头部和悬停
+function xferTag(s, compact) { const tr = xferTrail(s); if (!tr) return ''; const t = s.transfers; return `<span class="xfer-tag" title="${esc(xferTitle(s))}">${icon('swap', 11)}${esc(compact ? t[t.length - 1].to_name : tr)}</span>`; }
+function inboxOfBot(f, b) { const d = defBot(f).id; return inboxOf(f.id).filter((r) => (r.bot || d) === b.id); }
+function brainStateBot(f, b) {
+  const need = needOf(inboxOfBot(f, b));
+  if (need) return need;
+  if (b.reports) return 'relay';
+  const cs = camState(b.producer);
+  if (cs === 'idle' && b.waits && b.waits.length) return 'peer';
+  return cs;
+}
 function seqOf(ch) {
   const [fid, key] = ch.split('/');
   const f = filmOf(fid);
@@ -527,8 +642,56 @@ function inChat(m) {
   return !MAIL_ONLY.includes(m.kind) && !(m.kind === 'notice' && m.text.startsWith('（记入简报）'));
 }
 function channelMessages(ch) { return messages.filter((m) => m.channel === ch && inChat(m)); }
+// 首屏只拉全局最近 3000 条，被别的频道挤出去的老频道靠 /api/messages?ch= 按频道补拉。补拉来的老消息打 _old 标：不算未读、不进缓存。
+const TAIL_SIZE = 3000;
+const CHAN_PAGE = 200;
+let tailFull = true;      // 首屏 tail 是否装满：没装满说明库里所有消息都已在本地，不用补拉
+let chanPage = {};        // 频道 → { loading, tried, more, failed }
+function chanLoading(ch) { return !messagesSynced || (tailFull && !!chanPage[ch]?.loading) || (tailFull && !chanPage[ch]?.tried && !chanPage[ch]?.failed && messages.filter((m) => m.channel === ch).length < CHAN_PAGE); }
+function ensureBackfill(ch) {
+  if (!messagesSynced || !tailFull || !ch) return;
+  const st = chanPage[ch] || (chanPage[ch] = {});
+  if (st.tried || st.loading || st.failed) return;
+  if (messages.reduce((n, m) => n + (m.channel === ch), 0) >= CHAN_PAGE) { st.tried = true; return; }   // 本地已够一页
+  loadEarlier(ch);
+}
+async function loadEarlier(ch) {
+  const st = chanPage[ch] || (chanPage[ch] = {});
+  if (st.loading) return;
+  st.loading = true; st.failed = false;
+  renderLoadEarlier();
+  const own = messages.find((m) => m.channel === ch);
+  try {
+    const data = await api(`/api/messages?ch=${encodeURIComponent(ch)}${own ? `&before=${own.id}` : ''}&limit=${CHAN_PAGE}`, undefined, 25000);
+    const have = new Set(messages.map((m) => m.id));
+    const fresh = data.messages.filter((m) => !have.has(m.id));
+    for (const m of fresh) m._old = true;
+    st.more = data.more; st.tried = true;
+    if (fresh.length) {
+      const box = $('#messages');
+      const wasEmpty = ch === current && !channelMessages(ch).length;
+      const prevH = box.scrollHeight, prevTop = box.scrollTop;
+      messages = messages.concat(fresh).sort((a, b) => a.id - b.id);
+      if (ch === current) {
+        renderMessages(wasEmpty);
+        if (!wasEmpty) box.scrollTop = prevTop + (box.scrollHeight - prevH);   // 往上补老消息，视线停在原来那条
+        refreshReports();
+      }
+    }
+  } catch (error) { st.failed = true; console.error(error); }
+  finally { st.loading = false; if (ch === current) { renderMessages(false); } }
+}
+function renderLoadEarlier() {
+  const bar = $('#loadEarlier');
+  if (!bar) return;
+  const st = chanPage[current] || {};
+  const show = messagesSynced && tailFull && st.more !== false && channelMessages(current).length > 0;
+  bar.hidden = !show;
+  if (!show) return;
+  bar.innerHTML = st.loading ? '<span>加载中…</span>' : `<button type="button" class="btn small" data-load-earlier>${st.failed ? '加载失败，点此重试' : '加载更早'}</button>`;
+}
 function unreadList(ch) {
-  return messages.filter((m) => m.channel === ch && m.id > (seen[m.channel] || 0) && m.sender !== 'executive' && inChat(m) &&
+  return messages.filter((m) => m.channel === ch && !m._old && m.id > (seen[m.channel] || 0) && m.sender !== 'executive' && inChat(m) &&
     !['notice', 'forward', 'report'].includes(m.kind));
 }
 // 红点：点了跳到这几个频道里最早的一条未读
@@ -926,7 +1089,12 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
   if ($('#layoutPop')) $('#layoutPop').innerHTML = layoutPopHtml();
 }
 
+function openAddBotWhenReady(fid, tries = 0) {           // 网关侧栏「+ 添加 bot」深链进来：数据到了就弹添加框
+  if (filmOf(fid)) return addBotModal(chFilmOf(fid));
+  if (tries < 20) setTimeout(() => openAddBotWhenReady(fid, tries + 1), 500);
+}
 function go(ch, focus, fromHash) {
+  if (focus === 'addbot') { focus = null; setTimeout(() => openAddBotWhenReady(ch), 50); }
   if (ch !== current) { $('#input').value = drafts[ch] || ''; autosize(); closeSlash(); }
   if (!focus && !fromHash) { const u = unreadList(ch)[0]; if (u) focus = `m-${u.id}`; }   // 有未读就停在第一条未读
   const switched = ch !== current;
@@ -971,10 +1139,11 @@ function nextPending(afterId) {
   if (!list.length) return toast('没有待您处理的事了');
   const i = list.findIndex((r) => r.id > (afterId || 0));
   const r = list[i >= 0 ? i : 0];
-  go(r.film_id || MAIN, `card-${r.id}`);
+  go(reportCh(r), `card-${r.id}`);
 }
 function setView(v, noHash) {
   if (v === 'mail') v = 'chat';
+  uiTrack('view', v);
   const slot = slotOfView(v);
   layout = layoutActivate(layout, v);
   applyLayout({ noHash, pulseSlot: slot !== 'main' ? slot : null });
@@ -1083,21 +1252,22 @@ const ST = {
   approve: '待审批', answer: '待回复', relay: '待回复', busy: '执行中', queued: '排队中', waiting: '等后台', peer: '等会话',
   followup: '收尾后追加中', close_pending: '等结单审核',
   idle: '空闲', blocked: '阻塞', wait: '等待', done: '已完成', archived: '已归档', off: '空闲', rest: '空闲',
-  stuck: '可能卡住', apierr: 'API 报错',
+  stuck: '可能卡住', apierr: 'API 报错', terminal: '等终端确认',
 };
 const ST_TIP = { blocked: '要你动手才能推进（回卡、外部操作、给指令或授权）', wait: '等别人推进（主脑 / 子脑 / 别的功能 / 外部服务），不需要你动手', relay: '在等子脑回复', queued: '排队等空位', waiting: '等待后台任务完成', peer: '发了点对点消息，在等对方会话回复', off: '还没启动', rest: '会话在休息，有事会自动叫醒',
   followup: '功能已完成或归档，但仍有会话在运行或被唤起追加修改', close_pending: '已提交结单请求或刚被打回，等结单审核（不自动归档）',
-  stuck: '忙碌中但很久没有任何进展，可能卡住了', apierr: '调用接口报错，麻薯会自动让它继续' };
-const SEQ_ST = { stuck: 'stuck', apierr: 'apierr', sign: 'answer', asking: 'relay', queued: 'queued', shooting: 'busy', waiting: 'waiting', peer: 'peer',
+  stuck: '忙碌中但很久没有任何进展，可能卡住了', apierr: '调用接口报错，麻薯会自动让它继续',
+  terminal: '执行者停在终端的选择框里（如「是否允许」），点网页卡片上的选项即可替它按下' };
+const SEQ_ST = { stuck: 'stuck', apierr: 'apierr', terminal: 'terminal', sign: 'answer', asking: 'relay', queued: 'queued', shooting: 'busy', waiting: 'waiting', peer: 'peer',
   followup: 'followup', close_pending: 'close_pending', idle: 'idle', blocked: 'blocked', wait: 'wait',
   done: 'done', closed: 'done', archived: 'archived', stopped: 'off' };
 // 左侧筛选胶囊：每类对应哪些状态（已归档只在「全部」底下的折叠组里）
-const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'answer', 'blocked']], ['busy', '执行中', ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer', 'wait', 'close_pending']],
+const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'answer', 'blocked', 'terminal']], ['busy', '执行中', ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer', 'wait', 'close_pending']],
   ['idle', '空闲', ['idle', 'off', 'rest']], ['done', '已完成', ['done']]];
 let sideFilter = null;   // 只看某类
 function inFilter(k, f = sideFilter) { const x = FILTERS.find((y) => y[0] === f); return !x || !x[2] || x[2].includes(k); }
 // 侧栏功能排序：需要我 → 执行中 → 等后台 / 等会话回复 → 已完成 → 空闲（已归档另收进折叠组）
-const ST_RANK = { approve: 0, answer: 0, blocked: 1, relay: 2, busy: 2, followup: 2, close_pending: 3, queued: 3, waiting: 3, peer: 3, wait: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
+const ST_RANK = { approve: 0, answer: 0, blocked: 1, terminal: 1, relay: 2, busy: 2, followup: 2, close_pending: 3, queued: 3, waiting: 3, peer: 3, wait: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
 const unseenDone = (s) => s.seen === false && SEQ_ST[s.status] === 'done';   // 老服务没有 seen 字段时不显示小点
 function needOf(list) {
   if (!list.length) return null;
@@ -1830,74 +2000,100 @@ function renderSide() {
       const sTone = detailTone(k, busy);
       const fallback = who ? `「${who}」` : (s.num != null ? `#${s.num}` : '');
       const subTxt = sDet.text || (mobile ? '' : fallback);
-      const rowTip = `${f.title} #${s.num ?? ''} ${s.title}${who ? ` · 「${who}」` : ''}${sDet.full ? `\n${sDet.full}` : ''}`;
+      const rowTip = `${f.title} #${s.num ?? ''} ${s.title}${who ? ` · 「${who}」` : ''}${sDet.full ? `\n${sDet.full}` : ''}${s.transfers?.length ? `\n流转：${xferTitle(s)}` : ''}`;
       const act = k !== 'archived' ? `<button class="row-act" data-cam="archive" data-ref="${esc(ch)}" aria-label="归档" title="归档：收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 13)}</button>`
         : `<button class="row-act" data-cam="unarchive" data-ref="${esc(ch)}" aria-label="取消归档" title="取消归档">${icon('undo', 13)}</button>`;
       html.push(`<div class="row seq-row ${s.num != null ? 'has-num' : ''} ${current === ch ? 'active' : ''} ${busy ? 'is-busy' : ''} ${fresh ? 'fresh' : ''}" data-go="${esc(ch)}" title="${esc(rowTip)}">
         ${fresh ? '<span class="fresh-dot" title="已完成，还没看结果"></span>' : ''}
         ${s.num != null ? `<span class="seq-num">${esc(s.num)}</span>` : ''}
         <div class="meta"><div class="t-line"><span class="t">${esc(s.title)}</span>${busy && !['busy', 'stuck', 'apierr'].includes(k) ? pill(liveKey(ch)) : pill(k)}${k === 'archived' ? '' : unreadBadge([ch])}${act}</div>
-          <div class="st-detail ${sDet.text ? sTone : 'dim'}" title="${esc(sDet.full || fallback)}">${busy ? '<span class="dots"><i></i><i></i><i></i></span>' : ''}${subTxt ? `<span class="st-dt">${esc(subTxt)}</span>` : ''}${segBar(s)}${ctxChip(c)}${sDet.age ? `<span class="st-age">${esc(sDet.age)}</span>` : ''}</div></div></div>`);
+          <div class="st-detail ${sDet.text ? sTone : 'dim'}" title="${esc(sDet.full || fallback)}">${busy ? '<span class="dots"><i></i><i></i><i></i></span>' : ''}${xferTag(s, true)}${subTxt ? `<span class="st-dt">${esc(subTxt)}</span>` : ''}${segBar(s)}${ctxChip(c)}${sDet.age ? `<span class="st-age">${esc(sDet.age)}</span>` : ''}</div></div></div>`);
     };
     if (archived.length && !sideFilter) {
       const rows = archived.filter(matches).sort((x, y) => (y.archived_at || 0) - (x.archived_at || 0));
       archAll.push([f, archived.length, rows, seqRow]);
     }
-    const bk = brainState(f);
-    if (showingMatches && !seqs.length && !(pass(bk) && hit(f.title, f.id))) continue;
+    const bots = botsOf(f), multi = bots.length > 1, dBot = defBot(f);
+    const bk = multi ? brainStateBot(f, dBot) : brainState(f);
+    if (showingMatches && !seqs.length && !(pass(bk) && hit(f.title, f.id)) && !(multi && bots.some((b) => hit(b.name)))) continue;
     const nRun = all.filter(([, k]) => ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
     const nLive = all.length;
-    const nDone = all.filter(([s, , k]) => k === 'done' && !s.blocker && (!s.check_review || s.check_review.status !== 'pending')).length;
     const subChs = all.map(([s]) => `${f.id}/${s.key}`);
-    const fLive = liveBusy(f.id) && !inFilter(bk, 'need');
-    const fDet = compactSideDetail(f.detail || f.producer?.detail || '', f.detail_since ?? f.producer?.detail_since, bk, f.id, f.waits);
+    const botChs = bots.map((b) => b.channel);
+    const fLive = liveBusy(dBot.channel) && !inFilter(bk, 'need');
+    const fDet = compactSideDetail(dBot.detail || f.detail || dBot.producer?.detail || '', dBot.detail_since ?? f.detail_since ?? dBot.producer?.detail_since, bk, dBot.channel, dBot.waits);
     const fTone = detailTone(bk, fLive);
-    const inFilm = current === f.id || current.startsWith(f.id + '/');
+    const inFilm = chFilmOf(current) === f.id;
     const defaultClosed = mobile && !inFilm && !fLive && inFilter(bk, 'idle') &&
       all.every(([s, k]) => (inFilter(k, 'idle') || (k === 'done' && !unseenDone(s))) && !unreadList(`${f.id}/${s.key}`).length) &&
-      !unreadList(f.id).length;
+      !botChs.some((c) => unreadList(c).length);
     const closed = collapsed[f.id] ?? defaultClosed;
     const open = !closed || showingMatches;
-    html.push(`<div class="film-card ${inFilm ? 'cur' : ''} ${open && (nLive || acctsOf(f)) ? 'open' : ''}">`);   // 一个项目一张卡：子脑标题 + 它的功能会话
-    html.push(`<div class="film-head ${current === f.id ? 'active' : ''}" data-go="${esc(f.id)}" title="麻薯在 ${esc(f.title)} 的子脑 · ${esc(f.path)}">
+    html.push(`<div class="film-card ${inFilm ? 'cur' : ''} ${open && (nLive || acctsOf(f) || multi) ? 'open' : ''} ${multi ? 'multi-bot' : ''}">`);   // 一个项目一张卡：bot（子脑）+ 它名下的功能会话
+    html.push(`<div class="film-head ${!multi && current === dBot.channel ? 'active' : ''}" data-go="${esc(dBot.channel)}" title="麻薯在 ${esc(f.title)} 的${multi ? ' bot' : '子脑'} · ${esc(f.path)}">
       <div class="fh-top">
         <button class="caret ${open ? 'open' : ''}" data-toggle="${esc(f.id)}" data-default-closed="${defaultClosed}" aria-expanded="${open}" aria-label="${open ? '收起' : '展开'}功能" ${showingMatches ? 'disabled' : ''}>${icon('chev-r', 12)}</button>
-        ${sdot(fLive ? liveKey(f.id) : bk)}<span class="ft">${esc(f.title)}</span>
-        <span class="fc">${nLive || ''}${nRun ? ` · ${nRun} 在跑` : ''}</span>
-        ${unreadBadge(open ? [f.id] : [f.id, ...subChs])}${ctxChip(f.producer)}${fLive && !['busy', 'stuck', 'apierr'].includes(bk) ? pill(liveKey(f.id)) : pill(bk)}
+        ${multi ? '' : sdot(fLive ? liveKey(dBot.channel) : bk)}<span class="ft">${esc(f.title)}</span>
+        <span class="fc">${multi ? `${bots.length} 个 bot · ` : ''}${nLive || ''}${nRun ? ` · ${nRun} 在跑` : ''}</span>
+        ${multi ? '' : `${unreadBadge(open ? [dBot.channel] : [dBot.channel, ...subChs])}${ctxChip(dBot.producer)}${fLive && !['busy', 'stuck', 'apierr'].includes(bk) ? pill(liveKey(dBot.channel)) : pill(bk)}`}
+        <button class="mini-btn" data-addbot="${esc(f.id)}" aria-label="添加 bot" title="添加 bot：给这个项目再加一个长期负责某一块的 bot">${icon('plus', 13)}<span class="mb-t">bot</span></button>
         <button class="mini-btn" data-pitch="${esc(f.id)}" aria-label="新功能" title="新功能">${icon('plus', 13)}</button>
       </div>
-      ${fDet.text ? `<div class="fh-detail ${fTone}" title="${esc(fDet.full)}"><span class="st-dt">${esc(fDet.text)}</span>${fDet.age ? `<span class="st-age">${esc(fDet.age)}</span>` : ''}</div>` : ''}</div>`);
+      ${!multi && fDet.text ? `<div class="fh-detail ${fTone}" title="${esc(fDet.full)}"><span class="st-dt">${esc(fDet.text)}</span>${fDet.age ? `<span class="st-age">${esc(fDet.age)}</span>` : ''}</div>` : ''}</div>`);
     if (!open) { html.push('</div>'); continue; }
-    const completed = new Set(showingMatches ? [] : seqs.filter(([s, displayState, k]) => {
-      const ch = `${f.id}/${s.key}`;
-      return k === 'done' && displayState === 'done' && ch !== current && !unseenDone(s) && !unreadList(ch).length;
-    }));
-    const active = seqs.filter((row) => !completed.has(row));
-    if (acctsOf(f)) {
-      for (const [a, items] of acctGroups(f, active, (x) => x[0])) {
-        if (!items.length) continue;
-        const ak = `acct:${f.id}:${a.id}`;
-        const aOpen = !collapsed[ak] || showingMatches;
-        html.push(`<div class="acct-head"${showingMatches ? '' : ` data-toggle="${esc(ak)}"`} title="${esc(a.account ? `账号「${a.account}」` : a.name)}">
-          <span class="caret ${aOpen ? 'open' : ''}">${icon('chev-r', 11)}</span>${acctDot(f, a.id)}<span>${esc(a.name)}</span><b>${items.length}</b></div>`);
-        if (aOpen) items.forEach(seqRow);
-      }
-    } else active.forEach(seqRow);
-    if (completed.size || nDone) {
-      const key = `side-done:${f.id}`;
-      html.push(`<details class="chat-fold side-done" data-dkey="${esc(key)}" ${detailsOpen(key)}><summary>${icon('chev-r', 11)}${completed.size ? `已读完成（${completed.size}）` : '归档已完成'}</summary>`);
+    // 一组功能（一个 bot 名下的，或没建过新 bot 时项目的全部）：进行中的 + 已读完成的折叠
+    const seqBlock = (rowsAll, rowsShown, foldKey) => {
+      const nDone = rowsAll.filter(([s, , k]) => k === 'done' && !s.blocker && (!s.check_review || s.check_review.status !== 'pending')).length;
+      const completed = new Set(showingMatches ? [] : rowsShown.filter(([s, displayState, k]) => {
+        const ch = `${f.id}/${s.key}`;
+        return k === 'done' && displayState === 'done' && ch !== current && !unseenDone(s) && !unreadList(ch).length;
+      }));
+      const active = rowsShown.filter((row) => !completed.has(row));
       if (acctsOf(f)) {
-        for (const [a, items] of acctGroups(f, [...completed], (x) => x[0])) {
+        for (const [a, items] of acctGroups(f, active, (x) => x[0])) {
           if (!items.length) continue;
-          html.push(`<div class="arch-film">${acctDot(f, a.id)} ${esc(a.name)}</div>`);
-          items.forEach(seqRow);
+          const ak = `acct:${f.id}:${a.id}`;
+          const aOpen = !collapsed[ak] || showingMatches;
+          html.push(`<div class="acct-head"${showingMatches ? '' : ` data-toggle="${esc(ak)}"`} title="${esc(a.account ? `账号「${a.account}」` : a.name)}">
+            <span class="caret ${aOpen ? 'open' : ''}">${icon('chev-r', 11)}</span>${acctDot(f, a.id)}<span>${esc(a.name)}</span><b>${items.length}</b></div>`);
+          if (aOpen) items.forEach(seqRow);
         }
-      } else completed.forEach(seqRow);
-      if (nDone) html.push(`<div class="film-bulk"><button class="bulk-arch-btn" data-cam="archive-all-done" data-film="${esc(f.id)}" title="一键归档本项目全部已完成的功能">${icon('archive', 12)}<span>归档全部已完成（${nDone}）</span></button></div>`);
-      html.push('</details>');
+      } else active.forEach(seqRow);
+      if (completed.size || nDone) {
+        const key = `side-done:${foldKey}`;
+        html.push(`<details class="chat-fold side-done" data-dkey="${esc(key)}" ${detailsOpen(key)}><summary>${icon('chev-r', 11)}${completed.size ? `已读完成（${completed.size}）` : '归档已完成'}</summary>`);
+        if (acctsOf(f)) {
+          for (const [a, items] of acctGroups(f, [...completed], (x) => x[0])) {
+            if (!items.length) continue;
+            html.push(`<div class="arch-film">${acctDot(f, a.id)} ${esc(a.name)}</div>`);
+            items.forEach(seqRow);
+          }
+        } else completed.forEach(seqRow);
+        if (nDone) html.push(`<div class="film-bulk"><button class="bulk-arch-btn" data-cam="archive-all-done" data-film="${esc(f.id)}" title="一键归档本项目全部已完成的功能">${icon('archive', 12)}<span>归档全部已完成（${nDone}）</span></button></div>`);
+        html.push('</details>');
+      }
+    };
+    if (!multi) {
+      seqBlock(all, seqs, f.id);
+      if (!f.sequences.length) html.push(`<div class="cand seq-empty"><span>还没有功能</span><button data-pitch="${esc(f.id)}">${icon('plus', 12)}新功能</button></div>`);
+    } else {
+      for (const b of bots) {          // bot 层级：先是 bot，再是它名下的 worker
+        const bs = brainStateBot(f, b);
+        const bLive = liveBusy(b.channel) && !inFilter(bs, 'need');
+        const bDet = compactSideDetail(b.detail || b.producer?.detail || '', b.detail_since ?? b.producer?.detail_since, bs, b.channel, b.waits);
+        const mine = (list) => list.filter((row) => botOfSeq(f, row[0]) === b.id);
+        const bAll = mine(all), bShown = mine(seqs);
+        const bShow = !showingMatches || hit(b.name) || bShown.length;
+        if (!bShow) continue;
+        const bNrun = bAll.filter(([, k]) => ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
+        html.push(`<div class="bot-row ${current === b.channel ? 'active' : ''}" data-go="${esc(b.channel)}" title="${esc(`${b.name}${b.is_default ? '（默认 bot）' : ''}${b.scope_text ? `\n负责：${b.scope_text}` : ''}${b.purpose ? `\n用途：${b.purpose}` : ''}`)}">
+          <div class="br-top">${sdot(bLive ? liveKey(b.channel) : bs)}<span class="bn">${esc(b.name)}</span>${b.is_default ? '<span class="bot-tag">默认</span>' : ''}
+          <span class="fc">${bAll.length || ''}${bNrun ? ` · ${bNrun} 在跑` : ''}</span>
+          ${unreadBadge([b.channel])}${ctxChip(b.producer)}${bLive && !['busy', 'stuck', 'apierr'].includes(bs) ? pill(liveKey(b.channel)) : pill(bs)}</div>
+          ${bDet.text ? `<div class="fh-detail ${detailTone(bs, bLive)}" title="${esc(bDet.full)}"><span class="st-dt">${esc(bDet.text)}</span>${bDet.age ? `<span class="st-age">${esc(bDet.age)}</span>` : ''}</div>` : ''}</div>`);
+        seqBlock(bAll, bShown, `${f.id}@${b.id}`);
+      }
     }
-    if (!f.sequences.length) html.push(`<div class="cand seq-empty"><span>还没有功能</span><button data-pitch="${esc(f.id)}">${icon('plus', 12)}新功能</button></div>`);
     html.push('</div>');
   }
   // 3. 项目之外的历史与登记入口
@@ -2175,7 +2371,18 @@ function chRole(ch) { return ch === MAIN ? 'assistant' : (seqOf(ch)[1] ? 'crew' 
 // 这个对话下次新会话用哪家
 function chProvider(ch) { return effectiveExec(ch, chRole(ch)).cli; }
 function shortModel(x) { return String(x || '').replace(/^claude-/, '').replace(/-(\d+)-(\d+)(?:-\d{8})?$/, ' $1.$2').replace(/^\w/, (c) => c.toUpperCase()); }
-function sessCtl(ch, role, cam, buttons) {
+// 头部下面的常驻模型条（#66）：CLI / 模型 / 思考 / 速度等直接在条上改（change 事件走同一个 data-pref 接口），右边是上下文占比
+function ctxMeterHtml(cam) {
+  const live = cam && cam.alive && cam.context_pct != null;
+  if (!live) return `<span class="mb-ctx" title="会话没在运行，没有上下文数据"><span class="mb-l">上下文</span><span class="mb-v">—</span></span>`;
+  const p = cam.context_pct, lvl = ctxLvl(p);
+  return `<span class="mb-ctx ${lvl}" title="上下文已用 ${esc(pct(p))}（到 75% 会要求交接）${cam.model ? ` · ${esc(cam.model)}` : ''}"><span class="mb-l">上下文</span>`
+    + `<span class="mb-meter"><i class="${lvl}" style="width:${Math.min(100, Math.round(p * 100))}%"></i></span><span class="mb-v">${Math.round(p * 100)}%</span></span>`;
+}
+function modelBarHtml(ch, role, cam) {
+  return `<div class="mb-in">${sessModelPill(ch, role, cam)}${ctxMeterHtml(cam)}</div>`;
+}
+function sessModelPill(ch, role, cam) {
   const p = (state.prefs || {})[ch] || {};
   const eff = effectiveExec(ch, role);
   const opts = (list, cur, now, none) => `<option value="">${now ? esc(now) : none}</option>`
@@ -2187,11 +2394,7 @@ function sessCtl(ch, role, cam, buttons) {
   const defPr = (ex && presetById(ex.preset)) || rolePreset(role);
   const showCustom = eff.customized || (!p.preset && ex && !ex.preset && !execSame(eff, roleDefaultExec(role)));
   const full = `${eff.preset_name && !showCustom ? `预设：${eff.preset_name} · ` : ''}${PROV_CN[prov] || prov} · ${eff.model || nowModel || '默认模型'} · 思考 ${eff.effort || (cam && cam.effort) || '默认'}${['codex', 'claude'].includes(prov) ? ` · 速度 ${{fast: '快速', standard: '标准'}[eff.speed] || 'CLI 默认'}` : ''}`;
-  const prefsKey = `sess-prefs:${ch}`;
-  return `<div class="sess-ctl">
-    <details class="sess-prefs" data-dkey="${esc(prefsKey)}" ${detailsOpen(prefsKey)}>
-      <summary class="btn">${icon('gear', 15)}模型设置</summary>
-    <div class="sess-pill" title="${esc(full)}">
+  return `<div class="sess-pill" title="${esc(full)}">
       <label class="sel preset" title="模型池预设：选了自动填好其余几格；单独改任意一格后显示「自定义」">
         <select data-pref="preset" data-ch="${esc(ch)}">${presetSelectOpts(p.preset || '', defPr, showCustom)}</select></label>
       <span class="sp-sep">·</span>
@@ -2213,20 +2416,38 @@ ${esc(pl.label)} 模型${nowModel ? `（现在：${esc(nowModel)}）` : ''}。�
       <label class="sel" title="Claude Code 实验性 Code Mode（用 JavaScript 一次跑多个工具）。开了以后 Chrome 浏览器、computer use 用不了；只对新会话（新会话 / 交接）生效，恢复会话沿用原模式">
         <select data-pref="code" data-ch="${esc(ch)}">
           <option value="off" ${!eff.code ? 'selected' : ''}>Code 关</option><option value="on" ${eff.code ? 'selected' : ''}>Code 开</option></select></label>`}
-    </div>
-    </details>
+    </div>`;
+}
+function sessCtl(ch, role, cam, buttons) {
+  return `<div class="sess-ctl">
     <button class="btn ${detailOn ? 'on' : ''}" data-detail aria-pressed="${detailOn}" title="切换会话诊断：模型状态、工具参数、后台任务和待办">${icon('terminal', 15)}<span class="bt">会话诊断</span></button>
     ${buttons ? `<button class="btn" data-sess="handoff" title="交接：让它整理交接文档（handoff.md），然后在原窗格换新会话接着做" ${cam && cam.alive ? '' : 'disabled'}>${icon('swap', 15)}<span class="bt">交接</span></button>
       <button class="btn" data-sess="new-session" title="新会话：选择预设并新开一个会话，不带上一段对话、不读交接">${icon('sparkle', 15)}<span class="bt">新会话</span></button>` : ''}</div>`;
 }
-function headStatus(ch, k, extra = '', detail = '') {
+// 头部只留名字 + 一个状态小圆点：颜色表示在跑 / 待回复 / 空闲，悬停是原来状态行的文字
+function headDot(ch, k, detail = '') {
   const isLive = liveBusy(ch);
   const full = detail || (isLive ? liveText(ch) : ST[k]);
-  const active = live[ch];
-  const compact = isMobile() && isLive && !active.health && !(active.stalled_min >= STALL_HINT_MIN);
-  const txt = compact ? (active.text ? '正在回复' : '正在处理') : full;
-  const tone = detailTone(k, isLive);
-  return `<div class="s">${sdot(isLive ? liveKey(ch) : k)}<span class="st-t ${tone}" title="${esc(full)}">${esc(txt)}</span>${extra}</div>`;
+  return `<span class="head-dot ${detailTone(k, isLive)}" role="img" title="${esc(full)}" aria-label="${esc(full)}">${sdot(isLive ? liveKey(ch) : k)}</span>`;
+}
+// 头部下面的常驻模型条：每次重画 renderHead 时一起刷新；正在选模型 / 思考程度时不重画，免得下拉框被关掉
+// worker 头部不再单独占一行：阶段、工作流、执行者、归哪个 bot 都收进状态点的悬停提示
+function headExtra(f, s, c, det) {
+  const bots = botsOf(f);
+  return [det,
+    s.stages.length > 1 && s.stage ? `阶段 ${s.stage.id} ${stageName(s.stage.id, s.stage_defs)} · ${s.stage.status}` : '',
+    s.stages.length > 1 && s.playbook && s.playbook.name ? `工作流 ${s.playbook.name} v${s.playbook.version}` : '',
+    c ? `${roleName(c.crew_role)}「${c.name}」` : '',
+    bots.length > 1 ? `归 ${(bots.find((x) => x.id === botOfSeq(f, s)) || defBot(f)).name}` : ''].filter(Boolean).join('\n');
+}
+function setModelBar(html) {
+  const bar = $('#modelBar');
+  if (!bar) return;
+  const focused = document.activeElement;
+  if (bar._html === html || (bar.contains(focused) && focused.tagName === 'SELECT' && focused.dataset.ch === current)) return;
+  bar.innerHTML = html;
+  bar._html = html;
+  bar.hidden = !html;
 }
 function renderProjectBoard(project) {
   let board = $('#projectBoard');
@@ -2234,7 +2455,7 @@ function renderProjectBoard(project) {
   if (!board) {
     board = document.createElement('details');
     board.id = 'projectBoard';
-    $('#chatHead').after(board);
+    ($('#modelBar') || $('#chatHead')).after(board);
   }
   if (board.dataset.film !== project.id) board.open = false;
   board.dataset.film = project.id;
@@ -2244,7 +2465,8 @@ function renderProjectBoard(project) {
   if (board._html !== html) { board.innerHTML = html; board._html = html; }
 }
 
-function renderHead() {
+function renderHead() { setModelBar(renderHeadInner() || ''); }
+function renderHeadInner() {
   renderProjectBoard(isFilmCh(current) ? filmOf(current) : null);
   const real = $('#chatHead');
   if (real.dataset.channel !== current) {
@@ -2274,28 +2496,33 @@ function renderHead() {
     const ak = needOf(inboxOf(null)) || camState(a, 'off');
     const aDet = formatStatusDetail(a?.detail || state.assistant_detail || '', a?.detail_since ?? state.assistant_detail_since, ak, MAIN);
     el.innerHTML = `${mashuAv('av')}
-      <div class="meta"><div class="t">麻薯 · 主脑</div>
-        ${headStatus(MAIN, ak, '<span class="sub">· 主对话 · 项目管理</span>', aDet)}</div>
+      <div class="meta"><div class="t"><span class="ht">麻薯 · 主脑</span>${headDot(MAIN, ak, aDet)}</div></div>
       <div class="head-acts" id="headActions">${sessCtl(MAIN, 'assistant', a, true)}</div>`;
     input.placeholder = '和麻薯说点什么…';
-    return;
+    return modelBarHtml(MAIN, 'assistant', a);
   }
   const [f, s] = seqOf(current);
-  if (!f) { el.innerHTML = '<div class="meta"><div class="t">频道不存在</div></div>'; return; }
+  if (!f) { el.innerHTML = '<div class="meta"><div class="t">频道不存在</div></div>'; return ''; }
   if (!s) {
-    const p = f.producer;
-    const bk = brainState(f);
-    const fDet = formatStatusDetail(f.detail || p?.detail || '', f.detail_since ?? p?.detail_since, bk, f.id, f.waits);
+    if (chBotId(current) && !botsOf(f).some((x) => x.id === chBotId(current))) {
+      el.innerHTML = `<div class="meta"><div class="t"><a class="crumb" data-go="${MAIN}">麻薯</a><span class="crumb-sep">${icon('chev-r', 14)}</span>${esc(f.title)}</div><div class="s">这个 bot 已经被删除了，点左边的 bot 或项目回到对话。</div></div>`;
+      return '';
+    }
+    const b = botOfCh(f, current), multi = botsOf(f).length > 1;
+    const p = b.producer;
+    const bk = brainStateBot(f, b);
+    const fDet = formatStatusDetail(b.detail || p?.detail || '', b.detail_since ?? p?.detail_since, bk, b.channel, b.waits);
     el.innerHTML = `${mashuAv('av')}
-      <div class="meta"><div class="t"><a class="crumb" data-go="${MAIN}">麻薯</a><span class="crumb-sep">${icon('chev-r', 14)}</span>${esc(f.title)}</div>
-        ${headStatus(f.id, bk, `<span class="sub">· 子脑</span><span class="path">${esc(f.path)}</span>`, fDet)}</div>
+      <div class="meta"><div class="t"><span class="ht" title="${esc(`${f.title} · ${b.name}`)}${b.scope_text || f.path ? `\n${esc(b.scope_text || f.path)}` : ''}">${esc(b.name || f.title)}</span>${headDot(b.channel, bk, fDet)}</div></div>
+      <div class="head-acts" id="headActions">
       <div class="seg proj-mode" role="tablist"><button class="${projMode[f.id] === 'wf' ? '' : 'active'}" data-projmode="chat">${icon('chat', 14)}对话</button><button class="${projMode[f.id] === 'wf' ? 'active' : ''}" data-projmode="wf">${icon('board', 14)}工作流</button></div>
-      <div class="head-acts" id="headActions">${sessCtl(f.id, 'producer', p, true)}
-      ${p ? `<button class="btn" data-cam="producer-off" data-film="${esc(f.id)}" title="关掉子脑会话，有事会自动叫醒">${icon('moon', 15)}<span class="bt">休息</span></button>` :
-        `<button class="btn" data-cam="producer-call" data-film="${esc(f.id)}" title="叫醒子脑">${icon('sun', 15)}<span class="bt">叫醒</span></button>`}
-      <button class="btn primary" data-pitch="${esc(f.id)}" title="给这个项目开新功能">${icon('plus', 15)}<span class="bt">新功能</span></button></div>`;
-    input.placeholder = '给子脑发消息…';
-    return;
+      ${sessCtl(b.channel, 'producer', p, true)}
+      ${p ? `<button class="btn" data-cam="producer-off" data-film="${esc(f.id)}" data-bot="${esc(b.id)}" title="关掉${multi ? ' bot ' : '子脑'}会话，有事会自动叫醒">${icon('moon', 15)}<span class="bt">休息</span></button>` :
+        `<button class="btn" data-cam="producer-call" data-film="${esc(f.id)}" data-bot="${esc(b.id)}" title="叫醒${multi ? ' bot' : '子脑'}">${icon('sun', 15)}<span class="bt">叫醒</span></button>`}
+      <button class="btn" data-botedit="${esc(f.id)}" data-bot="${esc(b.id)}" title="改名、改负责范围和用途，或删除这个 bot">${icon('gear', 15)}<span class="bt">bot 设置</span></button>
+      <button class="btn primary" data-pitch="${esc(f.id)}" data-bot="${esc(b.id)}" title="给这个${multi ? ' bot ' : '项目'}开新功能">${icon('plus', 15)}<span class="bt">新功能</span></button></div>`;
+    input.placeholder = multi ? `给 ${b.name} 发消息…` : '给子脑发消息…';
+    return modelBarHtml(b.channel, 'producer', p);
   }
   const c = s.crew;
   const ref = `${f.id}/${s.key}`;
@@ -2303,22 +2530,26 @@ function renderHead() {
   const k = seqStateKey(f, s);
   const sDet = formatStatusDetail(s.detail || '', s.detail_since, k, ref, s.waits, s.waited_by);
   el.innerHTML = `<div class="av seq-av" style="background:hsl(${hue(s.key)} 42% 58%)">${esc(who ? [...who][0] : String(s.num ?? '·'))}</div>
-    <div class="meta"><div class="t">${esc(seqLabel(f, s))} · ${esc(s.title)}</div>
-      ${headStatus(ref, k, `${s.stages.length > 1 && s.stage ? `<span class="sub">· 阶段 ${s.stage.id} ${esc(stageName(s.stage.id, s.stage_defs))} · ${esc(s.stage.status)}</span>${behaviorLinks(((s.stage_defs || [])[s.stage.id - 1] || {}).behavior, f.id)}` : ''}
-      ${segBar(s)}
-      ${s.stages.length > 1 && s.playbook && s.playbook.name ? `<span class="tag">工作流 ${esc(s.playbook.name)} v${esc(s.playbook.version)}</span>` : ''}
-      ${c ? `<span class="sub">${esc(roleName(c.crew_role))}「${esc(c.name)}」</span>` : ''}`, sDet)}</div>
-    <div class="head-acts" id="headActions">${sessCtl(ref, 'crew', c, false)}
+    <div class="meta"><div class="t"><span class="ht" title="${esc(seqLabel(f, s))}">#${esc(s.num ?? s.key)} ${esc(s.title)}</span>${headDot(ref, k, headExtra(f, s, c, sDet))}${xferTag(s)}</div></div>
+    <div class="head-acts" id="headActions">
+    ${s.stages.length > 1 && s.stage ? `<div class="head-info">${segBar(s)}${behaviorLinks(((s.stage_defs || [])[s.stage.id - 1] || {}).behavior, f.id)}</div>` : ''}
+    ${sessCtl(ref, 'crew', c, false)}
+    ${botsOf(f).length > 1 && k !== 'archived' ? `<button class="btn" data-wxfer="${esc(ref)}" title="把这个 worker 转给本项目的另一个 bot：同一个会话接着干，之后通报和请示发给新 bot">${icon('swap', 14)}<span class="bt">转交给…</span></button>` : ''}
     ${k === 'archived' ? `<button class="btn" data-cam="unarchive" data-ref="${esc(ref)}" title="移回左栏列表">${icon('undo', 14)}<span class="bt">取消归档</span></button>` : `<button class="btn" data-cam="archive" data-ref="${esc(ref)}" title="收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 14)}<span class="bt">归档</span></button>`}
     <button class="btn" data-cam="retake" data-ref="${esc(ref)}" title="换一个新执行者重来">${icon('restart', 14)}<span class="bt">重启</span></button></div>`;
   input.placeholder = '给执行者发消息…';
+  return modelBarHtml(ref, 'crew', c);
 }
 
 // ---------- 消息 ----------
 function whoOf(m) {
   if (m.sender === 'executive') return ['我', ''];
   if (m.sender === 'assistant') return ['麻薯', '主脑'];
-  if (m.sender === 'producer') { const f = filmOf(m.film_id); return ['麻薯', `${f ? f.title : m.film_id} 子脑`]; }
+  if (m.sender === 'producer') {
+    const f = filmOf(m.film_id);
+    const multi = f && botsOf(f).length > 1, b = multi ? botOfCh(f, m.channel) : null;
+    return ['麻薯', `${f ? f.title : m.film_id} ${b ? b.name : '子脑'}`];
+  }
   if (m.sender === 'crew') {
     const c = state.cameras.find((x) => x.id === m.camera_id);
     return [`「${m.camera_name || ''}」`, roleName(c?.crew_role) || '执行者'];
@@ -2502,6 +2733,7 @@ function cardActions(r) {
     return `<div class="acts">${m.url ? `<a class="btn primary" href="${esc(m.url)}" target="_blank" rel="noopener">${icon('arrow-r', 14)}去${esc(m.source || '外部')}网页处理</a>` : ''}
       ${muteBtn(r)}<span class="hint-inline">这件只能在${esc(m.source || '外部')}网页完成，麻薯不代答</span></div>`;
   }
+  if ((m.questions || []).length) return questionsHtml(r);   // 多问题请示（#37）：每题点选，全部选好一次提交
   const twoWay = (r.gate || r.kind === 'confirm') && opts.length >= 2;
   if (twoWay) {
     const yes = `${icon(r.gate ? 'pen' : 'check', 14)}${esc(opts[0])}`;
@@ -2526,6 +2758,91 @@ function cardActions(r) {
   return `<div class="acts">${btns}<input placeholder="${btns ? '或者直接写几句…' : '写下您的回复…'}" data-reply-input="${r.id}">
     <button class="btn primary" data-reply="${r.id}">回复</button>${muteBtn(r)}</div>`;
 }
+// 多问题请示（#37，像 Claude 的提问）：每题一块，选项可点、「其他」可写字；全部选好后「提交」一次发出。
+// 作答先记在 qPicks（按上报编号），消息重画时不丢；提交成功后清掉。
+const qPicks = {};
+function qPickOf(rid) { return qPicks[rid] || (qPicks[rid] = {}); }
+// #36 安全复核第四轮：终端确认卡的正文是终端原文（含命令），不能走 Markdown——链接、代码块会把命令藏起来
+function cardBody(r) { return parsed(r.meta, {}).terminal_prompt ? `<pre class="term-raw">${esc(r.text)}</pre>` : md(r.text); }
+function qsOf(rid) { return (reports[rid]?.meta || {}).questions || []; }
+function qMissing(rid) {
+  const pk = qPickOf(rid);
+  return qsOf(rid).map((_, i) => i).filter((i) => !pk[i]?.a).map((i) => i + 1);
+}
+function questionsHtml(r) {
+  const qs = (r.meta || {}).questions || [];
+  const pk = qPickOf(r.id);
+  const miss = qMissing(r.id);
+  const blocks = qs.map((q, i) => {
+    const sel = pk[i] || {};
+    const opts = (q.options || []).map((o) => {
+      const on = sel.a === o.label && !sel.other;
+      const rec = q.recommend === o.label;
+      return `<button type="button" class="q-opt${on ? ' on' : ''}${rec ? ' rec' : ''}" data-q-pick="${r.id}" data-q="${i}" data-label="${esc(o.label)}">
+        <span class="q-opt-t">${rec ? icon('star', 12) : ''}${esc(o.label)}</span>${o.description ? `<span class="q-opt-d">${esc(o.description)}</span>` : ''}</button>`;
+    }).join('');
+    return `<div class="q-block${sel.a ? ' done' : ''}">
+      <div class="q-head">${q.header ? `<span class="q-chip">${esc(q.header)}</span>` : ''}<span class="q-no">${i + 1} / ${qs.length}</span></div>
+      <div class="q-title">${esc(q.question)}</div>
+      <div class="q-opts">${opts}</div>
+      <input class="q-other" data-q-other="${r.id}" data-q="${i}" placeholder="其他：自己写…" value="${sel.other ? esc(sel.a) : ''}"></div>`;
+  }).join('');
+  const left = miss.length ? `还差第 ${miss.join('、')} 题` : `${qs.length} 题已全部选好`;
+  return `<div class="q-wrap" data-q-card="${r.id}">${blocks}
+    <div class="q-submit"><span class="q-left">${esc(left)}</span>${muteBtn(r)}
+      <button class="btn primary" data-q-submit="${r.id}" ${miss.length ? 'disabled' : ''}>提交 ${qs.length} 题</button></div></div>`;
+}
+function paintQuestions(rid) {
+  const wrap = document.querySelector(`[data-q-card="${rid}"]`);
+  if (wrap && reports[rid]) wrap.outerHTML = questionsHtml(reports[rid]);
+}
+// 在「其他」里打字：不重画（保住输入焦点），只同步选项高亮与提交按钮
+function syncQuestions(rid) {
+  const wrap = document.querySelector(`[data-q-card="${rid}"]`);
+  if (!wrap) return;
+  const miss = qMissing(rid);
+  const pk = qPickOf(rid);
+  wrap.querySelectorAll('.q-block').forEach((b, i) => b.classList.toggle('done', !!pk[i]?.a));
+  const btn = wrap.querySelector('[data-q-submit]');
+  if (btn) btn.disabled = miss.length > 0;
+  const left = wrap.querySelector('.q-left');
+  if (left) left.textContent = miss.length ? `还差第 ${miss.join('、')} 题` : `${qsOf(rid).length} 题已全部选好`;
+}
+document.addEventListener('input', (ev) => {
+  const t = ev.target;
+  if (!t?.dataset || t.dataset.qOther === undefined) return;
+  const rid = t.dataset.qOther;
+  const i = Number(t.dataset.q);
+  const v = t.value.trim();
+  const pk = qPickOf(rid);
+  if (v) pk[i] = { a: v, other: true }; else delete pk[i];
+  t.closest('.q-block')?.querySelectorAll('.q-opt.on').forEach((b) => b.classList.remove('on'));
+  syncQuestions(rid);
+});
+async function answerQuestions(rid, el = null) {
+  const qs = qsOf(rid);
+  const miss = qMissing(rid);
+  if (miss.length) return toast(`还差第 ${miss[0]} 题`);
+  const pk = qPickOf(rid);
+  const answers = {};
+  qs.forEach((_, i) => { answers[i + 1] = pk[i].a; });
+  const card = el || document.getElementById(`card-${rid}`) || document.getElementById(`raised-${rid}`);
+  card?.classList.add('busy');
+  card?.querySelectorAll('button,input').forEach((x) => { x.disabled = true; });
+  try {
+    await api('/api/answer', { report_id: Number(rid), answers });
+    delete qPicks[rid];
+    expanded.delete(Number(rid));
+    await refresh();
+    if (view === 'mail') await loadMail();
+    const left = (state.inbox || []).length;
+    toast(`#${rid} 已回复（${qs.length} 题）${left ? `，还有 ${left} 件待处理` : '，待办清空'}`);
+  } catch (e) {
+    card?.classList.remove('busy');
+    card?.querySelectorAll('button,input').forEach((x) => { x.disabled = false; });
+    toast(e.message);
+  }
+}
 // 卡片 / 折叠块的展开状态：重画消息时保留
 const openDetails = new Set();
 document.addEventListener('toggle', (ev) => {
@@ -2534,7 +2851,7 @@ document.addEventListener('toggle', (ev) => {
   if (ev.target.open && ev.target.isConnected && ev.target.dataset?.processRef) loadChatProcess(ev.target);
 }, true);
 document.addEventListener('click', (ev) => {
-  const fold = ev.target.closest('.chat-fold > summary, .sess-prefs > summary')?.parentElement;
+  const fold = ev.target.closest('.chat-fold > summary')?.parentElement;
   if (!fold) return;
   // 原生 toggle 事件可能晚于下一次刷新，先记住这次点击的展开状态。
   if (fold.open) openDetails.delete(fold.dataset.dkey);
@@ -2577,7 +2894,7 @@ function renderCard(m) {
     const more = String(r.text || '').trim() !== String(title).trim();
     return `<div class="card compact ${kindCls} ${open ? '' : 'closed'}" id="${domId}">${cardAv(r)}
       <div class="card-main">${head}<div class="ct-title">${esc(title)}</div>
-        ${more ? `<details class="ct-more" data-dkey="c${r.id}" ${detailsOpen(`c${r.id}`)}><summary>展开全文</summary><div class="ct">${md(r.text)}</div></details>` : ''}</div>${link}</div>`;
+        ${more ? `<details class="ct-more" data-dkey="c${r.id}" ${detailsOpen(`c${r.id}`)}><summary>展开全文</summary><div class="ct">${cardBody(r)}</div></details>` : ''}</div>${link}</div>`;
   }
   const chips = [];
   if (r.gate && r.gate !== 'kickoff') chips.push(`<span class="chip warn">${icon('pen', 12)}${esc(GATE[r.gate] || r.gate_label || r.gate)}</span>`);
@@ -2640,7 +2957,7 @@ function renderCard(m) {
       <div class="card-main">
         <details class="card-stale-fold" data-dkey="st${r.id}" ${detailsOpen(`st${r.id}`)}>
           <summary>${typeTag}<span class="rid">#${r.id}</span><span class="stale-sum">${esc(sumTitle)}</span>${staleLabel ? `<span class="stale-why">${esc(staleLabel)}</span>` : ''}</summary>
-          <div class="stale-body">${metaHead}<div class="ct">${md(r.text)}</div>
+          <div class="stale-body">${metaHead}<div class="ct">${cardBody(r)}</div>
           ${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}
           ${acBox}${recLine}${route ? `<div class="route"><div class="route-h">各级意见</div>${route}</div>` : ''}${foot}</div>
         </details>
@@ -2648,7 +2965,7 @@ function renderCard(m) {
   }
   return `<div class="card ${kindCls} ${mine ? 'need' : ''} ${open ? '' : 'closed'}" id="${domId}">${cardAv(r)}
     <div class="card-main">${head}
-    <div class="ct">${md(r.text)}</div>
+    <div class="ct">${cardBody(r)}</div>
     ${chips.length ? `<div class="chips">${chips.join('')}</div>` : ''}
     ${acBox}${recLine}${route ? `<div class="route"><div class="route-h">各级意见</div>${route}</div>` : ''}${foot}
     ${open && canAct && mt.if_no_reply ? `<div class="hint-inline" style="margin-top:6px">不回复：${esc(mt.if_no_reply)}</div>` : ''}</div>${link}</div>`;
@@ -2746,9 +3063,13 @@ function renderStaleBanner() {
 }
 // ---------- 待你处理卡片：待办条与卡号链接（纯函数，测试见 tests/test_web_pending_bar.py）----------
 // 卡落到哪个对话、定位哪个元素：功能的序列卡在序列对话里（raised-N），其余在功能 / 主对话（card-N）
-function pendingCardTarget(r) {
+// 被并入头卡的卡（merged_into）：头卡还在待处理里就跳到头卡；头卡已结时调度器会让它单独出卡，跳它自己（cysj #2800）
+function pendingCardTarget(r, cards) {
+  const all = cards || (typeof state !== 'undefined' && state && state.inbox ? new Map(state.inbox.map((x) => [Number(x.id), x])) : null);
+  const head = r.merged_into && all ? all.get(Number(r.merged_into)) : null;
+  if (head && head.id !== r.id && !head.merged_into) return pendingCardTarget(head, all);
   if (r.film_id && r.seq_key) return { ch: `${r.film_id}/${r.seq_key}`, focus: `raised-${r.id}` };
-  return { ch: r.film_id || MAIN, focus: `card-${r.id}` };
+  return { ch: typeof reportCh === 'function' ? reportCh(r) : (r.film_id || MAIN), focus: `card-${r.id}` };      // 纯函数区域：测试里没有 bot 辅助函数时退回项目频道
 }
 function pendingCardMap(list) { return new Map((list || []).map((r) => [Number(r.id), r])); }
 // 子脑 / 主脑消息 HTML 里的 #NNNN：只有待你处理的卡才变成可点链接；代码、已有链接、按钮里的原样保留
@@ -2765,7 +3086,7 @@ function linkCardRefs(html, cards) {
     return tok.replace(/(^|[^\w&#])#(\d{2,6})(?!\d)/g, (all, pre, num) => {
       const r = cards.get(Number(num));
       if (!r) return all;
-      const t = pendingCardTarget(r);
+      const t = pendingCardTarget(r, cards);
       return `${pre}<a class="card-ref" data-go="${esc(t.ch)}" data-focus="${esc(t.focus)}" title="待你处理：${esc(r.summary || '')}">#${num}</a>`;
     });
   }).join('');
@@ -2879,10 +3200,13 @@ function renderMessages(stick) {
   const box = $('#messages');
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
   const list = channelMessages(current);
+  setTimeout(() => ensureBackfill(current), 0);
+  renderLoadEarlier();
   if (!list.length) {
     box.innerHTML = current === MAIN
       ? '<div class="empty">这里是主对话，麻薯在这里管项目。<br>麻薯主导所有项目；各项目的阶段完成、会话异常、需要你帮忙的事都会出现在这里。<br>跟麻薯说说您想做什么，比如“把 ~/workspace/xxx 登记成项目，加一个导出功能”。</div>'
-      : '<div class="empty">还没有消息</div>';
+      : `<div class="empty">${chanLoading(current) ? '加载中…' : '还没有消息'}</div>`;
+    box._html = '';
   } else {
     const html = list.map(renderMsg).join('');
     if (html === box._html && !stick) return renderLive();   // 没变化就不动 DOM，免得打断输入
@@ -3296,9 +3620,11 @@ function parsed(v, d) { if (typeof v !== 'string') return v || d; try { return J
 function needRow(r, showWhere) {
   const opts = parsed(r.options, []);
   const m = parsed(r.meta, {});
-  const go = `data-go="${esc(r.film_id || MAIN)}" data-focus="card-${r.id}"`;
+  const go = `data-go="${esc(reportCh(r))}" data-focus="card-${r.id}"`;
   let acts = '';
-  if ((r.gate || r.kind === 'confirm') && opts.length >= 2 && r.gate !== 'irreversible') {
+  if (m.terminal_prompt) {
+    // #36 安全复核第五轮：终端确认卡在列表里不给选项按钮，必须点进卡片看到完整命令再选
+  } else if ((r.gate || r.kind === 'confirm') && opts.length >= 2 && r.gate !== 'irreversible') {
     acts = `<button class="btn small primary" data-answer="${r.id}" data-text="${esc(opts[0])}">${icon('check', 13)}${esc(opts[0])}</button>`;
   } else if (!r.gate && r.kind !== 'confirm' && opts.length && opts.length <= 4) {
     acts = opts.map((o) => `<button class="btn small ${m.recommend === o ? 'rec' : ''}" data-answer="${r.id}" data-text="${esc(o)}">${m.recommend === o ? icon('star', 12) : ''}${esc(o)}</button>`).join('');
@@ -3307,10 +3633,11 @@ function needRow(r, showWhere) {
   const mtChip = `<span class="tag mt-${esc(mtType)}">${esc(r.msg_type_label || MSG_TYPE[mtType] || mtType)}</span>`;
   const chip = r.gate ? `<span class="tag k-gate">${esc(GATE[r.gate] || r.gate)}</span>` : (r.kind === 'confirm' ? '<span class="tag k-confirm">进下一阶段</span>' : '');
   const staleChip = r.stale_reason ? `<span class="tag k-stale" title="${esc(r.stale_reason)}">已过时</span>` : '';
+  const qn = (m.questions || []).length;             // 多问题请示：左栏只说有几题，作答在卡片里点（#37）
   return `<div class="need-item${r.stale_reason ? ' is-stale' : ''}${renderPanel.seen && !renderPanel.seen.has(r.id) ? ' enter' : ''}">
     <div class="need-main" ${go}><div class="need-subj">${staleChip}${mtChip}${chip}${esc(r.summary || r.text)}</div>
-      <div class="need-o">#${r.id}${showWhere ? ` · ${esc(r.origin || '')}` : ''} · ${esc(waited(r))}${r.stale_reason ? ` · ${esc(r.stale_reason)}` : ''}</div></div>
-    <div class="need-acts">${acts}<button class="btn small" ${go}>${r.gate === 'irreversible' ? '去审批' : (acts ? '详情' : '去回复')}${icon('arrow-ur', 12)}</button></div></div>`;
+      <div class="need-o">#${r.id}${showWhere ? ` · ${esc(r.origin || '')}` : ''}${qn ? ` · ${qn} 个问题` : ''} · ${esc(waited(r))}${r.stale_reason ? ` · ${esc(r.stale_reason)}` : ''}</div></div>
+    <div class="need-acts">${acts}<button class="btn small" ${go}>${r.gate === 'irreversible' ? '去审批' : (acts || qn ? '详情' : '去回复')}${icon('arrow-ur', 12)}</button></div></div>`;
 }
 function needsHtml(list, showWhere) {
   if (!list.length) return `<h3>麻薯需要你</h3><div class="need-all-clear">${icon('check-c', 16)}没有等你的事，麻薯在自己推进</div>`;
@@ -3394,7 +3721,12 @@ function panelInto(p) {
   if (!s) {
     const b = f.budget || {};
     const fk = `film:${f.id}`;
-    p.innerHTML = `${needsHtml(inboxOf(f.id), false)}${brainMailHtml(`producer:${f.id}`, f.producer)}<h3>资料库</h3><div class="chips">
+    const pb = botOfCh(f, current), pMulti = botsOf(f).length > 1;
+    p.innerHTML = `${needsHtml(pMulti ? inboxOfBot(f, pb) : inboxOf(f.id), false)}${brainMailHtml(`producer:${pb.channel}`, pb.producer)}
+      ${pMulti ? `<h3>bot：${esc(pb.name)}${pb.is_default ? '（默认）' : ''}</h3><div class="kv"><span class="k">负责范围</span><div class="v">${esc([...(pb.scope_dirs || []), pb.scope_text].filter(Boolean).join('；') || '还没写')}</div></div>
+      <div class="kv"><span class="k">用途</span><div class="v">${esc(pb.purpose || '还没写')}</div></div>
+      <div class="kv"><span class="k">地址</span><div class="v path">bot:${esc(pb.id)}</div></div>` : ''}
+      <h3>资料库</h3><div class="chips">
         <button class="chip link" data-open-lib="${esc(fk)}" data-path="README.md">${icon('book', 12)}项目说明</button>
         <button class="chip link" data-open-lib="${esc(fk)}" data-path="playbook.json">${icon('refresh', 12)}工作流 v${esc(f.playbook.version)}</button>
         <button class="chip link" data-open-lib="${esc(fk)}" data-path="rules.md">${icon('ruler', 12)}项目规则</button>
@@ -3406,7 +3738,7 @@ function panelInto(p) {
       ${(f.trust || []).length ? `<div class="kv"><span class="k">放权</span>${f.trust.map((t) => `<div>${esc(t.category.split(':')[1] || t.category)}：${t.delegated ? '已交给麻薯' : `连续原样批准 ${t.streak} 次`}</div>`).join('')}</div>` : ''}
       <h3>项目</h3>
       <div class="kv"><span class="k">工程文件夹</span><div class="v path">${esc(f.path)}</div></div>
-      <div class="kv"><span class="k">子脑</span><div class="v">${camText(f.producer, '休息中')}${f.producer ? ` · 上下文 ${pct(f.producer.context_pct)}` : ''}</div></div>
+      <div class="kv"><span class="k">${pMulti ? esc(pb.name) : '子脑'}</span><div class="v">${camText(pb.producer, '休息中')}${pb.producer ? ` · 上下文 ${pct(pb.producer.context_pct)}` : ''}</div></div>
       <div class="kv"><span class="k">今日 token</span><div class="v">${num(b.today_tokens)}${b.today_cost != null ? ` · $${b.today_cost.toFixed(2)}` : ''}</div></div>
       <div class="kv"><span class="k">并发限制</span><div class="v">不限（项目和各 CLI 账号均不设并行上限）</div></div>
       <h3>功能</h3>${(acctsOf(f) ? acctGroups(f, f.sequences) : [[null, f.sequences]]).map(([a, list]) => (a ? `<div class="acct-sub">${acctDot(f, a.id)}${esc(a.name)}<b>${list.length}</b></div>` : '')
@@ -3497,8 +3829,8 @@ let projMode = loadJSON('mashu.projmode', {});     // 项目 id → 'wf'（工�
 let wfTab = loadJSON('mashu.wftab', {});           // 项目 id → 选中的工作流 id
 const wfArch = new Set();                          // 展开了「已归档」的工作流
 const dash = {};                                   // 项目 id → { data, at, sig, busy }
-function isFilmCh(ch) { return ch !== MAIN && !ch.includes('/') && !!filmOf(ch); }
-function wfOn() { return isViewVisible('chat') && isFilmCh(current) && projMode[current] === 'wf'; }
+function isFilmCh(ch) { return ch !== MAIN && !ch.includes('/') && !!filmOf(ch); }      // 含 <项目>@<bot>
+function wfOn() { return isViewVisible('chat') && isFilmCh(current) && projMode[filmOf(current).id] === 'wf'; }
 function setProjMode(fid, mode) {
   if (mode === 'wf') projMode[fid] = 'wf'; else delete projMode[fid];
   save('mashu.projmode', projMode);
@@ -3515,7 +3847,7 @@ async function loadDash(fid, force) {
   try { d.data = await api(`/api/dashboard?film=${encodeURIComponent(fid)}${force ? '&fresh=1' : ''}`); d.sig = sig; d.at = Date.now(); d.err = ''; }
   catch (e) { d.err = e.message || String(e); d.at = Date.now(); }
   finally { d.busy = false; }
-  if (wfOn() && current === fid) renderDash();
+  if (wfOn() && filmOf(current).id === fid) renderDash();
 }
 function applyProjMode(force) {
   const on = wfOn();
@@ -3523,7 +3855,7 @@ function applyProjMode(force) {
   $('#wfDash').hidden = !on;
   if (!on) return;
   renderDash();
-  loadDash(current, force);
+  loadDash(filmOf(current).id, force);
 }
 function ago(ts) {
   if (!ts) return '';
@@ -3661,7 +3993,7 @@ $('#chatHead').addEventListener('click', (ev) => {
   const t = ev.target.closest('[data-projmode]');
   if (!t || !isFilmCh(current)) return;
   ev.stopPropagation();
-  setProjMode(current, t.dataset.projmode);
+  setProjMode(filmOf(current).id, t.dataset.projmode);
 });
 $('#wfDash').addEventListener('click', (ev) => {
   if (ev.target.closest('a.wf-link')) { if (!ev.target.closest('[data-reveal]')) ev.stopPropagation(); return; }     // 打开文件 / 链接，不进功能对话（本机文件交给全局的「在访达中显示」）
@@ -5579,7 +5911,9 @@ let schDelArm = '';
 function schTargets() {
   const out = [['boss', '主脑']];
   for (const f of state.films || []) {
-    out.push([f.id, `${f.title} · 子脑`]);
+    const bs = botsOf(f);
+    if (bs.length > 1) for (const b of bs) out.push([b.is_default ? f.id : `${f.id}@${b.id}`, `${f.title} · ${b.name}`]);
+    else out.push([f.id, `${f.title} · 子脑`]);
     for (const s of f.sequences || []) if (!s.done) out.push([`${f.id}/${s.key}`, `${f.title} #${s.num} ${s.title || ''} · 执行者`]);
   }
   return out;
@@ -5725,7 +6059,7 @@ async function renderSelfIter() {
 
 // ---------- 弹窗 ----------
 function openModal(html) { $('#modalBox').innerHTML = html; $('#modal').hidden = false; }
-function closeModal() { $('#modal').hidden = true; zoomCam = null; $('#modalBox').innerHTML = ''; $('#modalBox').classList.remove('wide', 'api-dialog'); if (isViewVisible('wall')) refreshScreens(); }
+function closeModal() { $('#modal').hidden = true; zoomCam = null; $('#modalBox').innerHTML = ''; $('#modalBox').classList.remove('wide', 'api-dialog', 'bm-wide'); if (isViewVisible('wall')) refreshScreens(); }
 function greenlightModal() {
   openModal(`<h2>登记项目：把一个工程文件夹交给麻薯电脑秘书</h2>
     <div class="form"><input id="glPath" placeholder="工程文件夹路径，例如 ~/workspace/my-app"><input id="glTitle" placeholder="项目名（可选，默认用文件夹名）">
@@ -5829,7 +6163,172 @@ function readExecPicker(prefix, defPr) {
   }
   return out;
 }
-function pitchModal(fid) {
+// ---------- bot（#58）：添加 / 设置 / 删除。新建和删除只有网页上的用户本人能做 ----------
+function botFormHtml(b) {
+  return `<label class="bot-field"><span>名字</span><input id="botName" placeholder="例如 网站 bot、游戏引擎 bot" value="${esc(b?.name || '')}"></label>
+    <label class="bot-field"><span>负责什么</span><textarea id="botScope" placeholder="这个 bot 长期管哪一块（模块、业务、范围说明）">${esc(b?.scope_text || '')}</textarea></label>
+    <label class="bot-field"><span>一句话用途</span><input id="botPurpose" placeholder="例如 维护官网前后端" value="${esc(b?.purpose || '')}"></label>`;
+}
+function botFormData() {
+  return { name: $('#botName').value.trim(), scope_text: $('#botScope').value.trim(), purpose: $('#botPurpose').value.trim() };      // 负责目录那格去掉了（用户 12-12）：字段和 --dirs 保留，网页不再填 / 不改
+}
+function addBotModal(fid) {
+  const f = filmOf(fid);
+  if (!f) return;
+  openModal(`<h2>${esc(f.title)} · 添加 bot</h2><div class="form">${botFormHtml(null)}
+    <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="botAddGo" data-film="${esc(fid)}">添加</button></div></div>
+    <p class="hint" style="margin-top:14px">bot 是你在这个项目里自己建的长期角色（比如「自迭代 bot」「网站 bot」）：有自己的名字、负责范围、人格和记忆，日常主要和它聊天；它再把具体的活派给执行者（worker）。新建和删除只有你本人能做，麻薯里的 agent 只能提议。</p>`);
+  $('#botName').focus();
+}
+function botEditModal(fid, botId) {
+  const f = filmOf(fid), b = f && botsOf(f).find((x) => x.id === botId);
+  if (!b) return;
+  BM.fid = fid; BM.bot = b.id; BM.tab = 'info'; BM.cur = null; BM.dirty = false;
+  openModal(`<h2>${esc(f.title)} · ${esc(b.name)}${b.is_default ? '（默认 bot）' : ''}</h2>
+    <div class="bm-tabs" role="tablist"><button class="bm-tab on" data-bm="tab" data-tab="info">基本信息</button><button class="bm-tab" data-bm="tab" data-tab="soul">人格</button><button class="bm-tab" data-bm="tab" data-tab="memory">记忆</button></div>
+    <div class="bm-pane" id="bmPane" hidden></div>
+    <div id="bmInfo"><div class="form" data-film="${esc(fid)}" data-bot="${esc(b.id)}">${botFormHtml(b)}
+    <div style="display:flex;gap:8px;justify-content:space-between;flex-wrap:wrap">
+      <span style="display:flex;gap:8px"><button class="btn" id="botDelAsk" data-film="${esc(fid)}" data-bot="${esc(b.id)}">删除</button>${b.is_default ? '' : `<button class="btn" id="botSetDefault" data-film="${esc(fid)}" data-bot="${esc(b.id)}" title="没有指定 bot 的消息和新功能默认归默认 bot">设为默认</button>`}</span>
+      <span style="display:flex;gap:8px"><button class="btn" data-close>取消</button><button class="btn primary" id="botSave" data-film="${esc(fid)}" data-bot="${esc(b.id)}">保存</button></span></div></div>
+    <p class="hint" style="margin-top:14px">地址：<code>bot:${esc(b.id)}</code>（别的 bot 和执行者之间用 <code>mashu send</code> 联系）。改名不影响它的对话和记忆。</p></div>`);
+}
+// ---------- bot 的人格与记忆（#61）：设置弹窗里查看、编辑 soul.md、memory.md、memory/*.md；打开后文件被 agent 改过就拒绝保存 ----------
+const BM = { fid: '', bot: '', tab: 'info', cur: null, dirty: false, files: [], preview: false };
+const bmGet = (file) => api('/api/bot-memory?' + new URLSearchParams({ film: BM.fid, bot: BM.bot, ...(file ? { file } : {}) }));
+function bmWhen(ts) { const d = new Date(ts * 1000); return `${dayText(ts)} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}（${ago(ts)}前）`; }
+function bmLeaveOk() {
+  if (!BM.dirty) return true;
+  if (BM.warned) { BM.warned = false; BM.dirty = false; return true; }
+  BM.warned = true; toast('有没保存的改动：先点「保存」，或再点一次放弃改动');
+  return false;
+}
+function bmEditorHtml(d) {
+  const label = d.name === 'soul.md' ? '人格' : d.name === 'memory.md' ? '记忆索引' : d.name.replace(/^memory\//, '');
+  return `<div class="bm-head"><div class="bm-title"><b>${esc(label)}</b>${d.items != null ? `<span class="bm-count ${d.items > d.cap ? 'over' : ''}">${d.items}/${d.cap} 条</span>` : ''}
+      <span class="bm-path" title="${esc(d.path)}">${esc(d.rel || d.path)} · 改于 ${esc(bmWhen(d.mtime))}</span></div>
+    <span class="bm-btns"><button class="btn" data-bm="preview">${BM.preview ? '编辑' : '预览'}</button><button class="btn" data-bm="reload" title="从磁盘重新读取（丢掉没保存的改动）">刷新</button><button class="btn primary" data-bm="save">保存</button></span></div>
+    <div class="bm-msg" id="bmMsg" hidden></div>
+    ${BM.preview ? `<div class="bm-preview md">${md(String(d.text).replace(/^---\n[\s\S]*?\n---\n/, ''))}</div>` : `<textarea class="bm-text" id="bmText" spellcheck="false">${esc(d.text)}</textarea>`}`;
+}
+function bmMsg(text, kind = '') { const m = $('#bmMsg'); if (!m) return; m.hidden = !text; m.className = `bm-msg ${kind}`; m.innerHTML = text; }
+function bmWire() { const ta = $('#bmText'); if (ta) ta.oninput = () => { BM.dirty = true; BM.cur.text = ta.value; }; }
+function bmFileList() {
+  return `<div class="bm-files">${BM.files.map((x) => `<button class="bm-file ${BM.cur?.name === x.name ? 'on' : ''}" data-bm="open" data-file="${esc(x.name)}" title="${esc(x.path)}">${x.name === 'memory.md' ? `记忆索引 <span class="bm-count ${BM.items > BM.cap ? 'over' : ''}">${BM.items}/${BM.cap}</span>` : esc(x.name.replace(/^memory\//, ''))}</button>`).join('')}
+    <div class="bm-new"><input id="bmNewName" placeholder="新主题，例如 发布踩坑" maxlength="60"><button class="btn" data-bm="create">新建</button></div>
+    <p class="hint">主题文件放细节，索引里只留一句和链接。文件名只能用小写字母、数字、-、_、汉字。</p></div>`;
+}
+async function bmShow(file) {
+  const pane = $('#bmPane');
+  if (!pane) return;
+  try {
+    if (BM.tab === 'memory') {
+      const l = await bmGet('');
+      BM.files = l.files.filter((x) => x.name !== 'soul.md'); BM.items = l.items; BM.cap = l.cap;
+    }
+    const tab = BM.tab, d = await bmGet(file);
+    if (!$('#bmPane') || tab !== BM.tab) return;        // 读的时候切了页或关了弹窗
+    BM.cur = d; BM.dirty = false; BM.warned = false;
+    pane.innerHTML = BM.tab === 'memory' ? `<div class="bm-split">${bmFileList()}<div class="bm-edit">${bmEditorHtml(BM.cur)}</div></div>` : `<div class="bm-edit">${bmEditorHtml(BM.cur)}</div>`;
+    bmWire();
+  } catch (e) { pane.innerHTML = `<p class="hint">读不出来：${esc(e.message)}</p>`; }
+}
+function bmRerender() {
+  const box = $('#bmPane .bm-edit');
+  if (box) { box.innerHTML = bmEditorHtml(BM.cur); bmWire(); }
+}
+const BM_ACTIONS = {
+  tab(t) {
+    if (t.dataset.tab === BM.tab || !bmLeaveOk()) return;
+    BM.tab = t.dataset.tab; BM.preview = false;
+    document.querySelectorAll('.bm-tab').forEach((x) => x.classList.toggle('on', x.dataset.tab === BM.tab));
+    $('#bmInfo').hidden = BM.tab !== 'info';
+    $('#bmPane').hidden = BM.tab === 'info';
+    $('#modalBox').classList.toggle('bm-wide', BM.tab !== 'info');
+    if (BM.tab !== 'info') { $('#bmPane').innerHTML = '<p class="hint">读取中…</p>'; bmShow(BM.tab === 'soul' ? 'soul.md' : 'memory.md'); }
+  },
+  open(t) { if (t.dataset.file !== BM.cur?.name && bmLeaveOk()) { BM.preview = false; bmShow(t.dataset.file); } },
+  preview() { BM.preview = !BM.preview; bmRerender(); },
+  reload() { if (bmLeaveOk()) bmShow(BM.cur.name); },
+  async save() {
+    if (!BM.cur) return;
+    try {
+      const d = await api('/api/bot-memory', { film: BM.fid, bot: BM.bot, file: BM.cur.name, text: BM.cur.text, base: BM.cur.version });
+      BM.cur = d; BM.dirty = false; BM.warned = false;
+      if (d.items != null) BM.items = d.items;
+      if (BM.tab === 'memory') { const l = await bmGet(''); BM.files = l.files.filter((x) => x.name !== 'soul.md'); $('#bmPane .bm-files').outerHTML = bmFileList(); }
+      bmRerender();
+      bmMsg(d.warnings?.length ? `已保存。提醒：${d.warnings.map(esc).join('；')}` : '已保存', d.warnings?.length ? 'warn' : 'ok');
+    } catch (e) { bmMsg(esc(e.message) + (e.status === 409 ? '（你的改动还在编辑框里：先复制出来，点「刷新」读最新的再改）' : ''), 'err'); }
+  },
+  async create() {
+    const raw = ($('#bmNewName')?.value || '').trim().toLowerCase().replace(/\.md$/, '').replace(/\s+/g, '-');
+    if (!raw) return toast('先写主题名');
+    if (!/^[a-z0-9_\-\u4e00-\u9fa5]+$/.test(raw)) return toast('主题名只能用小写字母、数字、-、_、汉字');
+    if (!bmLeaveOk()) return;
+    try { const d = await api('/api/bot-memory', { film: BM.fid, bot: BM.bot, file: `memory/${raw}.md`, text: '', create: true }); toast(`已新建 ${raw}.md`); bmShow(d.name); } catch (e) { toast(e.message); }
+  },
+};
+function botDelModal(fid, botId) {
+  const f = filmOf(fid), bs = botsOf(f), b = bs.find((x) => x.id === botId);
+  const others = bs.filter((x) => x.id !== b.id);
+  const nFeat = (b.seqs || []).length;
+  if (!others.length) {
+    openModal(`<h2>不能删除「${esc(b.name)}」</h2><p class="hint">这是项目里最后一个 bot，一个项目至少要留一个。先「添加 bot」建一个新的，再来删这个。</p>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px"><button class="btn" data-close>知道了</button></div>`);
+    return;
+  }
+  const opt = (x, sel) => `<option value="${esc(x.id)}" ${sel ? 'selected' : ''}>${esc(x.name)}</option>`;
+  const toDef = b.is_default ? others[0] : (bs.find((x) => x.is_default) || others[0]);
+  openModal(`<h2>确认删除「${esc(b.name)}」？</h2><div class="form">
+    <p class="hint" style="margin:0">删除后它的会话会收工；对话记录和人格记忆文件留在磁盘上，不会被删。它名下的 ${nFeat} 个功能（含执行者的上报）要转给别的 bot：</p>
+    <label>转给<select id="botDelTo">${others.map((x) => opt(x, x.id === toDef.id)).join('')}</select></label>
+    ${b.is_default ? `<p class="hint" style="margin:0">它是默认 bot，删掉后「没指定 bot」的消息和新功能归下面这个新的默认 bot：</p>
+    <label>新的默认 bot<select id="botDelDefault">${others.map((x) => opt(x, x.id === toDef.id)).join('')}</select></label>` : ''}
+    <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn danger" id="botDelGo" data-film="${esc(fid)}" data-bot="${esc(b.id)}">确认删除</button></div></div>`);
+}
+const BOT_ACTIONS = {
+  async botAddGo(t) {
+    try { const d = await api('/api/bots', { action: 'add', film: t.dataset.film, ...botFormData() }); closeModal(); toast(`已添加 bot「${d.bot.name}」`); await refresh(); go(d.bot.channel); } catch (e) { toast(e.message); }
+  },
+  async botSave(t) {
+    try { const d = await api('/api/bots', { action: 'edit', film: t.dataset.film, bot: t.dataset.bot, ...botFormData() }); closeModal(); toast('已保存'); await refresh(); go(d.bot.channel); } catch (e) { toast(e.message); }
+  },
+  async botSetDefault(t) {
+    try { await api('/api/bots', { action: 'set-default', film: t.dataset.film, bot: t.dataset.bot }); closeModal(); toast('已设为默认 bot'); await refresh(); } catch (e) { toast(e.message); }
+  },
+  botDelAsk(t) { botDelModal(t.dataset.film, t.dataset.bot); },
+  async botDelGo(t) {
+    try {
+      const to = $('#botDelTo').value, nd = $('#botDelDefault')?.value || '';
+      const d = await api('/api/bots', { action: 'remove', film: t.dataset.film, bot: t.dataset.bot, to, new_default: nd });
+      closeModal(); toast(`已删除，${d.moved_features} 个功能转给了「${d.to}」`);
+      const was = chBotId(current) === t.dataset.bot;
+      await refresh();
+      const f = filmOf(t.dataset.film);
+      if (was) go(f ? defBot(f).channel : MAIN);
+    } catch (e) { toast(e.message); }
+  },
+};
+function xferModal(ref) {
+  const [f, s] = seqOf(ref);
+  if (!f || !s) return;
+  const cur = botOfSeq(f, s), others = botsOf(f).filter((b) => b.id !== cur);
+  const curName = (botsOf(f).find((b) => b.id === cur) || defBot(f)).name;
+  if (!others.length) { toast('项目里没有别的 bot 可转'); return; }
+  openModal(`<h2>转交 #${esc(s.num ?? s.key)} ${esc(s.title)}</h2><div class="form">
+    <p class="hint" style="margin:0">现在归「${esc(curName)}」。转交后还是同一个 worker、同一个会话接着干，不会被打断；它的通报、请示、send up 之后都发给新 bot，没回的请示也一起转过去。</p>
+    <label>转给<select id="wxTo">${others.map((b) => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join('')}</select></label>
+    <input id="wxNote" placeholder="交接说明（一行，例如：问题已确认，请排期）" maxlength="200">
+    <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="wxGo" data-film="${esc(f.id)}" data-seq="${esc(s.key)}">确认转交</button></div></div>`);
+}
+async function xferGo(t) {
+  try {
+    const d = await api('/api/worker-transfer', { film: t.dataset.film, seq: t.dataset.seq, to: $('#wxTo').value, note: $('#wxNote').value.trim() });
+    closeModal(); toast(`已转给「${d.to_name}」`); await refresh();
+  } catch (e) { toast(e.message); }
+}
+function pitchModal(fid, botId) {
   const f = filmOf(fid);
   const defPr = rolePreset('crew'), defEx = roleDefaultExec('crew');
   openModal(`<h2>${esc(f.title)} · 新功能</h2><div class="form">
@@ -5837,7 +6336,7 @@ function pitchModal(fid) {
     <textarea id="ptBrief" placeholder="需求：要做什么、为什么、已知信息"></textarea>
     ${execPickerHtml('pt', { ...defEx, preset: '', code_mode: defEx.code }, defPr)}
     ${(f.playbook.stages || []).length > 1 ? `<label class="hint" style="display:flex;gap:6px;align-items:center;margin:0"><input type="checkbox" id="ptFlow" style="width:auto">按项目工作流「${esc(f.playbook.name)}」分阶段：${esc(f.playbook.stages.join(' → '))}</label>` : ''}
-    <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="ptGo" data-film="${esc(fid)}">创建</button></div></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end"><button class="btn" data-close>取消</button><button class="btn primary" id="ptGo" data-film="${esc(fid)}" data-bot="${esc(botId || '')}">创建</button></div></div>
     <p class="hint" style="margin-top:14px">默认直接做：一个执行者从头做到尾，不分阶段。一般更推荐直接跟麻薯说，她会交给这个项目的子脑安排。</p>`);
   wireExecPicker('pt', defPr);
   $('#ptSlug').focus();
@@ -6040,7 +6539,7 @@ document.addEventListener('keydown', (ev) => {
 async function camAction(btn) {
   btn.disabled = true;
   try {
-    const d = await api('/api/camera', { action: btn.dataset.cam, ref: btn.dataset.ref, film: btn.dataset.film });
+    const d = await api('/api/camera', { action: btn.dataset.cam, ref: btn.dataset.ref, film: btn.dataset.film, bot: btn.dataset.bot });
     toast(d.result); await refresh();
   } catch (e) { toast(e.message); } finally { btn.disabled = false; }
 }
@@ -6060,7 +6559,8 @@ function chWho(ch) {
   if (ch === MAIN) return '麻薯 · 主脑';
   const [f, s] = seqOf(ch);
   if (!f) return ch;
-  return s ? `${seqLabel(f, s)} 的执行者` : `${f.title} 的子脑`;
+  if (s) return `${seqLabel(f, s)} 的执行者`;
+  return botsOf(f).length > 1 ? botOfCh(f, ch).name : `${f.title} 的子脑`;
 }
 function renderTray() {
   const t = $('#attachTray');
@@ -6107,7 +6607,7 @@ async function camApi(body) {
 function camOfChannel(ch) {
   if (ch === MAIN) return state.assistant;
   const [f, s] = seqOf(ch);
-  return s ? s.crew : f?.producer;
+  return s ? s.crew : (f ? botOfCh(f, ch).producer : null);
 }
 // 斜杠命令：输入框打 / 弹出，↑↓ 选，Enter / Tab 执行
 const SLASH = [
@@ -6298,7 +6798,7 @@ document.addEventListener('click', async (ev) => {
   }
   const ol = ev.target.closest('[data-open-lib]');
   if (ol) return openLib(ol.dataset.openLib, ol.dataset.path);
-  const t = ev.target.closest('[data-device-avatar],[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn');
+  const t = ev.target.closest('[data-device-avatar],[data-bk-approve],[data-pmail],[data-mail],[data-mbox],[data-mtab],[data-quick],[data-go],[data-toggle],[data-cam],[data-answer],[data-reply],[data-q-pick],[data-q-submit],[data-reject],[data-reject-go],[data-expand],[data-doc],[data-next],[data-pitch],[data-addbot],[data-botedit],[data-wxfer],[data-greenlight],[data-zoom],[data-close],[data-decide],[data-dfilter],[data-sfilter],[data-prio],[data-view-go],#glGo,#ptGo,#greenlightBtn,#botAddGo,#botSave,#botSetDefault,#botDelAsk,#botDelGo,#wxGo,[data-bm]');
   if (!t) { if (ev.target.id === 'modal') closeModal(); return; }
   if ('deviceAvatar' in t.dataset) {
     openModal(`<h2>设备头像</h2><div class="form" id="deviceAvatarForm">
@@ -6354,6 +6854,11 @@ document.addEventListener('click', async (ev) => {
     return answer(t.dataset.rejectGo, why ? `${t.dataset.label}：${why}` : t.dataset.label, t.closest('.card'));
   }
   if (t.dataset.cam) return camAction(t);
+  if (t.dataset.qPick) {                       // 多问题请示：点一个选项（只记本地，提交时才发）
+    qPickOf(t.dataset.qPick)[Number(t.dataset.q)] = { a: t.dataset.label, other: false };
+    return paintQuestions(t.dataset.qPick);
+  }
+  if (t.dataset.qSubmit) return answerQuestions(t.dataset.qSubmit, t.closest('.card'));
   if (t.dataset.answer) {
     if (t.dataset.need !== undefined) {
       const v = (t.closest('.card') || document).querySelector(`[data-confirm-input="${t.dataset.answer}"]`)?.value.trim();
@@ -6362,7 +6867,13 @@ document.addEventListener('click', async (ev) => {
     return answer(t.dataset.answer, t.dataset.text, t.closest('.card'));
   }
   if (t.dataset.reply) { const i = (t.closest('.card') || document).querySelector(`[data-reply-input="${t.dataset.reply}"]`); return answer(t.dataset.reply, i.value.trim(), t.closest('.card')); }
-  if (t.dataset.pitch) return pitchModal(t.dataset.pitch);
+  if (t.dataset.pitch) return pitchModal(t.dataset.pitch, t.dataset.bot);
+  if (t.dataset.wxfer) return xferModal(t.dataset.wxfer);
+  if (t.id === 'wxGo') return xferGo(t);
+  if (t.dataset.addbot) return addBotModal(t.dataset.addbot);
+  if (t.dataset.botedit) return botEditModal(t.dataset.botedit, t.dataset.bot);
+  if (t.dataset.bm) return BM_ACTIONS[t.dataset.bm]?.(t);
+  if (t.id && t.id.startsWith('bot') && BOT_ACTIONS[t.id]) return BOT_ACTIONS[t.id](t);
   if (t.dataset.zoom) return zoom(t.dataset.zoom);
   if ('close' in t.dataset) return closeModal();
   if (t.dataset.viewGo) return setView(t.dataset.viewGo);
@@ -6385,7 +6896,7 @@ document.addEventListener('click', async (ev) => {
   if (t.id === 'ptGo') {
     try {
       const ex = readExecPicker('pt', rolePreset('crew'));
-      const d = await api('/api/pitch', { film: t.dataset.film, slug: $('#ptSlug').value.trim(), title: $('#ptTitle').value.trim(), brief: $('#ptBrief').value.trim(), workflow: !!$('#ptFlow')?.checked, exec: ex });
+      const d = await api('/api/pitch', { film: t.dataset.film, slug: $('#ptSlug').value.trim(), title: $('#ptTitle').value.trim(), brief: $('#ptBrief').value.trim(), workflow: !!$('#ptFlow')?.checked, exec: ex, bot: t.dataset.bot || undefined });
       closeModal(); toast(`方案执行者「${d.crew}」排队中`); await refresh(); go(`${t.dataset.film}/${d.key}`);
     } catch (e) { toast(e.message); }
   }
@@ -6463,6 +6974,7 @@ function syncToBottom() {
   if (far) btn.style.bottom = `${box.offsetParent.clientHeight - (box.offsetTop + box.clientHeight) + 14}px`;
 }
 $('#messages').addEventListener('scroll', syncToBottom, { passive: true });
+$('#loadEarlier').addEventListener('click', (ev) => { if (ev.target.closest('[data-load-earlier]')) loadEarlier(current); });
 window.addEventListener('resize', syncToBottom);
 new MutationObserver(syncToBottom).observe($('#messages'), { childList: true });
 $('#toBottom').addEventListener('click', () => { const box = $('#messages'); box.scrollTop = box.scrollHeight; syncToBottom(); });
@@ -7148,11 +7660,11 @@ function paletteItems() {
   const inbox = state.inbox || [];
   for (const r of inbox) {
     const cat = { approve: '要你审批', help: '要你帮忙', ask: '在问你' }[needCat(r)];
-    out.push({ sec: '等你处理', ic: { approve: 'pen', help: 'hand', ask: 'ask' }[needCat(r)], t: r.summary || r.text, s: `${cat} · #${r.id}`, run: () => go(r.film_id || MAIN, `card-${r.id}`) });
+    out.push({ sec: '等你处理', ic: { approve: 'pen', help: 'hand', ask: 'ask' }[needCat(r)], t: r.summary || r.text, s: `${cat} · #${r.id}`, run: () => go(reportCh(r), `card-${r.id}`) });
   }
   out.push({ sec: '对话', ic: 'user', t: '麻薯 · 主脑', s: '主对话', run: () => go(MAIN) });
   for (const f of state.films) {
-    out.push({ sec: '对话', ic: 'brain', t: `${f.title} · 子脑`, s: f.id, run: () => go(f.id) });
+    for (const b of botsOf(f)) out.push({ sec: '对话', ic: 'brain', t: botsOf(f).length > 1 ? `${f.title} · ${b.name}` : `${f.title} · 子脑`, s: f.id, run: () => go(b.channel) });
     for (const x of f.sequences) out.push({ sec: '功能', ic: 'hash', t: `${f.title} #${x.num} ${x.title}`, s: statusName(x), run: () => go(`${f.id}/${x.key}`) });
   }
   VIEWS.forEach(([v, ic, t], i) => out.push({ sec: '页面', ic, t, s: `⌥${i + 1}`, run: () => setView(v) }));
@@ -7398,7 +7910,7 @@ function renderAll(stick) {
     if (fresh.length) {
       const r = fresh[fresh.length - 1];
       const cat = { approve: '要你审批', help: '要你帮忙', ask: '在问你' }[needCat(r)];
-      toast(`${cat}：${r.summary || ''}`, () => go(r.film_id || MAIN, `card-${r.id}`));
+      toast(`${cat}：${r.summary || ''}`, () => go(reportCh(r), `card-${r.id}`));
       if (window.Notification && Notification.permission === 'granted' && document.hidden) {
         try { new Notification(`麻薯 · ${cat}`, { body: r.summary || '', icon: AVATAR }); } catch { /* 忽略 */ }
       }
@@ -7447,11 +7959,12 @@ function saveChatCache() {
     cacheTimer = null;
     if (!cacheOwner) return;
     const { films, cameras, assistant, stages, desks, reads, stage_names } = state;
+    const base = messages.filter((m) => !m._old);   // 补拉来的老消息不进缓存
     const snapshot = { owner: cacheOwner, savedAt: Date.now(), state: { films, cameras, assistant, stages, desks, reads, stage_names },
-      messages, complete: messagesSynced || !!lastId };
+      messages: base, complete: messagesSynced || !!lastId };
     try {
       let data = JSON.stringify(snapshot);
-      if (data.length > CHAT_CACHE_MAX) data = JSON.stringify({ ...snapshot, messages: messages.slice(-120), complete: false });
+      if (data.length > CHAT_CACHE_MAX) data = JSON.stringify({ ...snapshot, messages: base.slice(-120), complete: false });
       if (data.length <= CHAT_CACHE_MAX) sessionStorage.setItem(CHAT_CACHE_KEY, data);
     } catch { /* 浏览器限制存储时仍照常联网 */ }
   }, 200);
@@ -7533,6 +8046,7 @@ function refreshMessages(force) {
         syncStatus('messages', '');
         if (!after || count) {
           const stick = first && !messages.length;
+          if (!after) { tailFull = data.messages.length >= TAIL_SIZE; chanPage = {}; }
           messages = after ? messages.concat(data.messages) : data.messages;
           lastId = messages[messages.length - 1]?.id || 0;
           renderAll(stick);
@@ -7629,6 +8143,7 @@ document.addEventListener('visibilitychange', () => {
 });
 const initial = readHash();
 if (initial) { current = initial.channel; focusEl = initial.focus; layout = layoutActivate(layout, initial.view); }
+if (focusEl === 'addbot') { focusEl = null; setTimeout(() => openAddBotWhenReady(current), 300); }
 let chatCache;
 try { chatCache = JSON.parse(sessionStorage.getItem(CHAT_CACHE_KEY)); } catch { /* 隐私模式或缓存损坏 */ }
 applyLayout({ noHash: true });

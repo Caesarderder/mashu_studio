@@ -53,7 +53,7 @@ class DoneLandGuardBase(unittest.TestCase):
         studio.HOME = self.home
         studio.HOME.mkdir(parents=True, exist_ok=True)
         studio.CONFIG_OVERRIDES.clear()
-        studio.CONFIG_OVERRIDES.update(notify=False, strict_checks=False, crew_linger_minutes=0)
+        studio.CONFIG_OVERRIDES.update(self_iterate_weekly_enabled=False, notify=False, strict_checks=False, crew_linger_minutes=0)
         studio._WT_SWEEP['at'] = 0.0
         studio._LAND_JOBS.clear()
         studio._ARCHIVE_UNLANDED_CACHE.clear()
@@ -177,7 +177,7 @@ class TestFeatureSetPath(DoneLandGuardBase):
         _commit(self.repo, 'README.md', '# theirs\n', 'theirs')
         ok, err = self.set_done(key)
         self.assertFalse(ok)
-        self.assertIn('git rebase main', err)
+        self.assertIn('git merge main', err)
         self.assertIn('README.md', err)
         self.assertEqual(self.stage_status(f, key), '进行中')
         self.assertEqual(len(self.land_cards(key)), 1)
@@ -227,7 +227,7 @@ class TestFinishAndAdapterPaths(DoneLandGuardBase):
         c = self.idle(cam)
         ok, msg = studio.finish_checks(self.conn, c)
         self.assertFalse(ok)
-        self.assertIn('git rebase main', msg)
+        self.assertIn('git merge main', msg)
         self.assertEqual(self.stage_status(f, key), '进行中')
         self.assertEqual(len(self.land_cards(key)), 1)
 
@@ -466,7 +466,7 @@ class TestReviewFollowups(DoneLandGuardBase):
         self.assertEqual(studio.camera(self.conn, c['id'])['state'], 'idle')        # 没收工
         self.assertEqual(self.stage_status(f, key), '进行中')
         msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target=?', f'crew:demo/{key}')
-        self.assertTrue(any('合回没成功' in m['text'] and 'git rebase main' in m['text'] for m in msgs))
+        self.assertTrue(any('合回没成功' in m['text'] and 'git merge main' in m['text'] for m in msgs))
         card = self.land_cards(key)[0]
         self.assertIn('原执行者会话接着修', card['text'])
         self.assertFalse(studio.meta_get(self.conn, f'adapter-handoff:{c["id"]}'))

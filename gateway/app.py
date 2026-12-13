@@ -82,11 +82,11 @@ AUTH_TIMEOUT = 10.0               # 登记了公钥的设备：连上后这么�
 CAP_MAIL, CAP_SIG = 'mail1', 'sig1'
 TOKEN_RX = re.compile(rb'window\.MASHU_TOKEN\s*=\s*"([A-Za-z0-9_\-]{8,200})"')
 # 与麻薯网页左栏（web/app.js 的 SEQ_ST / needOf / camState）同一套状态键，状态点颜色一致
-SEQ_ST = {'stuck': 'stuck', 'apierr': 'apierr', 'sign': 'answer', 'asking': 'relay', 'queued': 'queued',
+SEQ_ST = {'stuck': 'stuck', 'apierr': 'apierr', 'terminal': 'terminal', 'sign': 'answer', 'asking': 'relay', 'queued': 'queued',
           'shooting': 'busy', 'waiting': 'waiting', 'peer': 'peer', 'followup': 'followup',
           'close_pending': 'close_pending', 'idle': 'idle', 'blocked': 'blocked', 'wait': 'wait',
           'done': 'done', 'closed': 'done', 'archived': 'archived', 'stopped': 'off'}
-ST_RANK = {'approve': 0, 'answer': 0, 'blocked': 1, 'stuck': 1, 'apierr': 1, 'relay': 2, 'busy': 2, 'followup': 2,
+ST_RANK = {'approve': 0, 'answer': 0, 'blocked': 1, 'terminal': 1, 'stuck': 1, 'apierr': 1, 'relay': 2, 'busy': 2, 'followup': 2,
            'close_pending': 3, 'queued': 3, 'waiting': 3, 'peer': 3, 'wait': 3, 'done': 4, 'idle': 5, 'off': 6,
            'rest': 6, 'archived': 7}
 
@@ -118,6 +118,95 @@ def _cam_state(c, off='rest'):
     return 'busy' if c.get('busy') else ('waiting' if c.get('bg') else 'idle')
 
 
+def _ctx(c):
+    """会话的上下文占比（0–100 整数）：只在会话在跑且有数时给，其余 None。"""
+    if not isinstance(c, dict) or not c.get('alive'):
+        return None
+    v = c.get('context_pct')
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return max(0, min(100, int(round(v * 100))))
+
+
+def _ctx_f(c):
+    n = _ctx(c)
+    return {} if n is None else {'ctx': n}
+
+
+def _pct(v):
+    return None if isinstance(v, bool) or not isinstance(v, (int, float)) else max(0, min(100, int(round(v))))
+
+
+def _win(w):
+    """一个额度窗口 → {used: 已用百分比, resets_at: 秒级时间戳}；没数据给 None。"""
+    if not isinstance(w, dict):
+        return None
+    used = _pct(w.get('used_percentage'))
+    if used is None:
+        return None
+    r = w.get('resets_at')
+    r = r if isinstance(r, (int, float)) and not isinstance(r, bool) and r > 0 else None
+    if r and r > 1e12:
+        r = r / 1000.0
+    return {'used': used, 'resets_at': int(r) if r else None}
+
+
+def _gem_win(b):
+    if not isinstance(b, dict) or not isinstance(b.get('remaining'), (int, float)) or isinstance(b.get('remaining'), bool):
+        return None
+    r = b.get('reset')
+    r = r if isinstance(r, (int, float)) and not isinstance(r, bool) and r > 0 else None
+    return {'used': _pct(100 - b['remaining'] * 100), 'resets_at': int(r / 1000.0 if r and r > 1e12 else r) if r else None}
+
+
+def summarize_quota(lim):
+    """设备 /api/state 里的 limits → 左下角额度摘要（白名单）：只留 CLI 名、账号显示名、5 小时 / 周用量百分比、刷新时间。
+    账号标签含 @（邮箱）一律换成「账号 N」；不带邮箱、令牌、key、套餐、余额以外的任何字段。"""
+    lim = lim if isinstance(lim, dict) else {}
+    items = []
+    cl = lim.get('claude') if isinstance(lim.get('claude'), dict) else (lim if lim.get('five_hour') or lim.get('seven_day') else {})
+    h5, wk = _win(cl.get('five_hour')), _win(cl.get('seven_day'))
+    if h5 or wk:
+        items.append({'cli': 'claude', 'label': 'Claude', 'h5': h5, 'wk': wk})
+    cx = lim.get('codex') if isinstance(lim.get('codex'), dict) else {}
+    accts = [a for a in (cx.get('accounts') or []) if isinstance(a, dict)][:20]
+    if accts:
+        for i, a in enumerate(accts, 1):
+            if a.get('disabled') or (a.get('status') and a.get('status') != 'ok') or a.get('kind') == 'api':
+                continue
+            q = a.get('quota') if isinstance(a.get('quota'), dict) else {}
+            if q.get('billing') == 'usage':
+                continue
+            h5, wk = _win(q.get('five_hour')), _win(q.get('seven_day'))
+            if h5 or wk:
+                name = _s(a.get('label'), 40)
+                items.append({'cli': 'codex', 'label': 'Codex' + (f' · {name if name and "@" not in name else f"账号 {i}"}' if len(accts) > 1 else ''),
+                              'h5': h5, 'wk': wk})
+    else:
+        h5, wk = _win(cx.get('five_hour')), _win(cx.get('seven_day'))
+        if h5 or wk:
+            items.append({'cli': 'codex', 'label': 'Codex', 'h5': h5, 'wk': wk})
+    gm = lim.get('gemini') if isinstance(lim.get('gemini'), dict) else {}
+    if gm.get('source') != 'api_placeholder' and isinstance(gm.get('remaining'), (int, float)) and not isinstance(gm.get('remaining'), bool):
+        gh5 = gwk = None
+        for g in (gm.get('groups') or [])[:1]:
+            for b in (g.get('buckets') or []) if isinstance(g, dict) else []:
+                if isinstance(b, dict) and b.get('window') == '5h' and not gh5:
+                    gh5 = _gem_win(b)
+                elif isinstance(b, dict) and b.get('window') == 'weekly' and not gwk:
+                    gwk = _gem_win(b)
+        if not (gh5 or gwk):
+            gwk = _gem_win({'remaining': gm['remaining'], 'reset': gm.get('reset')})
+        items.append({'cli': 'gemini', 'label': 'Gemini', 'h5': gh5, 'wk': gwk})
+    oc = lim.get('opencode') if isinstance(lim.get('opencode'), dict) else {}
+    today, week = oc.get('today'), oc.get('week')
+    if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (today or 0, week or 0)) and ((today or 0) > 0 or (week or 0) > 0):
+        items.append({'cli': 'opencode', 'label': 'OpenCode', 'cost_today': round(float(today or 0), 2), 'cost_week': round(float(week or 0), 2)})
+    ats = [x for x in (cl.get('at'), cx.get('at'), gm.get('at'), oc.get('at')) if isinstance(x, (int, float)) and not isinstance(x, bool) and x > 0]
+    at = max(ats) if ats else None
+    return {'items': items, 'at': int(at / 1000 if at and at > 1e12 else at) if at else None}
+
+
 def summarize_state(st):
     """把设备麻薯的 /api/state 提炼成设备树要的几个字段（白名单），其余一律丢掉。"""
     st = st if isinstance(st, dict) else {}
@@ -128,6 +217,8 @@ def summarize_state(st):
             continue
         fid = f.get('id')
         fin = [r for r in inbox if r.get('film_id') == fid]
+        raw_bots = [b for b in (f.get('bots') or []) if isinstance(b, dict) and b.get('id')][:40]
+        dflt = next((b['id'] for b in raw_bots if b.get('is_default')), raw_bots[0]['id'] if raw_bots else None)
         sessions, archived = [], 0
         for s in f.get('sequences') or []:
             if not isinstance(s, dict):
@@ -141,7 +232,9 @@ def summarize_state(st):
                              'title': _s(s.get('title')), 'state': _need(sin) or SEQ_ST.get(s.get('status'), 'off'),
                              'pending': len(sin), 'detail': _s(s.get('detail')),
                              'detail_since': _since(s.get('detail_since')),
-                             'blocker_kind': s.get('blocker_kind') if s.get('blocker_kind') in ('user', 'wait') else None})
+                             **_ctx_f(s.get('crew')),
+                             'blocker_kind': s.get('blocker_kind') if s.get('blocker_kind') in ('user', 'wait') else None,
+                             **({'bot': _s(s.get('bot'), 80)} if s.get('bot') else {})})
         sessions.sort(key=lambda x: (ST_RANK.get(x['state'], 9), -(x['num'] or 0)))
         prod = f.get('producer')
         state = _need(fin) or ('relay' if f.get('reports') else None)
@@ -152,14 +245,30 @@ def summarize_state(st):
         prod_since = prod.get('detail_since') if isinstance(prod, dict) else None
         # bot（子脑）那一行的状态说明：项目上没挂时从 producer 取（老版本设备只在 producer 上有）
         prod_detail = prod.get('detail') if isinstance(prod, dict) else None
+        # #58 工作区的 bot（白名单：名字、默认、状态、待处理、状态说明）；频道 <项目> 是默认的老频道，<项目>@<id> 是别的 bot
+        bots = []
+        for b in raw_bots:
+            bid = _s(b['id'], 80)
+            bin_ = [r for r in fin if (r.get('bot') or dflt) == b['id']]
+            bprod = b.get('producer')
+            bstate = _need(bin_) or ('relay' if b.get('reports') else None)
+            if not bstate:
+                bstate = _cam_state(bprod)
+                if bstate == 'idle' and b.get('waits'):
+                    bstate = 'peer'
+            bots.append({'id': bid, 'name': _s(b.get('name') or bid, 60), 'is_default': bool(b.get('is_default')),
+                         'channel': _s(fid, 200) if bid == 'main' else f'{_s(fid, 200)}@{bid}',
+                         'state': bstate, 'pending': len(bin_), **_ctx_f(bprod),
+                         'detail': _s(b.get('detail') or (bprod.get('detail') if isinstance(bprod, dict) else '')),
+                         'detail_since': _since(b.get('detail_since') or (bprod.get('detail_since') if isinstance(bprod, dict) else None))})
         projects.append({'id': _s(fid, 200), 'title': _s(f.get('title') or fid), 'state': state, 'pending': len(fin),
                          'detail': _s(f.get('detail') or prod_detail), 'detail_since': _since(f.get('detail_since') or prod_since),
-                         'sessions': sessions, 'archived': archived})
+                         **_ctx_f(prod), 'sessions': sessions, 'archived': archived, **({'bots': bots} if bots else {})})
     main_in = [r for r in inbox if not r.get('film_id')]
     return {'assistant': {'state': _need(main_in) or _cam_state(st.get('assistant')), 'pending': len(main_in),
                           'detail': _s(st.get('assistant_detail')),
-                          'detail_since': _since(st.get('assistant_detail_since'))},
-            'projects': projects, 'pending': len(inbox)}
+                          'detail_since': _since(st.get('assistant_detail_since')), **_ctx_f(st.get('assistant'))},
+            'projects': projects, 'pending': len(inbox), 'quota': summarize_quota(st.get('limits'))}
 
 
 def _int(v, what='编号'):
@@ -180,6 +289,7 @@ class Gateway:
         self._gc_at = 0
         self._ov_cache = {}        # 设备 id → (monotonic 时刻, 摘要)
         self._ov_inflight = {}     # 设备 id → 正在取的 Future（并发请求合并成一次）
+        self._quota_last = {}      # 设备 id → (取到时的墙钟秒, 额度摘要)：设备离线 / 取数失败时左下角显示最后一次数据
         self._dev_tokens = {}      # 设备 id → (隧道, 设备麻薯网页令牌)：只在内存，换隧道即作废，从不返回给页面
         self.mail_ttl = float(cfg.mail_ttl_seconds or MAIL_TTL)
         self.mail_sweep_every = float(cfg.mail_sweep_seconds or 30)
@@ -345,6 +455,8 @@ class Gateway:
         route('POST', r'/auth/guest/redeem', self.api_guest_redeem)
         route('GET', r'/api/devices', self.api_devices)
         route('GET', r'/api/overview', self.api_overview)
+        route('GET', r'/api/my/sidebar-order', self.api_sidebar_order)               # #63：侧栏 Bots 的设备顺序 / 组内 bot 顺序；#65：被隐藏的 bot（按账号存，POST 按字段合并）
+        route('POST', r'/api/my/sidebar-order', self.api_sidebar_order_set)
         route('POST', r'/api/devices/([a-z0-9-]+)/open', self.api_device_open)
         route('GET', r'/api/admin/users', self.api_users)
         route('POST', r'/api/admin/users', self.api_user_create)
@@ -363,6 +475,8 @@ class Gateway:
         route('POST', r'/api/my/guest-links/(\d+)/revoke', self.api_link_revoke)
         route('GET', r'/api/admin/audit', self.api_audit)
         route('GET', r'/api/admin/gateway-audit', self.api_gateway_audit)
+        route('GET', r'/device/stats', self.api_device_stats, origin=False)       # #56：设备用自己的密钥取汇总数字（自迭代素材）
+        route('POST', r'/auth/ui-events', self.api_ui_events)                     # #56：网关页面埋点（只记操作类型）
         route('POST', r'/device/register', self.api_device_register, origin=False)
         return R
 
@@ -611,11 +725,58 @@ class Gateway:
         out.sort(key=lambda v: (not v['mine'], v['owner'], v['name']))
         return json_response({'devices': out, 'ttl': OVERVIEW_TTL})
 
+    @staticmethod
+    def _order_list(v, max_items, max_len):
+        if not isinstance(v, list):
+            raise HTTPError(400, '顺序需要是数组')
+        out = []
+        for x in v[:max_items]:
+            if not isinstance(x, str) or not x or len(x) > max_len:
+                raise HTTPError(400, '顺序里只能是非空短字符串')
+            if x not in out:
+                out.append(x)
+        return out
+
+    async def api_sidebar_order(self, req):
+        s, u = self.require(req)
+        d = self.store.sidebar_order(u['id'])
+        return json_response({'devices': d.get('devices') or [], 'bots': d.get('bots') or {}, 'hidden': d.get('hidden') or {}})
+
+    @classmethod
+    def _dev_lists(cls, v, what):
+        if not isinstance(v, dict) or len(v) > 200:
+            raise HTTPError(400, f'{what} 需要是 {{设备名: [频道…]}} 对象')
+        clean = {}
+        for k, x in v.items():
+            if not isinstance(k, str) or not k or len(k) > 64:
+                raise HTTPError(400, '设备名不对')
+            clean[k] = cls._order_list(x, 500, 200)
+        return clean
+
+    async def api_sidebar_order_set(self, req):
+        """只能写自己账号的侧栏偏好：设备名顺序 devices、每台设备内 bot 频道顺序 bots、被隐藏的 bot hidden（#65）。
+        按字段合并：请求里带了哪个字段就只覆盖哪个，没带的保持原样（只改排序不清隐藏，只改隐藏不清排序）；不看设备权限（只是显示偏好，不泄露什么）。"""
+        s, u = self.require(req)
+        body = req.json()
+        if not isinstance(body, dict):
+            raise HTTPError(400, '请求格式不对')
+        upd = {}
+        if 'devices' in body:
+            upd['devices'] = self._order_list(body['devices'], 200, 64)
+        if 'bots' in body:
+            upd['bots'] = self._dev_lists(body['bots'], 'bots')
+        if 'hidden' in body:
+            upd['hidden'] = self._dev_lists(body['hidden'], 'hidden')
+        cur = self.store.sidebar_order(u['id'])
+        cur.update(upd)
+        self.store.set_sidebar_order(u['id'], cur)
+        return json_response({'ok': True})
+
     async def device_summary(self, d):
         did = d['id']
         if not self.hub.online(did):
             self._ov_cache.pop(did, None)
-            return {'status': 'offline'}
+            return {'status': 'offline', **self._last_quota(did)}
         hit = self._ov_cache.get(did)
         if hit and time.monotonic() - hit[0] < OVERVIEW_TTL:
             return hit[1]
@@ -626,16 +787,22 @@ class Gateway:
             fut.add_done_callback(lambda _f, did=did: self._ov_inflight.pop(did, None))
         return await asyncio.shield(fut)
 
+    def _last_quota(self, did):
+        hit = self._quota_last.get(did)
+        return {'quota': hit[1], 'quota_seen_at': int(hit[0])} if hit else {}
+
     async def _summary_fetch(self, d):
         try:
             st = await asyncio.wait_for(self._fetch_state(d), OVERVIEW_TIMEOUT)
             out = {'status': 'ok', **summarize_state(st)}
+            if (out.get('quota') or {}).get('items'):
+                self._quota_last[d['id']] = (self.clock(), out['quota'])
         except asyncio.TimeoutError:
-            out = {'status': 'error', 'error': '设备响应超时'}
+            out = {'status': 'error', 'error': '设备响应超时', **self._last_quota(d['id'])}
         except TunnelError as exc:
-            out = {'status': 'offline'} if not self.hub.online(d['id']) else {'status': 'error', 'error': _s(exc, 80)}
+            out = {'status': 'offline', **self._last_quota(d['id'])} if not self.hub.online(d['id']) else {'status': 'error', 'error': _s(exc, 80), **self._last_quota(d['id'])}
         except Exception:
-            out = {'status': 'error', 'error': '取数失败'}
+            out = {'status': 'error', 'error': '取数失败', **self._last_quota(d['id'])}
         self._ov_cache[d['id']] = (time.monotonic(), out)
         return out
 
@@ -913,8 +1080,67 @@ class Gateway:
 
     async def api_audit(self, req):
         self.require(req, admin=True)
-        return json_response({'audit': self.store.audit_log(min(500, _int(req.query.get('limit') or 200)),
-                                                            req.query.get('before'))})
+        rows_ = self.store.audit_log(min(500, _int(req.query.get('limit') or 200)), req.query.get('before'))
+        return json_response({'audit': [r for r in rows_ if r.get('action') != 'ui']})     # 埋点行（#56）不进审计页
+
+    # --- #56 自迭代素材：只给汇总数字，不给任何正文、账号名、IP ---
+    DENY_ACTIONS = ('login_fail', 'login_locked', 'login_totp_fail', 'login_inactive', 'device_connect_fail', 'device_register_fail',
+                    'proxy_denied', 'proxy_blocked', 'open_denied', 'register_fail', 'register_locked')
+    UI_EVENT_TYPES = ('view', 'click', 'error')
+    UI_NAME_RX = re.compile(r'^[A-Za-z0-9_:./\-]{1,60}$')
+
+    def gateway_stats(self, dev, since):
+        counts = {r['action']: r['n'] for r in self.store.q('SELECT action, COUNT(*) n FROM audit WHERE ts>=? GROUP BY action', (since,))}
+        mine = {r['action']: r['n'] for r in self.store.q(
+            'SELECT action, COUNT(*) n FROM audit WHERE ts>=? AND device=? AND action IN ("device_online","device_offline") GROUP BY action',
+            (since, dev['name']))}
+        devs = self.store.devices()
+        out = {k: counts.get(k, 0) for k in self.DENY_ACTIONS}
+        out.update(since=since, devices_total=len(devs), devices_online_now=sum(1 for d in devs if self.hub.online(d['id'])),
+                   device={'name': dev['name'], 'online_events': mine.get('device_online', 0), 'offline_events': mine.get('device_offline', 0)},
+                   denied_top=sorted(([k, counts[k]] for k in self.DENY_ACTIONS if counts.get(k)), key=lambda x: -x[1])[:8],
+                   ui={r['detail']: r['n'] for r in self.store.q(
+                       'SELECT detail, COUNT(*) n FROM audit WHERE action="ui" AND ts>=? GROUP BY detail ORDER BY n DESC LIMIT 12', (since,))})
+        mb = getattr(self.store, 'mailbox_stats', None)       # #50 上线后才有
+        if callable(mb):
+            try:
+                out['mailbox'] = mb(since)
+            except Exception:
+                pass
+        return out
+
+    async def api_device_stats(self, req):
+        auth = req.h.get('authorization') or ''
+        dev = self.store.device_by_key(auth[7:].strip() if auth.lower().startswith('bearer ') else '')
+        if not dev:
+            self.store.audit('device_stats_fail', ip=req.client_ip, status=401)
+            return json_response({'error': '设备密钥无效'}, 401)
+        now = self.clock()
+        try:
+            since = float(req.query.get('since') or now - 86400)
+        except (TypeError, ValueError):
+            since = now - 86400
+        return json_response(self.gateway_stats(dev, min(now, max(since, now - 30 * 86400))))
+
+    async def api_ui_events(self, req):
+        s, u = self.require(req)
+        now = self.clock()
+        hits = self.__dict__.setdefault('_ui_hits', {})
+        key = u['id']
+        hits[key] = [t for t in hits.get(key, []) if now - t < 60]
+        if len(hits[key]) >= 6 or len(hits) > 5000:
+            return json_response({'error': '太频繁'}, 429)
+        hits[key].append(now)
+        events = req.json().get('events')
+        if not isinstance(events, list):
+            return json_response({'error': 'events 要是数组'}, 400)
+        n = 0
+        for e in events[:20]:
+            if isinstance(e, dict) and e.get('type') in self.UI_EVENT_TYPES and isinstance(e.get('name'), str) \
+                    and self.UI_NAME_RX.match(e['name']):
+                self.store.audit('ui', detail=f"{e['type']}:{e['name']}")       # 不带账号、IP、设备，只记「哪类操作发生了几次」
+                n += 1
+        return json_response({'accepted': n})
 
     async def api_gateway_audit(self, req):
         """#50 设备间消息的审计（只有正文哈希）。"""

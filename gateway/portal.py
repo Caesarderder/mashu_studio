@@ -490,9 +490,20 @@ font-size:11px;line-height:18px;text-align:center;font-weight:600}
 background:var(--card-2);border:1px solid var(--line);border-radius:6px;cursor:pointer}
 .mashu-pick:hover{border-color:var(--line-strong);color:var(--text-2)}
 /* bot 卡：比 worker 行醒目（方形头像、大一号字、白底） */
+.dev-grp{margin:0 0 6px}
+.dev-grp-h{display:flex;align-items:center;gap:6px;padding:7px 6px 5px;border-radius:8px;cursor:pointer;user-select:none;font-size:12.5px;font-weight:600;color:var(--text-2)}
+.dev-grp-h:hover{background:var(--hover)}
+.dev-grp-h .gh-t{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dev-grp-h .gh-off{flex:none;font-size:11px;font-weight:500;color:var(--faint)}
+.dev-grp-h b{margin-left:auto;font-weight:500;color:var(--faint);font-size:11.5px;font-variant-numeric:tabular-nums}
+.dev-grp.off .gh-t{color:var(--muted)}
+.dev-grp.dragging,.bot-card.dragging{opacity:.45}
+.dev-grp.drop-before,.bot-card.drop-before{box-shadow:0 -2px 0 0 var(--accent)}
+.dev-grp.drop-after,.bot-card.drop-after{box-shadow:0 2px 0 0 var(--accent)}
+.bot-head[draggable=true],.dev-grp-h[draggable=true]{cursor:grab}
 .bot-card{margin:0 2px 7px;padding:3px;border:1px solid var(--line);border-radius:13px;background:var(--card);box-shadow:var(--shadow-card)}
 .bot-card:hover{border-color:var(--line-strong)}.bot-card.cur{border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
-.bot-head{display:flex;flex-direction:column;gap:3px;padding:8px 8px 8px 6px;border-radius:10px;cursor:pointer}
+.bot-head{position:relative;display:flex;flex-direction:column;gap:3px;padding:8px 8px 8px 6px;border-radius:10px;cursor:pointer}
 .bot-head:hover{background:var(--hover)}
 .bot-head.active{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
 .bot-card.open>.bot-head{border-bottom:1px solid var(--line);border-radius:10px 10px 0 0;margin-bottom:3px}
@@ -506,7 +517,7 @@ background:color-mix(in srgb,var(--c,var(--accent)) 15%,var(--card));color:color
 .bh-top .bt{flex:1 1 auto;min-width:0;font-size:14px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bh-sub,.bh-detail{display:flex;align-items:center;gap:6px;padding-left:44px;font-size:11.5px;line-height:1.35;color:var(--muted);min-width:0}
 .bh-sub .bd{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bh-sub .wk{flex:none;margin-left:auto;font-size:11px;color:var(--faint);white-space:nowrap}
+.bh-sub .wk{flex:none;font-size:11px;color:var(--faint);white-space:nowrap}
 .bh-detail .st-dt{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bh-detail.em .st-dt{color:var(--text-2)}.bh-detail.bad .st-dt{color:var(--red)}
 .bot-card .row.seq-row{border-radius:9px;margin-left:14px}
@@ -519,8 +530,19 @@ background:color-mix(in srgb,var(--c,var(--accent)) 15%,var(--card));color:color
 .ws-sub{display:flex;align-items:center;gap:6px;margin-top:2px;min-width:0;font-size:11.5px;color:var(--muted)}
 .ws-sub .wd{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .ws-sub .wn{flex:none;margin-left:auto;font-size:11px;color:var(--faint);white-space:nowrap}
-.add-bot{flex:none;font-size:11px;line-height:17px;padding:0 6px;border:1px dashed var(--line-strong);border-radius:6px;color:var(--faint);
-cursor:not-allowed;white-space:nowrap}
+.add-bot{flex:none;font-size:11px;line-height:17px;padding:0 6px;border:1px dashed var(--line-strong);border-radius:6px;color:var(--muted);
+cursor:pointer;white-space:nowrap}
+.add-bot:hover{border-color:var(--accent);color:var(--accent);border-style:solid}
+.bot-hide{flex:none;font-size:11px;line-height:17px;padding:0 6px;border:1px solid var(--line-strong);border-radius:6px;color:var(--muted);cursor:pointer;white-space:nowrap;opacity:0;transition:opacity .12s}
+.bot-head:hover .bot-hide,.bot-hide:focus-visible,.bot-card.is-hid .bot-hide{opacity:1}
+.bot-hide:hover{border-color:var(--accent);color:var(--accent)}
+/* 隐藏按钮悬停时才出现，浮在卡片右上角不占第一行的位置（名字不被挤成「Build…」）；触屏没有悬停，常显并回到行内 */
+.bot-head .bot-hide{position:absolute;right:8px;top:7px;background:var(--card)}
+.bh-r{display:flex;flex:none;align-items:center;gap:6px;margin-left:auto}
+@media (hover:none){.bot-hide{opacity:1}.bot-head .bot-hide{position:static}}
+.hid-sec .hid-need{margin-left:6px;padding:0 6px;border-radius:8px;background:var(--accent-soft);color:var(--accent);font-weight:600;letter-spacing:0}
+.hid-dev{padding:6px 8px 2px}.bot-card.is-hid{opacity:.88}
+.bot-tag{flex:none;font-size:10.5px;line-height:15px;padding:0 5px;margin-left:4px;border-radius:5px;background:var(--accent-soft);color:var(--accent);font-weight:500}
 .ws-b{padding:0 0 4px 20px}
 .ws-b .row{padding:5px 8px}.ws-b .row .t{font-size:12.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:10px;cursor:pointer;min-width:0;position:relative}
@@ -549,6 +571,22 @@ background:var(--card-2);border-radius:4px;padding:0 5px}
 .side-done>summary::-webkit-details-marker{display:none}.side-done>summary:hover{color:var(--muted)}
 .empty{padding:16px;color:var(--muted);font-size:13px}
 .foot{padding:12px 8px;font-size:12px;color:var(--muted)}
+.ctx{flex:none;font-size:10.5px;line-height:16px;padding:0 5px;border-radius:5px;color:var(--muted);background:var(--card-2);font-variant-numeric:tabular-nums;white-space:nowrap}
+.ctx.mid{color:color-mix(in srgb,var(--amber) 78%,var(--text));background:color-mix(in srgb,var(--amber) 14%,transparent)}
+.ctx.hi{color:var(--red);background:color-mix(in srgb,var(--red) 12%,transparent);font-weight:600}
+/* 左下角额度（#66）：所选设备的各 CLI 5 小时 / 周用量，设备离线显示最后一次数据 */
+.gs-quota{flex:none;border-top:1px solid var(--line);padding:8px 10px 10px;background:var(--side);font-size:11.5px;color:var(--text-2);max-height:34vh;overflow-y:auto}
+.gq-h{display:flex;align-items:center;gap:6px;margin-bottom:4px;color:var(--muted);font-size:11px}
+.gq-h b{color:var(--text-2);font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gq-h .gq-old{margin-left:auto;color:var(--faint);white-space:nowrap}
+.gq-c{margin-top:4px}.gq-n{font-weight:600;color:var(--text);font-size:11.5px}
+.gq-r{display:grid;grid-template-columns:18px 1fr 30px 34px;gap:0 6px;align-items:center;margin-top:2px}
+.gq-l{color:var(--muted);font-size:11px}.gq-p{text-align:right;font-variant-numeric:tabular-nums;font-size:11px}
+.gq-b{height:5px;border-radius:3px;background:var(--card-2);border:1px solid var(--line);overflow:hidden}
+.gq-b i{display:block;height:100%;background:var(--green);border-radius:3px}
+.gq-r.mid .gq-b i{background:var(--amber)}.gq-r.hi .gq-b i{background:var(--red)}.gq-r.hi .gq-p{color:var(--red);font-weight:700}
+.gq-rs{font-size:10.5px;color:var(--faint);text-align:right;white-space:nowrap}
+.gq-e{color:var(--faint)}
 .dot.err{background:#d97706}
 #scrim{display:none}
 @media (max-width:760px){
@@ -574,29 +612,73 @@ const ST = {
   approve: '待审批', answer: '待回复', relay: '待回复', busy: '执行中', queued: '排队中', waiting: '等后台', peer: '等会话',
   followup: '收尾后追加中', close_pending: '等结单审核',
   idle: '空闲', blocked: '阻塞', wait: '等待', done: '已完成', archived: '已归档', off: '空闲', rest: '空闲',
-  stuck: '可能卡住', apierr: 'API 报错',
+  stuck: '可能卡住', apierr: 'API 报错', terminal: '等终端确认',
 };
 const ST_TIP = { blocked: '要你动手才能推进（回卡、外部操作、给指令或授权）', wait: '等别人推进（主脑 / 子脑 / 别的功能 / 外部服务），不需要你动手', relay: '在等子脑回复', queued: '排队等空位', waiting: '等待后台任务完成', peer: '发了点对点消息，在等对方会话回复', off: '还没启动', rest: '会话在休息，有事会自动叫醒',
   followup: '功能已完成或归档，但仍有会话在运行或被唤起追加修改', close_pending: '已提交结单请求或刚被打回，等结单审核（不自动归档）',
-  stuck: '忙碌中但很久没有任何进展，可能卡住了', apierr: '调用接口报错，麻薯会自动让它继续' };
-const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'answer', 'blocked']], ['busy', '执行中', ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer', 'wait', 'close_pending']],
+  stuck: '忙碌中但很久没有任何进展，可能卡住了', apierr: '调用接口报错，麻薯会自动让它继续',
+  terminal: '执行者停在终端的选择框里（如「是否允许」），点网页卡片上的选项即可替它按下' };
+const FILTERS = [['all', '全部', null], ['need', '需要我', ['approve', 'answer', 'blocked', 'terminal']], ['busy', '执行中', ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer', 'wait', 'close_pending']],
   ['idle', '空闲', ['idle', 'off', 'rest']], ['done', '已完成', ['done']]];
-const ST_RANK = { approve: 0, answer: 0, blocked: 1, relay: 2, busy: 2, followup: 2, close_pending: 3, queued: 3, waiting: 3, peer: 3, wait: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
+const ST_RANK = { approve: 0, answer: 0, blocked: 1, terminal: 1, relay: 2, busy: 2, followup: 2, close_pending: 3, queued: 3, waiting: 3, peer: 3, wait: 3, done: 4, idle: 5, off: 6, rest: 6, archived: 7 };
 const MAIN = 'assistant';
 const store = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} };
 const load = (k, d) => { try { const v = JSON.parse(localStorage.getItem(k)); return v ?? d; } catch (e) { return d; } };
 let ME = null, DEVS = [], SEL = load('mg_sel', null), timer = null, FILTER = load('mg_filter', null), Q = '';
 if (!FILTERS.some(f => f[0] === FILTER) || FILTER === 'all') FILTER = null;
 const FRAMES = {};          // 设备名 → iframe：每台设备一个，切换只显隐，不重复登录、不串台
-const CLOSED_PJ = new Set(load('mg_tree_pj_closed', []));    // 收起的 bot：设备名|项目 id（有 worker 的 bot 默认展开）
+const OPEN_PJ = new Set(load('mg_tree_pj_open', []));        // 展开了 worker 的 bot：设备名|bot 频道（#63：默认全部收起，只有点三角或跳到某个 worker 才展开）
+const GRP_CLOSED = new Set();                                 // 折叠的设备组（按网关用户名分键存，boot 里读）
+let ORDER = {devices: [], bots: {}}, DRAG = null;             // 侧栏排序（#63）：设备顺序 + 每台设备内 bot 频道顺序，按账号存在网关
+let HIDDEN = {}, HID_OPEN = false;                            // #65：被隐藏的 bot {设备名: [bot 频道…]}（按账号存在网关，和排序分开存分开写）；「已隐藏」栏是否展开
 const OPEN_DONE = new Set();                                  // 展开了「已完成」折叠的 bot
 // #48：设备筛选、麻薯用哪台设备、工作区段折叠。按网关用户名分键存，同一浏览器换账号不串（boot 里拿到用户后再读）
 let DEVF = null, MASHU = null, WS_OPEN = false, WS_ITEMS = new Set();
 const ukey = k => k + ':' + (ME ? ME.username : '');
-const saveSets = () => { store('mg_tree_pj_closed', [...CLOSED_PJ]); store(ukey('mg_ws_items'), [...WS_ITEMS]); };
+const saveSets = () => { store('mg_tree_pj_open', [...OPEN_PJ]); store(ukey('mg_ws_items'), [...WS_ITEMS]); store(ukey('mg_grp_closed'), [...GRP_CLOSED]); };
 function loadUserPrefs() {
   DEVF = load(ukey('mg_devf'), null); MASHU = load(ukey('mg_mashu'), null);
   WS_OPEN = !!load(ukey('mg_ws_open'), false); WS_ITEMS = new Set(load(ukey('mg_ws_items'), []));
+  GRP_CLOSED.clear(); load(ukey('mg_grp_closed'), []).forEach(x => GRP_CLOSED.add(x));
+  ORDER = cleanOrder(load(ukey('mg_order'), null));
+  HIDDEN = cleanHidden(load(ukey('mg_hidden'), null)); HID_OPEN = !!load(ukey('mg_hid_open'), false);
+}
+// 侧栏顺序：{devices: [设备名…], bots: {设备名: [bot 频道…]}}；坏数据一律当没排过
+function cleanOrder(o) {
+  const arr = v => Array.isArray(v) ? v.filter(x => typeof x === 'string' && x) : [];
+  const bots = {};
+  if (o && typeof o.bots === 'object' && o.bots) for (const [k, v] of Object.entries(o.bots)) bots[k] = arr(v);
+  return {devices: arr(o && o.devices), bots};
+}
+function cleanHidden(o) {
+  const out = {};
+  const h = o && typeof o === 'object' && !Array.isArray(o) ? o : {};
+  for (const [k, v] of Object.entries(h)) { const a = Array.isArray(v) ? [...new Set(v.filter(x => typeof x === 'string' && x))] : []; if (a.length) out[k] = a; }
+  return out;
+}
+const isHidden = (d, ch) => !!(HIDDEN[d.name] && HIDDEN[d.name].includes(ch));
+async function loadOrder() {
+  try { const r = await api('/api/my/sidebar-order'); ORDER = cleanOrder(r); store(ukey('mg_order'), ORDER);
+    if (r && typeof r.hidden === 'object') { HIDDEN = cleanHidden(r.hidden); store(ukey('mg_hidden'), HIDDEN); } } catch (e) { /* 老网关没有这个接口：用本浏览器记的 */ }
+}
+let orderSaving = null;
+function saveOrder() {
+  store(ukey('mg_order'), ORDER);
+  clearTimeout(orderSaving);
+  orderSaving = setTimeout(() => api('/api/my/sidebar-order', {devices: ORDER.devices, bots: ORDER.bots}).catch(e => toast('顺序没存到网关，只在这个浏览器里生效：' + e.message)), 300);
+}
+
+let hiddenSaving = null;
+function saveHidden() {
+  store(ukey('mg_hidden'), HIDDEN);
+  clearTimeout(hiddenSaving);
+  hiddenSaving = setTimeout(() => api('/api/my/sidebar-order', {hidden: HIDDEN}).catch(e => toast('隐藏状态没存到网关，只在这个浏览器里生效：' + e.message)), 300);
+}
+function toggleHidden(dev, ch) {
+  const a = HIDDEN[dev] || [], i = a.indexOf(ch);
+  if (i < 0) HIDDEN[dev] = [...a, ch]; else a.splice(i, 1);
+  if (!(HIDDEN[dev] || []).length) delete HIDDEN[dev];
+  saveHidden(); $('#list')._html = null; renderTree();
 }
 
 function inFilter(k, f = FILTER) { const x = FILTERS.find(y => y[0] === f); return !x || !x[2] || x[2].includes(k); }
@@ -685,21 +767,29 @@ function devBoardHtml() {
 const isSel = (d, ch) => !!(SEL && SEL.dev === d.name && SEL.ch === ch);
 const shareTag = d => d.mine ? '' : `<span class="tag" title="来自 ${esc(d.owner)}">分享来的 · ${PERM[d.perm] || ''}</span>`;
 // worker 卡：两行，第一行编号 + 标题 + 状态，第二行状态说明 + 已持续时长（照 #47）
+// 会话上下文占比（#66）：小号百分比，>=60% 变黄、>=75% 变红（75% 会被要求交接）；会话没在跑（ctx 为空）不显示
+function ctxChip(v) {
+  if (typeof v !== 'number' || !isFinite(v)) return '';
+  const n = Math.max(0, Math.min(100, Math.round(v)));
+  return `<span class="ctx ${n >= 75 ? 'hi' : n >= 60 ? 'mid' : ''}" title="上下文已用 ${n}%">${n}%</span>`;
+}
 function seqHtml(d, p, s) {
   const ch = p.id + '/' + s.key, k = s.state, det = compactDetail(s.detail, s.detail_since, k);
   const tip = `${devName(d)} · ${p.title} ${s.num != null ? '#' + s.num + ' ' : ''}${s.title || s.key}${det.full ? '\n' + det.full : ''}`;
   return `<div class="row seq-row ${isSel(d, ch) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(ch)}" title="${esc(tip)}">
     ${s.num != null ? `<span class="seq-num">${esc(s.num)}</span>` : ''}
-    <div class="meta"><div class="t-line"><span class="t">${esc(s.title || s.key)}</span>${pill(k)}${badge(s.pending)}</div>
+    <div class="meta"><div class="t-line"><span class="t">${esc(s.title || s.key)}</span>${ctxChip(s.ctx)}${pill(k)}${badge(s.pending)}</div>
     <div class="st-detail ${det.text ? detailTone(k) : 'dim'}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div></div>`;
 }
 // 主脑行（Bots 段末尾的「主脑 · 设备名」，照麻薯侧栏的 mashu-box）
-function mainHtml(d) {
+function mainHtml(d, showTag) {
+  const hid = isHidden(d, MAIN);
+  const hideBtn = `<span class="bot-hide" role="button" data-bhide="1" data-bdev="${esc(d.name)}" data-bch2="${MAIN}" title="${hid ? '取消隐藏，回到 Bots 里原来的位置' : '隐藏这台设备的主脑（只影响你的侧栏；有待处理的事照常提醒）'}">${hid ? '显示' : '隐藏'}</span>`;
   const a = d.assistant || {state: 'rest', pending: 0}, det = compactDetail(a.detail, a.detail_since, a.state);
   const err = d.status === 'error' ? `取不到状态：${d.error || ''}（仍可打开）` : '';
   return `<div class="mashu-box"><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(devName(d) + ' 的主脑' + (det.full ? '\n' + det.full : ''))}">
     <span class="av">${esc(Array.from(devName(d))[0] || '麻')}</span>
-    <div class="meta"><div class="t-line"><span class="t">主脑 · ${esc(devName(d))}</span>${shareTag(d)}</div>
+    <div class="meta"><div class="t-line"><span class="t">主脑 · ${esc(devName(d))}</span>${shareTag(d)}${hid && showTag ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${ctxChip(a.ctx)}${hideBtn}</div>
     <div class="st-line ${err ? 'bad' : detailTone(a.state)}">${sdot(err ? 'apierr' : a.state)}<span class="st-t">${esc(err || det.text || ST[a.state] || '')}</span>${!err && det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div>
     ${badge(a.pending)}</div></div>`;
 }
@@ -720,7 +810,7 @@ function mashuHtml() {
     : `<span class="mashu-pick" style="cursor:default" title="麻薯所在的设备">${esc(devName(d))}</span>`;
   return `<div class="mashu-box mashu-top"><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" data-mashu="1" title="${esc('麻薯（' + devName(d) + '）' + (det.full ? '\n' + det.full : ''))}">
     <span class="av">麻</span>
-    <div class="meta"><div class="t-line"><span class="t">麻薯</span>${pick}</div>
+    <div class="meta"><div class="t-line"><span class="t">麻薯</span>${pick}${ctxChip(a.ctx)}</div>
     <div class="st-line ${tone}">${sdot(k)}<span class="st-t">${esc(text)}</span>${age ? `<span class="st-age">${esc(age)}</span>` : ''}</div></div>
     ${d.status === 'ok' ? badge(a.pending) : ''}</div></div>`;
 }
@@ -728,22 +818,48 @@ function mashuHtml() {
 const RUN = ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'];
 const NEED = FILTERS.find(f => f[0] === 'need')[2];
 // bot 排序：有「需要我」的（bot 自己或它的 worker）在前，然后是有 worker 在跑的，最后是空闲的
-function botRank(p) {
-  const ks = [p.state, ...(p.sessions || []).map(s => s.state)];
+function botRank(b, sessions) {
+  const ks = [b.state, ...(sessions || []).map(s => s.state)];
   return ks.some(k => NEED.includes(k)) ? 0 : ks.some(k => RUN.includes(k)) ? 1 : 2;
 }
+// 工作区的 bot 列表（#58）：设备摘要里的 bots；老版本设备没有这个字段时当成一个默认 bot（频道就是项目 id）
+function projBots(p) {
+  if (p.bots && p.bots.length) return p.bots;
+  return [{id: 'main', name: p.title, is_default: true, channel: p.id, state: p.state, pending: p.pending, ctx: p.ctx, detail: p.detail, detail_since: p.detail_since}];
+}
+const defBotOf = p => { const bs = projBots(p); return bs.find(b => b.is_default) || bs[0]; };
+// 一个 bot 名下的 worker：只有一个 bot 时就是全部
+function botSessions(p, b) {
+  const bs = projBots(p);
+  if (bs.length < 2) return p.sessions || [];
+  const dflt = defBotOf(p).id;
+  return (p.sessions || []).filter(s => (s.bot || dflt) === b.id);
+}
+// 选中的频道属于哪个 bot 的折叠键（设备名|bot 频道）
+function pjKey(d, ch) {
+  const [pid0, key] = String(ch || '').split(/\/(.*)/s);
+  const p = (d.projects || []).find(x => x.id === pid0.split('@')[0]);
+  if (!p) return d.name + '|' + pid0;
+  if (key) { const s = (p.sessions || []).find(x => x.key === key); const bs = projBots(p); const b = bs.find(x => x.id === ((s && s.bot) || defBotOf(p).id)) || defBotOf(p); return d.name + '|' + b.channel; }
+  return d.name + '|' + pid0;
+}
 // bot 卡：头（方形头像 + 项目名 · 设备名 + 状态 + 待处理）+ 状态说明 + worker 数；展开是它的 worker
-function botHtml(d, p, seqs, showing, label) {
-  const all = p.sessions || [], pk = d.name + '|' + p.id, k = p.state, det = compactDetail(p.detail, p.detail_since, k);
-  const open = seqs.length > 0 && (showing || !CLOSED_PJ.has(pk));
+function botHtml(d, p, b, seqs, showing, fixed) {
+  const multi = projBots(p).length > 1;
+  const all = botSessions(p, b), pk = d.name + '|' + b.channel, k = b.state, det = compactDetail(b.detail, b.detail_since, k);
+  const open = seqs.length > 0 && (showing || OPEN_PJ.has(pk));
   const nRun = all.filter(s => RUN.includes(s.state)).length;
-  const inBot = !!(SEL && SEL.dev === d.name && (SEL.ch === p.id || SEL.ch.startsWith(p.id + '/')));
+  const inBot = !!(SEL && SEL.dev === d.name && (multi
+    ? (SEL.ch === b.channel || all.some(s => SEL.ch === p.id + '/' + s.key))
+    : (SEL.ch === p.id || SEL.ch.startsWith(p.id + '/'))));
   const caret = seqs.length && !showing ? `<span class="caret ${open ? 'open' : ''}" data-pj="${esc(pk)}" title="${open ? '收起' : '展开'} worker">▶</span>` : '<span class="caret"></span>';
-  let h = `<div class="bot-card ${inBot ? 'cur' : ''} ${open ? 'open' : ''}">
-    <div class="bot-head ${isSel(d, p.id) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(p.id)}" title="${esc(`${p.title} · ${devName(d)} 的 bot（子脑）${det.full ? '\n' + det.full : ''}`)}">
-    <div class="bh-top">${caret}<span class="bav st-${esc(k)}">${esc(Array.from(p.title || p.id)[0] || 'b')}${sdot(k)}</span>
-      <span class="bt">${esc(label || p.title)}</span>${badge(p.pending)}${pill(k)}</div>
-    <div class="bh-sub"><span class="bd">${esc(devName(d))}</span>${shareTag(d)}<span class="wk">${all.length ? `${all.length} worker${nRun ? ` · ${nRun} 在跑` : ''}` : '没有 worker'}</span></div>
+  const label = multi ? b.name : p.title, hid = isHidden(d, b.channel);
+  const hideBtn = `<span class="bot-hide" role="button" data-bhide="1" data-bdev="${esc(d.name)}" data-bch2="${esc(b.channel)}" title="${hid ? '取消隐藏，回到 Bots 里原来的位置' : '隐藏这个 bot（只影响你的侧栏；有待处理的事照常提醒）'}">${hid ? '显示' : '隐藏'}</span>`;
+  let h = `<div class="bot-card ${inBot ? 'cur' : ''} ${open ? 'open' : ''}${hid ? ' is-hid' : ''}" data-dkind="${fixed ? 'hbot' : 'bot'}" data-dev="${esc(d.name)}" data-bch="${esc(b.channel)}">
+    <div class="bot-head ${isSel(d, b.channel) ? 'active' : ''}"${showing || fixed ? '' : ' draggable="true"'} data-dev="${esc(d.name)}" data-ch="${esc(b.channel)}" title="${esc(`${label}${multi ? ' · ' + p.title : ''} · ${devName(d)} 的 bot${multi ? '' : '（子脑）'}${det.full ? '\n' + det.full : ''}`)}">
+    <div class="bh-top">${caret}<span class="bav st-${esc(k)}">${esc(Array.from(label || p.id)[0] || 'b')}${sdot(k)}</span>
+      <span class="bt">${esc(label)}</span>${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${hid && showing ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${badge(b.pending)}${pill(k)}${hideBtn}</div>
+    <div class="bh-sub"><span class="bd">${esc(multi ? p.title : '')}</span>${shareTag(d)}<span class="bh-r">${ctxChip(b.ctx)}<span class="wk">${all.length ? `${all.length} worker${nRun ? ` · ${nRun} 在跑` : ''}` : '没有 worker'}</span></span></div>
     ${det.text ? `<div class="bh-detail ${detailTone(k)}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div>` : ''}</div>`;
   if (open) {
     // 和麻薯侧栏一样：已完成的收进折叠（当前选中的除外），筛选 / 搜索时全部平铺
@@ -754,42 +870,88 @@ function botHtml(d, p, seqs, showing, label) {
   return h + '</div>';
 }
 
-// Bots 段：设备筛选范围内每台在线设备的每个项目一个 bot；之后是其他设备的主脑；离线设备排在最后
+// Bots 段（#63）：按设备分组。组 = 一台设备：组标题（设备名 + bot 数 + 状态点，可折叠、可拖）+ 组内这台设备的 bot（可拖）+ 主脑（非麻薯那台，排组尾）。
+// 默认顺序：在线在前、有待处理的在前；用户拖过之后按用户存在网关的顺序（新 bot / 新设备排末尾）
+function orderIdx(list, key) { const i = list.indexOf(key); return i < 0 ? 1e9 : i; }
+function devGroupHtml(g, showing) {
+  const d = g.d, off = d.status === 'offline', closed = !showing && GRP_CLOSED.has(d.name);
+  const dot = sdot(off ? 'off' : d.status === 'error' ? 'apierr' : 'idle');
+  const sub = off ? `<span class="gh-off" title="${esc(offlineText(d))}">离线</span>` : '';
+  let h = `<div class="dev-grp ${off ? 'off' : ''}" data-dkind="grp" data-gdev="${esc(d.name)}">
+    <div class="dev-grp-h" ${showing ? '' : `draggable="true" data-gtoggle="${esc(d.name)}" role="button" aria-expanded="${!closed}"`} title="${esc(devName(d) + (off ? ' · ' + offlineText(d) : '') + (showing ? '' : '\n点击折叠 / 展开，拖动调整顺序'))}">
+    ${showing ? '' : `<span class="car ${closed ? '' : 'open'}">▶</span>`}${dot}<span class="gh-t">${esc(devName(d))}</span>${shareTag(d)}${sub}${g.total > g.items.length ? `<b title="显示 ${g.items.length} 个，另有 ${g.total - g.items.length} 个已隐藏">${g.items.length}/${g.total}</b>` : `<b>${g.items.length}</b>`}</div>`;
+  if (!closed) h += g.items.map(x => botHtml(x.d, x.p, x.b, x.seqs, showing)).join('') + g.rows.join('');
+  return h + '</div>';
+}
 function botsHtml(m) {
-  const showing = !!(m || FILTER), md = mashuDev(), items = [], mains = [], offs = [];
+  const showing = !!(m || FILTER), md = mashuDev(), groups = [], hidItems = [];
   DEVS.filter(inScope).forEach((d, di) => {
     const devHit = hitDev(m, d), mm = devHit ? null : m;
+    const g = {d, di, items: [], rows: [], rank: 2, total: 0};
     if (d.status === 'offline') {
-      if (!FILTER && (!m || devHit)) offs.push(`<div class="row off-dev ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(d.url || '')}">
-        ${sdot('off')}<div class="meta"><div class="t-line"><span class="t">${esc(devName(d))}</span>${shareTag(d)}</div>
-        <div class="st-detail dim"><span class="st-dt">${esc(offlineText(d))}</span></div></div></div>`);
+      if (FILTER || (m && !devHit)) return;
+      g.rows.push(`<div class="row off-dev ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(d.url || '')}">
+        <div class="meta"><div class="st-detail dim"><span class="st-dt">${esc(offlineText(d))}</span></div></div></div>`);
+      groups.push(g);
       return;
     }
-    if (d !== md) {         // 麻薯那台的主脑已经置顶；其他设备的主脑列在 Bots 段末尾，保证还能点进去
+    if (d !== md) {         // 麻薯那台的主脑已经置顶；其他设备的主脑列在组尾，保证还能点进去
       const a = d.assistant || {state: 'rest'};
       const byState = !FILTER || (FILTER === 'need' && inFilter(a.state));
-      if (!showing || (byState && (!mm || hitText(mm, '主脑', '麻薯')))) mains.push(mainHtml(d));
+      if (!showing && isHidden(d, MAIN)) hidItems.push({d, main: true});          // 被藏的主脑也进「已隐藏」栏
+      else if (!showing || (byState && (!mm || hitText(mm, '主脑', '麻薯')))) g.rows.push(mainHtml(d, showing));
     }
     for (const p of d.projects || []) {
-      const seqs = (p.sessions || []).filter(s => inFilter(s.state) && hitSeq(mm, p, s))
-        .sort((x, y) => (ST_RANK[x.state] ?? 9) - (ST_RANK[y.state] ?? 9));
-      // 状态胶囊作用在 worker 上；「需要我」也算 bot 自己的待处理（子脑等你回）
-      const selfHit = (!FILTER || (FILTER === 'need' && inFilter(p.state))) && (!mm || (mm.num == null && hitText(mm, p.title, p.id)));
-      if (showing && !seqs.length && !selfHit) continue;
-      items.push({d, p, seqs, rank: botRank(p), di});
+      for (const b of projBots(p)) {
+        const mine = botSessions(p, b);
+        const seqs = mine.filter(s => inFilter(s.state) && hitSeq(mm, p, s))
+          .sort((x, y) => (ST_RANK[x.state] ?? 9) - (ST_RANK[y.state] ?? 9));
+        // 状态胶囊作用在 worker 上；「需要我」也算 bot 自己的待处理（bot 等你回）
+        const selfHit = (!FILTER || (FILTER === 'need' && inFilter(b.state))) && (!mm || (mm.num == null && hitText(mm, p.title, p.id, b.name)));
+        if (showing && !seqs.length && !selfHit) continue;
+        g.total++;
+        // 搜索 / 筛选时被藏的 bot 照常列出（卡上标「已隐藏」），「需要我」里也不会漏；平时收进底部「已隐藏」栏
+        if (!showing && isHidden(d, b.channel)) { hidItems.push({d, p, b, mine}); continue; }
+        g.items.push({d, p, b, seqs, rank: botRank(b, mine)});
+      }
     }
+    const ub = ORDER.bots[d.name] || [];          // 组内：用户排过的在前（按用户顺序），新 bot 在末尾（按默认 rank）
+    g.items.forEach((x, i) => x.i = i);
+    g.items.sort((x, y) => orderIdx(ub, x.b.channel) - orderIdx(ub, y.b.channel) || x.rank - y.rank || x.i - y.i);
+    g.rank = g.items.reduce((r, x) => Math.min(r, x.rank), 2);
+    if (showing && !g.items.length && !g.rows.length) return;
+    groups.push(g);
   });
-  items.sort((x, y) => x.rank - y.rank || x.di - y.di);
-  const n = items.length;
-  let body = items.map(x => botHtml(x.d, x.p, x.seqs, showing)).join('') + mains.join('') + offs.join('');
+  // 组间：在线在前；用户排过的按用户顺序，没排过的在后按默认（待处理在前）
+  groups.sort((x, y) => (x.d.status === 'offline') - (y.d.status === 'offline')
+    || orderIdx(ORDER.devices, x.d.name) - orderIdx(ORDER.devices, y.d.name) || x.rank - y.rank || x.di - y.di);
+  const n = groups.reduce((c, g) => c + g.items.length, 0);
+  let body = groups.map(g => devGroupHtml(g, showing)).join('');
   if (!body) body = `<div class="empty">${showing ? '没有符合条件的 bot 或 worker' : (devF() ? '这台设备还没有项目' : '还没有 bot：在设备的麻薯里建项目后，这里会出现它的子脑')}</div>`;
   const offN = DEVS.filter(d => inScope(d) && d.status === 'offline').length;
   if (FILTER && offN) body += `<div class="dv-sub" style="padding-left:8px">另有 ${offN} 台设备离线，未计入</div>`;
-  return `<div class="sec-h">Bots<b>${n}</b></div>` + body;
+  return `<div class="sec-h">Bots<b>${n}</b></div>` + body + hiddenSecHtml(hidItems);
 }
 
-// 工作区段：每台设备上的项目（分享来的标记权限），默认整段折叠；本期一个工作区一个 bot，「添加 bot」先占位
-const ADD_BOT_TIP = '一个工作区多个 bot 在第 2 期支持';
+// 「已隐藏」栏（#65）：Bots 段最底部，默认收起；标题带待处理件数（bot 自己等你回 + 它的 worker 里「需要我」的），展开后按设备列出，每张卡有「显示」
+function hiddenSecHtml(items) {
+  if (!items.length) return '';
+  const need = items.reduce((c, x) => c + (x.main ? (NEED.includes((x.d.assistant || {}).state) ? 1 : 0)
+    : x.mine.filter(s => NEED.includes(s.state)).length + (NEED.includes(x.b.state) ? 1 : 0)), 0);
+  const open = HID_OPEN;
+  let h = `<div class="sec-h fold hid-sec" data-hid-sec role="button" aria-expanded="${open}"><span class="car ${open ? 'open' : ''}">▶</span>已隐藏（${items.length}）${need ? `<span class="hid-need" title="被隐藏的 bot 里有待你处理的事">${need} 件待处理</span>` : ''}</div>`;
+  if (!open) return h;
+  const byDev = new Map();
+  items.forEach(x => { if (!byDev.has(x.d.name)) byDev.set(x.d.name, []); byDev.get(x.d.name).push(x); });
+  for (const [, xs] of byDev) {
+    h += `<div class="dv-sub hid-dev">${esc(devName(xs[0].d))}</div>`;
+    h += xs.map(x => x.main ? mainHtml(x.d, false) : botHtml(x.d, x.p, x.b, x.mine.slice().sort((a, c) => (ST_RANK[a.state] ?? 9) - (ST_RANK[c.state] ?? 9)), false, true)).join('');
+  }
+  return h;
+}
+
+// 工作区段：每台设备上的项目（分享来的标记权限），默认整段折叠；展开是它的 bots，「+ 添加 bot」跳到那台设备的麻薯网页添加框
+const ADD_BOT_TIP = '在这台设备的麻薯里添加 bot（新建和删除 bot 只有你本人能在麻薯网页上做）';
 function wsHtml(m) {
   const rows = [], offs = [];
   for (const d of DEVS.filter(inScope)) {
@@ -800,12 +962,13 @@ function wsHtml(m) {
     }
     for (const p of d.projects || []) {
       if (m && !devHit && !(m.num == null && hitText(m, p.title, p.id))) continue;
-      const wk = d.name + '|' + p.id, open = WS_ITEMS.has(wk);
+      const wk = d.name + '|' + p.id, open = WS_ITEMS.has(wk), pbs = projBots(p), multi = pbs.length > 1;
+      const addTip = d.perm === 'read' ? '只读设备：不能添加 bot' : ADD_BOT_TIP;
       rows.push(`<div class="ws"><div class="ws-row" data-ws="${esc(wk)}" title="${esc(p.title + ' · ' + devName(d))}"><span class="car ${open ? 'open' : ''}">▶</span>
-        <div class="meta"><div class="t-line"><span class="wt">${esc(p.title)}</span><span class="add-bot" data-addbot aria-disabled="true" title="${ADD_BOT_TIP}">+ 添加 bot</span></div>
-        <div class="ws-sub"><span class="wd">${esc(devName(d))}</span>${shareTag(d)}<span class="wn">1 bot</span></div></div></div>
-        ${open ? `<div class="ws-b"><div class="row ${isSel(d, p.id) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(p.id)}" title="打开 bot（子脑）">
-          ${sdot(p.state)}<div class="meta"><span class="t">${esc(p.title)} · ${esc(devName(d))}</span></div>${badge(p.pending)}${pill(p.state)}</div></div>` : ''}</div>`);
+        <div class="meta"><div class="t-line"><span class="wt">${esc(p.title)}</span><span class="add-bot" data-addbot="${esc(wk)}" title="${esc(addTip)}">+ 添加 bot</span></div>
+        <div class="ws-sub"><span class="wd">${esc(devName(d))}</span>${shareTag(d)}<span class="wn">${pbs.length} bot</span></div></div></div>
+        ${open ? `<div class="ws-b">${pbs.map(b => `<div class="row ${isSel(d, b.channel) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${esc(b.channel)}" title="打开 bot${multi ? '' : '（子脑）'}">
+          ${sdot(b.state)}<div class="meta"><span class="t">${esc(multi ? b.name : p.title + ' · ' + devName(d))}</span></div>${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${badge(b.pending)}${pill(b.state)}</div>`).join('')}</div>` : ''}</div>`);
     }
   }
   const n = rows.length, open = WS_OPEN || !!(m && n);
@@ -825,6 +988,7 @@ function listHtml() {
 }
 
 function renderTree() {
+  if (DRAG) return;          // 拖动中不重画（重画会打断拖动），dragend 补一次
   const cs = counts();
   const b = $('#board'), h = boardHtml(cs);
   if (b._html !== h) { b.innerHTML = h; b._html = h; }
@@ -838,16 +1002,61 @@ function renderTree() {
   ds.value = devF() || ''; ds.hidden = DEVS.length < 2;
   const l = $('#list'), lh = listHtml();
   if (l._html !== lh) { l.innerHTML = lh; l._html = lh; }
+  const qb = $('#quota'), qh = quotaHtml();
+  if (qb._html !== qh) { qb.innerHTML = qh; qb._html = qh; qb.hidden = !qh; }
+}
+
+// 左下角额度（#66）：所选设备（没选就用设备筛选里那台，再不然是麻薯所在的设备）的 AI 额度。数据来自设备 /api/state 的白名单摘要（只有百分比和刷新时间）
+function quotaDev() {
+  return (SEL && DEVS.find(x => x.name === SEL.dev)) || DEVS.find(x => x.name === devF()) || mashuDev() || DEVS.find(live) || null;
+}
+function resetShort(ts, now) {
+  const m = Math.round((ts - now) / 60);
+  return m <= 0 ? '' : m < 60 ? `${m}分` : m < 1440 ? `${Math.round(m / 60)}h` : `${Math.round(m / 1440)}天`;
+}
+function resetIn(ts, now) {
+  const m = Math.round((ts - now) / 60);
+  if (m <= 0) return '';
+  if (m < 60) return `${m} 分钟后重置`;
+  if (m < 1440) return `${Math.floor(m / 60)} 小时${m % 60 ? ` ${m % 60} 分` : ''}后重置`;
+  const h = Math.floor((m % 1440) / 60);
+  return `${Math.floor(m / 1440)} 天${h ? ` ${h} 小时` : ''}后重置`;
+}
+function quotaRow(l, w, stale, now) {
+  if (!w || typeof w.used !== 'number') return '';
+  if (!stale && w.resets_at && w.resets_at < now) return '';          // 窗口已经过期的旧数，在线时不显示（和麻薯网页一样）
+  const u = Math.max(0, Math.min(100, Math.round(w.used)));
+  const rs = w.resets_at ? resetIn(w.resets_at, now) : '';
+  return `<div class="gq-r ${u >= 85 ? 'hi' : u >= 70 ? 'mid' : ''}" title="${esc(`${l === '5h' ? '5 小时' : '每周'}额度已用 ${u}%${rs ? '，' + rs : ''}`)}"><span class="gq-l">${l === '5h' ? '5h' : '周'}</span>
+    <span class="gq-b"><i style="width:${u}%"></i></span><span class="gq-p">${u}%</span><span class="gq-rs">${rs ? esc(resetShort(w.resets_at, now)) : ''}</span></div>`;
+}
+function quotaHtml() {
+  const d = quotaDev();
+  if (!d) return '';
+  const q = d.quota, items = q && Array.isArray(q.items) ? q.items : [];
+  if (!items.length) return '';
+  const now = Date.now() / 1000, stale = d.status !== 'ok';
+  const seen = stale ? d.quota_seen_at : q.at;
+  const old = stale ? `<span class="gq-old" title="设备${d.status === 'offline' ? '离线' : '暂时取不到'}，这是最后一次拿到的数据">最后数据 ${esc(ago(seen))}</span>`
+    : (seen && now - seen > 900 ? `<span class="gq-old" title="额度由设备上的会话报上来，这个数据不是最新的">${esc(ago(seen))}更新</span>` : '');
+  const cards = items.map(it => {
+    if (it.cli === 'opencode') return `<div class="gq-c"><div class="gq-n">${esc(it.label)}</div><div class="gq-e">今日 $${Number(it.cost_today || 0).toFixed(2)} · 本周 $${Number(it.cost_week || 0).toFixed(2)}</div></div>`;
+    const rows = quotaRow('5h', it.h5, stale, now) + quotaRow('wk', it.wk, stale, now);
+    return `<div class="gq-c"><div class="gq-n">${esc(it.label)}</div>${rows || '<div class="gq-e">等会话报上来</div>'}</div>`;
+  }).join('');
+  return `<div class="gq-h">AI 额度 · <b title="${esc(devName(d))}">${esc(devName(d))}</b>${old}</div>${cards}`;
 }
 
 function curTitle() {
   if (!SEL) return '';
   const d = DEVS.find(x => x.name === SEL.dev); if (!d) return '';
   if (!SEL.ch || SEL.ch === MAIN) return d === mashuDev() ? `麻薯 · ${devName(d)}` : `主脑 · ${devName(d)}`;
-  const [pid, key] = SEL.ch.split(/\/(.*)/s);
+  const [pid0, key] = SEL.ch.split(/\/(.*)/s);
+  const [pid, bid] = pid0.split('@');
   const p = (d.projects || []).find(x => x.id === pid);
   const s = p && key ? p.sessions.find(x => x.key === key) : null;
   if (!p) return `${devName(d)} · ${SEL.ch}`;
+  if (!s && bid && projBots(p).length > 1) { const b = projBots(p).find(x => x.id === bid); if (b) return `${b.name} · ${p.title} · ${devName(d)}`; }
   return s ? `${s.num != null ? '#' + s.num + ' ' : ''}${s.title || s.key} · ${p.title} · ${devName(d)}` : `${p.title} · ${devName(d)}`;
 }
 
@@ -865,7 +1074,9 @@ function navFromMessage(ev) {
 function onFrameMessage(ev) {
   const ch = navFromMessage(ev);
   if (!ch) return;
+  const prev = SEL, d = DEVS.find(x => x.name === SEL.dev);
   SEL = {dev: SEL.dev, ch}; store('mg_sel', SEL);
+  if (d) revealWorker(d, prev);
   renderTree(); $('#cur').textContent = curTitle();
 }
 
@@ -874,10 +1085,17 @@ function note(html) {
   n.innerHTML = html; n.hidden = !html;
 }
 
-async function select(name, ch, fromClick) {
+// 点 bot 卡只开对话、不动展开状态；换到某个 worker（链接 / 点对点 / 设备页里切过去）时，它所属的 bot 展开一次让选中项看得见
+function revealWorker(d, prev) {
+  if (!SEL || !String(SEL.ch).includes('/') || (prev && prev.dev === SEL.dev && prev.ch === SEL.ch)) return;
+  const k = pjKey(d, SEL.ch);
+  if (!OPEN_PJ.has(k)) { OPEN_PJ.add(k); saveSets(); }
+}
+async function select(name, ch, fromClick, focus) {
   const d = DEVS.find(x => x.name === name); if (!d) return;
+  const prev = SEL;
   SEL = {dev: name, ch: ch || MAIN}; store('mg_sel', SEL);
-  if (SEL.ch !== MAIN) { CLOSED_PJ.delete(name + '|' + SEL.ch.split('/')[0]); saveSets(); }
+  revealWorker(d, prev);
   document.body.classList.remove('drawer');
   renderTree(); $('#cur').textContent = curTitle();
   for (const [n, f] of Object.entries(FRAMES)) f.hidden = n !== name;
@@ -888,7 +1106,7 @@ async function select(name, ch, fromClick) {
     return;
   }
   note('');
-  const hash = '#/chat/' + encodeURIComponent(SEL.ch);
+  const hash = '#/chat/' + encodeURIComponent(SEL.ch) + (focus ? '/' + focus : '');
   let f = FRAMES[name];
   if (f && !fromClick && f.dataset.ready) return;
   if (f && f.dataset.ready) { f.src = d.url + '/' + hash; f.hidden = false; return; }   // 同一文档只改 hash：不刷新、不重新登录
@@ -902,7 +1120,7 @@ async function select(name, ch, fromClick) {
     const r = await api(`/api/devices/${encodeURIComponent(name)}/open`, {});
     if (FRAMES[name] !== f) return;                                       // 期间被移除（权限收回 / 重新进入）
     const want = SEL && SEL.dev === name ? SEL.ch : (ch || MAIN);           // 按换票据期间最新的选中项深链
-    f.src = r.url + (r.url.includes('?') ? '&' : '?') + 'embed=1' + '#/chat/' + encodeURIComponent(want);   // embed=1：设备页隐藏自己的侧栏（#47）
+    f.src = r.url + (r.url.includes('?') ? '&' : '?') + 'embed=1' + '#/chat/' + encodeURIComponent(want) + (focus ? '/' + focus : '');   // embed=1：设备页隐藏自己的侧栏（#47）
     f.dataset.ready = '1';
     f.hidden = !(SEL && SEL.dev === name);
   } catch (e) {
@@ -951,11 +1169,71 @@ async function boot() {
   catch (e) { return location.replace('/'); }
   $('#who').textContent = `${ME.username} · ${ROLE[ME.role] || ME.role}`;
   loadUserPrefs();
+  await loadOrder();
   await refresh();
   if (SEL && !DEVS.find(d => d.name === SEL.dev)) SEL = null;
   if (!SEL) { const d = mashuDev() || DEVS.find(x => x.status === 'ok') || DEVS[0]; if (d) SEL = {dev: d.name, ch: MAIN}; }   // 默认打开麻薯
   if (SEL) select(SEL.dev, SEL.ch);
   else note('<div class="card"><p class="mute">左侧选一个 bot 开始。</p></div>');
+}
+
+// 拖拽排序（#63）：HTML5 拖放。组内拖 bot、拖设备组；bot 不能拖进别的设备组。搜索 / 筛选时没有 draggable 属性，手机（触屏）不触发 dragstart，也就不提供
+function dragTarget(ev) {
+  if (!DRAG) return null;
+  const sel = DRAG.kind === 'bot' ? '.bot-card[data-dkind="bot"]' : '.dev-grp[data-dkind="grp"]';
+  const t = ev.target instanceof Element ? ev.target.closest(sel) : null;
+  if (!t || t === DRAG.el || (DRAG.kind === 'bot' && t.dataset.dev !== DRAG.dev)) return null;
+  const r = t.getBoundingClientRect();
+  return {el: t, after: ev.clientY > r.top + r.height / 2};
+}
+function clearDrop() { document.querySelectorAll('.drop-before,.drop-after').forEach(e => e.classList.remove('drop-before', 'drop-after')); }
+// 纯函数：cur = 画面上的顺序，把 dragged 挪到 target 前 / 后；画面上没有的旧条目 old 接在后面，不丢
+function moveOrder(cur, dragged, target, after, old) {
+  const out = cur.filter(x => x !== dragged), at = out.indexOf(target);
+  if (at < 0 || !cur.includes(dragged)) return null;
+  out.splice(at + (after ? 1 : 0), 0, dragged);
+  return out.concat((old || []).filter(x => !out.includes(x)));
+}
+function dropOrder(kind, dev, dragged, target, after) {
+  const sel = kind === 'bot' ? '.bot-card[data-dkind="bot"]' : '.dev-grp[data-dkind="grp"]';
+  const att = kind === 'bot' ? 'bch' : 'gdev';
+  const cur = [...document.querySelectorAll(sel)].filter(e => kind === 'grp' || e.dataset.dev === dev).map(e => e.dataset[att]);
+  return moveOrder(cur, dragged, target, after, kind === 'bot' ? ORDER.bots[dev] : ORDER.devices);
+}
+function initDrag(tree) {
+  tree.addEventListener('dragstart', ev => {
+    const h = ev.target instanceof Element ? ev.target.closest('[draggable="true"]') : null;       // 只有 bot 头和组标题能起手，worker 行、主脑行不算
+    const el = h && h.closest('[data-dkind]');
+    if (!el) return;
+    const bot = el.dataset.dkind === 'bot';
+    DRAG = {kind: el.dataset.dkind, el, dev: bot ? el.dataset.dev : '', id: bot ? el.dataset.bch : el.dataset.gdev};
+    ev.dataTransfer.effectAllowed = 'move';
+    try { ev.dataTransfer.setData('text/plain', DRAG.id); } catch (e) {}
+    ev.stopPropagation();
+    setTimeout(() => el.classList.add('dragging'), 0);
+  });
+  tree.addEventListener('dragover', ev => {
+    const t = dragTarget(ev);
+    clearDrop();
+    if (!t) return;
+    ev.preventDefault(); ev.dataTransfer.dropEffect = 'move';
+    t.el.classList.add(t.after ? 'drop-after' : 'drop-before');
+  });
+  tree.addEventListener('drop', ev => {
+    const t = dragTarget(ev);
+    if (!t) return;
+    ev.preventDefault();
+    const kind = DRAG.kind, dev = DRAG.dev;
+    const next = dropOrder(kind, dev, DRAG.id, kind === 'bot' ? t.el.dataset.bch : t.el.dataset.gdev, t.after);
+    if (!next) return;
+    if (kind === 'bot') ORDER.bots[dev] = next; else ORDER.devices = next;
+    saveOrder();
+  });
+  tree.addEventListener('dragend', () => {
+    clearDrop(); document.querySelectorAll('.dragging').forEach(e => e.classList.remove('dragging'));
+    DRAG = null;
+    $('#list')._html = null; renderTree();            // 顺序变了（或拖动中有刷新）：重画一次
+  });
 }
 
 function setFilter(f) { FILTER = !f || f === 'all' || FILTER === f ? null : f; store('mg_filter', FILTER); renderTree(); }
@@ -969,7 +1247,15 @@ document.addEventListener('DOMContentLoaded', () => {
     const df = ev.target.closest('[data-dfilter]');
     if (df) return setDevF(df.dataset.dfilter);
     if (ev.target.closest('[data-mashu-pick]')) return;               // 麻薯卡上的设备下拉：只换设备，不当成点卡片
-    if (ev.target.closest('[data-addbot]')) { ev.stopPropagation(); return toast(ADD_BOT_TIP); }
+    const ab = ev.target.closest('[data-addbot]');
+    if (ab) {            // 「+ 添加 bot」：打开那台设备的麻薯网页，直接弹出添加框（新建 bot 只有用户本人在麻薯网页上做）
+      ev.stopPropagation();
+      const [dn, pid] = String(ab.dataset.addbot || '').split('|');
+      const dv = DEVS.find(x => x.name === dn), pr = dv && (dv.projects || []).find(x => x.id === pid);
+      if (!dv || !pr) return toast(ADD_BOT_TIP);
+      if (dv.perm === 'read') return toast('这台设备是只读分享的，不能添加 bot');
+      return select(dn, defBotOf(pr).channel, true, 'addbot');
+    }
     if (ev.target.closest('[data-ws-sec]')) { WS_OPEN = !WS_OPEN; store(ukey('mg_ws_open'), WS_OPEN); return renderTree(); }
     if (ev.target.closest('.side-done > summary')) {
       const k = ev.target.closest('.side-done').dataset.done;
@@ -977,13 +1263,19 @@ document.addEventListener('DOMContentLoaded', () => {
         if (el && el.open) OPEN_DONE.add(k); else OPEN_DONE.delete(k); $('#list')._html = null; }, 0);
       return;
     }
+    const bh = ev.target.closest('[data-bhide]');
+    if (bh) { ev.stopPropagation(); return toggleHidden(bh.dataset.bdev, bh.dataset.bch2); }
+    if (ev.target.closest('[data-hid-sec]')) { HID_OPEN = !HID_OPEN; store(ukey('mg_hid_open'), HID_OPEN); return renderTree(); }
     const pj = ev.target.closest('[data-pj]');
-    if (pj) { ev.stopPropagation(); const k = pj.dataset.pj; CLOSED_PJ.has(k) ? CLOSED_PJ.delete(k) : CLOSED_PJ.add(k); saveSets(); renderTree(); return; }
+    if (pj) { ev.stopPropagation(); const k = pj.dataset.pj; OPEN_PJ.has(k) ? OPEN_PJ.delete(k) : OPEN_PJ.add(k); saveSets(); renderTree(); return; }
+    const gt = ev.target.closest('[data-gtoggle]');
+    if (gt) { const k = gt.dataset.gtoggle; GRP_CLOSED.has(k) ? GRP_CLOSED.delete(k) : GRP_CLOSED.add(k); saveSets(); return renderTree(); }
     const it = ev.target.closest('[data-ch]');
     if (it) return select(it.dataset.dev, it.dataset.ch, true);
     const w = ev.target.closest('[data-ws]');
     if (w) { const k = w.dataset.ws; WS_ITEMS.has(k) ? WS_ITEMS.delete(k) : WS_ITEMS.add(k); saveSets(); renderTree(); }
   });
+  initDrag($('#tree'));
   $('#tree').addEventListener('change', ev => { const pk = ev.target.closest('[data-mashu-pick]'); if (pk) setMashu(pk.value); });
   $('#q').addEventListener('input', ev => { Q = ev.target.value; renderTree(); });
   $('#fsel').addEventListener('change', ev => { FILTER = ev.target.value === 'all' ? null : ev.target.value; store('mg_filter', FILTER); renderTree(); });
@@ -1000,6 +1292,29 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   boot();
 });
+
+// 统一界面的使用埋点（#56）：只记「哪类操作发生了」，不带账号、搜索词、设备名，攒着每 30 秒或离开页面时发一次，发不出去就丢
+document.addEventListener('DOMContentLoaded', () => {
+  const q = [];
+  const clean = t => String(t || '').replace(/[^A-Za-z0-9_:./-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  const add = (type, name) => { name = clean(name); if (name && q.length < 100) q.push({ type, name }); };
+  const flush = () => {
+    if (!q.length) return;
+    const events = q.splice(0, 20);
+    try { fetch('/auth/ui-events', { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ events }) }).catch(() => {}); } catch (e) {}
+  };
+  document.addEventListener('click', ev => {
+    const el = ev.target instanceof Element ? ev.target.closest('[data-sfilter],[data-dfilter],[data-ch],[data-pj],[data-ws-sec],[data-addbot],header button,header a') : null;
+    if (!el) return;
+    const k = ['sfilter', 'dfilter', 'ch', 'pj', 'ws-sec', 'addbot'].find(x => el.hasAttribute('data-' + x));
+    add('click', 'portal:' + (k ? (k === 'sfilter' ? k + '=' + clean(el.getAttribute('data-sfilter')) : k) : (el.id || el.tagName.toLowerCase())));
+  }, true);
+  window.addEventListener('error', ev => add('error', 'portal-js:' + String(ev.filename || '').split('/').pop().split('?')[0] + ':' + (ev.lineno || 0)));
+  setInterval(flush, 30000);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
+  window.addEventListener('pagehide', flush);
+});
 """
 
 APP_PAGE = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
@@ -1013,7 +1328,7 @@ APP_PAGE = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <select id="dsel" aria-label="按设备筛选"></select><select id="fsel" aria-label="按状态筛选"></select></div>
 <div class="dev-board" id="devboard" role="group" aria-label="按设备筛选"></div>
 <div class="status-board" id="board" role="group" aria-label="worker 状态筛选"></div></div>
-<div id="list"><div class="empty">加载中…</div></div></nav><div id="scrim"></div><section id="stage"></section></div>
+<div id="list"><div class="empty">加载中…</div></div><div class="gs-quota" id="quota" hidden></div></nav><div id="scrim"></div><section id="stage"></section></div>
 <div id="toast" hidden style="position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:#1f2328;color:#fff;
 padding:10px 16px;border-radius:8px;font-size:14px;max-width:90vw;z-index:9"></div>
 <script>{APP_SCRIPT}</script></body></html>"""

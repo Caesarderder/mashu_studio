@@ -4,7 +4,7 @@ km_type: reference
 domain: mashu
 status: active
 owner: mashu
-last_verified: 2026-11-30
+last_verified: 2026-12-12
 source_of_truth:
   - mashu/studio.py
   - mashu/server.py
@@ -35,9 +35,11 @@ related:
 | --- | --- |
 | `mashu me [--json]` | 我是谁：角色、项目、功能、可发送对象地址与手头待办计数 |
 | `mashu inbox [--all] [--json]` | 收件箱：发给我的待处理、已过时（标建议 `close`）与用户挂久提醒；纯通报类（`fyi`/`done`）看过自动结案 |
-| `mashu send <对象> "…"\|- [--type ask\|approve\|fyi\|done\|blocked\|handoff] [--options "A\|B" --recommend A --why "…"] [--gate …] [--re <id>] [--supersedes <id>] [--key <去重键>] [--release-sha <sha>]` | 按地址发消息：`user`、`boss`、`lead`、`up`、`#N`、`<项目>`、`<项目>#N`、`@crew`。`--supersedes` 和同功能新建同类卡会自动把旧卡标为「已被 #N 取代」并结案；`--key` 重试去重；`--release-sha` 为子脑发给主脑的麻薯发布请求登记目标提交（该提交上线后自动结案）；权限由调度器按层级校验 |
+| `mashu send <对象> "…"\|- [--type ask\|approve\|fyi\|done\|blocked\|handoff] [--options "A\|B" --recommend A --why "…"] [--gate …] [--re <id>] [--supersedes <id>] [--key <去重键>] [--release-sha <sha>]` | 按地址发消息：`user`、`boss`、`lead`、`up`、`#N`、`<项目>`、`<项目>#N`、`@crew`、`bot:<名>` / `bot:<项目>/<名>`（#58，同项目的 bot：子脑之间互发；执行者只能发给自己所属的 bot，等同 `up`）。`--supersedes` 和同功能新建同类卡会自动把旧卡标为「已被 #N 取代」并结案；`--key` 重试去重；`--release-sha` 为子脑发给主脑的麻薯发布请求登记目标提交（该提交上线后自动结案）；权限由调度器按层级校验 |
 | `mashu reply <id> [--choice A] ["补充"\|-] [--note "备注"\|-]` | 回答 / 批复上报；用选项编号（`A`/`B`/`1`/`2`）精准匹配选项，可另附补充说明。`--note` 只给开工卡用：批准时随开工提示交给执行者（≤500 字，空备注照常批准） |
-| `mashu send dev:<设备>/<boss\|项目>[#N] "…" [--type ask\|fyi\|handoff\|done\|blocked]` | 跨设备 / 跨账号发消息（#50，经麻薯网关邮箱）：`boss` = 那台设备的主脑，`<项目>` = 那台设备上这个项目的子脑（bot），`<项目>#N` = 那里的执行者。能发的设备 = 自己的 + 别人分享来的（只读分享只能发 `ask`）；`approve` 不能跨设备。发出后先进本机发件箱，connector 交给网关；对方离线时网关排队，24 小时没取走会回你「已过期，对方没收到」。`dev:<设备>/<项目>/<bot>` 是第 2 期地址，本期会报错 |
+| `mashu send dev:<设备>/<boss\|项目>[#N] "…" [--type ask\|fyi\|handoff\|done\|blocked]` | 跨设备 / 跨账号发消息（#50，经麻薯网关邮箱）：`boss` = 那台设备的主脑，`<项目>` = 那台设备上这个项目的子脑（bot），`<项目>#N` = 那里的执行者。能发的设备 = 自己的 + 别人分享来的（只读分享只能发 `ask`）；`approve` 不能跨设备。发出后先进本机发件箱，connector 交给网关；对方离线时网关排队，24 小时没取走会回你「已过期，对方没收到」。`dev:<设备>/<项目>/<bot>`（#58）发给那台设备上这个工作区里某个 bot（写 bot id 或 ascii 名字；设备上没有这个 bot 时落给默认 bot 并注明） |
+| `mashu bot list\|show\|propose …` | 工作区 bot（#58）：`list [--film F]` 列出本项目的 bot（默认 bot、地址、功能数、会话状态）；`show <名>`；`propose <名> --scope "负责范围" --dirs a,b --purpose "一句话用途" --why "…"` 给用户发一张提议卡（agent 只能提议，用户批准也不会自动建，要用户自己在网页「+ 添加 bot」或终端新建）。新建、改名、改范围、设默认、删除（`add\|rename\|edit\|set-default\|remove`，`migrate [--dry-run]` 给每个项目补默认 bot）**只有用户本人在终端或网页上能用**，受管会话里一律 `permission_denied`。删除：项目至少留一个 bot；删默认 bot 要同时 `--new-default <名>`；它名下的功能和待处理上报转给 `--to <名>`（缺省转给默认 bot），会话收工、人格记忆文件保留 |
+| `mashu worker transfer #N --to bot:<名> "交接说明" [--film F]` | worker 转交（#64）：同一个 worker、同一个会话接着干，从现在的 bot 转给**同项目**的另一个 bot。用户本人（终端 / 网页）、主脑、**worker 现在所属的 bot** 能转；worker 自己转、别的 bot 转不属于自己的 worker、转给不存在 / 已删除 / 别的项目（含 `dev:`）的 bot、转给自己现在的 bot 都被拒（写清原因）。效果：`sequences.bot` 改成新 bot；这个 worker 名下未结的上报（请示、开工卡）和还没投递的上报消息一起转给新 bot；写 `worker_transfers` 流转记录；新 bot 收到「[承接]」消息（编号、标题、当前阶段、最近进展、交接说明，会话没起来就拉起）；原 bot 会话在线才收到通报（它自己转的、或已休息的只在对话里留一行，不为通报拉起会话）；worker 在跑就插话「你现在归 X 管，之后 send up 发给它」，不在跑只留一行，下次启动系统提示里有「你现在归 bot「X」管」。不打断 worker、不改阶段，接下来的安排由新 bot 用 `mashu send #N` 做 |
 | `mashu devices [--json] [--cached]` | 列出能发的设备（本机 / 我的 / 分享来的 + 权限）、在线状态、排队条数和每台设备的 `dev:` 地址 |
 | `mashu reply x<编号> "…"` | 回一条跨设备消息：自动沿原路发回发件会话，不用写设备名；执行者也能用。落成上报卡的跨设备消息直接 `mashu reply <卡号>` 也会回信 |
 | `mashu forward <id> <user\|up\|boss> "一句意见" [--recommend A --why "…"] [--confirm]` | 转交上报（原 `pass`）；审批卡转交用户需确认信封 `--confirm` |
@@ -61,6 +63,7 @@ related:
 | `mashu context [项目] [--role crew\|producer\|assistant] [--days 7] [--brief] [--no-hooks] [--json]` | 上下文预算（#52，只读）：用各项目各角色最近的会话算出实际系统提示，按来源拆分字数和估算 token（CLI 路径说明、角色模板、主人格、子脑职责、守则、项目人格 soul、记忆索引、管理准则、工作流 / 适配器段、项目规则、法典、当前并行功能），各段拼起来与 `system_prompt()` 逐字一致；附近 N 天 hook 注入（从 Claude 会话记录的 hook_success 附件统计每轮平均 / 最大、启动注入平均）和平台自动加载的 CLAUDE.md / AGENTS.md（另算）。预算在主配置 `context_budget`（默认常驻 ≤8000 token、soul 正文 ≤40 行、记忆「已验证经验」≤80 条、法典 ≤120 行、守则顶格条目 ≤50 条），超标标红并写原因和文件路径；只报告，不自动删改。token 估算：中日韩字符和全角标点 1 字 1 token，其余 4 字符 1 token（偏保守的下限）。每日自迭代报告带「上下文预算」一节；`.mashu/check.sh` 改到提示词 / 记忆 / 法典 / 规则时跑 `python3 mashu/context_budget.py`，超标只警告 |
 | `mashu invariants [--root <目录>] [--json]` | 核对 `.mashu/invariants.json` 登记的不可回退的用户决定（每条 id、来源、说明、file、contains / not_contains / match / not_match）；有违反返回非 0（`code=invariant_violated`）。合并上游后先跑它再发布；发布门禁换版本时按目标提交自动核对（不看检查开关），`tests/test_invariants.py` 让 `check.sh` 也覆盖 |
 | `bin/mashu-dev <命令>` | 开发入口：固定跑工作区代码（设 `MASHU_DEV=1` 绕过 `state/runtime/` 快照）；手测须配合独立临时 `MASHU_HOME` |
+| `bin/mashu-dev push [--dry-run] [--install-hook]` | 发布后把**线上版本**推到 origin/main（#60 A / 自迭代 #128），固定执行 `git push origin <线上 sha>:refs/heads/main`，不要手写 `git push origin main`。推前核对：线上 sha（`state/runtime` 快照 HEAD，没有快照用 `runtime.json`）等于本机 `/api/state` 的 `runtime.sha`，且是 origin/main 的快进后代（先 fetch）；任一不满足拒绝并记 `push-guard/warn`。同时装 `.git/hooks/pre-push`（服务启动时也会装）：推到 `refs/heads/main` 的 sha 必须等于线上 sha，推分支不受影响；原有的 pre-push 改名 `pre-push.mashu-chained` 链式调用 |
 
 ### 兼容别名（旧通信命令全部保留）
 
@@ -84,7 +87,7 @@ related:
 | `mashu preset list [--json]` | 只读列出模型池预设（id、名字、CLI、模型、思考、账号、备选、哪些角色默认在用）；增删改在网页「模型池」页做 |
 | `mashu config export --out <文件> [--with-secrets]` / `import <文件> [--dry-run] [--yes]` / `migrate` | 主配置文件（`state/studio.json`）导出、差异预览导入与迁移；`--with-secrets` 交互输口令加密，默认省略密钥。详见 [平台说明](platforms.md) |
 | `mashu playbook list / show / check / commit / apply / restore` | 工作流管理；目标写 `film:<项目>`（项目默认工作流）、`template:<项目>/<id>`（项目专用模板，在 `<工程>/.mashu/playbooks/`）或 `template:<id>`（麻薯通用模板）。见 [项目资料制作规范](../workflows/project-assets.md) |
-| `mashu retro [项目]` / `mashu digest` / `mashu self-iterate …` | 复盘数据 / 简报数据 / 每日自迭代（`effects` 看采纳后的效果，`adopt/cover --signal` 写生效信号，SQL 信号支持 `{{default_session_budget}}` 动态阈值，`supersede <旧编号…> --by <新编号>` 关联被接替条目从接替条目落实时间起算）；**闭环（#55）**：`adopt` 必须带 `--feature "#N"` 或 `--commit <sha>`（调度器 / 规则类落实时还要 `--guard <守护文件>`，`guard-check <编号> [--red-at <修复提交>]` 验证守护在修复前会失败）；`link <编号> --feature/--commit/--guard/--guard-note/--scope/--route` 补挂号；`route <编号> --route 主脑\|用户` 改分流；`sync` 判落实；`weekly [--dry-run]` 周卡；`overturn <编号>` 推翻主脑的决定；`migrate-recur [--apply]` 把「复发：」链并回原条目；`ledger` 规则台账；`regress [场景] [--times 3]` 回归场景 pass^3；`rule add\|edit\|archive --file 守则.md …` 只能一行一行改规则；`list --scope/--stage/--route` 筛选） |
+| `mashu retro [项目]` / `mashu digest` / `mashu self-iterate …` | 复盘数据 / 简报数据 / 每日自迭代（`propose --scope … --title … --evidence … --change … [--signal …]` 是 bot 提建议（#56），每个 scope 每天最多 3 条，条目 `source=bot:<scope>`；`effects` 看采纳后的效果，`adopt/cover --signal` 写生效信号，SQL 信号支持 `{{default_session_budget}}` 动态阈值，`supersede <旧编号…> --by <新编号>` 关联被接替条目从接替条目落实时间起算）；**闭环（#55）**：`adopt` 必须带 `--feature "#N"` 或 `--commit <sha>`（调度器 / 规则类落实时还要 `--guard <守护文件>`，`guard-check <编号> [--red-at <修复提交>]` 验证守护在修复前会失败）；`link <编号> --feature/--commit/--guard/--guard-note/--scope/--route` 补挂号（#60 E：`--commit <项目>:<sha>`、`--guard <项目>:<路径>` 挂别的项目的提交和守护，项目按 `mashu status` 的项目 key 解析，`_`/`-` 互换和仓库目录名也认；落实和守护核对到那个项目的仓库里查；不带前缀仍是麻薯仓库）；`route <编号> --route 主脑\|用户` 改分流；`sync` 判落实；`weekly [--dry-run]` 周卡；`overturn <编号>` 推翻主脑的决定；`migrate-recur [--apply]` 把「复发：」链并回原条目；`ledger` 规则台账；`regress [场景] [--times 3]` 回归场景 pass^3；`rule add\|edit\|archive --file 守则.md …` 只能一行一行改规则；`list --scope/--stage/--route` 筛选） |
 
 ## 子脑
 
@@ -113,6 +116,28 @@ related:
 见 [功能状态文件](../workflows/feature-state.md)（feature / ac / claim）。
 
 功能 worktree（见 [项目资料制作规范](../workflows/project-assets.md)「功能 worktree」）：子脑决定隔离的功能，执行者在独立 worktree 里做。`mashu worktree status` 查看自己的 worktree（分支、比 main 多 / 落后几个提交、未提交文件）；功能完成时 `mashu finish` 会自动合回，失败时按提示处理后再 finish。执行者不能自己开关，需要隔离就 `mashu send up` 说明理由。
+
+main 冻结开关（#60 D）：`mashu worktree freeze on --reason "…" [--allow <功能编号…>] [--project <项目>]` / `freeze off` / `freeze status`。只有子脑、主脑和终端里的用户能开关（执行者调用被拒，status 可看）；状态存在 `state/freeze/<项目>.json`（开启人、原因、时间、白名单），法典顶部的冻结行由开关自动生成（不写回 codex.md）。冻结时所有标完成即合回的路径（`feature set 已完成`、`finish`、适配器 done、自动收工）只标完成、不合回：worktree 记 `frozen_pending`，状态显示「已完成·等解冻合回」，子脑收一条提示（同一功能一次），不算合回失败；白名单里的功能照常合回；`mashu worktree land` 冻结时拒绝（`code=frozen`），子脑 / 主脑带 `--force-frozen --reason "…"` 才合并记 `freeze-force-land` 事件。`freeze off` 列出等合回的功能（按完成先后）并给子脑一张清单，不自动批量合。
+
+收工保护（#60 C）：功能已完成的执行者在跑测试或在全机测试锁上排队（`mashu/testlock.py` 排队登记 `<锁>.queue/<pid>.json` 和持有者文件，按 `MASHU_SESSION` 或 worktree 目录认会话；持有者要真拿着锁才算），或它的 worktree 有未提交改动时（在主检出里做的功能不查，分不清是谁的改动），调度器不收工（`linger-hold` 事件）；有未提交改动的给执行者频道和子脑各发一条提示（同一功能一次）。最多扣 2 小时，到点照常收工并给子脑发卡（`linger-hold-expire`）。
+
+## 工作区 bot（#58）
+
+- 层级：麻薯 → bot → worker。**bot** 是用户在工作区里自己建的长期角色（如「自迭代 bot」「网站 bot」），有名字、负责范围（目录 + 文字）、一句话用途、自己的人格和记忆、自己的对话，日常主要和它聊天；**worker** 是 bot 派出去干活的会话（原来的执行者），每个 worker 挂在一个 bot 名下。每个工作区原来的子脑自动成为它的**默认 bot**（名字「<工作区名> 默认 bot」，可改名、改范围、删除）。
+- 数据：`bots(film_id, id, name, scope_dirs, scope_text, purpose, is_default, created_by, created_at)`；`cameras.bot`（空 = `main`，即迁移出来的默认 bot）、`sequences.bot` 和 `reports.bot`（空 = 项目当前的默认 bot）。迁移是惰性的、可重复执行：每个项目没有 bot 时建一个 `main`，`mashu bot migrate --dry-run` 预览。
+- 一个 bot 一个会话：`main` 沿用老频道 `<项目>`、老目标 `producer:<项目>`、人格记忆目录 `docs/brain/`（没有知识地图是 `.mashu/brain/`）、交接 `docs/handoff.md`；其他 bot 用频道 `<项目>@<id>`、目标 `producer:<项目>@<id>`、人格记忆 `brain/bots/<id>/`、交接 `<资料目录>/bots/<id>/handoff.md`。项目只有一个 bot 时，提示词、频道、命令输出都和以前一样；有多个 bot 时，每个 bot 的系统提示多一段「你是 bot「X」，负责…，范围外的事交给对应的 bot」和 bot 名册。
+- 归属：bot 开的功能（`new-feature`，可 `--bot <名>` 指定）挂在它名下；执行者的 `up` / 完成通报 / 请示 / 开工批复回到所属 bot，不去默认 bot；`mashu inbox` / `reports` 只看自己 bot 的；别的 bot 的上报 `reply` 会被拒（`wrong_bot`）。bot 发的卡出现在它自己的对话里。
+- 只写项目名的地址：发信（`mashu send <项目>`、`schedule --to <项目>`）= 默认 bot；落库的老频道 / 老目标 `<项目>`、`producer:<项目>` = `main`（`main` 被删了才归默认 bot）。要点名 `main` 写 `<项目>@main`：`main` 的每日复盘定时任务就是 `<项目>@main`，换默认 bot 时老的会被自动钉成 `@main`。
+- 防绕过：新建 / 改动 / 删除 bot 的命令除了「受管会话里一律拒绝」，还会查进程链：从 agent 会话里 `env -u MASHU_SESSION …` 也算（`agent_depth()>0` 拒绝）；网页接口 `/api/bots` 按连接查请求方进程，上面有 agent CLI 的改动请求一律拒绝（读不拦；查不到进程时不拦）。
+- 删 bot 的清理：它的每日复盘定时任务和「已建过复盘」标记一起删；同名重建拿**新 id**（用过的 id 记在 meta `bot-ids:<项目>` 里不再复用），不会接上旧的人格 / 交接 / 对话（旧文件留在磁盘上）；指向已删 bot 的上报（比如跨设备回信）落给默认 bot。
+- 席位：每个 bot 会话占一个「子脑」席位（`producer_desks`，默认 3，不改），空闲到点收工，有消息再拉起；删掉 bot 时它的会话收工、未投递的消息改投给接手的 bot。
+- 网页：左侧项目卡下先列 bot（默认 bot 标「默认」），每个 bot 下面是它的 worker；项目头「+ bot」弹框填名字、负责什么、一句话用途（负责目录不在网页上填，`mashu bot add --dirs` 仍可写，只当提示词里的一句说明）；bot 对话头部「bot 设置」可改名 / 改范围 / 设默认 / 删除（二次确认，要选名下功能转给谁）。接口 `POST /api/bots`（`action=list|add|edit|set-default|remove`）只给网页用户本人。
+- 人格与记忆（#61）：「bot 设置」弹窗另有「人格」「记忆」两页，查看、编辑、保存这个 bot 的 `soul.md`、`memory.md`、`memory/<主题>.md`（可新建主题）。接口 `GET /api/bot-memory?film=&bot=[&file=]`（不带 file 列文件和索引条数，带 file 读内容和版本）、`POST /api/bot-memory`（`film, bot, file, text, base[, create]`）。只认这三类文件（拒绝 `..`、子目录、符号链接逃逸）；保存带读取时的版本，文件期间被终端或 agent 改过回 409 不覆盖；写只给网页用户本人（请求方进程上有 agent CLI 回 403），每次写记审计 `bot-memory-edit`。读写都不占全局锁。
+- 按频道补拉（#62）：`GET /api/messages?ch=<频道>[&before=<id>][&limit=]` 返回该频道 id < before 的最近 N 条（默认 200、上限 500，id 升序）加 `more`（是否还有更早的）；`tail`、`after` 不变。首屏只拉全局最近 3000 条，网页打开会话时本地不够一页就用它补拉，会话顶部「加载更早」继续往前翻；补拉来的老消息不算未读、不进网页缓存。messages 表有 `(channel, id)` 索引。
+- worker 转交（#64）：数据 `worker_transfers(id, film_id, seq_key, ts, from_bot, from_name, to_bot, to_name, by, note)`（旧的在前，`CREATE IF NOT EXISTS` 迁移，没转过就没有记录，没用过转交的项目行为不变）；`/api/state` 每个 worker 带 `transfers`（最近 8 条）。接口 `POST /api/worker-transfer`（`film`、`seq`、`to`、`note`）只给网页用户本人，agent 会话来的请求按请求方进程拒绝（bot 用 CLI）。网页：worker 对话头部「转交给…」（项目有多个 bot 时才出现）弹框选同项目的其他 bot + 一行交接说明；转过的 worker 在侧栏行和对话头部显示「Builda_QA → PM」，悬停看完整记录；对话里留一条系统消息。不做跨工作区转交：需要别的项目接手，由那边的 bot 新开 worker 并引用原编号。
+- 网关：设备摘要的每个项目带 `bots`（id、名字、默认、状态、待处理、状态说明、频道），worker 带 `bot`；侧栏 Bots 段每个 bot 一张卡，工作区段「+ 添加 bot」跳到那台设备的麻薯网页并弹出添加框（只读分享的设备不能）。
+- 网关侧栏（#63）：Bots 段按设备分组（组标题 = 设备名 + bot 数 + 在线状态，可折叠）；组内 bot、设备组都能拖动排序（bot 不能拖进别的设备组；搜索 / 筛选时和手机触屏上不提供拖拽）。顺序按账号存在网关：`GET /api/my/sidebar-order` → `{devices:[设备名…], bots:{设备名:[bot 频道…]}}`，`POST` 同结构整份覆盖（要登录、只读写自己账号的，设备名 ≤64 字、每组 ≤500 项，坏数据 400；表 `sidebar_order`，删账号时一并删）。没排过的按默认（在线在前、待处理在前），新 bot / 新设备排末尾。**#65 隐藏**：每张 bot 卡有「隐藏」小按钮（悬停出现，触屏常显），藏起来的 bot 收进 Bots 段底部默认收起的「已隐藏（N）」栏（N=0 不显示；展开后按设备列出，每张卡有「显示」，不参与拖拽，取消隐藏回到原顺序位置，顺序里没有就在组尾），栏标题带「k 件待处理」；设备组标题数写「可见/总数」。搜索 / 筛选（含「需要我」）时被藏的 bot 照常列出并标「已隐藏」，所以待处理不会漏。存储：同一个接口加字段 `hidden:{设备名:[bot 频道…]}`，**`POST` 改为按字段合并**——请求里带了 `devices` / `bots` / `hidden` 哪个就只覆盖哪个，没带的保持原样（只改排序不清隐藏，只改隐藏不清排序；老客户端整份 POST 排序也不会清掉隐藏）；`GET` 总返回三个字段。本机麻薯网页侧栏不做隐藏。点 bot 卡只打开对话；只有点左边的小三角、或跳到某个 worker 时它所属的 bot 才展开，默认全部收起（展开记在本浏览器 `mg_tree_pj_open`）。麻薯本机网页侧栏本来就只有小三角展开，没动。
+- 网关侧栏会话占比与左下角额度（#66）：`/api/overview` 的设备摘要新增只读字段（都在 `summarize_state` 白名单里，设备 `/api/state` 本来就有这些数，没加设备侧计算）：主脑 `assistant.ctx`、每个 bot 的 `bots[].ctx`（旧设备没有 bots 时是项目的 `ctx`）、每个 worker 的 `sessions[].ctx` = 会话**在跑**时的上下文占用 0–100 整数（没在跑 / 没数据时字段不出现；侧栏显示小号百分比，≥60% 黄、≥75% 红）；设备级 `quota` = `{items:[{cli, label, h5:{used, resets_at}, wk:{used, resets_at}}…, {cli:'opencode', cost_today, cost_week}], at}`，只含 CLI 名、账号显示名（含 `@` 的邮箱样标签换成「账号 N」，停用 / 按量的号不列）、5 小时和周的已用百分比、刷新时间（秒级时间戳），不含邮箱、令牌、key、套餐。设备离线 / 取数失败时网关在内存里保留最后一次 `quota`，并带 `quota_seen_at`（秒级时间戳），左下角显示「最后数据 N 分钟前」。左下角只显示当前所选设备（没选时用设备筛选 / 麻薯所在设备）的额度，切设备跟着变；网关重启后离线设备的最后数据清空。本机麻薯网页（也是网关内嵌的那页）：对话头部只留名字 + 状态小圆点（悬停是状态文字），「对话 / 工作流」切换、会话诊断、休息、bot 设置等进右侧 ⌄ 菜单，头部下面新增常驻模型条（预设 / CLI / 模型 / 思考 / 速度等直接改，走原来的 `pref` 接口，右侧是上下文进度条，没在跑显示「—」）。
 
 ## 跨设备通信（#50 第 1 期）
 

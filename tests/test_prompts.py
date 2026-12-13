@@ -1,7 +1,8 @@
-"""测试 #43 提示词压缩版断言（#2114 选 A：保留压缩版 68a01c6，预算 6920 不动）。
+"""提示词规则钉子：必须按原文守住的提示词规则集中在这里（#59 规定：测措辞的断言只放这一处，其余测试断言状态和数据）。
 
-压缩版改了措辞、合并了界面截图规则；这里把压缩后仍然要守住的规则钉住，防止以后改提示词时悄悄丢掉。
-只新增本功能自己的断言，不改别的功能的用例（#27 的 6920 总字数上限仍在 test_parallel_worktree_collab 里）。
+- 原 test_prompt_compression_43：#43 提示词压缩版断言（#2114 选 A：保留压缩版 68a01c6）。压缩版改了措辞、合并了界面截图规则；
+  这里把压缩后仍然要守住的规则钉住，防止以后改提示词时悄悄丢掉（#27 的 6920 总字数上限在 test_parallel_worktree_collab 里）。
+- 原 test_selfiter_1130_fixes.TestPromptRules1130：#76/#84/#85 提示词规则落位。
 """
 
 import unittest
@@ -80,6 +81,24 @@ class CompressedPromptPinsTest(unittest.TestCase):
     def test_three_compressed_prompts_stay_within_budget(self):
         total = sum(len(_read(n)) for n in ('crew.md', 'direct.md', 'producer.md'))
         self.assertLessEqual(total, 6920, f'三份压缩版提示词合计 {total} 字，超过 6920 预算')
+
+
+class TestPromptRules1130(unittest.TestCase):
+    """#76/#84/#85：提示词规则落位与角色手册不重复。"""
+
+    def test_prompts_contain_1130_rules(self):
+        crew = (PROMPTS / 'crew.md').read_text()
+        prod = (PROMPTS / 'producer.md').read_text()
+        self.assertIn('提结单前清掉本单未决请求并核对服务上线表', crew)
+        self.assertIn('同一单被打回两次不提第三次', crew)
+        self.assertIn('「测试通过」「已合入」「已上线」', crew)
+        self.assertIn('下一步在已批范围内且无需审批或真人操作时直接做', crew)   # #43 压缩版提示词（#2114 A）
+        self.assertIn('下一步：…', crew)
+        self.assertIn('需要你：', crew)
+        self.assertIn('用户让依次推进时', prod)
+        self.assertIn('面向终端用户的游戏或产品', prod)
+        self.assertIn('目标受众、发布平台限制、联机与商业化形态', prod)   # #43 压缩版提示词（#2114 A）
+        self.assertIn('调研原型可先做但标明前提未定', prod)
 
 
 if __name__ == '__main__':

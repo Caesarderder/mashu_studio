@@ -4,12 +4,16 @@
 set -euo pipefail
 [ -x /opt/homebrew/bin/python3 ] && export PATH="/opt/homebrew/bin:$PATH"  # 需要 hashlib.scrypt（远程网关）
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# mashu-dev test [unittest 参数]：带全机锁 + nice 10 跑单测，排队时打印前面是谁在跑（不带参数 = discover -s tests）。
-# 直接敲 python3 -m unittest discover -s tests 也会在 tests/test_00_lock.py 里自己排队；这个入口更直接。
+# mashu-dev test [unittest 参数]：带全机锁 + nice 10 跑单测，排队时打印前面是谁在跑。
+# 不带参数 = 全量，和 check.sh 同一个并行调度器（#59：按测试类切块、最慢的先跑，打印总耗时，超 3 分钟 WARN）；
+# 带参数（例如 discover -s tests -p test_x.py）原样交给 unittest。
 if [[ "${1:-}" == test ]]; then
   shift
   cd "$DIR/.."
-  [[ $# -eq 0 ]] && set -- discover -s tests
+  if [[ $# -eq 0 ]]; then
+    export MASHU_NO_BG_REFRESH=1
+    exec python3 "$DIR/../mashu/testlock.py" --suite tests
+  fi
   exec python3 "$DIR/../mashu/testlock.py" -- python3 -m unittest "$@"
 fi
 ROOT="$(cd "$DIR/.." && pwd)"
@@ -20,4 +24,9 @@ export MASHU_DEV=1
 export MASHU_HOME="${MASHU_HOME:-$ROOT/state}"
 export MASHU_CONTENT="${MASHU_CONTENT:-$ROOT}"
 export MASHU_MEMORY="${MASHU_MEMORY:-$ROOT/docs/memory}"
+# mashu-dev push [--dry-run]：只把线上版本推到 origin/main（#60 A），顺带装 pre-push 钩子；不要手写 git push origin main。
+if [[ "${1:-}" == push ]]; then
+  shift
+  exec python3 "$ROOT/mashu/devpush.py" "$@"
+fi
 exec python3 "$ROOT/mashu/studio.py" "$@"

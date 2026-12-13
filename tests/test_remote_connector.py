@@ -66,10 +66,15 @@ class E2ETest(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_upstream_sees_local_host_and_no_gateway_cookie(self):
+        """经隧道的普通 GET：本机麻薯看到的 Host 是本机地址、拿不到网关 cookie；首页 HTML 原样透传。
+        #59：原 test_index_html_passthrough 同一条转发路径、同一种输入（GET），并入这里省一次网关 + 双 connector 搭建。"""
         st, js, _, _ = self.admin.req(f'studio.{BASE}', 'GET', '/api/state')
         self.assertEqual((st, js['device'], js['cookie']), (200, 'studio', None))
         method, path, headers = self.m1.requests[-1]
         self.assertEqual(headers['Host'], f'127.0.0.1:{self.m1.port}')
+        st, _, data, r = self.admin.req(f'studio.{BASE}', 'GET', '/')
+        self.assertEqual(st, 200)
+        self.assertIn(b'mashu studio', data)
 
     def test_post_and_large_bodies(self):
         payload = os.urandom(3 * 1024 * 1024)
@@ -80,11 +85,6 @@ class E2ETest(unittest.TestCase):
         st, _, data, r = self.admin.req(f'laptop.{BASE}', 'GET', '/big')
         self.assertEqual((st, len(data)), (200, 1024 * 1024))
         self.assertEqual(data, bytes(range(256)) * 4096)
-
-    def test_index_html_passthrough(self):
-        st, _, data, r = self.admin.req(f'studio.{BASE}', 'GET', '/')
-        self.assertEqual(st, 200)
-        self.assertIn(b'mashu studio', data)
 
     def test_sse_streams_live_and_cancels_upstream(self):
         r, conn = self.admin.req(f'studio.{BASE}', 'GET', '/api/events?token=x', raw=True)
@@ -139,9 +139,12 @@ class E2ETest(unittest.TestCase):
 
     def test_reregister_replaces_old_key(self):
         code = self.env.lt.call(self.env.store.new_device_code, self.d1['id'])
+        fails = lambda: self.env.lt.call(self.env.store.q, "SELECT id FROM audit WHERE action='device_connect_fail'")  # noqa: E731
+        n = len(fails())
         new_key = self.env.register(code)
         self.assertTrue(self.env.wait(lambda: not self.env.online(self.d1['id']), 5), '旧连接被顶掉')
-        time.sleep(1.5)
+        # 等旧 connector 拿旧密钥重连被拒一次（#59：原来固定 sleep 1.5 秒，不保证真的重试过）
+        self.assertTrue(self.env.wait(lambda: len(fails()) > n, 10), '旧 connector 没有重连')
         self.assertFalse(self.env.online(self.d1['id']), '旧密钥不能再连上')
         self.lt1.run(self.c1.stop(), 5)
         self.c1, self.lt1, _ = start_connector(self.env, new_key, self.m1, lt=self.lt1)
@@ -164,7 +167,7 @@ class E2ETest(unittest.TestCase):
 class HeartbeatTest(unittest.TestCase):
     def test_silent_device_marked_offline(self):
         """设备网络断了但没发 FIN（半开连接）：网关按心跳超时判离线。"""
-        env = GatewayEnv(device_timeout=1.5)
+        env = GatewayEnv(device_timeout=0.6)          # #59：心跳超时缩短（原 1.5 秒），判定逻辑不变
         try:
             d, code = env.add_device('studio')
             key = env.register(code)
