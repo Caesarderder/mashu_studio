@@ -757,12 +757,14 @@ function seqHtml(d, p, s) {
     <div class="st-detail ${det.text ? detailTone(k) : 'dim'}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div></div>`;
 }
 // 主脑行（Bots 段末尾的「主脑 · 设备名」，照麻薯侧栏的 mashu-box）
-function mainHtml(d) {
+function mainHtml(d, showTag) {
+  const hid = isHidden(d, MAIN);
+  const hideBtn = `<span class="bot-hide" role="button" data-bhide="1" data-bdev="${esc(d.name)}" data-bch2="${MAIN}" title="${hid ? '取消隐藏，回到 Bots 里原来的位置' : '隐藏这台设备的主脑（只影响你的侧栏；有待处理的事照常提醒）'}">${hid ? '显示' : '隐藏'}</span>`;
   const a = d.assistant || {state: 'rest', pending: 0}, det = compactDetail(a.detail, a.detail_since, a.state);
   const err = d.status === 'error' ? `取不到状态：${d.error || ''}（仍可打开）` : '';
   return `<div class="mashu-box"><div class="row main-row ${isSel(d, MAIN) ? 'active' : ''}" data-dev="${esc(d.name)}" data-ch="${MAIN}" title="${esc(devName(d) + ' 的主脑' + (det.full ? '\n' + det.full : ''))}">
     <span class="av">${esc(Array.from(devName(d))[0] || '麻')}</span>
-    <div class="meta"><div class="t-line"><span class="t">主脑 · ${esc(devName(d))}</span>${shareTag(d)}</div>
+    <div class="meta"><div class="t-line"><span class="t">主脑 · ${esc(devName(d))}</span>${shareTag(d)}${hid && showTag ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${hideBtn}</div>
     <div class="st-line ${err ? 'bad' : detailTone(a.state)}">${sdot(err ? 'apierr' : a.state)}<span class="st-t">${esc(err || det.text || ST[a.state] || '')}</span>${!err && det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div></div>
     ${badge(a.pending)}</div></div>`;
 }
@@ -871,7 +873,8 @@ function botsHtml(m) {
     if (d !== md) {         // 麻薯那台的主脑已经置顶；其他设备的主脑列在组尾，保证还能点进去
       const a = d.assistant || {state: 'rest'};
       const byState = !FILTER || (FILTER === 'need' && inFilter(a.state));
-      if (!showing || (byState && (!mm || hitText(mm, '主脑', '麻薯')))) g.rows.push(mainHtml(d));
+      if (!showing && isHidden(d, MAIN)) hidItems.push({d, main: true});          // 被藏的主脑也进「已隐藏」栏
+      else if (!showing || (byState && (!mm || hitText(mm, '主脑', '麻薯')))) g.rows.push(mainHtml(d, showing));
     }
     for (const p of d.projects || []) {
       for (const b of projBots(p)) {
@@ -908,7 +911,8 @@ function botsHtml(m) {
 // 「已隐藏」栏（#65）：Bots 段最底部，默认收起；标题带待处理件数（bot 自己等你回 + 它的 worker 里「需要我」的），展开后按设备列出，每张卡有「显示」
 function hiddenSecHtml(items) {
   if (!items.length) return '';
-  const need = items.reduce((c, x) => c + x.mine.filter(s => NEED.includes(s.state)).length + (NEED.includes(x.b.state) ? 1 : 0), 0);
+  const need = items.reduce((c, x) => c + (x.main ? (NEED.includes((x.d.assistant || {}).state) ? 1 : 0)
+    : x.mine.filter(s => NEED.includes(s.state)).length + (NEED.includes(x.b.state) ? 1 : 0)), 0);
   const open = HID_OPEN;
   let h = `<div class="sec-h fold hid-sec" data-hid-sec role="button" aria-expanded="${open}"><span class="car ${open ? 'open' : ''}">▶</span>已隐藏（${items.length}）${need ? `<span class="hid-need" title="被隐藏的 bot 里有待你处理的事">${need} 件待处理</span>` : ''}</div>`;
   if (!open) return h;
@@ -916,7 +920,7 @@ function hiddenSecHtml(items) {
   items.forEach(x => { if (!byDev.has(x.d.name)) byDev.set(x.d.name, []); byDev.get(x.d.name).push(x); });
   for (const [, xs] of byDev) {
     h += `<div class="dv-sub hid-dev">${esc(devName(xs[0].d))}</div>`;
-    h += xs.map(x => botHtml(x.d, x.p, x.b, x.mine.slice().sort((a, c) => (ST_RANK[a.state] ?? 9) - (ST_RANK[c.state] ?? 9)), false, true)).join('');
+    h += xs.map(x => x.main ? mainHtml(x.d, false) : botHtml(x.d, x.p, x.b, x.mine.slice().sort((a, c) => (ST_RANK[a.state] ?? 9) - (ST_RANK[c.state] ?? 9)), false, true)).join('');
   }
   return h;
 }

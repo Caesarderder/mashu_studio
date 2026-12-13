@@ -117,6 +117,26 @@ console.log(JSON.stringify({{html: listHtml()}}));""")['html']
         self.assertIn('hid-tag">已隐藏', s)
         self.assertNotIn('draggable', s)
 
+    def test_main_brain_card_can_be_hidden(self):
+        base = self.render({})
+        self.assertIn('data-bdev="laptop" data-bch2="assistant"', base)             # 其他设备的「主脑 · 设备」卡有隐藏按钮
+        self.assertNotIn('data-bdev="studio" data-bch2="assistant"', base)          # 置顶的「麻薯」（studio 是麻薯所在设备）不能藏
+        html = self.render({'laptop': ['assistant'], 'home': ['assistant']}, hid_open=True)
+        sec = html[html.index('Bots<b>'):html.index('data-ws-sec')]
+        main, hid = sec[:sec.index('data-hid-sec')], sec[sec.index('data-hid-sec'):]
+        self.assertNotIn('主脑 · 笔记本', main)
+        self.assertNotIn('主脑 · 家中', main)
+        self.assertIn('已隐藏（2）', hid)
+        self.assertIn('主脑 · 笔记本', hid)
+        self.assertIn('主脑 · 家中', hid)
+        self.assertEqual(hid.count('>显示</span>'), 2)
+        self.assertRegex(hid, r'hid-need"[^>]*>1 件待处理')                          # 笔记本主脑在等你回：待处理照常提醒
+        # 取消隐藏回到组尾；需要我 / 搜索里仍列出并标「已隐藏」
+        need = self.render({'laptop': ['assistant']}, filt='need')
+        self.assertIn('主脑 · 笔记本', need)
+        self.assertIn('hid-tag">已隐藏', need)
+        self.assertIn('主脑 · 笔记本', self.render({}))
+
     def test_clean_hidden(self):
         out = run_gateway("console.log(JSON.stringify([cleanHidden(null), cleanHidden({a: ['x', 'x', 1, ''], b: 'z', c: []}), cleanHidden([1])]));")
         self.assertEqual(out, [{}, {'a': ['x']}, {}])
