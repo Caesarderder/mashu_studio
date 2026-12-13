@@ -8531,7 +8531,8 @@ def collaboration_context(conn, cam):
     prefix = f'collab:{cam["id"]}:'
     out = []
     if cam['role'] in ('assistant', 'producer'):
-        profile = brain_profile(cam['role'], f)
+        my_bot = bot_of_cam(conn, cam) if f else None      # #552：按 bot 取人格，和启动时一致，否则非默认 bot 会被换回默认人格
+        profile = brain_profile(cam['role'], f, my_bot['id'] if my_bot else None)
         previous = meta_get(conn, prefix + 'profile')
         if previous != profile:
             if previous is not None:
