@@ -130,6 +130,7 @@ main 冻结开关（#60 D）：`mashu worktree freeze on --reason "…" [--allow
 - 删 bot 的清理：它的每日复盘定时任务和「已建过复盘」标记一起删；同名重建拿**新 id**（用过的 id 记在 meta `bot-ids:<项目>` 里不再复用），不会接上旧的人格 / 交接 / 对话（旧文件留在磁盘上）；指向已删 bot 的上报（比如跨设备回信）落给默认 bot。
 - 席位：每个 bot 会话占一个「子脑」席位（`producer_desks`，默认 3，不改），空闲到点收工，有消息再拉起；删掉 bot 时它的会话收工、未投递的消息改投给接手的 bot。
 - 网页：左侧项目卡下先列 bot（默认 bot 标「默认」），每个 bot 下面是它的 worker；项目头「+ bot」弹框填名字、负责什么、一句话用途（负责目录不在网页上填，`mashu bot add --dirs` 仍可写，只当提示词里的一句说明）；bot 对话头部「bot 设置」可改名 / 改范围 / 设默认 / 删除（二次确认，要选名下功能转给谁）。接口 `POST /api/bots`（`action=list|add|edit|set-default|remove`）只给网页用户本人。
+- 人格与记忆（#61）：「bot 设置」弹窗另有「人格」「记忆」两页，查看、编辑、保存这个 bot 的 `soul.md`、`memory.md`、`memory/<主题>.md`（可新建主题）。接口 `GET /api/bot-memory?film=&bot=[&file=]`（不带 file 列文件和索引条数，带 file 读内容和版本）、`POST /api/bot-memory`（`film, bot, file, text, base[, create]`）。只认这三类文件（拒绝 `..`、子目录、符号链接逃逸）；保存带读取时的版本，文件期间被终端或 agent 改过回 409 不覆盖；写只给网页用户本人（请求方进程上有 agent CLI 回 403），每次写记审计 `bot-memory-edit`。读写都不占全局锁。
 - 网关：设备摘要的每个项目带 `bots`（id、名字、默认、状态、待处理、状态说明、频道），worker 带 `bot`；侧栏 Bots 段每个 bot 一张卡，工作区段「+ 添加 bot」跳到那台设备的麻薯网页并弹出添加框（只读分享的设备不能）。
 
 ## 跨设备通信（#50 第 1 期）
