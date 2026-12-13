@@ -102,6 +102,7 @@ DEFAULTS = dict(
     handoff_grace_minutes=10,     # 提醒后超过这么久还没交接：调度器强制交接
     crew_linger_minutes=0,        # 功能全部完成后默认立即收工退出；设为 >0 可先空留这么久待微调（用户 11-30 取消默认 30 分钟留存）
     crew_ask_park_minutes=30,     # 执行者的请示挂这么久没回复：功能挂起「等请示 #N 回复」、执行者写 handoff 收工，回复到了再拉起（0 = 不挂起）
+    crew_heartbeat_minutes=10,    # 执行者连续工作这么久、频道里没有它的发言也没有系统进度贴：调度器替它在功能频道贴一条「进行中」（每个窗口最多一条；0 = 关闭）
     docs_skill='skills/caesar-docs',   # 启用仓库里的唯一来源；保留旧配置字段，空值跳过受管挂载
     permission_mode='bypassPermissions',
     claude='claude',
@@ -9411,6 +9412,94 @@ def idle_nudge_tick(conn, alive=None):
         log_event(conn, 'idle-nudge', c, value=round(now - c['last_stop']), tail=tail)
 
 
+# ---------- 执行者进度心跳 crew heartbeat（#197，自迭代） ----------
+HEARTBEAT_PREFIX = '[系统 · 进行中]'
+HEARTBEAT_TOOLS = 3          # 进度贴里列出最近几次工具调用
+
+
+def crew_recent_tools(conn, c, n=HEARTBEAT_TOOLS):
+    """本轮最近 n 次工具调用的简述。Claude 读 transcript 尾部；Codex / Gemini / OpenCode 只有实时解析给的最后一个工具。
+    读不到就返回 []，调用方省略这一段，不报错。"""
+    try:
+        if cam_provider(conn, c) in ('gemini', 'codex', 'opencode'):
+            tool = turn_progress_of(conn, c)[1]
+            return [acct.redact(tool)[:80]] if tool else []
+        p = transcript_file(conn, c)
+        if not p or not c['claude_sid']:
+            return []
+        with Path(p).open('rb') as fh:
+            size = os.fstat(fh.fileno()).st_size
+            if size > 256_000:
+                fh.seek(size - 256_000)
+                fh.readline()       # 丢掉半行
+            raw = fh.read().decode(errors='ignore')
+        labels = []
+        for line in raw.splitlines():
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            if d.get('isSidechain'):
+                continue
+            t, content = d.get('type'), (d.get('message') or {}).get('content')
+            if t == 'user' and not d.get('isMeta'):
+                blocks = content if isinstance(content, list) else []
+                if (isinstance(content, str) or any(b.get('type') == 'text' for b in blocks)) and \
+                        not any(b.get('type') == 'tool_result' for b in blocks):
+                    labels = []         # 新一轮：只看本轮
+            elif t == 'assistant' and isinstance(content, list):
+                labels += [tool_label(b) for b in content if b.get('type') == 'tool_use']
+        return [acct.redact(x)[:80] for x in labels[-n:]]
+    except Exception:
+        return []
+
+
+def crew_heartbeat_tick(conn, alive=None):
+    """执行者连续工作满 crew_heartbeat_minutes 分钟，且这个窗口里频道没有它自己的发言、也没有系统进度贴（含上一条心跳），
+    就替它在功能频道贴一条「进行中」：已耗时、阶段、最近工具调用、最近提交。只贴频道（target=web）：不弹通知、
+    不进待处理、不投递给任何会话。空闲、等批复、有阻塞的不贴（那是 idle_nudge 和卡片的事）。"""
+    try:
+        mins = float(cfg('crew_heartbeat_minutes') or 0)
+    except (TypeError, ValueError):
+        mins = 0
+    if mins <= 0:
+        return
+    alive = alive_panes() if alive is None else alive
+    now = time.time()
+    win = mins * 60
+    cutoff = datetime.datetime.fromtimestamp(now - win).astimezone().isoformat(timespec='seconds')
+    for c in rows(conn, 'SELECT * FROM cameras WHERE role="crew" AND state="running" AND wrap_reason IS NULL '
+                        'AND film_id IS NOT NULL AND seq_key IS NOT NULL'):
+        if c['pane'] not in alive or not c['last_active'] or c['last_stop'] >= c['last_active']:
+            continue
+        if now - c['last_active'] < win:
+            continue
+        f = film(conn, c['film_id'])
+        data = seq_state(f, c['seq_key']) if f else None
+        if not data or seq_done(data) or data.get('blocker') or kickoff_pending(f, c['seq_key']):
+            continue
+        if one(conn, 'SELECT id FROM reports WHERE status="open" AND film_id=? AND seq_key=?', f['id'], c['seq_key']):
+            continue
+        if one(conn, 'SELECT id FROM peer_waits WHERE from_camera=? AND cleared_at IS NULL', c['id']):
+            continue
+        spoke = one(conn, 'SELECT id FROM messages WHERE ts>=? AND ((camera_id=? AND sender=?) OR '
+                          '(channel=? AND sender="system" AND (text LIKE "[系统 · 进度]%" OR text LIKE "[系统 · 进行中]%")))',
+                    cutoff, c['id'], c['role'], channel_of(c))
+        if spoke:
+            continue
+        line = seq_progress_line(conn, f, c['seq_key'])
+        segs = line.partition('：')[2].split(' · ')      # 去掉开头的「功能名：」，只留阶段、提交等片段
+        stage = [s for s in segs if s.startswith('阶段')]
+        commit = [s for s in segs if s.startswith('最近提交')]
+        tools = crew_recent_tools(conn, c)
+        parts = [f'已连续工作 {int((now - c["last_active"]) // 60)} 分钟'] + stage
+        if tools:
+            parts.append('最近在做：' + '；'.join(tools))
+        parts += commit
+        notice(conn, channel_of(c), f'{HEARTBEAT_PREFIX} ' + ' · '.join(parts))
+        log_event(conn, 'crew-heartbeat', c, value=round((now - c['last_active']) / 60), tools=len(tools))
+
+
 AGY_STOP_IDLE_SECONDS = 30
 _AGY_BUSY_RE = re.compile(r'[\u2800-\u28ff]|esc to interrupt|Running command|Thinking\b', re.I)
 
@@ -10472,6 +10561,7 @@ def _tick(conn, steps=None):
     _run('overlap_conflicts', overlap_conflict_tick, conn)      # #57：真冲突预演，每 15 分钟一次
     _run('bg_done_wake', bg_done_wake, conn, alive)
     _run('idle_nudge_tick', idle_nudge_tick, conn, alive)
+    _run('crew_heartbeat_tick', crew_heartbeat_tick, conn, alive)     # #197：连续干活超 10 分钟不说话，替它贴一条进行中
     _run('adapters_tick', adapters_tick, conn, threaded=ADAPTER_THREADED)
     _run('accounts_tick', accounts_tick, conn)
     _run('refresh_running_usage', refresh_running_usage, conn)
