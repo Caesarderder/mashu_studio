@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from . import client, mailbox
+from . import client, mailbox, preview
 
 DEFAULT_GATEWAY = 'https://mashu.geekcaesar.com'
 LABEL = 'com.mashu.remote-connector'
@@ -219,6 +219,25 @@ def cmd_status(args):
     out(args, d, '\n'.join(lines))
 
 
+def cmd_preview(args):
+    dev = load_device()
+    if not dev:
+        sys.exit('请先注册本机设备')
+    try:
+        registry = preview.Registry(home(), dev['key'], int(dev.get('target', ':8770').rpartition(':')[2]))
+        pid = registry.change(**{k: v for k, v in vars(args).items() if k not in ('cmd', 'json')})
+    except ValueError as exc:
+        sys.exit(str(exc))
+    result = {'id': pid, 'device': dev['device'], 'action': args.action}
+    text = '已撤销试玩'
+    row = registry.get(pid)
+    if row:
+        label = row['name'].replace('[', '［').replace(']', '］').replace('`', '｀')
+        result.update(expires=row['expires'], markdown=f'[{label}](mashu-preview:{dev["device"]}/{pid})')
+        text = f'已登记，发到聊天里即可打开试玩\n{result["markdown"]}'
+    out(args, result, text)
+
+
 def cmd_run(args):
     dev = load_device()
     if not dev:
@@ -244,6 +263,7 @@ def cmd_run(args):
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='mashu-remote', description='把这台 Mac 上的麻薯接到远程网关')
     sub = ap.add_subparsers(dest='cmd', required=True)
+    preview.cli(sub)
     p = sub.add_parser('register', help='用设备码注册，换取设备密钥')
     p.add_argument('code')
     p.add_argument('--gateway', default=None, help=f'网关地址，默认 {DEFAULT_GATEWAY}')
@@ -263,5 +283,5 @@ def main(argv=None):
     p.add_argument('--target', default=None)
     args = ap.parse_args(argv)
     {'register': cmd_register, 'install': cmd_install, 'uninstall': cmd_uninstall, 'status': cmd_status,
-     'run': cmd_run}[args.cmd](args)
+     'preview': cmd_preview, 'run': cmd_run}[args.cmd](args)
     return 0

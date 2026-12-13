@@ -10,10 +10,11 @@ import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from gateway import mux
+from gateway import mux, preview_policy as policy
 from gateway.wsproto import WSClosed, client_handshake
 
 from . import mailbox
+from .preview import Registry
 
 VERSION = 'mashu-connector/1'
 MAX_BACKOFF = 20
@@ -67,6 +68,7 @@ class Connector:
         self.connected = asyncio.Event()
         # #50 设备签名与邮箱：mail_home 是 ~/.mashu-remote（放私钥、outbox / inbox）；不给就和老版本一样只做网页转发
         self.mail_home = Path(mail_home) if mail_home else None
+        self.previews = Registry(self.mail_home, key, self.target_port) if self.mail_home else None
         self.seed = mailbox.load_or_create_key(self.mail_home) if self.mail_home else None
         self.mail = mailbox.MailStore(self.mail_home) if self.mail_home else None
         self.ingest_cmd = ingest_cmd if ingest_cmd is not None else (
@@ -145,7 +147,7 @@ class Connector:
         self._kick = asyncio.Event()
         self._pull_due = True
         self._refresh_due = True
-        caps = ['mail1', 'sig1'] if self.seed else []
+        caps = ['mail1', 'sig1', 'preview1'] if self.seed else []
         await ws.send(mux.pack(0, mux.HELLO, {'version': mux.PROTOCOL_VERSION, 'connector': VERSION, 'caps': caps}))
         self._status(connected=True, since=time.time(), last_error='', mail=False)
         self.connected.set()
@@ -195,7 +197,15 @@ class Connector:
             pass
 
     def _dispatch(self, ws, sid, kind, payload):
-        if kind == mux.REQ:
+        if kind == mux.PREVIEW and self.previews and sid and sid not in self.streams:
+            try:
+                meta = json.loads(payload)
+            except ValueError:
+                return
+            if isinstance(meta, dict):
+                st = self.streams[sid] = _Stream(meta)
+                st.task = asyncio.create_task(self._serve(ws, sid, st, preview=True))
+        elif kind == mux.REQ:
             try:
                 self.streams[sid] = _Stream(json.loads(payload))
             except ValueError:
@@ -367,23 +377,51 @@ class Connector:
             await asyncio.sleep(5)
 
     # ---------- 转发到本机 ----------
-    async def _serve(self, ws, sid, st):
+    async def _watch_preview(self, row, task):
+        while True:
+            await asyncio.sleep(min(0.5, max(0, row['expires'] - time.time())))
+            if self.previews.get(row['id']) != row:
+                task.cancel()
+                return
+
+    async def _serve(self, ws, sid, st, preview=False):
         sent_head = False
         writer = None
+        guard = None
         try:
             meta = st.meta
             method = str(meta.get('method') or 'GET').upper()
             path = str(meta.get('path') or '/')
+            host, port = self.target_host, self.target_port
+            incoming = meta.get('headers') or []
+            if preview:
+                row = self.previews.get(meta.get('id'))
+                if method == 'LOOKUP':
+                    info = {k: row[k] for k in ('revision', 'entry', 'name', 'expires')} if row else None
+                    await ws.send(mux.pack(sid, mux.RES, {'info': info}))
+                    return
+                if (not row or row['revision'] != meta.get('revision') or meta.get('method') not in ('GET', 'HEAD')
+                        or not policy.valid_target(meta.get('path'))):
+                    await ws.send(mux.pack(sid, mux.RES, {'status': 410}))
+                    await ws.send(mux.pack(sid, mux.RES_END))
+                    return
+                host, port = '127.0.0.1', row['port']
+                incoming = policy.allowed(incoming, policy.REQUEST)
+                guard = asyncio.create_task(self._watch_preview(row, asyncio.current_task()))
             if not path.startswith('/'):
                 raise ValueError('bad path')
             reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(self.target_host, self.target_port, limit=1 << 20), 10)
-            lines = [f'{method} {path} HTTP/1.1', f'Host: {self.target_host}:{self.target_port}', 'Connection: close']
-            for k, v in meta.get('headers') or []:
+                asyncio.open_connection(host, port, limit=1 << 20), 10)
+            if preview and self.previews.get(row['id']) != row:
+                raise asyncio.CancelledError
+            lines = [f'{method} {path} HTTP/1.1', f'Host: {host}:{port}', 'Connection: close']
+            for k, v in incoming:
                 lk = str(k).lower()
                 if lk in mux.HOP_BY_HOP or lk in ('host', 'content-length') or '\n' in str(v) or '\r' in str(v):
                     continue
                 lines.append(f'{k}: {v}')
+            if preview:
+                st.body.clear()
             if st.body or method in ('POST', 'PUT', 'PATCH'):
                 lines.append(f'Content-Length: {len(st.body)}')
             writer.write(('\r\n'.join(lines) + '\r\n\r\n').encode('latin-1', 'replace') + bytes(st.body))
@@ -398,6 +436,12 @@ class Connector:
                     headers.append((k.strip(), v.strip()))
             hmap = {k.lower(): v for k, v in headers}
             out = [[k, v] for k, v in headers if k.lower() not in mux.HOP_BY_HOP]
+            if preview:
+                if not 200 <= status < 600 or (300 <= status < 400 and status != 304):
+                    raise ValueError('不允许试玩重定向')
+                out = policy.allowed(out, policy.RESPONSE)
+                if 'transfer-encoding' in hmap:
+                    out = [(k, v) for k, v in out if k.lower() != 'content-length']
             await ws.send(mux.pack(sid, mux.RES, {'status': status, 'headers': out}))
             sent_head = True
             if method == 'HEAD' or status in (204, 304) or 100 <= status < 200:
@@ -407,10 +451,13 @@ class Connector:
                     size = int((await reader.readuntil(b'\r\n')).split(b';')[0].strip() or b'0', 16)
                     if size == 0:
                         break
-                    data = await reader.readexactly(size)
+                    if size < 0:
+                        raise ValueError('bad chunk')
+                    while size:
+                        data = await reader.readexactly(min(size, mux.CHUNK))
+                        size -= len(data)
+                        await ws.send(mux.pack(sid, mux.RES_BODY, data))
                     await reader.readexactly(2)
-                    for c in mux.chunks(data):
-                        await ws.send(mux.pack(sid, mux.RES_BODY, c))
             elif 'content-length' in hmap:
                 left = int(hmap['content-length'])
                 while left > 0:
@@ -427,12 +474,20 @@ class Connector:
                     await ws.send(mux.pack(sid, mux.RES_BODY, data))
             await ws.send(mux.pack(sid, mux.RES_END))
         except asyncio.CancelledError:
-            pass
+            if preview and self.streams.get(sid) is st:
+                try:
+                    await ws.send(mux.pack(sid, mux.CANCEL))
+                except WSClosed:
+                    pass
         except WSClosed:
             pass
         except Exception as exc:
             try:
-                if not sent_head:
+                if preview:
+                    if not sent_head:
+                        await ws.send(mux.pack(sid, mux.RES, {'status': 502}))
+                    await ws.send(mux.pack(sid, mux.CANCEL if sent_head else mux.RES_END))
+                elif not sent_head:
                     msg = f'本机麻薯不可用：{type(exc).__name__}: {exc}'.encode()
                     await ws.send(mux.pack(sid, mux.RES, {'status': 502, 'headers': [['Content-Type', 'text/plain; charset=utf-8'],
                                                                                     ['Content-Length', str(len(msg))]]}))
@@ -443,6 +498,8 @@ class Connector:
             except WSClosed:
                 pass
         finally:
+            if guard:
+                guard.cancel()
             self.streams.pop(sid, None)
             if writer is not None:
                 try:

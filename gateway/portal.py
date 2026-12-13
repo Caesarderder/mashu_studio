@@ -476,6 +476,11 @@ border-radius:11px;box-shadow:0 8px 28px rgba(0,0,0,.13);font-size:13px;color:va
 .shell{flex:1;display:flex;min-height:0}
 #stage{flex:1;position:relative;min-width:0;background:var(--bg)}
 #stage iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff}
+#play{position:absolute;inset:0;z-index:2;background:var(--bg);display:flex;flex-direction:column}
+#play .tools{background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:6px 10px;gap:8px}
+#play strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;font-size:14px}
+#play button{flex:none;min-height:34px}
+#play iframe{position:static;flex:1;min-height:0}
 #stage .note{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}
 #stage .note .card{max-width:420px}
 /* 左侧栏：配色、状态胶囊、mashu-box、seq-row、st-detail 照麻薯网页侧栏（web/style.css）精简一份；结构是 麻薯 / Bots / 工作区 三段（#48） */
@@ -1608,7 +1613,50 @@ function navFromMessage(ev) {
   if (!d || !ev.origin || ev.origin !== originOf(d.url)) return null;
   return m.ch === SEL.ch ? null : m.ch;
 }
+function closePreview() {
+  document.getElementById('play')?.remove();
+}
+async function playPreview(dev, id, separate = false) {
+  const w = separate ? window.open('', '_blank') : null;
+  if (separate && !w) return toast('请允许打开新窗口');
+  if (w) w.opener = null;
+  const current = SEL;
+  try {
+    const r = await api('/api/devices/' + encodeURIComponent(dev) + '/preview',
+      {id, mode: separate ? 'document' : 'iframe'});
+    if (!w && current !== SEL) return;
+    let doc;
+    if (w) doc = w.document;
+    else {
+      closePreview();
+      const play = document.createElement('section');
+      play.id = 'play';
+      play.innerHTML = '<div class="tools"><button class="sm back">‹ 返回对话</button><strong></strong><button class="sm pop">新窗口打开 ↗</button></div><iframe allow="autoplay; fullscreen" title="本机试玩"></iframe>';
+      play.querySelector('strong').textContent = r.name;
+      play.querySelector('.back').onclick = closePreview;
+      play.querySelector('.pop').onclick = () => playPreview(dev, id, true);
+      $('#stage').append(play);
+      doc = play.querySelector('iframe').contentDocument;
+    }
+    // 在新建的同源空白文档内提交，防止按窗口名寻址时把授权交给第三方。
+    const form = doc.createElement('form'), field = doc.createElement('input');
+    form.method = 'POST'; form.action = location.origin + '/__preview/start';
+    field.type = 'hidden'; field.name = 'ticket'; field.value = r.ticket;
+    form.append(field); doc.body.append(form); form.submit();
+  } catch (err) {
+    if (w) w.close();
+    else closePreview();
+    toast(err.message);
+  }
+}
 function onFrameMessage(ev) {
+  if (ev.data?.type === 'mashu:preview') {
+    const d = SEL && DEVS.find(x => x.name === SEL.dev);
+    const f = d && FRAMES[d.name];
+    if (!f || f.hidden || f.contentWindow !== ev.source || originOf(d.url) !== ev.origin ||
+        ev.data.device !== d.name || typeof ev.data.id !== 'string' || !/^[a-f0-9]{32}$/.test(ev.data.id)) return;
+    return playPreview(d.name, ev.data.id);
+  }
   const hd = headFromMessage(ev);
   if (hd) { HEAD[hd.dev] = hd.head; return renderTop(); }
   const ch = navFromMessage(ev);
@@ -1632,6 +1680,7 @@ function revealWorker(d, prev) {
 }
 async function select(name, ch, fromClick, focus) {
   const d = DEVS.find(x => x.name === name); if (!d) return;
+  closePreview();
   const prev = SEL;
   SEL = {dev: name, ch: ch || MAIN}; store('mg_sel', SEL);
   revealWorker(d, prev);

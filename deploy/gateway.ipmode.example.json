@@ -9,6 +9,7 @@
   "listen_port": 8780,
   "db_path": "/var/lib/mashu-gateway/gateway.db",
   "cookie_secure": true,
+  "preview_enabled": false,
   "trusted_proxies": ["127.0.0.1", "::1"],
   "deny_paths": ["/api/reveal"]
 }

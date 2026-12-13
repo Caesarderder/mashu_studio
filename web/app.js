@@ -460,6 +460,8 @@ function mdLines(p, headingOffset = 0) {
     if (!spec) return m;
     const labelHtml = fmtLabel(label);
     const plain = toPlain(label);
+    const preview = spec.url.match(/^mashu-preview:([a-z0-9-]{1,32})\/([a-f0-9]{32})$/);
+    if (preview) return put(`<button type="button" class="md-preview" data-preview="${preview[2]}" data-device="${preview[1]}"><span>${esc(plain)}</span><b>▶ 打开试玩</b></button>`);
     const loc = parseLocalTarget(spec.url);
     if (loc) return put(fileChip(loc.path, plain, { labelHtml, hash: loc.hash, title: spec.title }));
     if (/^https?:\/\/\S+$/i.test(spec.url)) {
@@ -6911,6 +6913,12 @@ document.addEventListener('error', (ev) => {
 
 document.addEventListener('click', async (ev) => {
   if (ev.target.closest('summary')) return;
+  const preview = ev.target.closest('[data-preview]');
+  if (preview) {
+    if (!GW_EMBED) return toast('请登录网关，从统一界面的设备对话里打开试玩');
+    window.parent.postMessage({type:'mashu:preview', id:preview.dataset.preview, device:preview.dataset.device}, GW_EMBED);
+    return;
+  }
   const lo = ev.target.closest('[data-lib-owner]');
   if (lo) {
     const box = lo.parentElement;
