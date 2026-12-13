@@ -56,7 +56,7 @@ body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px 
     const headers = {'Content-Type':'application/json', 'X-Preview-Session':session};
     if (range && /^bytes=\d*-\d*$/.test(range)) headers.Range = range;
     const r = await fetch('/__preview/read', {method:'POST', headers, body:JSON.stringify(data),
-      cache:'no-store', redirect:'error', signal:stop.signal});
+      cache:'no-store', redirect:'error', signal:stop.signal, priority:data.op === 'status' ? 'high' : 'auto'});
     if (stop.signal.aborted) throw Error('closed');
     if (!r.ok && !r.headers.has('X-Preview-Resource')) {
       end(({401:'请重新登录', 403:'没有试玩权限', 502:'试玩服务已停止', 503:'设备离线'})[r.status] || '试玩链接已失效');
@@ -93,9 +93,11 @@ body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px 
     frame.sandbox = 'allow-scripts';
     frame.allow = 'autoplay; fullscreen';
     frame.referrerPolicy = 'no-referrer';
+    // HTTP/1.1 下资源与验权共用连接。只给资源排队，给心跳与工作台留出余量。
+    const queue = [], maxDownloads = 4;
     let active = 0;
     const channel = new MessageChannel();
-    channel.port1.onmessage = async ({data}) => {
+    channel.port1.onmessage = ({data}) => {
       if (!data || stop.signal.aborted) return;
       // 沙箱只能存自己的一个小字符串。主站不解析存档，也不接收它指定的存储键。
       if (typeof data.save === 'string') {
@@ -108,13 +110,26 @@ body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px 
       const {id, path, method, range} = data;
       if (!Number.isSafeInteger(id) || typeof path !== 'string' || path.length > 8192 ||
           !['GET','HEAD'].includes(method) || typeof range !== 'string') return;
-      if (++active > 128) return end('资源并发请求过多');
+      if (active + queue.length >= 128) return end('资源并发请求过多');
+      queue.push({id, path, method, range});
+      pump();
+    };
+    function pump() {
+      if (stop.signal.aborted || active >= maxDownloads || !queue.length) return;
+      active++;
+      download(queue.shift()).finally(() => { active--; pump(); });
+    }
+    async function download({id, path, method, range}) {
       try {
         const r = await read(stop, {path, method}, range);
         const meta = {id, status:r.status, type:r.headers.get('X-Preview-Type'), range:r.headers.get('Content-Range')};
-        if (r.body) {
+        if (r.body && typeof TransformStream === 'function') {
+          // 响应头到达后连接仍在使用。转交可读端，直到正文传完或取消才归还名额。
+          const pipe = new TransformStream();
           try {
-            channel.port1.postMessage({...meta, bytes:r.body}, [r.body]);
+            channel.port1.postMessage({...meta, bytes:pipe.readable}, [pipe.readable]);
+            // 传输错误会传播到已交给沙箱的流，不能再为同一请求发第二条响应。
+            await r.body.pipeTo(pipe.writable, {signal:stop.signal}).catch(() => {});
             return;
           } catch (err) { if (err.name !== 'DataCloneError') throw err; }
         }
@@ -123,9 +138,9 @@ body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px 
         channel.port1.postMessage({...meta, bytes}, [bytes]);
       } catch (_) {
         if (!stop.signal.aborted) channel.port1.postMessage({id, status:502});
-      } finally { active--; }
-    };
-    stop.signal.onabort = () => channel.port1.close();
+      }
+    }
+    stop.signal.onabort = () => { queue.length = 0; channel.port1.close(); };
     frame.onload = () => {
       frame.onload = null;
       if (stop.signal.aborted) return;

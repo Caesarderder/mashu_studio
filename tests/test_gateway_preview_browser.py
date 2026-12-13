@@ -73,6 +73,11 @@ class BrowserTest(Fixture):
         # 假网关时钟固定，两个打开方式都能从真实接口拿到同样的 4250ms 剩余时间。
         self.call(setattr, self.env.clock, 't', registry.get(short)['expires'] - 4.25)
         async def static(req):
+            if req.path == '/slow':
+                async def chunks():
+                    yield b'x' * 16384
+                    await asyncio.Event().wait()
+                return Response(200, chunks(), ctype='application/octet-stream')
             if req.path == '/style.css':
                 return Response(200, 'p {color:rgb(11, 22, 33)}', ctype='text/css')
             if req.path == '/image.svg':
@@ -134,7 +139,28 @@ const {origin, session, other, one, two, short} = JSON.parse(require('fs').readF
                 denied(()=>top.document),denied(()=>document.cookie),denied(()=>navigator.serviceWorker),writeBlocked];
       });
       assert.deepEqual(result,['?gameId=local-game&v=2','rgb(11, 22, 33)','null',true,true,true,true,true,true]);
-      if(id===one) await checkWorkbench(p,player,img);
+      if(id===one) {
+        await checkWorkbench(p,player,img);
+        // HTTP/1.1：响应头已到，正文仍占连接时，下一轮验权必须能完成。
+        let headers = 0;
+        const slow = p.waitForResponse(r=>{
+          if (!r.url().endsWith('/__preview/read') || !r.request().postDataJSON().path?.startsWith('/slow?')) return false;
+          return ++headers === 4;
+        });
+        await img.evaluate(() => {
+          for (let i=0; i<12; i++) fetch('/slow?i='+i).then(r=>r.arrayBuffer()).catch(()=>{});
+        });
+        const status = r => r.url().endsWith('/__preview/read') &&
+          r.request().postDataJSON().op === 'status' && r.ok();
+        await slow;
+        const result = await Promise.race([
+          p.waitForResponse(status,{timeout:9500}).then(()=> 'heartbeat'),
+          player.getByText('连接超时', {exact:false}).waitFor({timeout:9500}).then(()=> '连接超时'),
+        ]);
+        assert.equal(result,'heartbeat');
+        assert.equal(await img.count(),1);
+        console.log('PASS heartbeat with slow streaming downloads');
+      }
       if(id===two) {
         await img.evaluate(async()=>{await fetch('/end')});
         await player.locator('iframe').waitFor({state:'detached'});
