@@ -118,6 +118,31 @@ class DocsSyncFixTests(Base):
         self.assertTrue(any('项目自管，不动' in s and str(zeus_copy) in s for s in result['skipped']))
         self.assertTrue(any('工作树' in s for s in result['skipped']))
 
+    def test_git_tracked_copy_without_lock_is_left_alone_and_not_drift(self):
+        """xnergy #545：仓库跟踪的旧版副本（无麻薯锁文件）跳过不报漂移；同仓库未跟踪的副本照常报。"""
+        import subprocess
+        self.tmp.mkdir(parents=True, exist_ok=True)
+        root = self.tmp.resolve() / 'xn'
+        repo = root / 'web'
+        tracked = repo / 'app' / '.agents' / 'skills' / skill_sync.NAME
+        loose = repo / 'tool' / '.agents' / 'skills' / skill_sync.NAME
+        for path in (tracked, loose):
+            copy_source(path)
+            (path / 'SKILL.md').write_text('仓库里的旧版\n')
+        git = ['git', '-C', str(repo), '-c', 'user.name=t', '-c', 'user.email=t@t']
+        subprocess.run([*git, 'init', '-q'], check=True)
+        subprocess.run([*git, 'add', 'app'], check=True)
+        subprocess.run([*git, 'commit', '-qm', 'x'], check=True)
+        result = self.fix([{'id': 'xn', 'path': root}])
+        self.assertEqual(result['errors'], [])
+        self.assertEqual((tracked / 'SKILL.md').read_text(), '仓库里的旧版\n')
+        self.assertFalse(any(item['path'] == str(tracked) for item in result['drift']))
+        self.assertTrue(any(skill_sync.TRACKED in s and str(tracked) in s for s in result['skipped']))
+        self.assertTrue(any(item['path'] == str(loose) for item in result['drift']))
+        rows = {row['path']: row['status'] for row in skill_sync.inventory(self.home, self.user, [], [{'id': 'xn', 'path': root}])}
+        self.assertEqual(rows[str(tracked)], skill_sync.TRACKED)
+        self.assertIn(skill_sync.TRACKED, skill_sync.PINNED)
+
     def test_user_link_into_self_managed_project_is_not_touched(self):
         zeus = self.tmp / 'zeus'
         codex_skills = zeus / 'codex-skills' / skill_sync.NAME

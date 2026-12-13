@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import time
 
@@ -29,7 +30,8 @@ _ROOT = content_root(_CODE)
 SOURCE = _ROOT / 'skills' / NAME
 SUBMODULE = '子模块（随上游）'
 WORKTREE = '工作树（随分支）'
-PINNED = (SUBMODULE, WORKTREE)
+TRACKED = '仓库跟踪（项目自管）'
+PINNED = (SUBMODULE, WORKTREE, TRACKED)
 LEGACY = {'SKILL.md': '54f6b347ddafaaf4e4b04d79e08dea7f666034c205fbc44a52cbdffab9fde17e'}
 IGNORED = {'.ruff_cache', '__pycache__', '.DS_Store'}
 PRUNE = {'.git', '.agents', '.mashu', 'state', 'node_modules', '.venv', '.build', 'Library', 'DerivedData'}
@@ -62,6 +64,16 @@ def nested_checkout(root, directory):
     return None
 
 
+def git_tracked(directory):
+    """directory 下的 .agents/skills/caesar-docs 被所在 git 仓库跟踪：副本随那个仓库的提交走，覆盖会弄脏 clone（xnergy #545）。"""
+    try:
+        out = subprocess.run(['git', '-C', str(directory), 'ls-files', '--', f'.agents/skills/{NAME}'],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and bool(out.stdout.strip())
+
+
 def project_paths(projects, include_submodules=False):
     seen = set()
     for project in projects:
@@ -71,6 +83,8 @@ def project_paths(projects, include_submodules=False):
             if directory not in seen and (lock_path(directory).is_file() or target.exists() or target.is_symlink()):
                 seen.add(directory)
                 pinned = nested_checkout(root, directory)
+                if not pinned and not lock_path(directory).is_file() and git_tracked(directory):
+                    pinned = TRACKED          # 没有麻薯锁文件、又被仓库跟踪：项目自管，不同步不报漂移
                 if include_submodules or not pinned:
                     yield project['id'], directory, target, pinned
 
