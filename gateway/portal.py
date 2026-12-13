@@ -503,7 +503,7 @@ background:var(--card-2);border:1px solid var(--line);border-radius:6px;cursor:p
 .bot-head[draggable=true],.dev-grp-h[draggable=true]{cursor:grab}
 .bot-card{margin:0 2px 7px;padding:3px;border:1px solid var(--line);border-radius:13px;background:var(--card);box-shadow:var(--shadow-card)}
 .bot-card:hover{border-color:var(--line-strong)}.bot-card.cur{border-color:color-mix(in srgb,var(--accent) 40%,var(--line))}
-.bot-head{display:flex;flex-direction:column;gap:3px;padding:8px 8px 8px 6px;border-radius:10px;cursor:pointer}
+.bot-head{position:relative;display:flex;flex-direction:column;gap:3px;padding:8px 8px 8px 6px;border-radius:10px;cursor:pointer}
 .bot-head:hover{background:var(--hover)}
 .bot-head.active{background:var(--accent-soft);box-shadow:inset 3px 0 0 var(--accent)}
 .bot-card.open>.bot-head{border-bottom:1px solid var(--line);border-radius:10px 10px 0 0;margin-bottom:3px}
@@ -517,7 +517,7 @@ background:color-mix(in srgb,var(--c,var(--accent)) 15%,var(--card));color:color
 .bh-top .bt{flex:1 1 auto;min-width:0;font-size:14px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bh-sub,.bh-detail{display:flex;align-items:center;gap:6px;padding-left:44px;font-size:11.5px;line-height:1.35;color:var(--muted);min-width:0}
 .bh-sub .bd{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.bh-sub .wk{flex:none;margin-left:auto;font-size:11px;color:var(--faint);white-space:nowrap}
+.bh-sub .wk{flex:none;font-size:11px;color:var(--faint);white-space:nowrap}
 .bh-detail .st-dt{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bh-detail.em .st-dt{color:var(--text-2)}.bh-detail.bad .st-dt{color:var(--red)}
 .bot-card .row.seq-row{border-radius:9px;margin-left:14px}
@@ -536,7 +536,10 @@ cursor:pointer;white-space:nowrap}
 .bot-hide{flex:none;font-size:11px;line-height:17px;padding:0 6px;border:1px solid var(--line-strong);border-radius:6px;color:var(--muted);cursor:pointer;white-space:nowrap;opacity:0;transition:opacity .12s}
 .bot-head:hover .bot-hide,.bot-hide:focus-visible,.bot-card.is-hid .bot-hide{opacity:1}
 .bot-hide:hover{border-color:var(--accent);color:var(--accent)}
-@media (hover:none){.bot-hide{opacity:1}}
+/* 隐藏按钮悬停时才出现，浮在卡片右上角不占第一行的位置（名字不被挤成「Build…」）；触屏没有悬停，常显并回到行内 */
+.bot-head .bot-hide{position:absolute;right:8px;top:7px;background:var(--card)}
+.bh-r{display:flex;flex:none;align-items:center;gap:6px;margin-left:auto}
+@media (hover:none){.bot-hide{opacity:1}.bot-head .bot-hide{position:static}}
 .hid-sec .hid-need{margin-left:6px;padding:0 6px;border-radius:8px;background:var(--accent-soft);color:var(--accent);font-weight:600;letter-spacing:0}
 .hid-dev{padding:6px 8px 2px}.bot-card.is-hid{opacity:.88}
 .bot-tag{flex:none;font-size:10.5px;line-height:15px;padding:0 5px;margin-left:4px;border-radius:5px;background:var(--accent-soft);color:var(--accent);font-weight:500}
@@ -855,8 +858,8 @@ function botHtml(d, p, b, seqs, showing, fixed) {
   let h = `<div class="bot-card ${inBot ? 'cur' : ''} ${open ? 'open' : ''}${hid ? ' is-hid' : ''}" data-dkind="${fixed ? 'hbot' : 'bot'}" data-dev="${esc(d.name)}" data-bch="${esc(b.channel)}">
     <div class="bot-head ${isSel(d, b.channel) ? 'active' : ''}"${showing || fixed ? '' : ' draggable="true"'} data-dev="${esc(d.name)}" data-ch="${esc(b.channel)}" title="${esc(`${label}${multi ? ' · ' + p.title : ''} · ${devName(d)} 的 bot${multi ? '' : '（子脑）'}${det.full ? '\n' + det.full : ''}`)}">
     <div class="bh-top">${caret}<span class="bav st-${esc(k)}">${esc(Array.from(label || p.id)[0] || 'b')}${sdot(k)}</span>
-      <span class="bt">${esc(label)}</span>${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${hid && showing ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${badge(b.pending)}${ctxChip(b.ctx)}${pill(k)}${hideBtn}</div>
-    <div class="bh-sub"><span class="bd">${esc(multi ? p.title : '')}</span>${shareTag(d)}<span class="wk">${all.length ? `${all.length} worker${nRun ? ` · ${nRun} 在跑` : ''}` : '没有 worker'}</span></div>
+      <span class="bt">${esc(label)}</span>${multi && b.is_default ? '<span class="bot-tag">默认</span>' : ''}${hid && showing ? '<span class="bot-tag hid-tag">已隐藏</span>' : ''}${badge(b.pending)}${pill(k)}${hideBtn}</div>
+    <div class="bh-sub"><span class="bd">${esc(multi ? p.title : '')}</span>${shareTag(d)}<span class="bh-r">${ctxChip(b.ctx)}<span class="wk">${all.length ? `${all.length} worker${nRun ? ` · ${nRun} 在跑` : ''}` : '没有 worker'}</span></span></div>
     ${det.text ? `<div class="bh-detail ${detailTone(k)}" title="${esc(det.full)}"><span class="st-dt">${esc(det.text)}</span>${det.age ? `<span class="st-age">${esc(det.age)}</span>` : ''}</div>` : ''}</div>`;
   if (open) {
     // 和麻薯侧栏一样：已完成的收进折叠（当前选中的除外），筛选 / 搜索时全部平铺
