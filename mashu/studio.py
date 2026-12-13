@@ -50,6 +50,7 @@ import platforms as plat  # noqa: E402   Codex / OpenCode 的纯函数部分
 import live_parsers as lp  # noqa: E402   Gemini / Codex / OpenCode 实时会话解析（#8）
 import accounts as acct  # noqa: E402   账号池：Codex / Gemini 多账号（#4）
 import docs_governance as docs  # noqa: E402
+import devpush  # noqa: E402
 import skill_sync as skills_dist  # noqa: E402
 import worktrees as wtree  # noqa: E402   执行者按功能开的 git worktree（#23）
 import schedules as sched  # noqa: E402   定时任务（#23）
@@ -12057,6 +12058,7 @@ def _tick(conn, steps=None):
     _run('refresh_running_usage', refresh_running_usage, conn)
     _run('report_timeouts', report_timeouts, conn)
     _run('release_intent', release_intent_safe, conn)          # #110：麻薯功能合入 main 后替主脑请发布（每个 HEAD 一次）
+    _run('origin_divergence', origin_divergence_tick, conn)
     _run('release_deferred', release_deferred_safe, conn)      # #53：负载高推迟的发布，降下来后自动重试一次
     _run('disk_guard', disk_guard_safe, conn)                  # #53：磁盘余量两档预警
     _run('commit_index', commit_index_safe)                    # #53 #241：main / worktree HEAD 动了就增量更新提交索引
@@ -18358,7 +18360,8 @@ def release_identity(conn=None, entry='cli'):
 
 
 CHECK_LOGIC_FILES = ('.mashu/check.sh', '.mashu/invariants.json', 'mashu/release_health.py')
-CHECK_LOGIC_FUNCS = {'release_runtime', 'release_logged', 'restart_auto', 'release_gate', '_run_release_check', '_probe_gate',
+CHECK_LOGIC_FUNCS = {'release_runtime', 'release_logged', 'restart_auto', 'release_gate', '_release_origin_check',
+                     '_run_release_check', '_probe_gate',
                      'state_probe', '_run_probe_once', '_record_state_probe', '_temp_worktree', '_assert_compiles',
                      '_assert_runtime_compatible', 'cmd_release', 'cmd_restart_server', 'cmd_state_probe',
                      'spawn_release_health', 'release_provenance', 'ensure_commit_trailer_hook', 'timed_status_data',
@@ -18718,6 +18721,80 @@ def _state_counts(conn):
         return {}
 
 
+def _release_origin_check(repo, target_sha):
+    """返回门禁通过或跳过的说明。确认待发提交缺少 origin 提交时拒绝发布。"""
+    origin_sha, warning = devpush.fetch_origin_main(repo)
+    if warning:
+        return '', warning
+    try:
+        contains_origin = devpush.is_ancestor(repo, origin_sha, target_sha)
+    except (OSError, subprocess.TimeoutExpired):
+        contains_origin = None
+    if contains_origin is None:
+        return '', '告警：Git 无法核对 origin/main 祖先关系，跳过 origin/main 检查'
+    if contains_origin:
+        return f'origin/main {origin_sha[:7]} 已包含在待发提交中', ''
+    missing = f'{target_sha}..{origin_sha}'
+    rc, count, _ = devpush._git(repo, 'rev-list', '--count', missing)
+    log_rc, out, _ = devpush._git(repo, 'log', '-5', '--format=%s', missing)
+    subjects = out.splitlines() if log_rc == 0 else []
+    detail = f'origin 有 {count} 个提交不在本次发布里' if rc == 0 else 'origin 有提交不在本次发布里'
+    fail('origin_diverged', detail + ('：\n- ' + '\n- '.join(subjects) if subjects else ''),
+         fix='先 git merge origin/main（不要 rebase），跑 bin/mashu-dev test 全量单测，再发布合并后的提交',
+         exit_code=EXIT_RULE, data=dict(sha=target_sha, origin_sha=origin_sha,
+                                       origin_ahead=int(count) if rc == 0 else None, subjects=subjects))
+
+
+def _origin_divergence_scan(repo):
+    origin_sha, warning = devpush.fetch_origin_main(repo)
+    if warning:
+        return '', '', warning
+    rc, counts, _ = devpush._git(repo, 'rev-list', '--left-right', '--count', f'refs/heads/main...{origin_sha}')
+    if rc != 0:
+        return '', '', '无法比较本地 main 与 origin/main'
+    local, remote = map(int, counts.split())
+    if not (local and remote):
+        return '', '', ''
+    rc, latest, _ = devpush._git(repo, 'log', '-1', '--format=%an · %s', origin_sha)
+    if rc != 0:
+        return '', '', '无法读取 origin/main 最新提交'
+    msg = (f'[系统 · fyi] 本地 main 与 origin/main 已分叉，本地领先 {local} 个提交，origin 领先 {remote} 个提交。'
+           f'\norigin 最新提交 {origin_sha[:7]}：{latest}\n请 git merge origin/main。')
+    return origin_sha, msg, ''
+
+
+def origin_divergence_tick(conn, now=None):
+    """每 24 小时在后台检查一次，避免 fetch 占住调度器和状态接口共用的锁。"""
+    now = time.time() if now is None else now
+    key = 'origin-divergence:checked-at'
+    last = meta_get(conn, key)
+    if (last is not None and now - float(last) < 86400) or not film(conn, 'mashu'):
+        return
+    meta_set(conn, key, now)
+    repo = CONTENT
+
+    def run():
+        try:
+            origin_sha, msg, warning = _origin_divergence_scan(repo)
+        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            origin_sha, msg, warning = '', '', f'Git 检查失败（{type(exc).__name__}）'
+        if warning or msg:
+            with contextlib.closing(db()) as worker_conn:
+                if warning:
+                    log_event(worker_conn, 'origin-divergence-check', level='warn', reason=warning)
+                else:
+                    _, channel, target = producer_route(worker_conn, 'mashu')
+                    sent_key = f'origin-divergence:notified:{origin_sha}'
+                    claim = worker_conn.execute('INSERT OR IGNORE INTO meta(k, v) VALUES(?, 1)', (sent_key,))
+                    if claim.rowcount:
+                        # 消息和去重记录在同一个事务提交。
+                        post(worker_conn, 'system', channel, 'memo', msg, target=target)
+
+    worker = threading.Thread(target=run, daemon=True, name='origin-divergence-check')
+    worker.start()
+    return worker
+
+
 def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False,
                     actor=None, reason='', restart=True, restart_fn=None, check=True, entry='cli', health_fn=None,
                     force=False, pending_guard=None):
@@ -18835,7 +18912,23 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 fail('quarantined', f'提交 {target_sha[:7]} 上次没通过上线后检查、被自动回滚，已隔离；保持当前版本 {cur_sha[:7]}',
                      fix='查清原因、提交修复后的新版本再发布（隔离只针对这个提交号）；检查记录见 state/logs/release-health-*.json',
                      exit_code=EXIT_RULE, data={'sha': target_sha, 'current': cur_sha})
-            gate = release_gate(repo, target_sha, cur_sha, full=bool(check), wait_load=not dry_run)
+            origin_ok, origin_warning = '', ''
+            if check and target_sha != cur_sha:
+                origin_ok, origin_warning = _release_origin_check(repo, target_sha)
+                if origin_warning:
+                    audit(conn, actor, 'release-origin-warning', None, None,
+                          _release_detail(ident, cur_sha, target_sha, reason=origin_warning))
+            try:
+                gate = release_gate(repo, target_sha, cur_sha, full=bool(check), wait_load=not dry_run)
+            except MashuError as exc:
+                if origin_warning:
+                    exc.data['origin_warning'] = origin_warning
+                    exc.message = f'{exc.message}\n{origin_warning}'
+                raise
+            if origin_ok:
+                gate['ran'].insert(0, origin_ok)
+            if origin_warning:
+                gate['skipped'].insert(0, origin_warning)
             if dry_run:
                 return dict(mode='release', dry_run=True, sha=target_sha, prev_sha=cur_sha,
                             check_passed=True, check_skipped=bool(gate.get('check_skipped')),
@@ -19370,7 +19463,9 @@ def cmd_release(args):
         restart=not bool(getattr(args, 'no_restart', False)),
         health_fn=spawn_release_health,
     )
-    out_ok(res, _release_summary(res), as_json=getattr(args, 'json', False))
+    summary = _release_summary(res)
+    warnings = [line for line in res.get('checks_skipped', []) if line.startswith('告警：')]
+    out_ok(res, '\n'.join([*warnings, summary]), as_json=getattr(args, 'json', False))
 
 
 def cmd_restart_server(args):
