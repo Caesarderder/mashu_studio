@@ -3306,6 +3306,34 @@ async function batchApproveKickoff(fid, btn) {
     if (btn) btn.disabled = false;
   }
 }
+// 正在卡片里打字（含输入法拼字）时不重画，停手后再补画；补画时按 data 属性找回同一个输入框，恢复焦点、光标和原始内容（12-13 用户：输入中经常被打断、失焦）
+let typingAt = 0, imeOn = false;
+document.addEventListener('input', (ev) => { if (ev.target?.matches?.('input,textarea')) typingAt = Date.now(); }, true);
+document.addEventListener('compositionstart', () => { imeOn = true; }, true);
+document.addEventListener('compositionend', () => { imeOn = false; typingAt = Date.now(); }, true);
+const FOCUS_KEYS = ['replyInput', 'rejectInput', 'confirmInput', 'qOther', 'kickNote'];
+function busyTyping(box) {
+  const a = document.activeElement;
+  return !!(a && box.contains(a) && a.matches('input,textarea') && (imeOn || Date.now() - typingAt < 4000));
+}
+function focusSnap(box) {
+  const a = document.activeElement;
+  if (!a || !box.contains(a) || !a.dataset) return null;
+  const k = FOCUS_KEYS.find((x) => a.dataset[x] !== undefined);
+  if (!k) return null;
+  const attr = 'data-' + k.replace(/[A-Z]/g, (m) => '-' + m.toLowerCase());
+  let sel = `[${attr}="${CSS.escape(a.dataset[k])}"]`;
+  if (k === 'qOther') sel += `[data-q="${CSS.escape(a.dataset.q || '')}"]`;
+  return { sel, value: a.value, s: a.selectionStart, e: a.selectionEnd };
+}
+function focusRestore(box, snap) {
+  if (!snap) return;
+  const i = box.querySelector(snap.sel);
+  if (!i) return;
+  if (i.value !== snap.value) i.value = snap.value;
+  i.focus({ preventScroll: true });
+  try { i.setSelectionRange(snap.s, snap.e); } catch (_) { /* 有些输入类型不支持选区 */ }
+}
 function renderMessages(stick) {
   const box = $('#messages');
   const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
@@ -3320,6 +3348,7 @@ function renderMessages(stick) {
   } else {
     const html = list.map(renderMsg).join('');
     if (html === box._html && !stick) return renderLive();   // 没变化就不动 DOM，免得打断输入
+    if (busyTyping(box)) return renderLive();                // 正在打字：这轮先不重画，下一轮刷新再补
     // 保留卡片里正在写的内容、展开的理由框和焦点
     const keep = {};
     box.querySelectorAll('[data-reply-input],[data-reject-input]').forEach((i) => { if (i.value) keep[i.outerHTML.match(/data-(reply|reject)-input="\d+"/)[0]] = i.value; });
@@ -3327,6 +3356,7 @@ function renderMessages(stick) {
     const act = document.activeElement;
     const actKey = act && box.contains(act) ? (act.outerHTML.match(/data-(reply|reject)-input="\d+"/) || [])[0] : null;
     const caret = actKey ? act.selectionStart : 0;
+    const snap = focusSnap(box);
     const top = box.scrollTop;
     const prevMax = box._ch === current ? box._max || 0 : Infinity;
     box.innerHTML = html;
@@ -3337,6 +3367,7 @@ function renderMessages(stick) {
     for (const [k, v] of Object.entries(keep)) { const i = box.querySelector(`[${k}]`); if (i) i.value = v; }
     for (const id of opened) { const x = document.getElementById(id); if (x) x.hidden = false; }
     if (actKey) { const i = box.querySelector(`[${actKey}]`); if (i) { i.focus({ preventScroll: true }); i.setSelectionRange(caret, caret); } }
+    focusRestore(box, snap);
     if (!(stick || nearBottom)) box.scrollTop = top;
   }
   renderLive();
@@ -4182,6 +4213,8 @@ function drawMail() {
       <div class="mail-list">${!d ? '<div class="empty">加载中…</div>' : (list.map(mailRow).join('') || `<div class="empty">${mailPendingOnly ? '没有待处理的' : '空的'}</div>`)}</div>
     </div></div>`;
   if (html === el._html) return;
+  if (busyTyping(el)) return;   // 正在打字：下一轮再画
+  const snap = focusSnap(el);
   // 保留正在写的批复和焦点
   const keep = {};
   el.querySelectorAll('[data-reply-input],[data-reject-input],[data-confirm-input]').forEach((i) => { if (i.value) keep[i.outerHTML.match(/data-(reply|reject|confirm)-input="\d+"/)[0]] = i.value; });
@@ -4195,6 +4228,7 @@ function drawMail() {
   for (const [k, v] of Object.entries(keep)) { const i = el.querySelector(`[${k}]`); if (i) i.value = v; }
   for (const id of opened) { const x = el.querySelector(`#${id}`); if (x) x.hidden = false; }
   if (actKey) el.querySelector(`[${actKey}]`)?.focus({ preventScroll: true });
+  focusRestore(el, snap);
   const list1 = el.querySelector('.mail-list');
   if (list1) list1.scrollTop = top;
 }
