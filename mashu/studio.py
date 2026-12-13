@@ -1061,7 +1061,7 @@ def _bot_name_of(conn, film_id, bid):
     return b['name'] if b else (bid or '')
 
 
-def worker_transfer_text(conn, f, s, state_data, note, who, a_name, b_name):
+def worker_transfer_text(conn, f, s, state_data, note, who, a_name, b_name, moved=()):
     """给接手 bot 的「承接」消息：worker 编号、标题、当前阶段、交接说明、最近进展。"""
     cur = current_stage(state_data) if state_data else None
     stage = (f'阶段 {cur["id"]} {stage_def(state_data, cur["id"])["name"]}（{cur["status"]}）' if cur
@@ -1069,8 +1069,12 @@ def worker_transfer_text(conn, f, s, state_data, note, who, a_name, b_name):
     ho = (state_data or {}).get('handoff') if isinstance((state_data or {}).get('handoff'), dict) else {}
     prog = _clean_bot_text((ho.get('now') or (state_data or {}).get('summary') or ''), 300)
     num = s.get('num') if s.get('num') is not None else s['key']
+    pend = ''.join(f'\n  - 上报 #{r["id"]}（{r.get("kind") or ""}）：{_clean_bot_text(r.get("summary") or r.get("text") or "", 80)}'
+                   for r in list(moved)[:8])
+    if pend:
+        pend = f'\n随转的未结上报 {len(moved)} 张，现在归你处理（不用再查 inbox）：' + pend
     return (f'[承接] {who}把 worker #{num}「{s.get("title") or s["key"]}」从 {a_name} 转给了你（{b_name}）。\n'
-            f'当前：{stage}。' + (f'\n最近进展：{prog}' if prog else '') + f'\n交接说明：{note or "（没写）"}\n'
+            f'当前：{stage}。' + (f'\n最近进展：{prog}' if prog else '') + f'\n交接说明：{note or "（没写）"}' + pend + '\n'
             f'它的通报、请示、send up 之后都发给你；它手上的活没有被打断，接下来做什么用 `mashu send #{num} "…"` 安排；'
             '想再转给别的 bot：`mashu worker transfer #' + str(num) + ' --to bot:<名字> "说明"`。')
 
@@ -1097,38 +1101,54 @@ def worker_transfer(conn, film_id, ref, to, note='', by='user', by_cam=None):
     if not dest:
         names = '、'.join(b['name'] for b in bots_of(conn, f['id']))
         _bot_error(f'项目 {f["id"]} 里没有 bot「{raw}」（或已删除）。现有的 bot：{names}')
-    cur_id = seq_bot(conn, f['id'], key)
-    src = find_bot(conn, f['id'], cur_id)
-    a_name = src['name'] if src else cur_id
-    if dest['id'] == cur_id:
-        _bot_error(f'worker #{num} 已经在「{dest["name"]}」名下了')
-    who = '用户'
-    if by_cam:
-        if by_cam.get('role') == 'crew':
-            _bot_error('worker 不能自己转交：用 `mashu send up` 把建议告诉你所属的 bot，由它来转')
-        if by_cam.get('role') == 'producer':
-            mine = cam_bot(by_cam)
-            if by_cam.get('film_id') != f['id'] or mine != cur_id:
-                _bot_error(f'bot 只能转自己名下的 worker：#{num} 现在归「{a_name}」')
-            who = f'bot「{a_name}」'
-        else:
-            who = '主脑'
     state_data = seq_state(f, key) or {}
     note = _clean_bot_text(note, 400)
     ts = now_iso()
-    _materialize_default(conn, f['id'], default_bot(conn, f['id'])['id'])
-    conn.execute('UPDATE sequences SET bot=? WHERE film_id=? AND key=?', (dest['id'], f['id'], key))
-    n_rep = conn.execute('UPDATE reports SET bot=? WHERE film_id=? AND seq_key=? AND status="open"', (dest['id'], f['id'], key)).rowcount
-    old_t, new_t = bot_target(f['id'], cur_id), bot_target(f['id'], dest['id'])
-    conn.execute('UPDATE messages SET target=? WHERE delivered=0 AND target=? AND report_id IN '
-                 '(SELECT id FROM reports WHERE film_id=? AND seq_key=? AND status="open")', (new_t, old_t, f['id'], key))
-    conn.execute('INSERT INTO worker_transfers(film_id, seq_key, ts, from_bot, from_name, to_bot, to_name, by, note) VALUES(?,?,?,?,?,?,?,?,?)',
-                 (f['id'], key, ts, cur_id, a_name, dest['id'], dest['name'], who, note))
+    # 读归属、查权限、写入在同一个写事务里：网页和 CLI 同时转时后到的会看到先到的结果，不会覆盖、也不会把 from 记错
     conn.commit()
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        cur_id = seq_bot(conn, f['id'], key)
+        src = find_bot(conn, f['id'], cur_id)
+        a_name = src['name'] if src else cur_id
+        if dest['id'] == cur_id:
+            _bot_error(f'worker #{num} 已经在「{dest["name"]}」名下了')
+        who = '用户'
+        if by_cam:
+            if by_cam.get('role') == 'crew':
+                _bot_error('worker 不能自己转交：用 `mashu send up` 把建议告诉你所属的 bot，由它来转')
+            if by_cam.get('role') == 'producer':
+                mine = cam_bot(by_cam)
+                if by_cam.get('film_id') != f['id'] or mine != cur_id:
+                    _bot_error(f'bot 只能转自己名下的 worker：#{num} 现在归「{a_name}」')
+                who = f'bot「{a_name}」'
+            else:
+                who = '主脑'
+        _materialize_default(conn, f['id'], default_bot(conn, f['id'])['id'])
+        conn.execute('UPDATE sequences SET bot=? WHERE film_id=? AND key=?', (dest['id'], f['id'], key))
+        # 只挪原 bot 名下的未结上报（别的 bot 名下的卡不动）
+        moved = rows(conn, 'SELECT id, kind, summary, text FROM reports WHERE film_id=? AND seq_key=? AND status="open" AND bot=?',
+                     f['id'], key, cur_id)
+        old_t, new_t = bot_target(f['id'], cur_id), bot_target(f['id'], dest['id'])
+        if moved:
+            ids = [r['id'] for r in moved]
+            ph = ','.join('?' * len(ids))
+            conn.execute(f'UPDATE reports SET bot=? WHERE bot=? AND id IN ({ph})', (dest['id'], cur_id, *ids))
+            conn.execute(f'UPDATE messages SET target=? WHERE delivered=0 AND target=? AND report_id IN ({ph})', (new_t, old_t, *ids))
+        n_rep = len(moved)
+        # 本 worker 发给原 bot、还没投递又不挂上报的消息（完成通报、转发等）也改投新 bot
+        conn.execute('UPDATE messages SET target=? WHERE delivered=0 AND target=? AND report_id IS NULL AND camera_id IN '
+                     '(SELECT id FROM cameras WHERE role="crew" AND film_id=? AND seq_key=?)', (new_t, old_t, f['id'], key))
+        conn.execute('INSERT INTO worker_transfers(film_id, seq_key, ts, from_bot, from_name, to_bot, to_name, by, note) VALUES(?,?,?,?,?,?,?,?,?)',
+                     (f['id'], key, ts, cur_id, a_name, dest['id'], dest['name'], who, note))
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
     audit(conn, who, 'worker-transfer', f['id'], key, f'{cur_id} → {dest["id"]}；上报 {n_rep} 张随转' + (f'；{note}' if note else ''))
     line = f'—— {who}把这个 worker 从 {a_name} 转给了 {dest["name"]}' + (f'：{note}' if note else '') + ' ——'
     # 接手的 bot：一条「承接」消息（会话没起来就拉起）
-    post_to_producer(conn, 'system', f['id'], 'notice', worker_transfer_text(conn, f, s, state_data, note, who, a_name, dest['name']),
+    post_to_producer(conn, 'system', f['id'], 'notice', worker_transfer_text(conn, f, s, state_data, note, who, a_name, dest['name'], moved),
                      key=key, bot=dest['id'])
     # 原来的 bot：它自己转的不用再叫它；会话在线才投递，休息中的只在对话里留一行（不为一条通报拉起会话）
     a_live = src and active_producer(conn, f['id'], src['id'])

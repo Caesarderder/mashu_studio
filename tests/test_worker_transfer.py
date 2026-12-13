@@ -155,5 +155,69 @@ class TransferPermissionTest(TransferBase):
         self.assertEqual(studio.seq_bot(self.conn, 'demo', self.key), 'pm')
 
 
+class TransferReviewFixTest(TransferBase):
+    """AC6 评审补的四条：承接消息列出随转上报；没挂上报的未投递消息改投；只挪原 bot 名下的卡；读归属到写入同一事务。"""
+
+    def test_handover_text_lists_moved_reports(self):
+        r = studio.create_report(self.conn, 'ask', self.crew, 'demo', self.key, '登录接口要不要加验证码？', holder='producer', msg_type='ask')
+        studio.worker_transfer(self.conn, 'demo', self.key, 'PM', '接着办')
+        txt = [m for m in self._msgs(target='producer:demo@pm') if m['kind'] == 'notice'][-1]['text']
+        self.assertIn(f'#{r["id"]}', txt)
+        self.assertIn('验证码', txt)
+
+    def test_undelivered_plain_messages_from_worker_follow(self):
+        mine = studio.post(self.conn, 'system', 'demo@qa', 'notice', '完成通报', target='producer:demo@qa', camera=self.crew)
+        other = self._cam('crew', 'other-key', '别的worker', '%9')
+        theirs = studio.post(self.conn, 'system', 'demo@qa', 'notice', '别人的', target='producer:demo@qa', camera=other)
+        sent = studio.post(self.conn, 'system', 'demo@qa', 'notice', '已投递的', target='producer:demo@qa', camera=self.crew)
+        self.conn.execute('UPDATE messages SET delivered=1 WHERE id=?', (sent,))
+        self.conn.commit()
+        studio.worker_transfer(self.conn, 'demo', self.key, 'PM')
+        tgt = {m['id']: m['target'] for m in self._msgs(kind='notice') if m['id'] in (mine, theirs, sent)}
+        self.assertEqual(tgt, {mine: 'producer:demo@pm', theirs: 'producer:demo@qa', sent: 'producer:demo@qa'})
+
+    def test_only_reports_of_the_old_bot_move(self):
+        r1 = studio.create_report(self.conn, 'ask', self.crew, 'demo', self.key, 'A 的卡', holder='producer', msg_type='ask', auto_supersede=False)
+        r2 = studio.create_report(self.conn, 'ask', self.crew, 'demo', self.key, 'PM 的卡', holder='producer', msg_type='ask', auto_supersede=False)
+        self.conn.execute('UPDATE reports SET bot="pm" WHERE id=?', (r2['id'],))
+        self.conn.execute('UPDATE messages SET target="producer:demo@pm" WHERE report_id=?', (r2['id'],))
+        self.conn.commit()
+        n_qa = len(studio.rows(self.conn, 'SELECT id FROM reports WHERE seq_key=? AND status="open" AND bot="qa"', self.key))
+        res = studio.worker_transfer(self.conn, 'demo', self.key, 'PM')
+        self.assertEqual(res['moved_reports'], n_qa)                  # r2 本来就在 PM 名下，不算随转
+        self.assertEqual(studio.report(self.conn, r1['id'])['bot'], 'pm')
+        self.assertEqual(studio.report(self.conn, r2['id'])['bot'], 'pm')
+        # 反过来：现在把 r2 记在第三个 bot 名下，再转回 QA 时它不能被带走
+        third = studio.bot_add(self.conn, 'demo', 'OPS')
+        self.conn.execute('UPDATE reports SET bot=? WHERE id=?', (third['id'], r2['id']))
+        self.conn.commit()
+        studio.worker_transfer(self.conn, 'demo', self.key, 'QA')
+        self.assertEqual(studio.report(self.conn, r1['id'])['bot'], 'qa')
+        self.assertEqual(studio.report(self.conn, r2['id'])['bot'], third['id'])
+
+    def test_read_owner_and_write_share_one_write_transaction(self):
+        import sqlite3
+        other = sqlite3.connect(studio.HOME / 'studio.db', timeout=0.2)
+        other.row_factory = sqlite3.Row
+        seen = {}
+        real = studio._materialize_default
+
+        def probe(conn, film_id, default_id):                 # 事务中间：另一个连接此时必须拿不到写锁
+            try:
+                other.execute('BEGIN IMMEDIATE')
+                seen['locked'] = False
+            except sqlite3.OperationalError:
+                seen['locked'] = True
+            return real(conn, film_id, default_id)
+        with mock.patch.object(studio, '_materialize_default', probe):
+            studio.worker_transfer(self.conn, 'demo', self.key, 'PM')
+        other.close()
+        self.assertTrue(seen.get('locked'))
+        # 先到的转完后，后到的拿到的是新归属：权限按新归属查，from 记的也是新归属
+        with self.assertRaisesRegex(ValueError, '只能转自己名下'):
+            studio.worker_transfer(self.conn, 'demo', self.key, 'QA', by_cam=self.qa_cam)
+        self.assertEqual([(t['from_bot'], t['to_bot']) for t in studio.transfers_of(self.conn, 'demo', self.key)], [('qa', 'pm')])
+
+
 if __name__ == '__main__':
     unittest.main()
