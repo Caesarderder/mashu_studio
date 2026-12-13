@@ -65,6 +65,10 @@ related:
 | `bin/mashu-dev <命令>` | 开发入口：固定跑工作区代码（设 `MASHU_DEV=1` 绕过 `state/runtime/` 快照）；手测须配合独立临时 `MASHU_HOME` |
 | `bin/mashu-dev push [--dry-run] [--install-hook]` | 发布后把**线上版本**推到 origin/main（#60 A / 自迭代 #128），固定执行 `git push origin <线上 sha>:refs/heads/main`，不要手写 `git push origin main`。推前核对：线上 sha（`state/runtime` 快照 HEAD，没有快照用 `runtime.json`）等于本机 `/api/state` 的 `runtime.sha`，且是 origin/main 的快进后代（先 fetch）；任一不满足拒绝并记 `push-guard/warn`。同时装 `.git/hooks/pre-push`（服务启动时也会装）：推到 `refs/heads/main` 的 sha 必须等于线上 sha，推分支不受影响；原有的 pre-push 改名 `pre-push.mashu-chained` 链式调用 |
 
+`mashu release` 发布新版本前会 fetch `origin/main`（10 秒超时）。待发提交缺少远端提交时返回 `code=origin_diverged`，给出缺少的提交数及最多 5 个标题。先 `git merge origin/main` 并跑全量单测，再发布合并后的提交。fetch 失败时在发布输出和审计中告警，继续其余检查。
+
+调度器每 24 小时检查一次本地 `main` 与 `origin/main`。双方都有对方缺少的提交时，向麻薯项目子脑发送 fyi，同一个远端提交只提醒一次。
+
 ### 兼容别名（旧通信命令全部保留）
 
 `ask`=`send up --type ask`、`tell`=`send up --type fyi`、`report`=`send boss`、`memo`=`send <项目>`、`note`=`send <项目>#<编号>`、`peer`=`send #N --type ask`（`--fyi` 为 `fyi`）、`sync`=`send @crew --type fyi`、`pass`=`forward <id> up`、`answer`=`reply`、`reports`=`inbox`。
