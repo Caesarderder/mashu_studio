@@ -157,5 +157,36 @@ assert.match(ctxChip(30), /class="ctx "[^>]*>30%/); assert.match(ctxChip(61), /c
         self.assertEqual(result.returncode, 0, result.stderr)
 
 
+class FootRunningTest(unittest.TestCase):
+    """用户 12-13：左下角第一行数当前账号自己在线设备上在跑的 agent（主脑 + bot + worker），箭头收起后只留这一行。"""
+
+    @unittest.skipUnless(shutil.which('node'), '需要 node 渲染左下角')
+    def test_running_count_and_fold(self):
+        src = portal.APP_SCRIPT
+        code = src[src.index('let QUOTA_FOLD'):src.index('// 左下角额度（#66）')]
+        script = """
+const assert = require('node:assert/strict');
+const esc = s => String(s ?? ''); const devName = d => d.name; const live = d => d.status === 'ok';
+const load = (k, d) => d; const sdot = k => `<i class="${k}"></i>`;
+const RUN = ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'];
+const projBots = p => p.bots || [];
+let QH = '<div>Q</div>'; const quotaHtml = () => QH;
+let DEVS = [];
+""" + code + """
+DEVS = [{ name: 'a', mine: true, status: 'ok', assistant: { state: 'busy' },
+          projects: [{ bots: [{ state: 'busy' }, { state: 'idle' }], sessions: [{ state: 'queued' }, { state: 'done' }] }] },
+        { name: 'b', mine: true, status: 'offline', projects: [{ sessions: [{ state: 'busy' }] }] },
+        { name: 'c', mine: false, status: 'ok', projects: [{ sessions: [{ state: 'busy' }] }] }];
+let h = footHtml();
+assert.match(h, /<b>3<\/b> 个 agent 在跑/); assert.match(h, /data-qfold/); assert.match(h, /<div>Q<\/div>/);
+QUOTA_FOLD = true; h = footHtml();
+assert.match(h, /<b>3<\/b> 个 agent 在跑/); assert.ok(!h.includes('<div>Q</div>')); assert.match(h, /AI 额度<svg class="gq-ar up"/);
+QH = ''; h = footHtml(); assert.ok(!h.includes('data-qfold')); assert.match(h, /个 agent 在跑/);
+DEVS = []; assert.equal(footHtml(), '');
+"""
+        result = subprocess.run(['node', '-e', script], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()

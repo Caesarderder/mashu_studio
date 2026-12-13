@@ -576,6 +576,12 @@ background:var(--card-2);border-radius:4px;padding:0 5px}
 .ctx.hi{color:var(--red);background:color-mix(in srgb,var(--red) 12%,transparent);font-weight:600}
 /* 左下角额度（#66）：所选设备的各 CLI 5 小时 / 周用量，设备离线显示最后一次数据 */
 .gs-quota{flex:none;border-top:1px solid var(--line);padding:8px 10px 10px;background:var(--side);font-size:11.5px;color:var(--text-2);max-height:34vh;overflow-y:auto}
+.gq-top{display:flex;align-items:center;gap:6px;color:var(--text-2);font-size:11.5px}
+.gq-run{display:flex;align-items:center;gap:5px;min-width:0}.gq-run b{color:var(--text);font-variant-numeric:tabular-nums}
+.gq-fold{margin-left:auto;border:0;background:none;color:var(--muted);font:inherit;font-size:11px;padding:2px 4px;border-radius:5px;cursor:pointer;white-space:nowrap}
+.gq-fold{display:inline-flex;align-items:center;gap:3px}.gq-ar{width:14px;height:14px;transition:transform .15s}.gq-ar.up{transform:rotate(180deg)}
+.gq-fold:hover{background:var(--card-2);color:var(--text)}
+.gq-body{margin-top:6px}
 .gq-h{display:flex;align-items:center;gap:6px;margin-bottom:4px;color:var(--muted);font-size:11px}
 .gq-h b{color:var(--text-2);font-weight:600;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .gq-h .gq-old{margin-left:auto;color:var(--faint);white-space:nowrap}
@@ -1002,8 +1008,26 @@ function renderTree() {
   ds.value = devF() || ''; ds.hidden = DEVS.length < 2;
   const l = $('#list'), lh = listHtml();
   if (l._html !== lh) { l.innerHTML = lh; l._html = lh; }
-  const qb = $('#quota'), qh = quotaHtml();
+  const qb = $('#quota'), qh = footHtml();
   if (qb._html !== qh) { qb.innerHTML = qh; qb._html = qh; qb.hidden = !qh; }
+}
+
+// 左下角第一行（用户 12-13）：当前账号自己的在线设备上有几个 agent 在跑（麻薯主脑 + bot + worker），右边箭头收起/展开下面的 AI 额度；收起后只留这一行
+let QUOTA_FOLD = !!load('mg_quota_fold', false);
+function runningAgents() {
+  return DEVS.filter(d => d.mine && live(d)).map(d => {
+    const a = d.assistant && RUN.includes(d.assistant.state) ? 1 : 0;
+    return [devName(d), (d.projects || []).reduce((n, p) => n + projBots(p).filter(b => RUN.includes(b.state)).length
+      + (p.sessions || []).filter(s => RUN.includes(s.state)).length, a)];
+  });
+}
+function footHtml() {
+  const per = runningAgents(), q = quotaHtml();
+  if (!per.length && !q) return '';
+  const n = per.reduce((t, x) => t + x[1], 0), tip = per.map(x => `${x[0]}：${x[1]} 个`).join('\n') || '没有在线的设备';
+  const fold = q ? `<button class="gq-fold" data-qfold aria-expanded="${!QUOTA_FOLD}" title="${QUOTA_FOLD ? '展开' : '收起'} AI 额度">${QUOTA_FOLD ? 'AI 额度' : ''}<svg class="gq-ar ${QUOTA_FOLD ? 'up' : ''}" viewBox="0 0 12 12" aria-hidden="true"><path d="M3 4.5l3 3 3-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>` : '';
+  return `<div class="gq-top"><span class="gq-run" title="${esc('当前账号在跑的 agent（麻薯、bot、worker）\n' + tip)}">${sdot(n ? 'busy' : 'idle')}<b>${n}</b> 个 agent 在跑</span>${fold}</div>`
+    + (q && !QUOTA_FOLD ? `<div class="gq-body">${q}</div>` : '');
 }
 
 // 左下角额度（#66）：所选设备（没选就用设备筛选里那台，再不然是麻薯所在的设备）的 AI 额度。数据来自设备 /api/state 的白名单摘要（只有百分比和刷新时间）
@@ -1256,6 +1280,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (dv.perm === 'read') return toast('这台设备是只读分享的，不能添加 bot');
       return select(dn, defBotOf(pr).channel, true, 'addbot');
     }
+    if (ev.target.closest('[data-qfold]')) { QUOTA_FOLD = !QUOTA_FOLD; store('mg_quota_fold', QUOTA_FOLD); return renderTree(); }
     if (ev.target.closest('[data-ws-sec]')) { WS_OPEN = !WS_OPEN; store(ukey('mg_ws_open'), WS_OPEN); return renderTree(); }
     if (ev.target.closest('.side-done > summary')) {
       const k = ev.target.closest('.side-done').dataset.done;
