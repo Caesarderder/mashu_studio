@@ -474,13 +474,19 @@ border-radius:11px;box-shadow:0 8px 28px rgba(0,0,0,.13);font-size:13px;color:va
 .gw-rel dt{color:var(--mute);white-space:nowrap}.gw-rel dd{margin:0;min-width:0;overflow-wrap:anywhere}
 .gw-rel .rp-note{margin:8px 0;color:var(--mute);font-size:11.5px}.gw-rel .rp-acts{display:flex;justify-content:flex-end}
 .shell{flex:1;display:flex;min-height:0}
-#stage{flex:1;position:relative;min-width:0;background:var(--bg)}
+#stage{flex:1;position:relative;min-width:0;background:var(--bg);display:grid;overflow:hidden}
 #stage iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff}
-#play{position:absolute;inset:0;z-index:2;background:var(--bg);display:flex;flex-direction:column}
-#play .tools{background:#fff;border-bottom:1px solid var(--line);display:flex;align-items:center;padding:6px 10px;gap:8px}
-#play strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;font-size:14px}
-#play button{flex:none;min-height:34px}
+#play{grid-area:2/2;z-index:1;min-width:0;min-height:0;overflow:hidden;background:#fff;display:flex;flex-direction:column}
+#play[hidden],#play iframe[hidden]{display:none}
+#play .tools{border-bottom:1px solid var(--line);display:flex;align-items:center;padding:4px 8px;gap:4px}
+#play strong{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;font-size:13px;color:var(--mute)}
+#play button{flex:none;padding:4px 6px;min-height:28px;border:0;border-radius:6px;white-space:nowrap}
+#play button:hover{background:#f3f1ec}
 #play iframe{position:static;flex:1;min-height:0}
+#play:fullscreen{width:100%;height:100%}
+/* 顶栏菜单打开时，点空白先关菜单，避免误点到下方的游戏。 */
+body:has(#acctMenu:not([hidden]),#relpop:not([hidden])) #stage:has(#play) iframe{pointer-events:none}
+#play [role=status]{margin:auto;text-align:center;padding:12px;font-size:14px}
 #stage .note{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}
 #stage .note .card{max-width:420px}
 /* 左侧栏：配色、状态胶囊、mashu-box、seq-row、st-detail 照麻薯网页侧栏（web/style.css）精简一份；结构是 麻薯 / Bots / 工作区 三段（#48） */
@@ -1482,7 +1488,7 @@ function cleanHead(h) {
   const rel = {cls: REL_CLS.includes(r.cls) ? r.cls : '', text: clip(r.text, 30), busy: r.busy === true, btnText: clip(r.btnText, 20) || '重启服务',
     btnTitle: clip(r.btnTitle, 400), lines: (Array.isArray(r.lines) ? r.lines : []).slice(0, 10)
       .filter(l => Array.isArray(l) && typeof l[0] === 'string' && typeof l[1] === 'string').map(l => [l[0].slice(0, 12), l[1].slice(0, 240)])};
-  return {views, rel, tmux: /^tmux attach -t [\w.:-]{1,60}$/.test(h.tmux || '') ? h.tmux : '', split: h.split === true};
+  return {views, rel, ...(h.previewTabs === true ? {previewTabs:true} : {}), tmux: /^tmux attach -t [\w.:-]{1,60}$/.test(h.tmux || '') ? h.tmux : '', split: h.split === true};
 }
 // 只认某台已打开设备自己的 iframe、且 origin 是那台设备的地址；返回 {dev, head} 或 null
 function headFromMessage(ev) {
@@ -1587,7 +1593,7 @@ function onTopClick(ev) {
   if (t.closest('#logout')) return logout();
   if (!t.closest('#acctMenu, #relpop')) { if (!$('#acctMenu').hidden || !$('#relpop').hidden) closePops(); }
 }
-async function logout() { await api('/auth/logout', {}).catch(() => {}); location.replace('/'); }
+async function logout() { closePreview(); await api('/auth/logout', {}).catch(() => {}); location.replace('/'); }
 
 function curTitle() {
   if (!SEL) return '';
@@ -1613,30 +1619,87 @@ function navFromMessage(ev) {
   if (!d || !ev.origin || ev.origin !== originOf(d.url)) return null;
   return m.ch === SEL.ch ? null : m.ch;
 }
+// 设备页负责原生工作台布局。主站只把自己的播放器放进对应网格，不跨源移动 iframe。
+let preview = null, previewSeq = 0;
 function closePreview() {
-  document.getElementById('play')?.remove();
+  if (!preview) return;
+  const {seq, play} = preview;
+  preview = null;
+  play.remove();
+  $('#stage').style.removeProperty('grid-template');
+  frameCmd('previewClose', seq);
 }
-async function playPreview(dev, id, separate = false) {
+function openPreview(dev, id) {
+  if (preview?.dev === dev && preview.id === id) return frameCmd('previewOpen', preview.seq);
+  preview?.play.remove();
+  const play = document.createElement('section');
+  play.id = 'play';
+  play.hidden = true;
+  play.innerHTML = '<div class="tools"><strong>本机试玩</strong><button class="sm refresh">刷新</button><button class="sm zoom">放大</button><button class="sm pop">新窗口 ↗</button><button class="sm back" aria-label="关闭试玩" title="关闭试玩">✕</button></div><div role="status">正在连接…</div>';
+  const tab = preview = {dev, id, play, seq: ++previewSeq, attempt: 0};
+  $('.back', play).onclick = closePreview;
+  $('.refresh', play).onclick = () => playPreview(tab);
+  $('.pop', play).onclick = () => playPreview(tab, true);
+  const zoom = $('.zoom', play);
+  zoom.onclick = async () => {
+    if (document.fullscreenElement === play) return document.exitFullscreen();
+    if (document.fullscreenEnabled) {
+      try { await play.requestFullscreen(); return; } catch (_) {}
+    }
+    frameCmd('previewExpand', tab.seq);
+  };
+  play.onfullscreenchange = () => { zoom.textContent = document.fullscreenElement === play ? '还原' : '放大'; };
+  $('#stage').append(play);
+  frameCmd('previewOpen', tab.seq);
+}
+function placePreview(m) {
+  const tab = preview;
+  if (!tab || tab.seq !== m.seq || typeof m.blocked !== 'boolean') return;
+  const {play} = tab, stage = $('#stage');
+  if (m.box !== null) {
+    if (!Array.isArray(m.box) || m.box.length !== 4 || ![...m.box].every(Number.isSafeInteger)) return;
+    const [x, y, w, h] = m.box;
+    if (x < 0 || y < 0 || w <= 0 || h <= 0 || x+w > stage.clientWidth+1 || y+h > stage.clientHeight+1) return;
+    stage.style.gridTemplate = y+'px '+h+'px 1fr / '+x+'px '+w+'px 1fr';
+  }
+  // 菜单和拖动临时让出交互区域，不重新装载。真正切页、收起才挂起播放器。
+  play.style.visibility = m.blocked ? 'hidden' : '';
+  play.hidden = m.box === null;
+  const frame = $('iframe', play);
+  if (frame && frame.hidden !== play.hidden) {
+    frame.hidden = play.hidden;
+    frame.contentWindow.setPaneHidden?.(play.hidden);
+  }
+  if (!play.hidden && !tab.attempt) playPreview(tab);
+}
+async function playPreview(tab, separate = false) {
+  const {dev, id, play} = tab;
   const w = separate ? window.open('', '_blank') : null;
   if (separate && !w) return toast('请允许打开新窗口');
   if (w) w.opener = null;
-  const current = SEL;
+  const status = $('[role=status]', play);
+  if (!w) {
+    tab.attempt++;
+    $('iframe', play)?.remove();
+    status.textContent = '正在连接…';
+    status.hidden = false;
+  }
+  const attempt = tab.attempt;
   try {
     const r = await api('/api/devices/' + encodeURIComponent(dev) + '/preview',
       {id, mode: separate ? 'document' : 'iframe'});
-    if (!w && current !== SEL) return;
+    if (preview !== tab || tab.attempt !== attempt) { w?.close(); return; }
     let doc;
     if (w) doc = w.document;
     else {
-      closePreview();
-      const play = document.createElement('section');
-      play.id = 'play';
-      play.innerHTML = '<div class="tools"><button class="sm back">‹ 返回对话</button><strong></strong><button class="sm pop">新窗口打开 ↗</button></div><iframe allow="autoplay; fullscreen" title="本机试玩"></iframe>';
-      play.querySelector('strong').textContent = r.name;
-      play.querySelector('.back').onclick = closePreview;
-      play.querySelector('.pop').onclick = () => playPreview(dev, id, true);
-      $('#stage').append(play);
-      doc = play.querySelector('iframe').contentDocument;
+      $('strong', play).textContent = r.name;
+      status.hidden = true;
+      const frame = document.createElement('iframe');
+      frame.title = '本机试玩';
+      frame.allow = 'autoplay; fullscreen';
+      frame.hidden = play.hidden;
+      play.append(frame);
+      doc = frame.contentDocument;
     }
     // 在新建的同源空白文档内提交，防止按窗口名寻址时把授权交给第三方。
     const form = doc.createElement('form'), field = doc.createElement('input');
@@ -1644,18 +1707,22 @@ async function playPreview(dev, id, separate = false) {
     field.type = 'hidden'; field.name = 'ticket'; field.value = r.ticket;
     form.append(field); doc.body.append(form); form.submit();
   } catch (err) {
-    if (w) w.close();
-    else closePreview();
-    toast(err.message);
+    w?.close();
+    if (preview !== tab || tab.attempt !== attempt) return;
+    if (w) toast(err.message);
+    else { status.hidden = false; status.textContent = err.message; }
   }
 }
 function onFrameMessage(ev) {
-  if (ev.data?.type === 'mashu:preview') {
+  const m = ev.data;
+  if (m?.type === 'mashu:preview' || m?.type === 'mashu:previewPane') {
     const d = SEL && DEVS.find(x => x.name === SEL.dev);
     const f = d && FRAMES[d.name];
-    if (!f || f.hidden || f.contentWindow !== ev.source || originOf(d.url) !== ev.origin ||
-        ev.data.device !== d.name || typeof ev.data.id !== 'string' || !/^[a-f0-9]{32}$/.test(ev.data.id)) return;
-    return playPreview(d.name, ev.data.id);
+    if (!f || f.hidden || d.status === 'offline' || f.contentWindow !== ev.source || originOf(d.url) !== ev.origin) return;
+    if (m.type === 'mashu:previewPane') return placePreview(m);
+    if (m.device !== d.name || typeof m.id !== 'string' || !/^[a-f0-9]{32}$/.test(m.id)) return;
+    if (!HEAD[d.name]?.previewTabs) return toast('请更新设备端工作台后重新进入');
+    return openPreview(d.name, m.id);
   }
   const hd = headFromMessage(ev);
   if (hd) { HEAD[hd.dev] = hd.head; return renderTop(); }
@@ -1680,7 +1747,7 @@ function revealWorker(d, prev) {
 }
 async function select(name, ch, fromClick, focus) {
   const d = DEVS.find(x => x.name === name); if (!d) return;
-  closePreview();
+  if (preview && (preview.dev !== name || d.status === 'offline')) closePreview();
   const prev = SEL;
   SEL = {dev: name, ch: ch || MAIN}; store('mg_sel', SEL);
   revealWorker(d, prev);
@@ -1697,9 +1764,12 @@ async function select(name, ch, fromClick, focus) {
   const hash = '#/chat/' + encodeURIComponent(SEL.ch) + (focus ? '/' + focus : '');
   let f = FRAMES[name];
   if (f && !fromClick && f.dataset.ready) return;
+  // 跨源重设 src 即使只改片段也可能换文档。支持试玩页签的版本在已有工作台内切会话。
+  if (HEAD[name]?.previewTabs && f?.dataset.ready) return frameCmd('channel', {ch: SEL.ch, focus: focus || null});
   if (f && f.dataset.ready) { f.src = d.url + '/' + hash; f.hidden = false; return; }   // 同一文档只改 hash：不刷新、不重新登录
   // iframe 先同步建好再去换票据：换票据期间再点这台设备只改选中项，不会重复建出第二个 iframe 盖在上面
   if (!f) { f = document.createElement('iframe'); f.title = devName(d);
+    f.onload = () => { if (preview?.dev === name) closePreview(); };
     f.setAttribute('allow', 'clipboard-read; clipboard-write; fullscreen');
     f.setAttribute('referrerpolicy', 'no-referrer'); FRAMES[name] = f; $('#stage').append(f); }
   if (f.dataset.opening) return;
@@ -1723,7 +1793,10 @@ async function openNewTab(dev, ch) {
   try { const r = await api(`/api/devices/${encodeURIComponent(dev)}/open`, {}); w.opener = null; w.location = r.url + '#/chat/' + encodeURIComponent(ch); }
   catch (e) { w.close(); toast(e.message); }
 }
-function reloadDevice(name) { const f = FRAMES[name]; if (f) { f.remove(); delete FRAMES[name]; } delete HEAD[name]; }
+function reloadDevice(name) {
+  if (preview?.dev === name) closePreview();
+  const f = FRAMES[name]; if (f) { f.remove(); delete FRAMES[name]; } delete HEAD[name];
+}
 
 async function api(path, body) {
   const opt = {method: body === undefined ? 'GET' : 'POST', headers: {}, credentials: 'same-origin'};

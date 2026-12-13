@@ -17,6 +17,12 @@ body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px 
   const expired = '试玩链接已失效', timeout = '连接超时，请从对话重新打开试玩';
   const heartbeatMs = 3000, timeoutMs = 5000;
   let current, ended = false, expiryTimer, nextHeartbeat;
+  // CSS 隐藏分屏不会触发 visibilitychange。仅同源主站可直接通知，独立窗口无需此通道。
+  let paneHidden = !!window.frameElement?.hidden;
+  if (window !== window.top) window.setPaneHidden = hidden => {
+    paneHidden = hidden;
+    if (hidden) suspend(); else resume();
+  };
   let deadline = Infinity, wallDeadline = Infinity;
   const remaining = () => Math.min(deadline - performance.now(), wallDeadline - Date.now());
   function suspend() {
@@ -34,7 +40,7 @@ body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px 
     document.body.textContent = message;
   }
   function resume() {
-    if (ended || current || document.hidden) return;
+    if (ended || current || document.hidden || paneHidden) return;
     if (remaining() <= 0) return end(expired);
     current = new AbortController();
     heartbeat(current, true);
@@ -66,7 +72,7 @@ body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px 
     try {
       const response = await read(stop, {op:'status'});
       const {entry, remaining_ms: ttl} = await response.json();
-      if (stop.signal.aborted || document.hidden) return;
+      if (stop.signal.aborted || document.hidden || paneHidden) return;
       if (performance.now() - start >= timeoutMs || Date.now() - wall >= timeoutMs) return end(timeout);
       if (!entry || !Number.isSafeInteger(ttl) || ttl <= 0) return end(expired);
       // 从发起请求时扣减往返时间。两种时钟均只允许收紧截止时间，独立于下次心跳。

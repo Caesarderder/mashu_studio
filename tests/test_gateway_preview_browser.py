@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_gateway_preview import Fixture
-from gateway.httpd import Response
+from gateway.httpd import Response, html_response, json_response
 
 
 @unittest.skipUnless(os.getenv('MASHU_PREVIEW_BROWSER') == '1', '按需运行真实浏览器验收')
@@ -28,7 +28,43 @@ class BrowserTest(Fixture):
             cls.env.cfg[key] = srv.sockets[0].getsockname()[1]
             cls.addClassCleanup(cls.call, srv.close)
         cls.main = cls.env.cfg.main_origin.split('//')[1]
-        cls.device.chat = '<script>window.MASHU_TOKEN="testonly"</script>'
+
+    def workbench(self, ids, title='本机试玩'):
+        """真实设备工作台和聊天入口。状态和消息只读写本夹具，不启动麻薯服务。"""
+        web = Path(__file__).resolve().parents[1] / 'web'
+        page = (web / 'index.html').read_text().replace('__TOKEN__', 'testonly')
+        assets = {'/static/app.js': ('app.js', 'text/javascript'),
+                  '/static/style.css': ('style.css', 'text/css'),
+                  '/static/device-avatar.png': ('mashu.jpg', 'image/jpeg')}
+        messages = []
+
+        def add(text, sender='assistant', channel='assistant'):
+            messages.append(dict(id=len(messages)+1, sender=sender, channel=channel, target='assistant',
+                                 kind='reply', ts='2026-12-13T10:15:00', text=text))
+        add('请把本机网页发到这里，我想边玩边聊。', 'executive')
+        for pid in ids:
+            add(f'点击下方入口开始试玩。可以拖动页签调整位置。\n\n[{title}](mashu-preview:alpha/{pid})')
+
+        async def handle(req):
+            if req.path == '/':
+                return html_response(page)
+            if req.path in assets:
+                name, mime = assets[req.path]
+                return Response(200, (web / name).read_bytes(), ctype=mime)
+            if req.path == '/api/state':
+                return json_response(dict(films=[dict(id='demo', title='试玩项目', sequences=[], producer=dict(alive=True))],
+                                          cameras=[], inbox=[], stages=dict(used=0, max=2), desks=dict(used=0, max=2),
+                                          assistant=dict(alive=True, state='idle'), stage_names=[]))
+            if req.path == '/api/messages':
+                return json_response(dict(messages=messages[int(req.query.get('after', 0)):]))
+            if req.path == '/api/send':
+                add(req.json()['text'], 'executive', req.json()['channel'])
+            if req.path == '/api/events':
+                return Response(204)
+            return json_response({})
+        self.device.body_limit = lambda req: 8192
+        self.device.handle = handle
+        return messages
 
     def test_isolation_and_playback_lifecycle(self):
         registry = self.connectors['alpha'].previews
@@ -51,14 +87,18 @@ class BrowserTest(Fixture):
             return Response(200, '<link rel="stylesheet" href="style.css"><p></p><img src="/image.svg">'
                                  '<script src="/main.js"></script>', ctype='text/html')
         self.local.handle = static
+        messages = self.workbench([one, two, short])
+        self.env.add_device('offline')
+        friend = self.call(self.env.store.create_user, 'friend', 'dummy', 'member')
         data = dict(origin=self.env.cfg.main_origin, session=self.administrator.jar[self.main]['__Host-mg_s'],
-                    one=one, two=two, short=short)
-        subprocess.run(['node', '-e', CHECK + LIFECYCLE], input=json.dumps(data), text=True, timeout=60, check=True)
+                    other=self.login(friend['id']).jar[self.main]['__Host-mg_s'], one=one, two=two, short=short)
+        subprocess.run(['node', '-e', CHECK + LIFECYCLE], input=json.dumps(data), text=True, timeout=90, check=True)
+        self.assertEqual(messages[-1]['sender'], 'executive')
 
 
 CHECK = r"""
 const {chromium} = require('playwright'), assert = require('node:assert/strict');
-const {origin, session, one, two, short} = JSON.parse(require('fs').readFileSync(0,'utf8'));
+const {origin, session, other, one, two, short} = JSON.parse(require('fs').readFileSync(0,'utf8'));
 (async () => {
   const browser = await chromium.launch({channel:'chrome', headless:true});
   try {
@@ -66,11 +106,19 @@ const {origin, session, one, two, short} = JSON.parse(require('fs').readFileSync
     await context.addCookies([{url:origin, name:'__Host-mg_s', value:session, secure:true,
                                httpOnly:true, sameSite:'Strict'}]);
     const p = await context.newPage();
-    p.setDefaultTimeout(9000);
+    p.setDefaultTimeout(6500);
+    const errors = [];
+    p.on('pageerror',e=>errors.push(e.name));
+    await p.addInitScript(() => {
+      if (top !== self && location.pathname === '/' && !localStorage.getItem('mashu.layout.v1')) {
+        localStorage.setItem('mashu.layout.v1', JSON.stringify({main:['accounts','chat','selfiter'],
+          right:['notes'], rightCollapsed:true, bottom:['wall'], bottomCollapsed:true}));
+      }
+    });
     await p.goto(origin + '/app');
     await p.waitForFunction(() => SEL?.dev === 'alpha');
     for (const id of [one,two]) {
-      await p.evaluate(id => playPreview('alpha',id), id);
+      await p.frameLocator('#stage > iframe').locator('[data-preview="'+id+'"]').click();
       const player = p.frameLocator('#play iframe');
       const game = player.frameLocator('iframe');
       const img = game.locator('img');
@@ -86,6 +134,7 @@ const {origin, session, one, two, short} = JSON.parse(require('fs').readFileSync
                 denied(()=>top.document),denied(()=>document.cookie),denied(()=>navigator.serviceWorker),writeBlocked];
       });
       assert.deepEqual(result,['?gameId=local-game&v=2','rgb(11, 22, 33)','null',true,true,true,true,true,true]);
+      if(id===one) await checkWorkbench(p,player,img);
       if(id===two) {
         await img.evaluate(async()=>{await fetch('/end')});
         await player.locator('iframe').waitFor({state:'detached'});
@@ -96,16 +145,111 @@ const {origin, session, one, two, short} = JSON.parse(require('fs').readFileSync
     assert.equal((await p.request.get(origin+'/__preview/read')).status(),405);
     console.log('PASS static HTML, CSS, script, image, query, isolated storage, opaque origin, revoke, direct access');
     await checkTimers(context, p);
+    await p.evaluate(()=>sessionStorage.setItem('realClock','1'));
+    await p.evaluate(id=>openPreview('alpha',id), one);
+    const player = p.frameLocator('#play iframe');
+    await player.frameLocator('iframe').locator('img').waitFor();
+    await context.addCookies([{url:origin, name:'__Host-mg_s', value:other, secure:true,
+                               httpOnly:true, sameSite:'Strict'}]);
+    const denied = p.waitForResponse(r=>r.url().endsWith('/__preview/read') && r.status()===403);
+    await p.clock.fastForward(3000);
+    await denied;
+    await player.locator('iframe').waitFor({state:'detached'});
+    console.log('PASS account switch removes sandbox');
+    assert.deepEqual(errors, []);
   } finally {await browser.close()}
-})().catch(e=>{console.error(e.message.slice(0,300));process.exitCode=1});
+})().catch(e=>{console.error(e.stack.slice(0,480));process.exitCode=1});
 """
 
 
 # 只在可信查看页模拟断网和标签切换。初次验权、剩余时间、静态资源均走真实签名隧道。
 LIFECYCLE = r"""
+async function checkWorkbench(p, player, img) {
+  const d = s => p.frameLocator('#stage > iframe').locator(s);
+  const state = () => d('body').evaluate(() => layout);
+  const card = d('[data-preview="'+one+'"]');
+  const l = await state();
+  assert.deepEqual(l.main,['accounts','chat','selfiter']);
+  assert.deepEqual(l.right,['notes','preview']);
+  assert.deepEqual(l.bottom,['wall']);
+  assert(l.bottomCollapsed && !l.rightCollapsed);
+  await d('#tabsBar').waitFor();
+  await d('#input').fill('分屏发送');
+  await d('#sendBtn').click();
+  await d('#messages .me').filter({hasText:'分屏发送'}).waitFor();
+  await img.evaluate(i => i.dataset.mark='same');
+  await card.click();
+  await p.locator('[data-ch="demo"]').first().click();
+  await d('#messages .md-preview').first().waitFor({state:'hidden'});
+  await p.locator('[data-ch="assistant"] .av').first().click();
+  await card.waitFor();
+  assert.equal(await img.getAttribute('data-mark'),'same');
+  await p.setViewportSize({width:1360,height:720});
+  await p.waitForFunction(()=>Math.abs(document.querySelector('#play').getBoundingClientRect().right-innerWidth)<2);
+  await p.locator('#play .zoom').click();
+  await p.waitForFunction(()=>document.fullscreenElement?.id==='play');
+  await p.locator('#play .zoom').click();
+  await p.waitForFunction(()=>!document.fullscreenElement);
+  await p.locator('#acct').click();
+  await p.locator('[data-gcmd=layout]').click();
+  await d('[data-lp-dock=preview][data-lp-slot=bottom]').click();
+  await d('#dockBottom [data-dock-tab=preview]').waitFor();
+  assert.deepEqual((await state()).bottom,['wall','preview']);
+  assert.equal(await img.getAttribute('data-mark'),'same');
+  assert(await p.evaluate(() => {
+    const frame = FRAMES[SEL.dev], origin = new URL(DEVS.find(d=>d.name===SEL.dev).url).origin;
+    const data = {type:'mashu:previewPane',seq:preview.seq,box:null,blocked:false};
+    const before = $('#stage').style.gridTemplate;
+    onFrameMessage({data,source:window,origin});
+    onFrameMessage({data,source:frame.contentWindow,origin:'null'});
+    onFrameMessage({data:{...data,seq:0},source:frame.contentWindow,origin});
+    onFrameMessage({data:{...data,box:[0,0,90000,120]},source:frame.contentWindow,origin});
+    return !preview.play.hidden && before===$('#stage').style.gridTemplate;
+  }));
+  await d('#dockBottomHead [data-dock-collapse]').click();
+  await player.locator('iframe').waitFor({state:'detached'});
+  await p.locator('#acct').click();
+  await p.locator('[data-gview=preview]').click();
+  await img.waitFor();
+  assert.equal(await img.evaluate(()=>localStorage.getItem('progress')),'1');
+  await d('[data-undock-focus=preview]').click();
+  await d('#tabsBar [data-view=preview].active').waitFor();
+  await d('#tabsBar [data-view=chat]').click();
+  await player.locator('iframe').waitFor({state:'detached'});
+  await card.click();
+  await img.waitFor();
+  const refreshed = p.waitForResponse(r=>r.url().endsWith('/__preview/start') && r.status()===200);
+  await p.locator('#play .refresh').click();
+  await refreshed;
+  await img.waitFor();
+  await p.locator('#play .back').click();
+  await d('#view-preview').waitFor({state:'detached'});
+  assert.equal((await state()).mainActive,'chat');
+  await card.click();
+  await d('#tabsBar [data-view=preview].active').waitFor();
+  await img.waitFor();
+  assert.equal(await img.evaluate(()=>localStorage.getItem('progress')),'1');
+  assert(!JSON.stringify(await state()).includes(one));
+  await p.evaluate(()=>select('offline','assistant',true));
+  assert.equal(await p.locator('#play').count(),0);
+  await p.evaluate(()=>select('alpha','assistant',true));
+  await card.click();
+  await img.waitFor();
+  await d('[data-layout-menu]').first().click();
+  await d('[data-lp-dock=preview][data-lp-slot=right]').click();
+  await d('#dockRight [data-dock-tab=preview]').waitFor();
+  await p.setViewportSize({width:390,height:844});
+  await d('#mainViews #view-preview.show').waitFor();
+  await img.waitFor();
+  await p.setViewportSize({width:1280,height:720});
+  await d('#dockRight [data-dock-tab=preview]').waitFor();
+  await d('#dockBottom [data-dock-tab=wall]').waitFor({state:'attached'});
+  console.log('PASS workbench, send, layout migration, session, menu, lifecycle, device switch, narrow');
+}
+
 async function checkTimers(context, p) {
   await context.addInitScript(() => {
-    if (location.pathname !== '/__preview/start') return;
+    if (location.pathname !== '/__preview/start' || sessionStorage.getItem('realClock')) return;
     const native = window.fetch;
     const mark = key => document.documentElement.setAttribute('data-' + key, '1');
     let calls = 0;
@@ -145,7 +289,8 @@ async function checkTimers(context, p) {
     for (const scenario of ['timeout','expiry','resume']) {
       const id = scenario === 'expiry' ? short : one;
       const opened = popup && context.waitForEvent('page');
-      await p.evaluate(({id,popup}) => playPreview('alpha',id,popup), {id,popup});
+      await p.evaluate(id => openPreview('alpha',id), id);
+      if (popup) await p.locator('#play .pop').click();
       const host = popup ? await opened : p;
       host.setDefaultTimeout(5000);
       const player = popup ? host : host.frameLocator('#play iframe');
@@ -184,7 +329,8 @@ async function checkTimers(context, p) {
       await mounted(0);
       assert.equal(await root.getAttribute('data-checking'),scenario==='resume' ? '1' : null);
       console.log('PASS', popup ? 'window' : 'iframe', scenario, 'detached, aborted, no stale restart');
-      if (popup) await host.close(); else await p.evaluate(() => closePreview());
+      if (popup) await host.close();
+      await p.evaluate(() => closePreview());
     }
   }
 }

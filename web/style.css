@@ -3168,6 +3168,12 @@ body[data-chat-display="landscape"] .head-row { padding: 2px 8px; gap: 4px 6px; 
 .rel-pop .restart-btn { font-size: 12.5px; color: var(--text); }
 
 html.embedded #tabs { display: none !important; }
+/* 试玩期间保留原生拖放目标和布局入口，设备的账号、发布等操作仍由网关承接。 */
+html.embedded.has-preview #tabs { display: flex !important; padding: 4px 8px; }
+html.embedded.has-preview #tabsRight { display: flex !important; }
+html.embedded.has-preview #tabsRight > :not([data-layout-menu]) { display: none !important; }
+html.embedded.has-preview .ws-dock.dock-enter { animation: none; }
+html.embedded.has-preview #view-preview { animation: none; }
 html.embedded .layout-pop { top: 44px; }
 html.embedded body[data-chat-display="landscape"] .chat-display-actions [data-chat-display="landscape"] { display: inline-flex; }
 
