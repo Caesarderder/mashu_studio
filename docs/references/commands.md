@@ -4,7 +4,7 @@ km_type: reference
 domain: mashu
 status: active
 owner: mashu
-last_verified: 2026-12-12
+last_verified: 2026-12-13
 source_of_truth:
   - mashu/studio.py
   - mashu/server.py
@@ -83,7 +83,8 @@ related:
 | `mashu gemini-models [--refresh]` | Gemini（agy）可选模型；`--refresh` 跑 `agy models` 更新缓存 `state/gemini-models.json`（要先登录 agy；没登录时用内置兜底列表）。网页「模型池」里也有刷新按钮 |
 | `mashu platforms [--check]` | 各家 CLI（Claude / Gemini / Codex / OpenCode）能不能用、版本、模型数；`--check` 再跑一遍安全拦截自检（不调模型）。Codex / OpenCode 的接法见 [平台说明](platforms.md) |
 | `mashu opencode-models [--refresh]` | OpenCode 可选模型（`provider/model`、支持的思考档位、窗口、是否免费）；`--refresh` 跑 `opencode models --verbose` 更新缓存 `state/opencode-models.json`。网页「模型池」里也有刷新按钮 |
-| `mashu preset list [--json]` | 只读列出模型池预设（id、名字、CLI、模型、思考、账号、备选、哪些角色默认在用）；增删改在网页「模型池」页做 |
+| `mashu preset list [--json]` | 列出模型池预设（id、名字、CLI、模型、思考、账号、备选、角色默认和适用场景 `use`） |
+| `mashu preset set-use <名或id> "适用场景" [--json]` | 修改单个预设的 `use` 字段（纯文本，最多 200 字；用 `""` 清空，用 `-` 读标准输入）。网页「模型池」也可编辑 |
 | `mashu config export --out <文件> [--with-secrets]` / `import <文件> [--dry-run] [--yes]` / `migrate` | 主配置文件（`state/studio.json`）导出、差异预览导入与迁移；`--with-secrets` 交互输口令加密，默认省略密钥。详见 [平台说明](platforms.md) |
 | `mashu playbook list / show / check / commit / apply / restore` | 工作流管理；目标写 `film:<项目>`（项目默认工作流）、`template:<项目>/<id>`（项目专用模板，在 `<工程>/.mashu/playbooks/`）或 `template:<id>`（麻薯通用模板）。见 [项目资料制作规范](../workflows/project-assets.md) |
 | `mashu retro [项目]` / `mashu digest` / `mashu self-iterate …` | 复盘数据 / 简报数据 / 每日自迭代（`propose --scope … --title … --evidence … --change … [--signal …]` 是 bot 提建议（#56），每个 scope 每天最多 3 条，条目 `source=bot:<scope>`；`effects` 看采纳后的效果，`adopt/cover --signal` 写生效信号，SQL 信号支持 `{{default_session_budget}}` 动态阈值，`supersede <旧编号…> --by <新编号>` 关联被接替条目从接替条目落实时间起算）；**闭环（#55）**：`adopt` 必须带 `--feature "#N"` 或 `--commit <sha>`（调度器 / 规则类落实时还要 `--guard <守护文件>`，`guard-check <编号> [--red-at <修复提交>]` 验证守护在修复前会失败）；`link <编号> --feature/--commit/--guard/--guard-note/--scope/--route` 补挂号（#60 E：`--commit <项目>:<sha>`、`--guard <项目>:<路径>` 挂别的项目的提交和守护，项目按 `mashu status` 的项目 key 解析，`_`/`-` 互换和仓库目录名也认；落实和守护核对到那个项目的仓库里查；不带前缀仍是麻薯仓库）；`route <编号> --route 主脑\|用户` 改分流；`sync` 判落实；`weekly [--dry-run]` 周卡；`overturn <编号>` 推翻主脑的决定；`migrate-recur [--apply]` 把「复发：」链并回原条目；`ledger` 规则台账；`regress [场景] [--times 3]` 回归场景 pass^3；`rule add\|edit\|archive --file 守则.md …` 只能一行一行改规则；`list --scope/--stage/--route` 筛选） |
@@ -93,7 +94,7 @@ related:
 | 命令 | 用途 |
 | --- | --- |
 | `mashu new-feature <项目> <英文slug> --brief "需求原文" --plan <方案文件> [--title "中文标题"] [--workflow] [--touches <glob…>] [--account <id>] [--workdir <子目录>] [--preset <名或id>] [--cli claude\|gemini\|codex\|opencode] [--cli-account <id>] [--model <模型>] [--effort low\|medium\|high\|xhigh\|max] [--budget <合计>]` | 新建功能（默认直接做）；`--budget`（功能合计 token，含缓存读写）存进 `state.budget`（单会话预算已于 12-02 取消，`--session-budget` 仅兼容旧命令、被忽略）；未传时自动从 `--plan` 里的「token 预算」行解析，都没有就按类型补默认（开发类 5000 万、调研/文档类 2000 万，项目 rules.md 的「token 上限」优先）并在频道说明，不再拒发，开工审批卡上可改，同一项目 ≥2 张待批开工卡可在网页顶部合并批量批准；优先用 `--preset <名或id>` 指定模型池预设（`mashu preset list` 可查，不能和 `--cli / --cli-account` 同时给），也可用 `--cli / --model / --effort` 单独指定，写进开工审批卡，用户可以在卡上改了再批准；批准时的配置存进 state.json 的 `exec`，执行者按它启动；`--workdir` 让执行者在工程里的某个已存在子目录里启动（项目适配器也可能在开功能时自己设，见 [项目资料制作规范](../workflows/project-assets.md)「项目适配器」）；麻薯开的功能必须带 `--plan`（需求 + 技术方案，已和用户谈清楚），开好后自动申请用户「批准开工」，批准后执行者才启动；`--touches` 预先声明改动范围，重叠时通知双方和子脑；`--account` 归哪个账号（项目有 `.mashu/accounts.json` 时，id 不存在会报错并列出可选；不写按 accounts.json 推，见 [项目资料制作规范](../workflows/project-assets.md)「accounts.json」）；有账号的项目 `mashu status` 的功能行带账号名 |
-| `mashu preset list [--json]` | 只读列出模型池预设，供 `new-feature --preset` 选用 |
+| `mashu new-feature … --preset <名或id> --preset-why "一句理由"` | 按任务选择执行者预设并在功能状态和开工卡上记录理由。省略 `--preset` 和 `--cli` 时，命令仍可开功能，输出派工提示和预设速查 |
 | `mashu start / stop / restart <项目>/<编号>` | 启动 / 停止 / 换新执行者（restart 会换一个新名字；有生效批准时 stop 需 `--confirm`） |
 | `mashu send #<编号> "…"`（旧 `note`） | 给执行者补充指令 |
 | `mashu feature status --ref <项目>/<编号>` | 看某个功能的状态 |

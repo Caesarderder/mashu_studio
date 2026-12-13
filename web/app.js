@@ -2934,7 +2934,7 @@ function renderCard(m) {
     const title = mt.kickoff_title || r.summary || firstLine(preface, 100);
     const description = preface.match(/(?:^|\n)需求[：:]\s*([\s\S]*)/)?.[1]?.trim() || '';
     const planSummary = plan.match(/^#{1,6}[ \t]+摘要[ \t]*\r?\n+([\s\S]*?)(?=\n[ \t]*\n|\n#{1,6}[ \t]|$)/m)?.[1]?.trim();
-    const prefaceText = preface.split(/\r?\n/).filter((line) => line.trim() && !/^(?:申请开工|执行者[：:]|工作区[：:]|token 预算[：:])/.test(line)).join('\n');
+    const prefaceText = preface.split(/\r?\n/).filter((line) => line.trim() && !/^(?:申请开工|执行者[：:]|选择理由[：:]|工作区[：:]|token 预算[：:])/.test(line)).join('\n');
     const summary = (planSummary || mt.kickoff_brief || description || prefaceText || mt.why || mt.impact || '')
       .replace(/\s+/g, ' ').trim();
     const preview = summary.length > 160 ? `${summary.slice(0, 160)}…` : summary;
@@ -2946,6 +2946,7 @@ function renderCard(m) {
     return `<div class="card kickoff-card ${kindCls} ${mine ? 'need' : ''} ${open ? '' : 'closed'}" id="${domId}">${cardAv(r)}
       <div class="card-main">${head}<div class="ct-title">${esc(title)}</div>
       ${preview && preview !== title ? `<div class="kick-summary">${md(preview)}</div>` : ''}
+      ${mt.preset_name || mt.preset_why ? `<div class="kick-preset">${[mt.preset_name && `预设：${esc(mt.preset_name)}`, mt.preset_why && `理由：${esc(mt.preset_why)}`].filter(Boolean).join(' · ')}</div>` : ''}
       <details class="chat-fold kick-plan" data-dkey="${planKey}" ${detailsOpen(planKey)}>
         <summary>${icon('chev-r', 14)}查看方案</summary>
         <div class="ct kick-plan-body">${!hasRequirement && description ? md(`## 需求\n\n${description}`, 1) : ''}${plan ? md(plan, 1) : (!description ? md(preface, 1) : '')}</div>
@@ -5250,6 +5251,7 @@ function presetsSectionHtml() {
           ${pr.cli === 'claude' && pr.code_mode ? '<div><dt>Code</dt><dd>开启</dd></div>' : ''}
           ${pr.cli === 'codex' ? `<div class="pr-account"><dt>账号</dt><dd>${esc(acctName(account) || pr.account || '自动')}</dd></div>` : ''}
           ${fb ? `<div class="pr-account"><dt>备选</dt><dd>${esc(fb.name)}</dd></div>` : ''}
+          ${pr.use ? `<div class="pr-use"><dt>适用场景</dt><dd>${esc(pr.use)}</dd></div>` : ''}
         </dl>
       </div>
       <div class="pr-controls">
@@ -5297,6 +5299,7 @@ function openPresetModal(editId = null) {
   const fbOpts = `<option value="">无备选</option>` + ps.filter((x) => x.id !== pr.id).map((x) => `<option value="${esc(x.id)}" ${x.id === pr.fallback ? 'selected' : ''}>${esc(x.name)}（${esc(PROV_CN[x.cli] || x.cli)}${x.model ? ` · ${esc(x.model)}` : ''}）</option>`).join('');
   openModal(`<h2>${cur ? '编辑预设' : '新建预设'}</h2><div class="form api-form acct-dialog">
     <label>预设名称<input id="prName" value="${esc(pr.name)}" placeholder="例如 Claude Opus · high 或 Codex 主力" autocomplete="off">${cur ? `<span class="hint">编号 <code>${esc(cur.id)}</code></span>` : ''}</label>
+    <label>适用场景<textarea id="prUse" rows="2">\n${esc(pr.use || '')}</textarea><span class="hint">可选，最多 200 字</span></label>
     <label>CLI<select id="prCli">${provOpts(pr.cli)}</select></label>
     <label>模型<select id="prModel">${kickModelOpts(pr.cli, pr.model, pr.account)}</select></label>
     <label>思考程度<select id="prEffort"><option value="">默认</option>${(state.effort_choices || []).map((x) => `<option value="${esc(x)}" ${x === pr.effort ? 'selected' : ''}>${esc(x)}</option>`).join('')}</select></label>
@@ -5331,6 +5334,7 @@ function openPresetModal(editId = null) {
         action: 'save',
         id: pr.id || '',
         name: $('#prName').value.trim(),
+        use: $('#prUse').value,
         cli,
         model: $('#prModel').value,
         effort: $('#prEffort').value,

@@ -154,6 +154,7 @@ def normalize_preset(raw):
     return {
         'id': pid,
         'name': name,
+        'use': raw['use'].strip()[:200] if isinstance(raw.get('use'), str) else '',
         'cli': cli,
         'model': model,
         'effort': effort,

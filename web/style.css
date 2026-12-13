@@ -1213,6 +1213,7 @@ body[data-chat-display="landscape"] .model-bar { padding: 2px 8px; }
 .reply-process, .kick-plan, .kick-config { margin-top: 8px; border-top: 1px solid var(--line); }
 .kick-summary { margin-top: 5px; line-height: 1.55; overflow-wrap: anywhere; }
 .kick-summary p { margin: 0; }
+.kick-preset { margin-top: 6px; color: var(--text-2); font-size: var(--text-meta); overflow-wrap: anywhere; }
 .kick-plan-body { padding: 4px 0 10px; overflow-wrap: anywhere; }
 .kick-plan-body :is(h2, h3, h4, h5, h6) { margin: 10px 0 4px; font-size: 1em; }
 .kick-plan-body h2 { font-size: 1.1em; }
@@ -1695,7 +1696,9 @@ details.sd-sec summary { cursor: pointer; }
 .pr-meta > div { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 6px; }
 .pr-meta dt { color: var(--text-2); }
 .pr-meta dd { margin: 0; overflow-wrap: anywhere; }
-.pr-account { grid-column: 1 / -1; }
+.pr-account, .pr-use { grid-column: 1 / -1; }
+.pr-use dd { white-space: pre-wrap; }
+#prUse { min-height: 60px; }
 .pr-controls, .pr-ord, .pr-acts { display: flex; align-items: center; gap: 4px; }
 .pr-controls { gap: 10px; }
 .pr-controls .btn { min-height: 34px; box-shadow: none; }

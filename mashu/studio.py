@@ -3336,7 +3336,7 @@ def sync_all_feature_dirs(conn, force=False):
 
 
 def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workflow=False, touches=None, plan=None, account=None,
-          workdir=None, exec_cfg=None, budget=None, worktree=False, bot=None):
+          workdir=None, exec_cfg=None, budget=None, worktree=False, bot=None, preset_why=None):
     """新建一个功能：默认直接做（不分阶段）；workflow=True 用项目的专门工作流，playbook=<模板id> 用指定模板。
     by=麻薯（主脑 / 子脑）开的功能先不派执行者：带着方案（plan，需求 + 技术方案）申请用户批准开工，批准后才启动。
     budget 参数已于 12-03 取消（功能不再有 token 预算），保留只为兼容旧调用，忽略。"""
@@ -3383,6 +3383,8 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
         data['worktree_mode'] = 'on'
     if exec_cfg:       # 开功能时指定的执行配置（--cli / --model / --effort）；开工审批卡上可以再改
         data['exec'] = exec_cfg
+    if preset_why:
+        data['preset_why'] = preset_why
     save_state(f, key, data)
     upd = adapter_call(conn, f, 'on_new', feature_view(conn, f, key))     # 项目适配器：建工作目录、绑定外部单号……
     if isinstance(upd, dict) and upd:
@@ -3432,7 +3434,8 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
                     ws_txt = f'主工作区（与 {peer_str} 并发且命中热点/范围未明，开工前可按需隔离）'
             else:
                 ws_txt = '主工作区'
-        text = (f'申请开工 {seq_label(f, key)}：{title or slug}\n\n执行者：{exec_txt}\n'
+        why_line = f'选择理由：{preset_why}\n' if preset_why else ''
+        text = (f'申请开工 {seq_label(f, key)}：{title or slug}\n\n执行者：{exec_txt}\n{why_line}'
                 f'工作区：{ws_txt}'
                 + f'\n\n需求：{brief}'
                 + (f'\n\n方案（docs/plan.md）：\n{plan}' if plan else ''))
@@ -3447,6 +3450,7 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
             return f, key, None
         create_report(conn, 'gate', by, f['id'], key, text, summary=f'批准开工 #{num}：{title or slug}',
                       options=['批准开工', '先别'], gate='kickoff', meta=dict(exec=ex,
+                          preset_name=pr_obj['name'] if pr_obj else '', preset_why=preset_why or '',
                           kickoff_title=f'批准开工 #{num}：{title or slug}', kickoff_brief=brief))
         return f, key, None
     existing_crews = []
@@ -13661,7 +13665,7 @@ def _check_fallback_cycle(presets, start_id, fb_id):
 
 
 def preset_action(conn, action, data=None):
-    """模型池预设管理：list / save / delete / move / set-roles。"""
+    """模型池预设管理：list / save / set-use / delete / move / set-roles。"""
     data = data or {}
     ensure_migrated()
     path = HOME / 'studio.json'
@@ -13669,6 +13673,32 @@ def preset_action(conn, action, data=None):
     if action == 'list':
         ps, rp = presets_state()
         return dict(presets=ps, role_presets=rp, fallback_pct=cfg('preset_fallback_pct'))
+
+    if action == 'set-use' or (action == 'save' and 'use' in data):
+        use = data.get('use')
+        if not isinstance(use, str) or len(use.strip()) > 200:
+            raise ValueError('适用场景须为最多 200 字的文本')
+        use = use.strip()
+
+    if action == 'set-use':
+        ref = data.get('ref')
+        if not isinstance(ref, str) or not ref.strip():
+            raise ValueError('缺少预设名称或 id')
+        ref = ref.strip()
+        saved_item = {}
+
+        def _apply(cfg_data):
+            ps = cfg_data['presets']
+            target = next((p for p in ps if p['id'] == ref), None) or next((p for p in ps if p['name'] == ref), None)
+            if not target:
+                raise ValueError(f'找不到预设：{ref}')
+            target['use'] = use
+            saved_item.update(target)
+
+        cfgfile.update_config(path, _apply)
+        _cfg_cache['mtime'] = None
+        audit(conn, 'executive', 'preset-save', None, None, f'{saved_item["id"]} {saved_item["name"]}：适用场景')
+        return dict(preset=saved_item, result=f'已保存预设「{saved_item["name"]}」的适用场景')
 
     if action == 'save':
         raw_id = (data.get('id') or '').strip()
@@ -13724,7 +13754,8 @@ def preset_action(conn, action, data=None):
                 if _check_fallback_cycle(ps, pid, fallback):
                     raise ValueError('备选预设不能形成循环引用')
             item = dict(id=pid, name=name, cli=cli, model=model, effort=effort, speed=speed,
-                        account=account, code_mode=code_mode, fallback=fallback)
+                        account=account, code_mode=code_mode, fallback=fallback,
+                        use=use if 'use' in data else (ps[cur_idx]['use'] if cur_idx is not None else ''))
             if cur_idx is None:
                 ps.append(item)
             else:
@@ -14072,6 +14103,59 @@ def read_limits(*, background=False):
     _LIMITS_CACHE['data'] = data
     _LIMITS_CACHE['at'] = now
     return data
+
+
+def preset_quick_reference():
+    """派工速查。额度沿用模型池的缓存和已知窗口，自动选号时显示当前候选号。"""
+    presets = presets_list()
+    if not presets:
+        return '【预设速查】暂无预设，可在「模型池」添加。'
+    try:
+        threshold = float(cfg('preset_fallback_pct') or 95)
+    except (TypeError, ValueError):
+        threshold = 95.0
+    try:
+        limits = read_limits()
+    except (OSError, ValueError, sqlite3.Error):
+        limits = {}
+    codex = limits.get('codex') or {}
+    accounts = codex.get('accounts') or []
+    auto_account, _ = acct.pick(accounts, default_id=codex.get('account'))
+    by_id = {a['id']: a for a in accounts}
+    gemini = limits.get('gemini') or {}
+
+    def quota_text(p):
+        cli = p['cli']
+        quota = limits.get(cli) or {}
+        if cli == 'opencode':
+            return '周额度未提供'
+        if cli == 'codex' and accounts:
+            account = by_id.get(p['account']) if p['account'] else auto_account
+            quota = (account or {}).get('quota') or {}
+            if quota.get('billing') == 'usage':
+                return '按量计费'
+        if cli == 'gemini':
+            buckets = [b for g in gemini.get('groups') or [] for b in g.get('buckets') or []]
+            weekly = [b['remaining'] for b in buckets + (gemini.get('models') or [])
+                      if b.get('window') == 'weekly' and b.get('remaining') is not None]
+            total = acct.used_pct(dict(platform='gemini', quota=gemini))
+            week = (1 - min(weekly)) * 100 if weekly and gemini.get('source') != 'api_placeholder' else None
+        else:
+            week = acct.window_used_pct(dict(seven_day=quota.get('seven_day')))
+            total = acct.window_used_pct(quota)
+        week_text = f'周已用 {week:g}%' if week is not None else '周额度未知'
+        status = '阈值状态未知' if total is None else ('已达阈值' if total >= threshold else '已知窗口未达阈值')
+        return f'{week_text} · {status}'
+
+    extra = f'，其余 {len(presets) - 14} 个见 mashu preset list' if len(presets) > 14 else ''
+    lines = [f'【预设速查】额度阈值 {threshold:g}%（任一已知窗口）{extra}']
+    for p in presets[:14]:
+        name = ' '.join(p['name'].split())
+        model = ' '.join(p['model'].split()) or '默认模型'
+        effort = ' '.join(p['effort'].split()) or '默认'
+        use = ' '.join(p['use'].split()) or '未填写'
+        lines.append(f'- {p["id"]} {name} · {p["cli"]}/{model}/思考 {effort} · 适用：{use} · {quota_text(p)}')
+    return '\n'.join(lines)
 
 
 def usage_totals(entries, window=None):
@@ -15812,6 +15896,7 @@ def session_context(conn, c):
                     f'{project["title"]} · {project["producer_name"]}' for project in films(conn)[:24]) + '\n'
                 f'在办（节选）：\n{tail(MEMORY / "在办.md", 3000)}\n\n'
                 f'你手上的上报：{len(open_reports(conn, "assistant"))} 个（mashu reports）；全局：mashu status'
+                + '\n\n' + preset_quick_reference()
                 + docs.routes(CONTENT) + handoff_context(conn, c))
     f = film(conn, c['film_id'])
     if not f:
@@ -15822,6 +15907,7 @@ def session_context(conn, c):
                 f'{brain_profile("producer", f, cam_bot(c))[:2400]}\n{project_codex(f)[:2200]}\n{parallel_roster(conn, f)}\n'
                 + ('' if brainmem.paths(f['path'], cam_bot(c))['memory'].is_file() else f'项目笔记（节选）：\n{tail(d / "producer-notes.md", 1500)}\n\n')
                 + f'你手上的上报：{len(open_reports(conn, "producer", f["id"], cam_bot(c)))} 个（mashu reports）；项目状态：mashu status {f["id"]}'
+                + '\n\n' + preset_quick_reference()
                 + docs.routes(f['path']) + handoff_context(conn, c))
     work = set_dir(f, c['seq_key'])
     return ('[上下文恢复 · 执行者]\n' + status_text(f, c['seq_key'])
@@ -19168,6 +19254,7 @@ def cmd_pitch(args):
             fail('not_found', f'找不到方案文件：{pfile}', fix='检查 --plan 路径是否存在', exit_code=EXIT_NOT_FOUND)
         plan = pfile.read_text()     # 方案没写 token 预算不再拒发：pitch() 按类型补默认并在频道说明（#175）
     preset_arg = getattr(args, 'preset', None)
+    preset_why = ' '.join((getattr(args, 'preset_why', None) or '').split())
     if preset_arg and (args.cli or getattr(args, 'cli_account', None)):
         fail('usage_error', '--preset 不能和 --cli / --cli-account 同时使用',
              fix='只传 --preset <id> 或只传 --cli <cli>', exit_code=EXIT_USAGE)
@@ -19187,7 +19274,7 @@ def cmd_pitch(args):
         f, key, cam = pitch(conn, args.film, args.slug, args.brief, args.title, by=c, playbook=args.playbook, workflow=args.workflow,
                             touches=args.touches, plan=plan, account=args.account, workdir=args.workdir, exec_cfg=ex or None,
                             budget=getattr(args, 'budget', None), worktree=getattr(args, 'worktree', False),
-                            bot=getattr(args, 'bot', None))
+                            bot=getattr(args, 'bot', None), preset_why=preset_why)
     except ValueError as exc:
         fail('pitch_failed', str(exc), fix='mashu help new-feature', exit_code=EXIT_ERR)
     if c:
@@ -19207,6 +19294,11 @@ def cmd_pitch(args):
                         f'（确属无冲突小改可忽略；涉及在跑功能：{peer_str}）。')
         else:
             adv_line += (f'\n⚠ 并行提醒：{reason_str}（涉及在跑功能：{peer_str}），请核对 .mashu/codex.md 分工。')
+    if not (preset_arg or args.cli):
+        guidance = '下次派工请按任务类型选预设，用 --preset 指定，并用 --preset-why 写一句理由。'
+        reference = preset_quick_reference()
+        payload.update(preset_hint=guidance, preset_reference=reference)
+        adv_line += f'\n{guidance}\n{reference}'
     if not cam:
         out_ok(payload, f'已开 {seq_label(f, key)}（{key}），已向用户申请批准开工；批准后执行者自动启动，在此之前不要 start / note{adv_line}',
                as_json=getattr(args, 'json', False))
@@ -19216,7 +19308,17 @@ def cmd_pitch(args):
 
 
 def cmd_preset(args):
-    """mashu preset list [--json]：列出模型池预设（只读；增删改在网页模型池页做）。"""
+    """列出模型池预设，或修改指定预设的适用场景。"""
+    if args.action == 'set-use':
+        if args.target is None or args.use is None:
+            fail('usage_error', '请指定预设和适用场景', fix='mashu preset set-use <名或id> "适用场景"', exit_code=EXIT_USAGE)
+        use = read_text_arg(args.use, allow_empty=True, label='适用场景')
+        try:
+            result = preset_action(db(), 'set-use', dict(ref=args.target, use=use))
+        except ValueError as exc:
+            fail('preset_save_failed', str(exc), fix='mashu preset list', exit_code=EXIT_ERR)
+        out_ok(result, result['result'], as_json=args.json)
+        return
     ensure_migrated()
     ps, rp = presets_state()
     by_id = {p['id']: p for p in ps}
@@ -19229,7 +19331,7 @@ def cmd_preset(args):
     for p in ps:
         fb = by_id.get(p.get('fallback') or '')
         items.append(dict(
-            id=p['id'], name=p['name'], cli=p['cli'], model=p['model'], effort=p['effort'],
+            id=p['id'], name=p['name'], use=p['use'], cli=p['cli'], model=p['model'], effort=p['effort'],
             account=p['account'], code_mode=bool(p['code_mode']),
             fallback=p.get('fallback') or '', fallback_name=fb['name'] if fb else '',
             roles=role_of.get(p['id'], []),
@@ -19251,6 +19353,8 @@ def cmd_preset(args):
         fb_txt = f'  备选→{it["fallback_name"]}({it["fallback"]})' if it['fallback'] else ''
         role_txt = f'  [默认：{roles_cn}]' if roles_cn else ''
         print(f'  {it["id"]}  {it["name"]}  （{" · ".join(parts)}）{fb_txt}{role_txt}')
+        if it['use']:
+            print('    适用场景：' + it['use'].replace('\n', '\n              '))
 
 
 def cmd_action(args):
@@ -21117,6 +21221,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('--workdir', help='执行者的工作目录：工程文件夹里已存在的子目录（相对路径）；不写就是工程根目录。项目适配器开功能时也可能自己设')
     s.add_argument('--worktree', action='store_true', help='子脑判断这个功能要隔离（和别的功能同时改热点文件、周期长、要反复试验）：执行者在独立 git worktree 里做，完成时自动合回')
     s.add_argument('--preset', help='执行者用哪个模型池预设（名或 id，mashu preset list 可查；不能与 --cli / --cli-account 同时用）')
+    s.add_argument('--preset-why', help='为这次派工选预设的一句理由（显示在开工卡）')
     s.add_argument('--cli', choices=PROVIDERS, help='执行者用哪家 CLI（不写 = 执行者默认）；开工审批卡上用户可以再改')
     s.add_argument('--cli-account', help='执行者用模型池里哪个 Codex 号（cx-2…；要配 --cli codex，不写 = 自动选号）')
     s.add_argument('--model', help='执行者的模型（该 CLI 的模型名，mashu platforms 可查；不写 = 默认）')
@@ -21267,8 +21372,10 @@ def build_parser(include_selfiter=True):
         s.add_argument('--agy', action='store_true', help='Gemini（agy）调用：输入输出用 agy 的格式')
         s.add_argument('--codex', action='store_true', help='Codex 调用（格式同 Claude，工具名不同）')
         s.add_argument('--opencode', action='store_true', help='麻薯的 OpenCode 插件调用')
-    s = add('preset', help='模型池预设（只读列出；增删改在网页模型池页做）')
-    s.add_argument('action', choices=['list'])
+    s = add('preset', help='列出模型池预设或修改适用场景')
+    s.add_argument('action', choices=['list', 'set-use'])
+    s.add_argument('target', nargs='?', help='set-use：预设名称或 id')
+    s.add_argument('use', nargs='?', help='set-use：适用场景（最多 200 字；用 "" 清空，用 - 读标准输入）')
     s = add('account', help='模型池账号：Codex 多账号；Gemini 只管本机当前登录的一个号（list / add / import-local / check / refresh / default / disable / enable / remove）')
     s.add_argument('action', choices=['list', 'add', 'import-local', 'check', 'refresh', 'default', 'disable', 'enable', 'remove'])
     s.add_argument('target', nargs='?', help='add / import-local：codex 或 gemini；其余：号 ID（cx-1、gm-2…）')
