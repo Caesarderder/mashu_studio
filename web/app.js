@@ -3040,7 +3040,7 @@ function renderStaleBanner() {
 // 卡落到哪个对话、定位哪个元素：功能的序列卡在序列对话里（raised-N），其余在功能 / 主对话（card-N）
 // 被并入头卡的卡（merged_into）：头卡还在待处理里就跳到头卡；头卡已结时调度器会让它单独出卡，跳它自己（cysj #2800）
 function pendingCardTarget(r, cards) {
-  const all = cards || (typeof state !== 'undefined' && state && state.inbox ? pendingCardMap(state.inbox) : null);
+  const all = cards || (typeof state !== 'undefined' && state && state.inbox ? new Map(state.inbox.map((x) => [Number(x.id), x])) : null);
   const head = r.merged_into && all ? all.get(Number(r.merged_into)) : null;
   if (head && head.id !== r.id && !head.merged_into) return pendingCardTarget(head, all);
   if (r.film_id && r.seq_key) return { ch: `${r.film_id}/${r.seq_key}`, focus: `raised-${r.id}` };
