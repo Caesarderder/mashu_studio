@@ -146,6 +146,7 @@ class SidebarRenderTest(unittest.TestCase):
         return run_gateway(f"""
 DEVS = {json.dumps(DEVS, ensure_ascii=False)};
 FILTER = {json.dumps(filt)}; Q = {json.dumps(q, ensure_ascii=False)}; SEL = {json.dumps(sel)};
+for (const d of DEVS) for (const p of d.projects || []) for (const b of projBots(p)) OPEN_PJ.add(d.name + '|' + b.channel);   // #63：默认收起，这里先全展开
 console.log(JSON.stringify({{counts: counts(), html: listHtml()}}));
 """)
 
@@ -240,12 +241,13 @@ class BotsSidebarTest(unittest.TestCase):
     def setUp(self):
         need_node(self)
 
-    def render(self, filt=None, q='', sel=None, devf=None, mashu=None, ws_open=False, ws_items=(), closed=(), me=None):
+    def render(self, filt=None, q='', sel=None, devf=None, mashu=None, ws_open=False, ws_items=(), opened=None, me=None, order=None):
         return run_gateway(f"""
 DEVS = {json.dumps(DEVS2, ensure_ascii=False)};
 FILTER = {json.dumps(filt)}; Q = {json.dumps(q, ensure_ascii=False)}; SEL = {json.dumps(sel)};
 DEVF = {json.dumps(devf)}; MASHU = {json.dumps(mashu)}; WS_OPEN = {json.dumps(ws_open)};
-WS_ITEMS = new Set({json.dumps(list(ws_items))}); for (const k of {json.dumps(list(closed))}) CLOSED_PJ.add(k);
+WS_ITEMS = new Set({json.dumps(list(ws_items))}); ORDER = cleanOrder({json.dumps(order)});
+for (const d of DEVS) for (const p of d.projects || []) for (const b of projBots(p)) {{ const k = d.name + '|' + b.channel; if ({json.dumps(opened)} === null || {json.dumps(opened)}.includes(k)) OPEN_PJ.add(k); }}
 ME = {json.dumps(me or {'username': 'admin', 'role': 'admin'})};
 console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n]) => [k, n])), html: listHtml(),
   dev: devBoardHtml(), title: curTitle(), mashu: (mashuDev() || {{}}).name || null}}));
@@ -255,7 +257,7 @@ console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n])
     def bots(html):
         """Bots 段里 bot 卡的顺序（data-ch = 项目 id）。"""
         sec = html[html.index('Bots<b>'):html.index('data-ws-sec')]
-        return re.findall(r'class="bot-head [^"]*" data-dev="([^"]+)" data-ch="([^"]+)"', sec)
+        return re.findall(r'class="bot-head [^"]*"[^>]*? data-dev="([^"]+)" data-ch="([^"]+)"', sec)
 
     def test_three_sections_order_and_default(self):
         out = self.render()
@@ -273,10 +275,13 @@ console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n])
         self.assertEqual(opts, ['studio', 'home', 'old'])
         self.assertIn('旧电脑（离线）', top)
         # bot 排序：需要我（worker 待审批 / bot 自己待回复 / 分享设备的待回复 worker）→ 有 worker 在跑 → 空闲
-        self.assertEqual(self.bots(html), [('studio', 'mashu'), ('studio', 'relayp'), ('laptop', 'caesar'),
-                                           ('home', 'game'), ('studio', 'idlep')])
-        # bot 行标「项目 · 设备」，分享来的加标记；worker 卡挂在 bot 下面（两行卡，与 #47 一致）
-        self.assertIn('<span class="bd">笔记本</span><span class="tag" title="来自 bob">分享来的 · 只读</span>', html)
+        # #63：按设备分组；组间在线在前、有待处理的在前；组内按 bot 排序：需要我 → 有 worker 在跑 → 空闲
+        self.assertEqual(self.bots(html), [('studio', 'mashu'), ('studio', 'relayp'), ('studio', 'idlep'),
+                                           ('laptop', 'caesar'), ('home', 'game')])
+        self.assertEqual(re.findall(r'data-gdev="([^"]+)"', html), ['studio', 'laptop', 'home', 'old'])
+        # 组标题带设备名和 bot 数；bot 卡副标题不再重复设备名；worker 卡挂在 bot 下面（两行卡，与 #47 一致）
+        self.assertRegex(html, r'<span class="gh-t">工作室</span><b>3</b>')
+        self.assertIn('<span class="bd"></span><span class="tag" title="来自 bob">分享来的 · 只读</span>', html)
         self.assertIn('<span class="bt">凯撒文档</span>', html)
         card = html[html.index('data-ch="mashu"'):html.index('data-ch="relayp"')]
         for t in ('多问题选项卡', '侧栏重做', 'class="t-line"', 'class="st-detail', '已完成（1）', '3 worker · 1 在跑'):
@@ -284,9 +289,9 @@ console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n])
         idle = html[html.index('data-ch="idlep"'):]
         self.assertIn('没有 worker', idle[:1500])
         # 其他设备的主脑归到 Bots 段末尾（标「主脑 · 设备名」），离线设备排在最后
-        self.assertLess(html.index('data-ch="idlep"'), html.index('主脑 · 家中'))
-        self.assertLess(html.index('主脑 · 家中'), html.index('主脑 · 笔记本'))
-        self.assertLess(html.index('主脑 · 笔记本'), html.index('离线 · 最后在线'))
+        self.assertLess(html.index('data-ch="idlep"'), html.index('主脑 · 笔记本'))          # 主脑排在自己那组的组尾
+        self.assertLess(html.index('主脑 · 笔记本'), html.index('data-ch="game"'))
+        self.assertLess(html.index('主脑 · 家中'), html.index('离线 · 最后在线'))
         self.assertNotIn('主脑 · 工作室', html)
         # 工作区段默认折叠，只显示标题和数量
         self.assertIn('工作区<b>5</b>', html)
@@ -295,6 +300,54 @@ console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n])
         self.assertIn('全部设备', out['dev'])
         self.assertRegex(out['dev'], r'class="fcap dcap\s+off" data-dfilter="old"')
         self.assertNotIn('<script', html)
+
+    def test_group_order_user_order_and_collapse(self):
+        gd = lambda out: re.findall(r'data-gdev="([^"]+)"', out['html'])
+        self.assertEqual(gd(self.render()), ['studio', 'laptop', 'home', 'old'])
+        # 用户排过：组按用户顺序（离线始终在最后）；没排进去的设备排在已排的后面
+        out = self.render(order={'devices': ['home', 'studio'], 'bots': {'studio': ['idlep', 'mashu']}})
+        self.assertEqual(gd(out), ['home', 'studio', 'laptop', 'old'])
+        # 组内：用户排过的在前，新 bot（relayp）排在末尾；离线设备再排也在最后
+        self.assertEqual(self.bots(out['html']), [('home', 'game'), ('studio', 'idlep'), ('studio', 'mashu'),
+                                                  ('studio', 'relayp'), ('laptop', 'caesar')])
+        self.assertEqual(gd(self.render(order={'devices': ['old', 'home']})), ['home', 'studio', 'laptop', 'old'])
+        # 顺序里已不存在的设备 / bot 自动忽略；坏数据当没排过
+        out = self.render(order={'devices': ['gone', 'home'], 'bots': {'studio': ['nope', 'idlep']}})
+        self.assertEqual(gd(out), ['home', 'studio', 'laptop', 'old'])
+        self.assertEqual(self.bots(out['html'])[1:4], [('studio', 'idlep'), ('studio', 'mashu'), ('studio', 'relayp')])
+        self.assertEqual(gd(self.render(order={'devices': 'x', 'bots': [1]})), ['studio', 'laptop', 'home', 'old'])
+        # 折叠整组：组标题还在，组内 bot 不画；搜索 / 筛选时强制展开并关掉拖拽
+        out = run_gateway(f"""
+DEVS = {json.dumps(DEVS2, ensure_ascii=False)}; ME = {{username: 'a', role: 'admin'}}; GRP_CLOSED.add('studio');
+const closed = listHtml(); Q = '工作室'; const searching = listHtml();
+console.log(JSON.stringify({{closed, searching}}));""")
+        self.assertIn('data-gtoggle="studio" role="button" aria-expanded="false"', out['closed'])
+        self.assertEqual(self.bots(out['closed']), [('laptop', 'caesar'), ('home', 'game')])
+        self.assertIn('data-ch="mashu"', out['searching'])
+        self.assertNotIn('draggable', out['searching'])
+        self.assertNotIn('data-gtoggle', out['searching'])
+        self.assertIn('draggable="true"', out['closed'])
+
+    def test_move_order_and_no_cross_device(self):
+        out = run_gateway("""console.log(JSON.stringify([
+  moveOrder(['a', 'b', 'c'], 'a', 'c', true, []), moveOrder(['a', 'b', 'c'], 'c', 'a', false, []),
+  moveOrder(['a', 'b'], 'a', 'b', false, ['x', 'a']), moveOrder(['a', 'b'], 'a', 'zz', true, []), moveOrder(['a', 'b'], 'q', 'a', true, [])]));""")
+        self.assertEqual(out, [['b', 'c', 'a'], ['c', 'a', 'b'], ['a', 'b', 'x'], None, None])
+        # 拖放目标：bot 只认同一设备的 bot 卡（不能拖进别的设备组）
+        src = portal.APP_SCRIPT
+        self.assertIn("t.dataset.dev !== DRAG.dev", src)
+
+    def test_click_bot_does_not_expand_workers(self):
+        out = run_gateway(f"""
+DEVS = {json.dumps(DEVS2, ensure_ascii=False)}; ME = {{username: 'a', role: 'admin'}};
+const d = DEVS.find(x => x.name === 'studio'), r = {{}};
+SEL = null; revealWorker(d, null); r.none = [...OPEN_PJ];
+SEL = {{dev: 'studio', ch: 'mashu'}}; revealWorker(d, null); r.bot = [...OPEN_PJ];                  // 点 bot 卡：不展开
+SEL = {{dev: 'studio', ch: 'mashu/12-b'}}; revealWorker(d, {{dev: 'studio', ch: 'mashu'}}); r.worker = [...OPEN_PJ];   // 跳到 worker：所属 bot 展开
+OPEN_PJ.clear(); revealWorker(d, {{dev: 'studio', ch: 'mashu/12-b'}}); r.same = [...OPEN_PJ];       // 同一个选中项重复进来：不再替用户展开
+console.log(JSON.stringify(r));""")
+        self.assertEqual(out, {'none': [], 'bot': [], 'worker': ['studio|mashu'], 'same': []})
+        self.assertNotIn('CLOSED_PJ', portal.APP_SCRIPT)
 
     def test_mashu_device_pick(self):
         out = self.render(mashu='home')
@@ -360,7 +413,7 @@ console.log(JSON.stringify(listHtml()));""")
         for t in ('侧栏重做', '老功能', '闲着的', '编号一百二十', '关卡编辑器', '主脑 · 家中', 'data-ch="idlep"'):
             self.assertNotIn(t, html)
         # 筛选时 bot 自动展开（即使用户收起过），不显示折叠箭头
-        self.assertIn('多问题选项卡', self.render('need', closed=['studio|mashu'])['html'])
+        self.assertIn('多问题选项卡', self.render('need', opened=[])['html'])
         # 叠加设备筛选 / 搜索
         out = self.render('need', devf='studio')
         self.assertEqual(self.bots(out['html']), [('studio', 'mashu'), ('studio', 'relayp')])
@@ -402,7 +455,7 @@ console.log(JSON.stringify(listHtml()));""")
         self.assertIn('class="row main-row active" data-dev="studio" data-ch="assistant" data-mashu="1"', out['html'])
         self.assertEqual(out['title'], '麻薯 · 工作室')
         out = self.render(sel={'dev': 'studio', 'ch': 'mashu'})
-        self.assertIn('class="bot-head active" data-dev="studio" data-ch="mashu"', out['html'])
+        self.assertIn('class="bot-head active" draggable="true" data-dev="studio" data-ch="mashu"', out['html'])
         self.assertEqual(out['title'], '麻薯电脑管家 · 工作室')
         out = self.render(sel={'dev': 'studio', 'ch': 'mashu/12-b'})
         self.assertIn('class="row seq-row active" data-dev="studio" data-ch="mashu/12-b"', out['html'])
@@ -411,10 +464,15 @@ console.log(JSON.stringify(listHtml()));""")
         out = self.render(sel={'dev': 'home', 'ch': 'assistant'})
         self.assertIn('class="row main-row active" data-dev="home" data-ch="assistant"', out['html'])
         self.assertEqual(out['title'], '主脑 · 家中')
-        # 用户收起 bot：worker 不显示，bot 本身还在
-        html = self.render(closed=['studio|mashu'])['html']
+        # 默认全部收起（#63）：选中某个 worker 时它所属的 bot 才展开；收起时 worker 不显示，bot 本身还在
+        html = self.render(opened=[])['html']
         self.assertIn('data-ch="mashu"', html)
         self.assertNotIn('侧栏重做', html)
+        self.assertNotIn('class="bot-card cur open"', html)
+        self.assertIn('data-pj="studio|mashu" title="展开 worker"', html)
+        html = self.render(opened=['studio|mashu'])['html']
+        self.assertIn('侧栏重做', html)
+        self.assertNotIn('文档治理', html)
 
     def test_prefs_per_user(self):
         out = node("'use strict';\n" + MEM_STUBS + portal.APP_SCRIPT + f"""

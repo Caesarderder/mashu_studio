@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS gateway_audit(
   to_device TEXT DEFAULT '', caller_kind TEXT DEFAULT '', msg_id TEXT DEFAULT '', purpose TEXT DEFAULT '',
   decision TEXT NOT NULL, reason TEXT DEFAULT '', body_hash TEXT DEFAULT '');
 CREATE INDEX IF NOT EXISTS gateway_audit_at ON gateway_audit(at);
+CREATE TABLE IF NOT EXISTS sidebar_order(user_id INTEGER PRIMARY KEY, data TEXT NOT NULL, updated REAL NOT NULL);
 """
 
 MAIL_THREAD_DAYS = 7          # 消息记录（去重、回信授权）留 7 天；正文不在这里
@@ -173,8 +174,22 @@ class Store:
         for d in self.devices_owned(uid):         # 账号删了，它名下的设备一起删（设备密钥随之失效）
             self.delete_device(d['id'])
         self.x('DELETE FROM grants WHERE user_id=?', (uid,))
+        self.x('DELETE FROM sidebar_order WHERE user_id=?', (uid,))
         self.x('UPDATE guest_links SET revoked=1 WHERE created_by=?', (uid,))
         self.x('DELETE FROM users WHERE id=?', (uid,))
+
+    def sidebar_order(self, uid):
+        r = self.one('SELECT data FROM sidebar_order WHERE user_id=?', (uid,))
+        try:
+            d = json.loads(r['data']) if r else {}
+        except ValueError:
+            d = {}
+        return d if isinstance(d, dict) else {}
+
+    def set_sidebar_order(self, uid, data):
+        self.x('INSERT INTO sidebar_order(user_id, data, updated) VALUES(?,?,?) '
+               'ON CONFLICT(user_id) DO UPDATE SET data=excluded.data, updated=excluded.updated',
+               (uid, json.dumps(data, ensure_ascii=False, separators=(',', ':')), self.clock()))
 
     def admin_count(self):
         return self.one("SELECT COUNT(*) n FROM users WHERE role='admin' AND disabled=0")['n']

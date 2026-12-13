@@ -511,10 +511,10 @@ class GatewayBotsTest(unittest.TestCase):
                'url': 'http://studio.x', 'pending': 0, 'assistant': {'state': 'idle', 'pending': 0, 'detail': '', 'detail_since': None},
                'projects': [proj]}
         out = gs.run_gateway(f"""
-DEVS = {json.dumps([dev], ensure_ascii=False)}; WS_OPEN = true; WS_ITEMS = new Set(['studio|demo']); ME = {{username: 'a', role: 'admin'}};
+DEVS = {json.dumps([dev], ensure_ascii=False)}; WS_OPEN = true; WS_ITEMS = new Set(['studio|demo']); OPEN_PJ.add('studio|demo@b2'); ME = {{username: 'a', role: 'admin'}};
 console.log(JSON.stringify({{html: listHtml(), title: (SEL = {{dev: 'studio', ch: 'demo@b2'}}, curTitle())}}));""")
         html = out['html']
-        heads = re.findall(r'class="bot-head [^"]*" data-dev="studio" data-ch="([^"]+)"', html)
+        heads = re.findall(r'class="bot-head [^"]*"[^>]*? data-dev="studio" data-ch="([^"]+)"', html)
         self.assertEqual(sorted(heads), ['demo', 'demo@b2'])
         self.assertIn('游戏引擎 bot', html)
         self.assertIn('<span class="bot-tag">默认</span>', html)

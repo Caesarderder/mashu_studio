@@ -133,6 +133,7 @@ main 冻结开关（#60 D）：`mashu worktree freeze on --reason "…" [--allow
 - 人格与记忆（#61）：「bot 设置」弹窗另有「人格」「记忆」两页，查看、编辑、保存这个 bot 的 `soul.md`、`memory.md`、`memory/<主题>.md`（可新建主题）。接口 `GET /api/bot-memory?film=&bot=[&file=]`（不带 file 列文件和索引条数，带 file 读内容和版本）、`POST /api/bot-memory`（`film, bot, file, text, base[, create]`）。只认这三类文件（拒绝 `..`、子目录、符号链接逃逸）；保存带读取时的版本，文件期间被终端或 agent 改过回 409 不覆盖；写只给网页用户本人（请求方进程上有 agent CLI 回 403），每次写记审计 `bot-memory-edit`。读写都不占全局锁。
 - 按频道补拉（#62）：`GET /api/messages?ch=<频道>[&before=<id>][&limit=]` 返回该频道 id < before 的最近 N 条（默认 200、上限 500，id 升序）加 `more`（是否还有更早的）；`tail`、`after` 不变。首屏只拉全局最近 3000 条，网页打开会话时本地不够一页就用它补拉，会话顶部「加载更早」继续往前翻；补拉来的老消息不算未读、不进网页缓存。messages 表有 `(channel, id)` 索引。
 - 网关：设备摘要的每个项目带 `bots`（id、名字、默认、状态、待处理、状态说明、频道），worker 带 `bot`；侧栏 Bots 段每个 bot 一张卡，工作区段「+ 添加 bot」跳到那台设备的麻薯网页并弹出添加框（只读分享的设备不能）。
+- 网关侧栏（#63）：Bots 段按设备分组（组标题 = 设备名 + bot 数 + 在线状态，可折叠）；组内 bot、设备组都能拖动排序（bot 不能拖进别的设备组；搜索 / 筛选时和手机触屏上不提供拖拽）。顺序按账号存在网关：`GET /api/my/sidebar-order` → `{devices:[设备名…], bots:{设备名:[bot 频道…]}}`，`POST` 同结构整份覆盖（要登录、只读写自己账号的，设备名 ≤64 字、每组 ≤500 项，坏数据 400；表 `sidebar_order`，删账号时一并删）。没排过的按默认（在线在前、待处理在前），新 bot / 新设备排末尾。点 bot 卡只打开对话；只有点左边的小三角、或跳到某个 worker 时它所属的 bot 才展开，默认全部收起（展开记在本浏览器 `mg_tree_pj_open`）。麻薯本机网页侧栏本来就只有小三角展开，没动。
 
 ## 跨设备通信（#50 第 1 期）
 
