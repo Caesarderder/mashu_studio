@@ -4,6 +4,7 @@
 studio.py 只有入口（tick 钩子、CLI、简报一行、status_data 字段），逻辑都在这里。
 """
 import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -1130,11 +1131,48 @@ def claude_docs_usage(transcript, root):
 CODE_TOOLS = ('Edit', 'Write', 'MultiEdit', 'NotebookEdit')
 
 
+DRIFT_NOTICE_DAYS = 5                       # #194：漂移条目集合连续这么多天没变，给主脑发一条 fyi（每个集合只发一次）
+DRIFT_WATCH_KEY, DRIFT_FIRST_KEY = 'docs-drift:watch', 'docs-drift:first-seen'
+
+
+def drift_watch(conn, drift, now=None):
+    """记录每条漂移的首次出现时间（meta），返回 {路径: 首次出现的时间戳}。
+    条目集合（路径 + 状态）连续 DRIFT_NOTICE_DAYS 天没变：给主脑发一条 fyi，写清条数、`mashu docs-sync --fix` 和报告路径。
+    集合一变就重新计时，之后才可能再发；集合为空不发。"""
+    now = time.time() if now is None else now
+    entries = sorted(f'{row["path"]}|{row["status"]}' for row in drift)
+    sig = hashlib.sha256('\n'.join(entries).encode()).hexdigest()[:16] if entries else ''
+    state = json.loads(studio.meta_get(conn, DRIFT_WATCH_KEY) or '{}')
+    if state.get('sig') != sig:
+        state = dict(sig=sig, since=now, notified=False)
+    old = json.loads(studio.meta_get(conn, DRIFT_FIRST_KEY) or '{}')
+    first = {row['path']: old.get(row['path'], now) for row in drift}
+    studio.meta_set(conn, DRIFT_FIRST_KEY, json.dumps(first))
+    if entries and not state['notified'] and now - state['since'] >= DRIFT_NOTICE_DAYS * 86400:
+        paths = '、'.join(row['path'] for row in drift[:8]) + (f' 等 {len(drift)} 条' if len(drift) > 8 else '')
+        studio.create_report(
+            conn, 'tell', None, None, None,
+            f'caesar-docs 漂移已连续 {DRIFT_NOTICE_DAYS} 天没变，共 {len(drift)} 条（{paths}）。\n'
+            f'能自动修的（缺失补软链、需改软链先备份）请跑 `mashu docs-sync --fix`；本地改过的不会被覆盖，只出 diff，'
+            f'报告在 {studio.skills_dist.REPORT}，请对应项目子脑核对后处理。',
+            summary=f'caesar-docs 漂移 {len(drift)} 条连续 {DRIFT_NOTICE_DAYS} 天未变', holder='assistant', msg_type='fyi')
+        state['notified'] = True
+    studio.meta_set(conn, DRIFT_WATCH_KEY, json.dumps(state))
+    return first
+
+
 def docs_sections(conn, since):
-    drift = [row for row in studio.skill_inventory(conn) if row['status'] not in ('来源', '一致', *studio.skills_dist.PINNED)
-             or row['project'] is None and row['status'] == '一致' and not row['linked']]
+    names, films = studio.cfg('skills_self_managed') or [], studio.films(conn)
+    drift = [row for row in studio.skill_inventory(conn)
+             if (row['status'] not in ('来源', '一致', *studio.skills_dist.PINNED)
+                 or row['project'] is None and row['status'] == '一致' and not row['linked'])
+             and not studio.skills_dist.self_managed(row['path'], films, names, row.get('project'))]     # 自管项目不计入（#194）
+    first = drift_watch(conn, drift)
     lines = ['## caesar-docs 漂移', *(f'- {row["status"] if row["status"] != "一致" else "需改为软链接"} {row["path"]}'
-                                     for row in drift)]
+                                     + (f'（首次 {datetime.datetime.fromtimestamp(first[row["path"]]):%m-%d %H:%M}）'
+                                        if row['path'] in first else '') for row in drift)]
+    if drift:
+        lines.append(f'- 能自动修的跑 `mashu docs-sync --fix`；本地改过的不覆盖，报告见 {studio.skills_dist.REPORT}')
     if not drift:
         lines.append('所有已登记安装位置一致。')
     totals, odd = {}, []

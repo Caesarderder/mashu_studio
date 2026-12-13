@@ -104,6 +104,7 @@ DEFAULTS = dict(
     crew_ask_park_minutes=30,     # 执行者的请示挂这么久没回复：功能挂起「等请示 #N 回复」、执行者写 handoff 收工，回复到了再拉起（0 = 不挂起）
     crew_heartbeat_minutes=10,    # 执行者连续工作这么久、频道里没有它的发言也没有系统进度贴：调度器替它在功能频道贴一条「进行中」（每个窗口最多一条；0 = 关闭）
     docs_skill='skills/caesar-docs',   # 启用仓库里的唯一来源；保留旧配置字段，空值跳过受管挂载
+    skills_self_managed=['zeus'],      # #194：caesar-docs 由项目自管的工程（docs-sync --fix 不动它的副本，漂移提醒也不计入）
     permission_mode='bypassPermissions',
     claude='claude',
     agy='agy',                    # Antigravity CLI（Gemini）的可执行文件；Gemini 会话用它开
@@ -19044,8 +19045,34 @@ def cmd_init(args):
            '\n'.join(lines), as_json=getattr(args, 'json', False))
 
 
+def cmd_docs_sync(args):
+    """mashu docs-sync [--fix]：caesar-docs 漂移（#194）。不带 --fix 只预览；--fix 能修的直接修（缺失补软链、改软链先备份），
+    本地改过的不覆盖，只把 diff 和建议写进 .mashu/drift-report.md，交对应项目子脑处理。自管项目（配置 skills_self_managed，默认 zeus）不动。"""
+    as_json = getattr(args, 'json', False)
+    with db() as conn:
+        projects = films(conn)
+        if args.project:
+            projects = [require_film(conn, args.project)]
+        res = skills_dist.fix(HOME, Path.home(), codex_homes(), projects, apply=bool(args.fix),
+                              self_managed_ids=cfg('skills_self_managed') or [], report=skills_dist.REPORT)
+    verb = '已' if res['applied'] else '将'
+    lines = ['已执行 --fix' if res['applied'] else '预览（加 --fix 执行；本地改过的只出报告，不覆盖）']
+    lines += [f'- {verb}处理：{x}' for x in res['fixed']]
+    lines += [f'- 本地改过，未覆盖：{d["path"]}（{d["project"]}，+{d["add"]} −{d["dele"]} 行）'
+              + (f'，diff {d["diff"]}' if d['diff'] else '') for d in res['drift']]
+    lines += [f'- 跳过：{x}' for x in res['skipped']]
+    lines += [f'- 出错：{x}' for x in res['errors']]
+    if not any(res[k] for k in ('fixed', 'drift', 'skipped', 'errors')):
+        lines.append('无漂移，无需处理')
+    if res['report']:
+        lines.append(f'报告：{res["report"]}')
+    out_ok(res, '\n'.join(lines), as_json=as_json)
+
+
 def cmd_skills(args):
     as_json = getattr(args, 'json', False)
+    if args.action == 'sync' and getattr(args, 'fix', False):
+        return cmd_docs_sync(args)          # mashu skills sync --fix 是 docs-sync --fix 的别名（#194）
     with db() as conn:
         if args.action == 'status':
             items = skill_inventory(conn)
@@ -19447,10 +19474,14 @@ def build_parser(include_selfiter=True):
     s.add_argument('--enable', action='store_true', help='建好就启用（默认停用）')
     s = add('claim', help='声明改动范围'); s.add_argument('globs', nargs='+'); s.add_argument('--add', action='store_true')
     s = add('sync', help='查看或更新项目协作板（兼容别名，发布等价于 send @crew）'); s.add_argument('text', nargs='?')
+    s = add('docs-sync', help='caesar-docs 漂移：预览；--fix 自动修能修的，本地改过的只出报告不覆盖（#194）')
+    s.add_argument('--fix', action='store_true', help='执行：缺失补软链、改软链先备份；本地改过只出 diff 报告，不覆盖')
+    s.add_argument('--project', help='只看指定工程的副本')
     sk = add('skills', help='检查或同步 caesar-docs').add_subparsers(dest='action', required=True)
     sk.add_parser('status', help='查看版本和指纹', parents=[jp])
     s = sk.add_parser('sync', help='预览或应用同步', parents=[jp])
     s.add_argument('--apply', action='store_true')
+    s.add_argument('--fix', action='store_true', help='等同 mashu docs-sync --fix（不覆盖本地改过的副本）')
     s.add_argument('--managed-only', action='store_true', help='跳过用户级目录')
     s.add_argument('--project', help='只同步指定工程的副本')
     s = add('peer', help='联系同项目执行者（兼容别名，等价于 send #N）'); s.add_argument('ref'); s.add_argument('text'); s.add_argument('--fyi', action='store_true', help='只通知，不等对方回复')
@@ -19616,7 +19647,7 @@ def main(argv=None):
         'tell': cmd_tell, 'report': cmd_report, 'pass': cmd_pass, 'answer': cmd_answer, 'decide': cmd_decide, 'browser': cmd_browser,
         'finish': cmd_finish, 'handoff': cmd_handoff, 'reports': cmd_reports, 'priority': cmd_priority, 'feature': cmd_seq, 'tick': cmd_tick,
         'playbook': cmd_playbook, 'retro': cmd_retro, 'logs': cmd_logs, 'ac': cmd_ac, 'claim': cmd_claim, 'worktree': cmd_worktree, 'schedule': cmd_schedule, 'brain': cmd_brain, 'context': cmd_context, 'waive': cmd_waive, 'digest': cmd_digest,
-        'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills,
+        'sync': cmd_collaboration, 'peer': cmd_collaboration, 'codex': cmd_collaboration, 'skills': cmd_skills, 'docs-sync': cmd_docs_sync,
         'statusline': cmd_statusline, 'hook-prompt': cmd_hook_prompt, 'hook-stop': cmd_hook_stop, 'hook-notify': cmd_hook_notify,
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,
         'release': cmd_release, 'restart-server': cmd_restart_server, 'state-probe': cmd_state_probe, 'invariants': cmd_invariants, 'gemini-models': cmd_gemini_models, 'platforms': cmd_platforms,
