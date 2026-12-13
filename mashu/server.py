@@ -658,6 +658,8 @@ class Handler(BaseHTTPRequestHandler):
                 data = self.body() or {}
                 # 都走 studio.release_runtime（release_logged 失败时记事件；auto：网页按钮用，落后已提交代码就发布并重启，不落后只重启）
                 release = studio.restart_auto if data.get('auto') else studio.release_logged
+                if data.get('same') and not data.get('auto') and not data.get('dry_run'):
+                    studio.pending_release_nudge(studio.db())     # #12：有未上线提交还没人请求发布，先补一张请求再判断待发布
                 res = release(
                     studio.db(),
                     sha=(data.get('sha') or '').strip() or None,
@@ -677,8 +679,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload = {'ok': False, 'code': exc.code, 'error': exc.message, 'fix': exc.fix}
                 if exc.data:
                     payload.update(exc.data)
-                # 同版本重复重启：409 让网页弹确认框（列出在跑的会话），不是请求出错
-                return self.send_json(payload, 409 if exc.code == 'repeat_same_restart' else 400)
+                # 同版本重复重启：409 让网页弹确认框（列出在跑的会话），不是请求出错；有待发布内容：409 说明不执行（#12）
+                return self.send_json(payload, 409 if exc.code in ('repeat_same_restart', 'pending_release') else 400)
             except (ValueError, RuntimeError) as exc:
                 return self.send_json({'ok': False, 'code': 'release_failed', 'error': str(exc)}, 400)
             except Exception as exc:

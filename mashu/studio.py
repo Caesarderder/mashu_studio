@@ -15508,6 +15508,7 @@ def status_data(conn, *, background=False):
     accounts = cli_accounts(background=background)
     _trace_mark('quotas')
     runtime = runtime_info(git_timeout=0.5 if background else 15)
+    runtime['pending_release'] = pending_release_safe(conn, runtime)     # #12：侧栏提示「有新代码待主脑发布」
     _trace_mark('runtime')
     return dict(
         assistant=asst, assistant_detail=a_det, assistant_detail_since=a_det_since, films=out_films, cameras=cams,
@@ -16913,6 +16914,76 @@ def _repeat_same_guard(conn, meta, sha, *, force, actor):
     return rep
 
 
+PENDING_RELEASE_DAYS = 7      # #12：发布请求卡只看最近 7 天（和 release_request_reports 同一窗口）
+
+
+def pending_release_info(conn, *, info=None):
+    """网页「重启服务」前的待发布判断（#12）。两样任一样算待发布：
+    · main HEAD 比线上 sha 新（有未上线提交）；
+    · 主脑收件箱里有未结的发布请求卡（meta.release_sha 且目标还没上线，最近 7 天）。
+    没有返回 None；有返回 dict(commits, head, live, request_id, request_sha)。
+    request_id 是覆盖 HEAD 的那张请求卡（没有则 None）；没有提交时取第一张待办请求卡。
+    没有 release_sha 的旧卡不算（只靠正文关键词猜的卡会误拦重启）。"""
+    info = info if info is not None else runtime_info()
+    live, head = info.get('sha') or '', info.get('head') or ''
+    commits = int(info.get('ahead') or 0)
+    cutoff = time.time() - PENDING_RELEASE_DAYS * 86400
+    pend = []
+    for r in rows(conn, 'SELECT * FROM reports WHERE holder="assistant" AND status="open" AND created_at>? '
+                         'ORDER BY id DESC LIMIT 200', cutoff):
+        m = report_meta(r)
+        if r.get('holder') != 'assistant' or not (m.get('release_sha') or m.get('release_request')):
+            continue                                   # 不是发给主脑的发布请求（系统自排的 release_intent 卡也算）
+        rsha = (m.get('release_sha') or '').strip().lower()
+        if not rsha or (live and _sha_matches_target(rsha, live, include_ancestors=True)):
+            continue                                   # 没有目标 sha，或目标已在线上：不算待办
+        pend.append((r, rsha))
+    if not commits and not pend:
+        return None
+    if commits:
+        cover = next(((r, s) for r, s in pend if head and _sha_matches_target(s, head, include_ancestors=True)), None)
+    else:
+        cover = pend[0]
+    return dict(commits=commits, head=head, live=live,
+                request_id=cover[0]['id'] if cover else None,
+                request_sha=cover[1] if cover else '')
+
+
+def pending_release_text(p):
+    """网页 409 说明（#12）：点重启为什么不执行、新代码交到哪张请求卡了。"""
+    live7 = (p.get('live') or '')[:7] or '未知'
+    if p.get('commits'):
+        what = f'新提交 {(p.get("head") or "")[:7]}（{p["commits"]} 个）'
+        tail = (f'已交主脑发布（请求 #{p["request_id"]}），发布后会在这里报版本号。' if p.get('request_id')
+                else '还没人请求发布，新提交要等主脑执行 mashu-dev release 才会上线。')
+    else:
+        what = f'发布请求 #{p.get("request_id")}（{(p.get("request_sha") or "")[:7]}）'
+        tail = '还没上线，发布后会在这里报版本号。'
+    return f'现在不用点重启：重启只重启当前版本（线上 {live7}），不带新代码。{what}{tail}'
+
+
+def pending_release_nudge(conn):
+    """网页重启前顺手补请求（#12）：有未上线提交却还没人请求发布，就用 release_intent_tick 补一张（同 HEAD 只补一次）。
+    发布正在进行时直接跳过：那时 tick 要等发布锁，网页请求不能陪着等。"""
+    if _release_in_progress():
+        return None
+    return release_intent_safe(conn)
+
+
+def pending_release_safe(conn, info):
+    """/api/state 用（#12）：出错只记运行日志，不影响状态接口。"""
+    try:
+        return pending_release_info(conn, info=info)
+    except Exception as exc:
+        log_event(conn, 'error', level='warn', where='pending_release_info', err=f'{type(exc).__name__}: {exc}'[:300])
+        return None
+
+
+def _already_notified_ok(text, sha):
+    """这张卡里是否已经有过「这个版本已上线」的结果行（没作废的）：同一请求只报一次（#12）。"""
+    return any(sha[:7] in (m.group(2) or '') for m in _PRIOR_RELEASE_OK_RX.finditer(text or ''))
+
+
 def _keep_runtime_meta(meta, rec):
     """切换快照重写 runtime.json 时保留健康版本、隔离清单与上次操作记录（#73/#91）。"""
     for k in RUNTIME_KEEP_KEYS:
@@ -16951,7 +17022,7 @@ def _state_counts(conn):
 
 def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False,
                     actor=None, reason='', restart=True, restart_fn=None, check=True, entry='cli', health_fn=None,
-                    force=False):
+                    force=False, pending_guard=None):
     """发布已提交快照到 state/runtime/ 并重启服务（或 --rollback / --same / --dry-run）。
     force：同版本 10 分钟内重复重启时放行（#110；不带 force 会被拒绝，错误码 repeat_same_restart）。
     check=True（mashu release）跑完整门禁；check=False（网页「重启服务」、mashu restart-server）跑快速门禁：
@@ -16987,6 +17058,23 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 if dry_run:
                     return dict(mode='same', dry_run=True, sha=info['sha'], prev_sha=meta.get('prev_sha') or '',
                                 restarting=False, reason=reason or '')
+                # #12：网页「重启服务」只重启不换版本；有待发布内容（未上线提交或未结的发布请求）时不执行，返回 409 说明。
+                # 强制（确认框「仍要重启」）才放行，审计里标明。
+                guard = (entry == 'web') if pending_guard is None else bool(pending_guard)   # restart_auto 的隔离回滚分支自己关掉
+                pend = pending_release_info(conn, info=info) if guard else None
+                if pend and not force:
+                    fail('pending_release', pending_release_text(pend),
+                         fix='等主脑执行 mashu-dev release 发布新代码；确需只重启当前版本，在说明里点「仍要重启」',
+                         exit_code=EXIT_CONFIRM,
+                         data=dict(pending_release=True, commits=pend['commits'], head=pend['head'],
+                                   live=pend['live'], request_id=pend['request_id']))
+                basis = ''
+                if guard:
+                    why = ('无待发布内容' if not pend else
+                           (f'待办请求 #{pend["request_id"]}' if pend.get('request_id') else '有未发布提交但无发布请求'))
+                    basis = (f'；待发布判断：线上 {(info.get("sha") or "")[:7] or "未知"}，'
+                             f'HEAD {(info.get("head") or "")[:7] or "未知"}，{why}，'
+                             f'是否强制：{"是" if force else "否"}' + ('（待发布时强制重启）' if force and pend else ''))
                 if restart:
                     _repeat_same_guard(conn, meta, info['sha'], force=force, actor=actor)
                 kept = live_sessions(conn)
@@ -16999,7 +17087,7 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                 )
                 audit(conn, actor, 'restart-server', None, None,
                       _release_detail(ident, info['sha'], info['sha'], dict(ran=[], skipped=['全部（同版本重启）']),
-                                      reason=(reason or '保持当前版本重启服务') + f'；在跑会话 {len(kept)} 个不受影响'))
+                                      reason=(reason or '保持当前版本重启服务') + f'；在跑会话 {len(kept)} 个不受影响' + basis))
                 if restart:
                     (restart_fn or schedule_server_restart)()
                 return dict(mode='same', dry_run=False, sha=info['sha'], prev_sha=meta.get('prev_sha') or '',
@@ -17284,7 +17372,10 @@ def on_release_verified(conn, sha, *, cold=None, cached=None):
         if r['id'] in seen:
             continue
         seen.add(r['id'])
-        notify_release(conn, sha, True, line, report_row=r)
+        rsha = (report_meta(r).get('release_sha') or '').strip()
+        own = f'你请求的 {rsha[:7]} 已包含在内。' if rsha and rsha[:7] != sha[:7] else ''
+        if not _already_notified_ok(r.get('text'), sha):       # #12：同一个请求只报一次版本号
+            notify_release(conn, sha, True, line + own, report_row=r)
         if r.get('status') == 'open' and _is_release_request_card(r):
             why = f'{sha[:7]} 已上线{detail}，自动结案'
             close_report(conn, r['id'], why, '调度器', status='closed')
@@ -17409,7 +17500,7 @@ def release_logged(conn, **kw):
         if exc.code == 'release_deferred' and not kw.get('dry_run'):
             _note_release_deferred(conn, exc, kw)       # #53 负载高推迟：不是发布失败，不记 release-fail、不通报失败
             raise
-        if exc.code not in ('usage_error', 'repeat_same_restart') and not kw.get('dry_run'):   # 重复重启是确认拦截，不是发布失败
+        if exc.code not in ('usage_error', 'repeat_same_restart', 'pending_release') and not kw.get('dry_run'):   # 重复重启 / 待发布拦截是确认拦截，不是发布失败（#12）
             d = exc.data if isinstance(exc.data, dict) else {}
             target = d.get('sha') or ''
             if not target and not kw.get('rollback') and is_git(CONTENT):
@@ -17455,6 +17546,7 @@ def restart_auto(conn, **kw):
     for k in ('same', 'sha', 'rollback'):
         kw.pop(k, None)
     kw['check'] = False
+    kw['pending_guard'] = False       # #12 的待发布拦截只挡「网页重启」这条 same 请求；这里的 same 是自动路径（隔离时保持当前版本）
     head = git_head(CONTENT) or ''
     if ahead > 0 and quarantined(head):
         # 最新提交被上线后检查回滚过（#73）：保持当前版本重启，并说明原因
