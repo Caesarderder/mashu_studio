@@ -1,7 +1,7 @@
 """#47 网关 /app 左侧栏照麻薯网页侧栏重做（#48 起左侧改成 麻薯置顶 / Bots / 工作区 三段，见 BotsSidebarTest）：
 - 摘要接口新增字段（detail_since、blocker_kind）仍是白名单；
 - 网关侧栏的状态键 / 文案 / 筛选分组与 web/app.js 一致（防两份实现漂移）；
-- 跨设备状态胶囊合计、「需要我」跨设备平铺并标明设备、搜索 #编号 / 项目名 / 设备名；
+- 跨设备状态胶囊合计、「需要我」只汇总自有设备、搜索 #编号 / 项目名 / 设备名；
 - 选中同步：只认当前设备 iframe 且 origin 是该设备地址的 postMessage；
 - 内嵌模式：进入页只在 embed=1 且确在框架里时记下主站 origin；麻薯页据此隐藏侧栏、只向主站 origin 发通知。"""
 import json
@@ -153,8 +153,8 @@ console.log(JSON.stringify({{counts: counts(), html: listHtml()}}));
     def test_counts_across_devices(self):
         out = self.render()
         c = {k: n for k, _, n in out['counts']}
-        # 两台在线设备共 6 个会话；需要我 = 待审批 + 阻塞 + 待回复；离线设备不计
-        self.assertEqual(c, {'all': 6, 'need': 3, 'busy': 1, 'idle': 1, 'done': 1})
+        # 两台在线设备共 6 个会话；需要我 = 自有设备待审批 + 阻塞；离线设备不计
+        self.assertEqual(c, {'all': 6, 'need': 2, 'busy': 1, 'idle': 1, 'done': 1})
 
     def test_search(self):
         html = self.render(q='#12')['html']
@@ -171,7 +171,7 @@ console.log(JSON.stringify({{counts: counts(), html: listHtml()}}));
         self.assertIn('没有符合条件', self.render(q='zzz-不存在')['html'])
         full = self.render()['html']
         self.assertIn('侧栏重做', full)
-        self.assertIn('编号一百二十', full)
+        self.assertNotIn('编号一百二十', full)
 
     def test_detail_compaction_matches_mashu(self):
         out = run_gateway("""console.log(JSON.stringify([compactDetail('阻塞：等你登录', 0, 'blocked').text,
@@ -241,11 +241,17 @@ class BotsSidebarTest(unittest.TestCase):
     def setUp(self):
         need_node(self)
 
-    def render(self, filt=None, q='', sel=None, devf=None, mashu=None, ws_open=False, ws_items=(), opened=None, me=None, order=None):
+    def render(self, filt=None, q='', sel=None, devf=None, mashu=None, ws_open=False, ws_items=(), opened=None, me=None, order=None, shared_open=False):
         return run_gateway(f"""
 DEVS = {json.dumps(DEVS2, ensure_ascii=False)};
 FILTER = {json.dumps(filt)}; Q = {json.dumps(q, ensure_ascii=False)}; SEL = {json.dumps(sel)};
-DEVF = {json.dumps(devf)}; MASHU = {json.dumps(mashu)}; WS_OPEN = {json.dumps(ws_open)};
+if ({json.dumps(shared_open)}) SHARED_OPEN.add('laptop');
+if ({json.dumps(devf)}) {{
+  const elements = {{}};
+  document.querySelector = key => elements[key] ||= {{}};
+  setDevF({json.dumps(devf)});
+}}
+MASHU = {json.dumps(mashu)}; WS_OPEN = {json.dumps(ws_open)};
 WS_ITEMS = new Set({json.dumps(list(ws_items))}); ORDER = cleanOrder({json.dumps(order)});
 for (const d of DEVS) for (const p of d.projects || []) for (const b of projBots(p)) {{ const k = d.name + '|' + b.channel; if ({json.dumps(opened)} === null || {json.dumps(opened)}.includes(k)) OPEN_PJ.add(k); }}
 ME = {json.dumps(me or {'username': 'admin', 'role': 'admin'})};
@@ -274,11 +280,15 @@ console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n])
         opts = re.findall(r'<option value="([^"]+)"', top)
         self.assertEqual(opts, ['studio', 'home', 'old'])
         self.assertIn('旧电脑（离线）', top)
-        # bot 排序：需要我（worker 待审批 / bot 自己待回复 / 分享设备的待回复 worker）→ 有 worker 在跑 → 空闲
-        # #63：按设备分组；组间在线在前、有待处理的在前；组内按 bot 排序：需要我 → 有 worker 在跑 → 空闲
-        self.assertEqual(self.bots(html), [('studio', 'mashu'), ('studio', 'relayp'), ('studio', 'idlep'),
-                                           ('laptop', 'caesar'), ('home', 'game')])
-        self.assertEqual(re.findall(r'data-gdev="([^"]+)"', html), ['studio', 'laptop', 'home', 'old'])
+        # 自有设备在前，分享设备默认只显示组标题。
+        own = [('studio', 'mashu'), ('studio', 'relayp'), ('studio', 'idlep'), ('home', 'game')]
+        self.assertEqual(self.bots(html), own)
+        self.assertEqual(re.findall(r'data-gdev="([^"]+)"', html), ['studio', 'home', 'old', 'laptop'])
+        self.assertIn('data-gtoggle="laptop" role="button" aria-expanded="false"', html)
+        self.assertNotIn('主脑 · 笔记本', html)
+        html = self.render(shared_open=True)['html']
+        self.assertIn('data-gtoggle="laptop" role="button" aria-expanded="true"', html)
+        self.assertEqual(self.bots(html), own + [('laptop', 'caesar')])
         # 组标题带设备名和 bot 数；bot 卡副标题不再重复设备名；worker 卡挂在 bot 下面（两行卡，与 #47 一致）
         self.assertRegex(html, r'<span class="gh-t">工作室</span><b>3</b>')
         self.assertIn('<span class="bd"></span><span class="tag" title="来自 bob">分享来的 · 只读</span>', html)
@@ -288,9 +298,9 @@ console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n])
             self.assertIn(t, card)
         idle = html[html.index('data-ch="idlep"'):]
         self.assertIn('没有 worker', idle[:1500])
-        # 其他设备的主脑归到 Bots 段末尾（标「主脑 · 设备名」），离线设备排在最后
+        # 其他设备的主脑归到 Bots 段末尾（标「主脑 · 设备名」），离线自有设备也在共享设备前
         self.assertLess(html.index('data-ch="idlep"'), html.index('主脑 · 笔记本'))          # 主脑排在自己那组的组尾
-        self.assertLess(html.index('主脑 · 笔记本'), html.index('data-ch="game"'))
+        self.assertLess(html.index('data-ch="caesar"'), html.index('主脑 · 笔记本'))
         self.assertLess(html.index('主脑 · 家中'), html.index('离线 · 最后在线'))
         self.assertNotIn('主脑 · 工作室', html)
         # 工作区段默认折叠，只显示标题和数量
@@ -303,26 +313,26 @@ console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n])
 
     def test_group_order_user_order_and_collapse(self):
         gd = lambda out: re.findall(r'data-gdev="([^"]+)"', out['html'])
-        self.assertEqual(gd(self.render()), ['studio', 'laptop', 'home', 'old'])
-        # 用户排过：组按用户顺序（离线始终在最后）；没排进去的设备排在已排的后面
-        out = self.render(order={'devices': ['home', 'studio'], 'bots': {'studio': ['idlep', 'mashu']}})
-        self.assertEqual(gd(out), ['home', 'studio', 'laptop', 'old'])
-        # 组内：用户排过的在前，新 bot（relayp）排在末尾；离线设备再排也在最后
+        self.assertEqual(gd(self.render()), ['studio', 'home', 'old', 'laptop'])
+        # 用户排过：组按用户顺序（同组离线排末尾）；没排进去的设备排在已排的后面
+        out = self.render(shared_open=True, order={'devices': ['laptop', 'home', 'studio'], 'bots': {'studio': ['idlep', 'mashu']}})
+        self.assertEqual(gd(out), ['home', 'studio', 'old', 'laptop'])
+        # 组内：用户排过的在前，新 bot（relayp）排在末尾；同组离线设备再排也在最后
         self.assertEqual(self.bots(out['html']), [('home', 'game'), ('studio', 'idlep'), ('studio', 'mashu'),
                                                   ('studio', 'relayp'), ('laptop', 'caesar')])
-        self.assertEqual(gd(self.render(order={'devices': ['old', 'home']})), ['home', 'studio', 'laptop', 'old'])
+        self.assertEqual(gd(self.render(order={'devices': ['old', 'home']})), ['home', 'studio', 'old', 'laptop'])
         # 顺序里已不存在的设备 / bot 自动忽略；坏数据当没排过
         out = self.render(order={'devices': ['gone', 'home'], 'bots': {'studio': ['nope', 'idlep']}})
-        self.assertEqual(gd(out), ['home', 'studio', 'laptop', 'old'])
+        self.assertEqual(gd(out), ['home', 'studio', 'old', 'laptop'])
         self.assertEqual(self.bots(out['html'])[1:4], [('studio', 'idlep'), ('studio', 'mashu'), ('studio', 'relayp')])
-        self.assertEqual(gd(self.render(order={'devices': 'x', 'bots': [1]})), ['studio', 'laptop', 'home', 'old'])
+        self.assertEqual(gd(self.render(order={'devices': 'x', 'bots': [1]})), ['studio', 'home', 'old', 'laptop'])
         # 折叠整组：组标题还在，组内 bot 不画；搜索 / 筛选时强制展开并关掉拖拽
         out = run_gateway(f"""
 DEVS = {json.dumps(DEVS2, ensure_ascii=False)}; ME = {{username: 'a', role: 'admin'}}; GRP_CLOSED.add('studio');
 const closed = listHtml(); Q = '工作室'; const searching = listHtml();
 console.log(JSON.stringify({{closed, searching}}));""")
         self.assertIn('data-gtoggle="studio" role="button" aria-expanded="false"', out['closed'])
-        self.assertEqual(self.bots(out['closed']), [('laptop', 'caesar'), ('home', 'game')])
+        self.assertEqual(self.bots(out['closed']), [('home', 'game')])
         self.assertIn('data-ch="mashu"', out['searching'])
         self.assertNotIn('draggable', out['searching'])
         self.assertNotIn('data-gtoggle', out['searching'])
@@ -381,19 +391,26 @@ console.log(JSON.stringify(r));""")
             self.assertIn('离线 · 最后在线', html)
 
     def test_guest_without_own_device(self):
-        html = run_gateway(f"""
+        html, expanded, need = run_gateway(f"""
 DEVS = {json.dumps([d for d in DEVS2 if not d['mine']], ensure_ascii=False)}; ME = {{username: 'g', role: 'guest'}};
-console.log(JSON.stringify(listHtml()));""")
+const initial = listHtml();
+SHARED_OPEN.add('laptop');
+const expanded = listHtml();
+FILTER = 'need';
+console.log(JSON.stringify([initial, expanded, listHtml()]));""")
+        self.assertNotIn('data-ch="caesar"', html)
+        self.assertNotIn('主脑 · 笔记本', html)
+        self.assertNotIn('笔记本', need)
         top = html[:html.index('Bots<b>')]
         self.assertIn('访客没有自己的麻薯', top)
         self.assertNotIn('data-ch', top)
-        self.assertIn('主脑 · 笔记本', html)                            # 分享来的主脑仍能点进去
-        self.assertIn('data-ch="caesar"', html)
+        self.assertIn('主脑 · 笔记本', expanded)
+        self.assertIn('data-ch="caesar"', expanded)
 
     def test_device_filter(self):
         out = self.render(devf='laptop')
         self.assertEqual(self.bots(out['html']), [('laptop', 'caesar')])
-        self.assertEqual(out['counts'], {'all': 2, 'need': 1, 'busy': 0, 'idle': 1, 'done': 0})
+        self.assertEqual(out['counts'], {'all': 2, 'need': 0, 'busy': 0, 'idle': 1, 'done': 0})
         self.assertIn('mashu-top', out['html'])                          # 麻薯置顶不受设备筛选影响
         self.assertIn('工作区<b>1</b>', out['html'])
         self.assertRegex(out['dev'], r'class="fcap dcap on\s*" data-dfilter="laptop"')
@@ -406,11 +423,11 @@ console.log(JSON.stringify(listHtml()));""")
     def test_need_filter_and_stacking(self):
         out = self.render('need')
         html = out['html']
-        self.assertEqual(out['counts']['need'], 2)                       # 与各设备网页一致：只数 worker
-        self.assertEqual(self.bots(html), [('studio', 'mashu'), ('studio', 'relayp'), ('laptop', 'caesar')])
-        for t in ('多问题选项卡', '文档治理', '主脑 · 笔记本', '另有 1 台设备离线'):
+        self.assertEqual(out['counts']['need'], 1)                       # 与各设备网页一致：只数 worker
+        self.assertEqual(self.bots(html), [('studio', 'mashu'), ('studio', 'relayp')])
+        for t in ('多问题选项卡', '另有 1 台设备离线'):
             self.assertIn(t, html)
-        for t in ('侧栏重做', '老功能', '闲着的', '编号一百二十', '关卡编辑器', '主脑 · 家中', 'data-ch="idlep"'):
+        for t in ('文档治理', '主脑 · 笔记本', '侧栏重做', '老功能', '闲着的', '编号一百二十', '关卡编辑器', '主脑 · 家中', 'data-ch="idlep"'):
             self.assertNotIn(t, html)
         # 筛选时 bot 自动展开（即使用户收起过），不显示折叠箭头
         self.assertIn('多问题选项卡', self.render('need', opened=[])['html'])
@@ -418,7 +435,8 @@ console.log(JSON.stringify(listHtml()));""")
         out = self.render('need', devf='studio')
         self.assertEqual(self.bots(out['html']), [('studio', 'mashu'), ('studio', 'relayp')])
         self.assertEqual(out['counts']['need'], 1)
-        self.assertEqual(self.bots(self.render('need', q='#5')['html']), [('laptop', 'caesar')])
+        self.assertEqual(self.bots(self.render('need', q='#5')['html']), [])
+        self.assertEqual(self.bots(self.render(q='#5')['html']), [('laptop', 'caesar')])
         self.assertEqual(self.bots(self.render('busy', devf='home')['html']), [('home', 'game')])
 
     def test_search(self):

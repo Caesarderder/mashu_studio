@@ -1,5 +1,5 @@
 """#65 网关侧栏 bot 显示 / 隐藏：隐藏按账号存网关（和 #63 的排序分字段合并、互不覆盖）；平时藏进底部「已隐藏」栏，
-搜索 / 筛选（含「需要我」）时照常列出并标「已隐藏」；被藏的 bot 有待处理的事，栏标题带件数。"""
+搜索时照常列出并标「已隐藏」；「需要我」和待处理件数只统计自有设备。"""
 import json
 import os
 import re
@@ -58,10 +58,11 @@ class HiddenSidebarTest(unittest.TestCase):
     def setUp(self):
         need_node(self)
 
-    def render(self, hidden, filt=None, q='', hid_open=False, order=None):
+    def render(self, hidden, filt=None, q='', hid_open=False, order=None, shared_open=False):
         return run_gateway(f"""
 DEVS = {json.dumps(DEVS2, ensure_ascii=False)}; ME = {{username: 'a', role: 'admin'}};
 FILTER = {json.dumps(filt)}; Q = {json.dumps(q, ensure_ascii=False)}; HID_OPEN = {json.dumps(hid_open)};
+if ({json.dumps(shared_open)}) SHARED_OPEN.add('laptop');
 HIDDEN = cleanHidden({json.dumps(hidden)}); ORDER = cleanOrder({json.dumps(order)});
 for (const d of DEVS) for (const p of d.projects || []) for (const b of projBots(p)) OPEN_PJ.add(d.name + '|' + b.channel);
 console.log(JSON.stringify({{html: listHtml()}}));""")['html']
@@ -78,14 +79,15 @@ console.log(JSON.stringify({{html: listHtml()}}));""")['html']
     def test_hide_moves_card_to_collapsed_section(self):
         base = self.render({})
         self.assertNotIn('data-hid-sec', base)                                    # N=0 不显示这一栏
-        self.assertEqual(self.split(base)[0], ['mashu', 'relayp', 'idlep', 'caesar', 'game'])
+        self.assertEqual(self.split(base)[0], ['mashu', 'relayp', 'idlep', 'game'])
+        self.assertEqual(self.split(self.render({}, shared_open=True))[0], ['mashu', 'relayp', 'idlep', 'game', 'caesar'])
         html = self.render({'studio': ['idlep']})
-        self.assertEqual(self.split(html), (['mashu', 'relayp', 'caesar', 'game'], []))   # 默认收起：只有标题
+        self.assertEqual(self.split(html), (['mashu', 'relayp', 'game'], []))   # 默认收起：只有标题
         self.assertIn('已隐藏（1）', html)
         self.assertRegex(html, r'<span class="gh-t">工作室</span>.*?<b[^>]*>2/3</b>')     # 组标题：可见数/总数
         self.assertIn('Bots<b>4</b>', html)
         open_ = self.render({'studio': ['idlep']}, hid_open=True)
-        self.assertEqual(self.split(open_), (['mashu', 'relayp', 'caesar', 'game'], ['idlep']))
+        self.assertEqual(self.split(open_), (['mashu', 'relayp', 'game'], ['idlep']))
         self.assertIn('data-bhide="1" data-bdev="studio" data-bch2="idlep"', open_)
         hid = open_[open_.index('data-hid-sec'):]
         self.assertIn('>显示</span>', hid)
@@ -104,11 +106,11 @@ console.log(JSON.stringify({{html: listHtml()}}));""")['html']
     def test_pending_hint_and_need_filter_and_search(self):
         html = self.render({'studio': ['relayp'], 'laptop': ['caesar']})
         m = re.search(r'已隐藏（2）<span class="hid-need"[^>]*>(\d+) 件待处理', html)
-        self.assertTrue(m and int(m.group(1)) >= 1, html[html.index('data-hid-sec'):][:300])
+        self.assertTrue(m and int(m.group(1)) == 1, html[html.index('data-hid-sec'):][:300])
         self.assertNotRegex(self.render({'studio': ['idlep']}), r'hid-need"')       # 没待处理就不带角标
         # 「需要我」里被藏的 bot 照常列出，卡上标「已隐藏」，可以直接点开
         need = self.render({'studio': ['relayp'], 'laptop': ['caesar']}, filt='need')
-        self.assertEqual(self.split(need)[0], ['mashu', 'relayp', 'caesar'])
+        self.assertEqual(self.split(need)[0], ['mashu', 'relayp'])
         self.assertNotIn('data-hid-sec', need)
         self.assertIn('hid-tag">已隐藏', need)
         # 搜索同理
@@ -118,10 +120,11 @@ console.log(JSON.stringify({{html: listHtml()}}));""")['html']
         self.assertNotIn('draggable', s)
 
     def test_main_brain_card_can_be_hidden(self):
-        base = self.render({})
+        self.assertNotIn('主脑 · 笔记本', self.render({}))
+        base = self.render({}, shared_open=True)
         self.assertIn('data-bdev="laptop" data-bch2="assistant"', base)             # 其他设备的「主脑 · 设备」卡有隐藏按钮
         self.assertNotIn('data-bdev="studio" data-bch2="assistant"', base)          # 置顶的「麻薯」（studio 是麻薯所在设备）不能藏
-        html = self.render({'laptop': ['assistant'], 'home': ['assistant']}, hid_open=True)
+        html = self.render({'laptop': ['assistant'], 'home': ['assistant']}, hid_open=True, shared_open=True)
         sec = html[html.index('Bots<b>'):html.index('data-ws-sec')]
         main, hid = sec[:sec.index('data-hid-sec')], sec[sec.index('data-hid-sec'):]
         self.assertNotIn('主脑 · 笔记本', main)
@@ -130,12 +133,14 @@ console.log(JSON.stringify({{html: listHtml()}}));""")['html']
         self.assertIn('主脑 · 笔记本', hid)
         self.assertIn('主脑 · 家中', hid)
         self.assertEqual(hid.count('>显示</span>'), 2)
-        self.assertRegex(hid, r'hid-need"[^>]*>1 件待处理')                          # 笔记本主脑在等你回：待处理照常提醒
-        # 取消隐藏回到组尾；需要我 / 搜索里仍列出并标「已隐藏」
+        self.assertNotIn('hid-need', hid)
+        # 共享主脑不计入「需要我」，搜索仍能找到并恢复。
         need = self.render({'laptop': ['assistant']}, filt='need')
-        self.assertIn('主脑 · 笔记本', need)
-        self.assertIn('hid-tag">已隐藏', need)
-        self.assertIn('主脑 · 笔记本', self.render({}))
+        self.assertNotIn('主脑 · 笔记本', need)
+        search = self.render({'laptop': ['assistant']}, q='笔记本')
+        self.assertIn('主脑 · 笔记本', search)
+        self.assertIn('hid-tag">已隐藏', search)
+        self.assertIn('主脑 · 笔记本', self.render({}, shared_open=True))
 
     def test_clean_hidden(self):
         out = run_gateway("console.log(JSON.stringify([cleanHidden(null), cleanHidden({a: ['x', 'x', 1, ''], b: 'z', c: []}), cleanHidden([1])]));")
