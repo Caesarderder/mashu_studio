@@ -278,6 +278,31 @@ function gwNavNotify() {
   gwNavSent = current;
   try { window.parent.postMessage({ type: 'mashu:nav', ch: current }, GW_EMBED); } catch (e) { /* 外壳已离开 */ }
 }
+// 网关头部减重（#71）：内嵌时自己的顶栏（页签 / 发布状态 / 重启 / 终端 / ⌘K / 布局）整条隐藏，由网关顶栏承接。
+// 同一条 postMessage 通道：这边把「页签、发布摘要、终端命令、布局是否分屏」发给网关（mashu:head，内容不变不重发），
+// 网关点菜单回 {type:'mashu:cmd', cmd}；只认父窗口且 origin 是记下的主站，命令走白名单。
+let gwHeadSent = '';
+function gwHeadNotify(force) {
+  if (!GW_EMBED) return;
+  const views = [...new Set([...layout.main, ...layout.right, ...layout.bottom])].filter((v) => VIEW_META[v])
+    .map((v) => ({ v, label: VIEW_META[v].label, on: v === layout.mainActive,
+      n: v === 'chat' ? (state.inbox || []).length : v === 'selfiter' ? Number(state.self_iterate_pending || 0) : 0 }));
+  const head = { views, rel: releaseSummary(), tmux: `tmux attach -t ${state.tmux || 'mashu-studio'}`, split: !!(layout.right.length || layout.bottom.length) };
+  const key = JSON.stringify(head);
+  if (!force && key === gwHeadSent) return;
+  gwHeadSent = key;
+  try { window.parent.postMessage({ type: 'mashu:head', head }, GW_EMBED); } catch (e) { /* 外壳已离开 */ }
+}
+function gwCmd(ev) {
+  const m = ev && ev.data;
+  if (!GW_EMBED || ev.origin !== GW_EMBED || ev.source !== window.parent || !m || m.type !== 'mashu:cmd') return;
+  if (m.cmd === 'view' && VIEW_META[m.v]) return setView(m.v);
+  if (m.cmd === 'palette') return openPalette();
+  if (m.cmd === 'layout') return openLayoutPop();
+  if (m.cmd === 'restart') return restartServer({ same: true });
+  if (m.cmd === 'head') return gwHeadNotify(true);
+}
+if (GW_EMBED) window.addEventListener('message', gwCmd);
 let GW_ME;          // 经远程网关访问时的当前网关账号（/__gw/me，由网关回答；本机访问为 undefined）
 let gwMeRequest;
 function loadGwMe() {
@@ -1233,6 +1258,7 @@ function renderTabs() {
   renderDockHeader('bottom');
   const lb = $('[data-layout-menu]');
   if (lb) lb.classList.toggle('active', layout.right.length > 0 || layout.bottom.length > 0);
+  gwHeadNotify();
   requestAnimationFrame(moveTabInd);
 }
 function moveTabInd() {
@@ -2176,50 +2202,87 @@ function renderSide() {
   if (quotaPopProv && $('#quotaPop')) $('#quotaPop').innerHTML = quotaPopHtml(quotaPopProv);
   const tr = $('#tabsRight');
   const tmuxCmd = `tmux attach -t ${state.tmux || 'mashu-studio'}`;
+  const rel = releaseSummary();
+  loadGwMe();
+  const gwKey = GW_ME ? `${GW_ME.username}|${GW_ME.role}|${GW_ME.perm}` : '';
+  const relKey = JSON.stringify(rel);
+  const trKey = `${tmuxCmd}|${relKey}|${gwKey}`;
+  if (tr._cmd !== trKey) {
+    tr._cmd = trKey;
+    tr.innerHTML = `${GW_ME ? `<a class="ghost-btn gw-user" href="${esc(GW_ME.main_origin)}/?tab=me" target="_blank" rel="noopener" title="${esc(`当前网关账号：${GW_ME.username}（${GW_ROLE[GW_ME.role] || GW_ME.role}）· 对「${GW_ME.device}」${GW_ME.perm === 'control' ? '可控制' : '只读'}\n点击进入网关账号管理（改密码、设备、分享、账号）`)}"><span class="gw-user-name">${esc(GW_ME.username)}</span><span class="gw-user-role">${esc(GW_ROLE[GW_ME.role] || GW_ME.role)}</span></a>` : ''}${relCapHtml(rel)}
+      <button class="ghost-btn restart-btn ${rel.stale ? 'stale' : ''}${rel.busy ? ' busy' : ''}" data-restart ${rel.busy ? 'disabled' : ''} title="${esc(rel.btnTitle)}">${icon('restart', 14)}<span>${esc(rel.btnText)}</span></button>
+      <span class="tmux" data-copy="${esc(tmuxCmd)}" title="点击复制：${esc(tmuxCmd)}">${icon('terminal', 13)}<span class="tmux-text">${esc(tmuxCmd)}</span></span>
+      <button class="ghost-btn" data-palette title="跳转 / 命令（⌘K）"><span class="kbd">⌘K</span></button>
+      <button class="ghost-btn layout-btn${layout.right.length || layout.bottom.length ? ' active' : ''}" data-layout-menu title="网页布局 / 分屏（也可直接拖动顶部标签到右侧或底部；⌘\\ 开关右侧栏）">${icon('layout', 16)}</button>`;
+  }
+  const pop = $('#relPop');
+  if (pop) { const h = relPopHtml(rel); if (pop._html !== h) { pop.innerHTML = h; pop._html = h; } }
+  gwHeadNotify();
+  const modalSame = $('#restartSameBtn');
+  if (modalSame) modalSame.disabled = rel.busy;
+  const modalRel = $('[data-release]');
+  if (modalRel) modalRel.disabled = rel.busy;
+}
+// 发布状态压成一个小胶囊（#71）：只在「有待发布 / 发布或重启进行中 / 上次失败或回滚」时出现，三段长文字收进点开的详情弹层
+// （线上版本、待发提交、发布请求、进行中、上次结果、重启按钮）。纯数据，本机网页画在标签栏右侧，嵌在网关里时交给网关顶栏画（gwHeadNotify）。
+function releaseSummary() {
   const rt = state.runtime || null;
   const shortSha = rt && rt.sha ? String(rt.sha).slice(0, 7) : '';
   const headSha = rt && rt.head ? String(rt.head).slice(0, 7) : shortSha;
   const ahead = Number((rt && rt.ahead) || 0);
-  const dirty = !!(rt && rt.dirty);
   const stale = !!state.server?.stale;       // 只看服务进程比快照旧；有新提交不算（按钮只重启不换版本，用户 #402）
   const inProg = (rt && rt.in_progress) || null;
   const busy = restartBusy || !!inProg;
-  const lr = (rt && rt.last_result) || null;
-  const rb = (rt && rt.last_rollback) || null;
   const unreleased = !!shortSha && headSha !== shortSha;    // main HEAD 不是线上快照：有未上线提交（#110）
   const requested = !!(rt && rt.release_requested);          // 这个 HEAD 已经替主脑排过发布请求
   const pend = (rt && rt.pending_release) || null;            // #12：有未上线提交或未结的发布请求
-  const verText = shortSha
-    ? ((unreleased ? `线上 ${shortSha}｜main 有未上线提交 ${headSha}${requested ? '，已请主脑发布' : ''}` : `线上 ${shortSha}`) + (pend ? '｜有新代码待主脑发布' : ''))
-    : '';
-  const verTitle = shortSha
-    ? `线上版本：${rt.sha}${rt.head ? `\n仓库 HEAD：${rt.head}` : ''}${rt.released_at ? `\n发布时间：${rt.released_at}` : ''}${rt.released_by ? `\n发布人：${rt.released_by}` : ''}${unreleased ? `\nmain 有未上线提交 ${headSha}${requested ? '（已请主脑发布）' : ''}：由主脑 mashu-dev release 发布，「重启服务」只重启不换版本` : ''}${rt.quarantined_head ? '\n注意：仓库最新提交上次自检失败已隔离，需修复后提交新版本' : ''}${dirty ? '\n工作区有未提交改动（不影响线上快照）' : ''}`
-    : '';
-  const resView = runtimeResultView(rt, busy);
+  const res = runtimeResultView(rt, busy);
+  const commits = Number((pend && pend.commits) || ahead || 0);
+  const waiting = !!(pend || unreleased);
   // 按钮只重启、不换版本（用户 #402）：发布新版本由主脑 mashu-dev release 做；重启或发布进行中禁点（#91）
   const btnText = busy
     ? ((inProg && (inProg.kind === 'release' || inProg.kind === 'checking')) ? (inProg.kind === 'checking' ? '检查中…' : '发布中…') : '重启中…')
     : (stale ? '有更新，仅重启' : '重启服务');
   const btnTitle = busy
     ? ((inProg && inProg.label) ? `${inProg.label}，请稍候…` : '重启或发布正在进行中，请稍候…')
-    : `只重启，不换版本（各会话不受影响）；换版本请等主脑发布${stale ? '；当前进程比线上快照旧，重启后生效' : ''}${unreleased ? `；main 有未上线提交 ${headSha}` : ''}`;
-  loadGwMe();
-  const gwKey = GW_ME ? `${GW_ME.username}|${GW_ME.role}|${GW_ME.perm}` : '';
-  const resKey = resView ? `${resView.cls}|${resView.text}|${resView.title}` : '';
-  const trKey = `${tmuxCmd}|${shortSha}|${headSha}|${ahead}|${requested}|${dirty}|${stale}|${busy}|${btnText}|${resKey}|${rb ? rb.at : ''}|${gwKey}|${pend ? `p${pend.commits}-${pend.request_id || ''}` : ''}`;
-  if (tr._cmd !== trKey) {
-    tr._cmd = trKey;
-    tr.innerHTML = `${GW_ME ? `<a class="ghost-btn gw-user" href="${esc(GW_ME.main_origin)}/?tab=me" target="_blank" rel="noopener" title="${esc(`当前网关账号：${GW_ME.username}（${GW_ROLE[GW_ME.role] || GW_ME.role}）· 对「${GW_ME.device}」${GW_ME.perm === 'control' ? '可控制' : '只读'}\n点击进入网关账号管理（改密码、设备、分享、账号）`)}"><span class="gw-user-name">${esc(GW_ME.username)}</span><span class="gw-user-role">${esc(GW_ROLE[GW_ME.role] || GW_ME.role)}</span></a>` : ''}${verText ? `<span class="runtime-ver${unreleased ? ' ahead' : ''}" title="${esc(verTitle)}">${esc(verText)}</span>` : ''}
-      ${resView ? `<span class="runtime-res ${esc(resView.cls)}" title="${esc(resView.title)}">${esc(resView.text)}</span>` : ''}
-      <button class="ghost-btn restart-btn ${stale ? 'stale' : ''}${busy ? ' busy' : ''}" data-restart ${busy ? 'disabled' : ''} title="${esc(btnTitle)}">${icon('restart', 14)}<span>${esc(btnText)}</span></button>
-      <span class="tmux" data-copy="${esc(tmuxCmd)}" title="点击复制：${esc(tmuxCmd)}">${icon('terminal', 13)}<span class="tmux-text">${esc(tmuxCmd)}</span></span>
-      <button class="ghost-btn" data-palette title="跳转 / 命令（⌘K）"><span class="kbd">⌘K</span></button>
-      <button class="ghost-btn layout-btn${layout.right.length || layout.bottom.length ? ' active' : ''}" data-layout-menu title="网页布局 / 分屏（也可直接拖动顶部标签到右侧或底部；⌘\\ 开关右侧栏）">${icon('layout', 16)}</button>`;
-  }
-  const modalSame = $('#restartSameBtn');
-  if (modalSame) modalSame.disabled = busy;
-  const modalRel = $('[data-release]');
-  if (modalRel) modalRel.disabled = busy;
+    : `只重启，不换版本（各会话不受影响）；换版本请等主脑发布${shortSha ? `；线上 ${shortSha}` : ''}${stale ? '；当前进程比线上快照旧，重启后生效' : ''}${unreleased ? `；main 有未上线提交 ${headSha}` : ''}`;
+  let cls = '', text = '';
+  if (busy) { cls = 'busy'; text = btnText; }
+  else if (waiting) { cls = 'pend'; text = `待发布 ${commits || 1}`; }
+  else if (res && res.cls === 'bad') { cls = 'bad'; text = (rt.last_result || {}).status === 'rollback' ? '已回滚' : '发布失败'; }
+  const lines = [];                       // [标签, 内容]：详情弹层逐行显示
+  if (shortSha) lines.push(['线上', `${shortSha}${rt.released_at ? ` · ${rt.released_at}` : ''}${rt.released_by ? ` · ${rt.released_by}` : ''}`]);
+  if (waiting && (commits || unreleased)) lines.push(['待发', `${pend && pend.head ? String(pend.head).slice(0, 7) : headSha}（${commits || 1} 个提交）`]);
+  if (pend && pend.request_id) lines.push(['请求', `已请主脑发布 · 请求 #${pend.request_id}${pend.request_sha ? `（${String(pend.request_sha).slice(0, 7)}）` : ''}`]);
+  else if (waiting) lines.push(['请求', requested ? '已请主脑发布' : '还没人请求发布：由主脑 mashu-dev release 上线']);
+  if (inProg) lines.push(['进行中', inProg.label || btnText]);
+  if (res && !busy) lines.push(['上次', res.text]);           // 进行中时 runtimeResultView 报的就是进行中那件事，不重复
+  if (rt && rt.quarantined_head) lines.push(['注意', '仓库最新提交上次自检失败已隔离，需修复后提交新版本']);
+  if (rt && rt.dirty) lines.push(['工作区', '有未提交改动（不影响线上快照）']);
+  return { cls, text, lines, busy, stale, btnText, btnTitle };
+}
+function relCapHtml(rel) {
+  if (!rel.cls) return '';
+  return `<button type="button" class="rel-cap ${esc(rel.cls)}" data-relpop aria-haspopup="dialog" aria-expanded="${!!$('#relPop')}" title="${esc(rel.lines.map((l) => `${l[0]}：${l[1]}`).join('\n'))}"><i class="rel-dot"></i><span>${esc(rel.text)}</span></button>`;
+}
+function relPopHtml(rel) {
+  return `<div class="rp-hd">版本与发布</div><dl class="rp-dl">${rel.lines.map((l) => `<dt>${esc(l[0])}</dt><dd>${esc(l[1])}</dd>`).join('') || '<dt>线上</dt><dd>未知</dd>'}</dl>
+    <p class="rp-note">换版本由主脑执行 mashu-dev release；「重启服务」只重启不换版本。</p>
+    <div class="rp-acts"><button class="btn restart-btn${rel.busy ? ' busy' : ''}" data-restart ${rel.busy ? 'disabled' : ''} title="${esc(rel.btnTitle)}">${icon('restart', 14)}<span>${esc(rel.btnText)}</span></button></div>`;
+}
+function toggleRelPop(anchor) {
+  const old = $('#relPop');
+  if (old) { old.remove(); $('[data-relpop]')?.setAttribute('aria-expanded', 'false'); return; }
+  const pop = document.createElement('div');
+  pop.id = 'relPop';
+  pop.className = 'rel-pop';
+  pop.setAttribute('role', 'dialog');
+  pop.innerHTML = pop._html = relPopHtml(releaseSummary());
+  const r = anchor.getBoundingClientRect();
+  pop.style.top = `${Math.round(r.bottom + 6)}px`;
+  pop.style.right = `${Math.max(8, Math.round(window.innerWidth - r.right))}px`;
+  document.body.appendChild(pop);
+  anchor.setAttribute('aria-expanded', 'true');
 }
 function runtimeResultView(rt, busy) {
   if (busy) {
@@ -2381,13 +2444,30 @@ function shortModel(x) { return String(x || '').replace(/^claude-/, '').replace(
 // 头部下面的常驻模型条（#66）：CLI / 模型 / 思考 / 速度等直接在条上改（change 事件走同一个 data-pref 接口），右边是上下文占比
 function ctxMeterHtml(cam) {
   const live = cam && cam.alive && cam.context_pct != null;
-  if (!live) return `<span class="mb-ctx" title="会话没在运行，没有上下文数据"><span class="mb-l">上下文</span><span class="mb-v">—</span></span>`;
+  if (!live) return `<span class="mb-ctx" title="上下文：会话没在运行，没有数据"><span class="mb-v">—</span></span>`;
   const p = cam.context_pct, lvl = ctxLvl(p);
-  return `<span class="mb-ctx ${lvl}" title="上下文已用 ${esc(pct(p))}（到 75% 会要求交接）${cam.model ? ` · ${esc(cam.model)}` : ''}"><span class="mb-l">上下文</span>`
+  return `<span class="mb-ctx ${lvl}" title="上下文已用 ${esc(pct(p))}（到 75% 会要求交接）${cam.model ? ` · ${esc(cam.model)}` : ''}">`
     + `<span class="mb-meter"><i class="${lvl}" style="width:${Math.min(100, Math.round(p * 100))}%"></i></span><span class="mb-v">${Math.round(p * 100)}%</span></span>`;
 }
+// 模型条压成一个胶囊「预设名·思考档」（#71），点开是完整的 CLI / 模型 / 思考 / 速度 / 账号 / Code 选择；没用预设（自定义）时显示模型名
+let modelPopCh = '';
+function modelCapLabel(ch, role, cam) {
+  const p = (state.prefs || {})[ch] || {};
+  const eff = effectiveExec(ch, role);
+  const ex = featExec(ch);
+  const prov = eff.cli;
+  const showCustom = eff.customized || (!p.preset && ex && !ex.preset && !execSame(eff, roleDefaultExec(role)));
+  const nowModel = cam && (cam.provider || 'claude') === prov ? cam.model : '';
+  const model = eff.model || nowModel;
+  const name = (eff.preset_name && !showCustom ? eff.preset_name : (prov === 'claude' ? shortModel(model) : model)) || PROV_CN[prov] || prov || '默认';
+  const effort = eff.effort || (cam && cam.effort) || '';
+  return effort && !String(name).toLowerCase().endsWith(String(effort).toLowerCase()) ? `${name}·${effort}` : name;
+}
 function modelBarHtml(ch, role, cam) {
-  return `<div class="mb-in">${sessModelPill(ch, role, cam)}${ctxMeterHtml(cam)}</div>`;
+  const open = modelPopCh === ch;
+  const label = modelCapLabel(ch, role, cam);
+  return `<div class="mb-in"><button type="button" class="mb-cap${open ? ' open' : ''}" data-mbcap aria-haspopup="dialog" aria-expanded="${open}" title="模型与思考：${esc(label)}（点开换 CLI / 模型 / 思考 / 速度 / 账号 / Code）"><span class="mb-cap-t">${esc(label)}</span>${icon('chev-d', 12)}</button>`
+    + `${open ? `<div class="mb-pop" role="dialog" aria-label="模型设置">${sessModelPill(ch, role, cam)}</div>` : ''}${ctxMeterHtml(cam)}</div>`;
 }
 function sessModelPill(ch, role, cam) {
   const p = (state.prefs || {})[ch] || {};
@@ -2490,8 +2570,10 @@ function renderHeadInner() {
     const focused = document.activeElement;
     const expanded = real.classList.contains('more-open');
     const label = expanded ? '收起会话设置' : '展开会话设置';
-    h += `<div class="chat-display-actions">${displayButtons}</div>`;
-    if (h.includes('id="headActions"')) h += `<button type="button" class="head-more" data-head-more title="${label}" aria-label="${label}" aria-controls="headActions" aria-expanded="${expanded}">${icon('chev-d', 14)}</button>`;
+    const viewActs = `<div class="chat-display-actions">${displayButtons}<button type="button" class="ghost-btn layout-btn" data-layout-menu aria-label="网页布局 / 分屏" title="网页布局 / 分屏（⌘\\ 开关右侧栏）">${icon('layout', 15)}</button></div>`;
+    if (h.includes('<div class="head-acts" id="headActions">')) h = h.replace('<div class="head-acts" id="headActions">', `<div class="head-acts" id="headActions">${viewActs}`);
+    else h += `<div class="head-acts" id="headActions">${viewActs}</div>`;
+    h += `<button type="button" class="head-more" data-head-more title="${label}" aria-label="${label}" aria-controls="headActions" aria-expanded="${expanded}">${icon('chev-d', 14)}</button>`;
     if (real._html === h || (real.contains(focused) && focused.tagName === 'SELECT' && focused.dataset.ch === current)) return;
     real.innerHTML = h;
     real._html = h;
@@ -7647,9 +7729,17 @@ document.addEventListener('click', (ev) => {
   if (ev.target.closest('[data-drawer-close]')) return closeDrawer();
   const drawerView = ev.target.closest('button[data-drawer-view]');
   if (drawerView) return openDrawerView(drawerView.dataset.drawerView);
+  const mbCap = ev.target.closest('[data-mbcap]');
+  if (mbCap) { modelPopCh = modelPopCh === current ? '' : current; return renderHead(); }
+  if (modelPopCh && !ev.target.closest('.mb-pop')) { modelPopCh = ''; renderHead(); }
+  const headMore = ev.target.closest('[data-head-more]');
+  // ⌄ 下拉（#71）：点别处、或点了里面的全屏 / 横屏 / 布局，就收起
+  if (!headMore && (!ev.target.closest('#headActions') || ev.target.closest('#headActions .chat-display-actions button')) && $('#chatHead')?.classList.contains('more-open')) {
+    $('#chatHead').classList.remove('more-open');            // ⌄ 下拉（#71）：点别处收起
+    $('[data-head-more]')?.setAttribute('aria-expanded', 'false');
+  }
   const displayBtn = ev.target.closest('button[data-chat-display]');
   if (displayBtn) return toggleChatDisplay(displayBtn.dataset.chatDisplay);
-  const headMore = ev.target.closest('[data-head-more]');
   if (headMore) {
     const expanded = $('#chatHead').classList.toggle('more-open');
     headMore.setAttribute('aria-expanded', expanded);
@@ -7770,6 +7860,9 @@ document.addEventListener('keydown', (ev) => {
 });
 document.addEventListener('click', (ev) => {
   if (ev.target.closest('[data-theme-toggle]')) return cycleTheme();
+  const rc = ev.target.closest('[data-relpop]');
+  if (rc) return toggleRelPop(rc);
+  if ($('#relPop') && !ev.target.closest('#relPop')) toggleRelPop();
   if (ev.target.closest('[data-restart]')) return restartServer({ same: true });     // 只重启不换版本（用户 #402）；restart_auto 留给 CLI / 测试
   if (ev.target.closest('[data-panel-toggle]')) return toggleDock('right');
   if (ev.target.closest('[data-stale-dismiss]')) { try { localStorage.setItem('mashu.staleBanner', $('#staleBanner')?.dataset.sig || ''); } catch { /* 忽略 */ } return $('#staleBanner')?.remove(); }

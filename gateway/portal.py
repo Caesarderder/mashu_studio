@@ -430,7 +430,49 @@ ENTER_PAGE = enter_page('')
 # ---------- 统一界面 /app：左侧 麻薯置顶 / Bots（下挂 worker）/ 工作区 三段 + 搜索、设备筛选、状态胶囊（#48），右侧 iframe 嵌设备麻薯（#45、#47） ----------
 APP_STYLE = """
 html,body{height:100%}body{display:flex;flex-direction:column;overflow:hidden}
-header .menu{display:none}header .cur{color:var(--mute);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+header .menu{display:none}
+/* 顶栏一行 36px（#71）：麻薯远程 + 面包屑 | 发布胶囊、↻、⧉、头像菜单；和设备页对话头之间只有一条细线 */
+header.gw-top{--accent:#d4733f;--accent-soft:rgba(212,115,63,.12);--blue:#4a80b8;--red:#cf4b3a;--hov:rgba(36,34,28,.06);
+height:36px;flex:none;padding:0 8px 0 14px;gap:6px;z-index:6}
+header.gw-top>b{font-size:14px;flex:none;margin-right:4px}
+.crumbs{display:flex;align-items:center;gap:1px;min-width:0;flex:0 1 auto;font-size:13px;color:var(--mute);white-space:nowrap;overflow:hidden}
+.crumbs .cb{min-width:0;flex:0 1 auto;overflow:hidden;text-overflow:ellipsis;padding:2px 5px;border-radius:6px;color:var(--mute);text-decoration:none}
+.crumbs a.cb{flex:0 2 auto}.crumbs a.cb:hover{background:var(--hov);color:var(--ink)}
+.crumbs .cb.last{color:var(--ink);font-weight:600}
+.crumbs .cb-sep{font-style:normal;color:#bdb8ad;flex:none}
+.ib{flex:none;width:28px;height:28px;padding:0;display:inline-flex;align-items:center;justify-content:center;border:0;border-radius:7px;background:none;color:var(--mute)}
+.ib:hover{background:var(--hov);color:var(--ink)}
+.acct{position:relative;flex:none}
+.av-btn{display:inline-flex;align-items:center;gap:2px;height:28px;padding:0 4px 0 2px;border:0;border-radius:999px;background:none;color:var(--mute)}
+.av-btn:hover,.av-btn[aria-expanded=true]{background:var(--hov)}
+.av-c{flex:none;width:24px;height:24px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;background:var(--acc);color:#fff;font-weight:700;font-size:12px}
+.rel-cap{display:inline-flex;flex:none;align-items:center;gap:5px;height:24px;padding:0 9px;margin-right:2px;border-radius:999px;border:1px solid var(--line);
+background:var(--card);font-size:12px;font-weight:600;white-space:nowrap;cursor:pointer}
+.rel-cap .rel-dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.rel-cap.pend{color:var(--accent);border-color:color-mix(in srgb,var(--accent) 40%,var(--line));background:var(--accent-soft)}
+.rel-cap.busy{color:var(--blue);border-color:color-mix(in srgb,var(--blue) 40%,var(--line));background:color-mix(in srgb,var(--blue) 9%,var(--card))}
+.rel-cap.busy .rel-dot{animation:relblink 1.2s ease-in-out infinite}@keyframes relblink{50%{opacity:.3}}
+.rel-cap.bad{color:var(--red);border-color:color-mix(in srgb,var(--red) 40%,var(--line));background:color-mix(in srgb,var(--red) 8%,var(--card))}
+.menu-pop{position:absolute;top:calc(100% + 6px);right:0;z-index:20;min-width:236px;padding:6px;background:var(--card);border:1px solid var(--line);
+border-radius:11px;box-shadow:0 8px 28px rgba(0,0,0,.13);font-size:13px;color:var(--ink)}
+.menu-pop[hidden]{display:none}
+.am-who{display:flex;align-items:center;gap:9px;padding:6px 8px 7px}.am-who b{display:block;font-size:13.5px}.am-who small{color:var(--mute);font-size:11.5px}
+.am-who .av-c{width:28px;height:28px;font-size:13px}
+.am-hr{height:1px;background:var(--line);margin:4px 2px}
+.am-sec{padding:5px 9px 3px;font-size:11px;color:var(--mute)}
+.am-i{display:flex;align-items:center;gap:10px;width:100%;padding:6px 9px;border:0;border-radius:7px;background:none;font-size:13px;color:var(--ink);text-align:left;text-decoration:none;cursor:pointer}
+.am-i:hover,.am-v:hover{background:#f3f1ec}.am-k{margin-left:auto;color:var(--mute);font-size:11.5px;white-space:nowrap}
+.am-views{display:flex;flex-wrap:wrap;gap:4px;padding:2px 6px 6px}
+.am-v{display:inline-flex;align-items:center;gap:4px;height:26px;padding:0 9px;border:1px solid var(--line);border-radius:7px;background:var(--card);font-size:12.5px;cursor:pointer}
+.am-v.on{border-color:var(--ink);background:var(--ink);color:#fff}
+.am-v b{min-width:16px;height:16px;padding:0 4px;border-radius:8px;background:#d4733f;color:#fff;font-size:10.5px;line-height:16px;text-align:center}
+.am-note{padding:6px 9px;color:var(--mute);font-size:12px;max-width:236px}
+.am-sm{display:none}
+.gw-rel{position:fixed;top:40px;right:12px;width:min(340px,calc(100vw - 16px));padding:12px 14px}
+.gw-rel .rp-hd{font-weight:650;margin-bottom:8px}
+.gw-rel .rp-dl{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;margin:0;font-size:12.5px}
+.gw-rel dt{color:var(--mute);white-space:nowrap}.gw-rel dd{margin:0;min-width:0;overflow-wrap:anywhere}
+.gw-rel .rp-note{margin:8px 0;color:var(--mute);font-size:11.5px}.gw-rel .rp-acts{display:flex;justify-content:flex-end}
 .shell{flex:1;display:flex;min-height:0}
 #stage{flex:1;position:relative;min-width:0;background:var(--bg)}
 #stage iframe{position:absolute;inset:0;width:100%;height:100%;border:0;background:#fff}
@@ -610,8 +652,9 @@ background:var(--card-2);border-radius:4px;padding:0 5px}
   body.drawer #tree{transform:none}
   body.drawer #scrim{display:block;position:fixed;inset:0;background:#0004;z-index:4}
   .status-board,.dev-board{display:none}.side-tools{flex-wrap:wrap}.side-tools input{flex:1 1 100%}.side-tools select{display:block;flex:1 1 40%}
-  header{padding:8px 10px;gap:6px}header>b,header .who{display:none}
-  header button,header a{white-space:nowrap;flex:0 0 auto}header .cur{flex:1 1 auto}header .sp{display:none}
+  header.gw-top{padding:0 6px;gap:4px}header.gw-top>b,header .hide-sm{display:none}
+  header .menu{flex:none;padding:3px 8px}.am-sm{display:block}
+  .crumbs{flex:1 1 auto}.crumbs .cb:not(.last),.crumbs .cb-sep{display:none}
 }
 """
 
@@ -1184,6 +1227,128 @@ function quotaHtml() {
   return `<div class="gq-h">AI 额度 · <b title="${esc(devName(d))}">${esc(devName(d))}</b>${old}</div>${cards}`;
 }
 
+// ---------- 顶栏（#71）：「麻薯远程」+ 面包屑（设备 › 项目 › 会话，可点回上级）、发布状态胶囊、↻、⧉、头像菜单 ----------
+// 设备页内嵌时自己的顶栏整条隐藏：它的页签、发布摘要、终端命令、布局状态经同一条 postMessage 通道报上来（mashu:head），
+// 这里画进胶囊和头像菜单；点菜单回 {type:'mashu:cmd', cmd} 给那台设备的 iframe，执行仍在设备页里（发布 / 重启接口不变）。
+let HEAD = {};            // 设备名 → 内嵌页最近一次报的顶栏摘要
+const REL_CLS = ['pend', 'busy', 'bad'];
+const clip = (x, n) => typeof x === 'string' ? x.slice(0, n) : '';
+function cleanHead(h) {
+  if (!h || typeof h !== 'object') return null;
+  const views = (Array.isArray(h.views) ? h.views : []).slice(0, 12)
+    .filter(v => v && typeof v.v === 'string' && /^[a-z]{1,20}$/.test(v.v))
+    .map(v => ({v: v.v, label: clip(v.label, 20) || v.v, on: v.on === true, n: Math.max(0, Math.min(999, parseInt(v.n, 10) || 0))}));
+  const r = h.rel && typeof h.rel === 'object' ? h.rel : {};
+  const rel = {cls: REL_CLS.includes(r.cls) ? r.cls : '', text: clip(r.text, 30), busy: r.busy === true, btnText: clip(r.btnText, 20) || '重启服务',
+    btnTitle: clip(r.btnTitle, 400), lines: (Array.isArray(r.lines) ? r.lines : []).slice(0, 10)
+      .filter(l => Array.isArray(l) && typeof l[0] === 'string' && typeof l[1] === 'string').map(l => [l[0].slice(0, 12), l[1].slice(0, 240)])};
+  return {views, rel, tmux: /^tmux attach -t [\w.:-]{1,60}$/.test(h.tmux || '') ? h.tmux : '', split: h.split === true};
+}
+// 只认某台已打开设备自己的 iframe、且 origin 是那台设备的地址；返回 {dev, head} 或 null
+function headFromMessage(ev) {
+  const m = ev && ev.data;
+  if (!m || typeof m !== 'object' || m.type !== 'mashu:head') return null;
+  const name = Object.keys(FRAMES).find(n => FRAMES[n] && FRAMES[n].contentWindow === ev.source);
+  const d = name && DEVS.find(x => x.name === name);
+  if (!d || !ev.origin || ev.origin !== originOf(d.url)) return null;
+  const head = cleanHead(m.head);
+  return head ? {dev: name, head} : null;
+}
+function frameCmd(cmd, v) {
+  const f = SEL && FRAMES[SEL.dev], d = SEL && DEVS.find(x => x.name === SEL.dev);
+  if (!f || !d || !f.contentWindow) return toast('设备页还没打开');
+  try { f.contentWindow.postMessage({type: 'mashu:cmd', cmd, v}, originOf(d.url)); f.focus(); } catch (e) { toast('设备页没响应，点 ↻ 重新进入'); }
+}
+function curHead() { return (SEL && HEAD[SEL.dev]) || null; }
+// 面包屑：设备 › 项目（bot）› 会话；末级是当前位置不可点，上级点了回到那一层
+function curCrumbs() {
+  if (!SEL) return [];
+  const d = DEVS.find(x => x.name === SEL.dev); if (!d) return [];
+  const out = [{t: devName(d), dev: d.name, ch: MAIN}];
+  if (!SEL.ch || SEL.ch === MAIN) { out.push({t: d === mashuDev() ? '麻薯' : '主脑'}); return out; }
+  const [pid0, key] = SEL.ch.split(/\/(.*)/s);
+  const [pid, bid] = pid0.split('@');
+  const p = (d.projects || []).find(x => x.id === pid);
+  if (!p) { out.push({t: SEL.ch}); return out; }
+  const b = bid && projBots(p).length > 1 ? projBots(p).find(x => x.id === bid) : null;
+  out.push({t: b ? `${p.title} · ${b.name}` : p.title, dev: d.name, ch: pid0});
+  if (key) { const s = (p.sessions || []).find(x => x.key === key); out.push({t: s ? `${s.num != null ? '#' + s.num + ' ' : ''}${s.title || s.key}` : key}); }
+  return out;
+}
+function crumbsHtml() {
+  const cs = curCrumbs();
+  return cs.map((c, i) => i < cs.length - 1 && c.ch
+    ? `<a href="#" class="cb" data-cdev="${esc(c.dev)}" data-cch="${esc(c.ch)}" title="回到 ${esc(c.t)}">${esc(c.t)}</a>`
+    : `<span class="cb${i === cs.length - 1 ? ' last' : ''}">${esc(c.t)}</span>`).join('<i class="cb-sep" aria-hidden="true">›</i>');
+}
+function relCapHtml(h) {
+  const r = h && h.rel;
+  if (!r || !r.cls) return '';
+  const pop = $('#relpop');
+  return `<button class="rel-cap ${r.cls}" id="relbtn" aria-haspopup="dialog" aria-expanded="${!!pop && !pop.hidden}" title="${esc(r.lines.map(l => l[0] + '：' + l[1]).join('\n'))}"><i class="rel-dot"></i><span>${esc(r.text)}</span></button>`;
+}
+function relPopHtml(h) {
+  const r = (h && h.rel) || {lines: [], busy: false, btnText: '重启服务', btnTitle: ''};
+  return `<div class="rp-hd">版本与发布 · ${esc((SEL && devName(DEVS.find(x => x.name === SEL.dev) || {name: SEL.dev})) || '')}</div>
+    <dl class="rp-dl">${r.lines.map(l => `<dt>${esc(l[0])}</dt><dd>${esc(l[1])}</dd>`).join('') || '<dt>线上</dt><dd>设备页还没报上来</dd>'}</dl>
+    <p class="rp-note">换版本由主脑执行 mashu-dev release；「重启服务」只重启不换版本。</p>
+    <div class="rp-acts"><button class="sm" data-gcmd="restart" ${r.busy || !h ? 'disabled' : ''} title="${esc(r.btnTitle)}">${esc(r.btnText)}</button></div>`;
+}
+function acctMenuHtml() {
+  const h = curHead();
+  const it = (attrs, label, k) => `<button class="am-i" role="menuitem" ${attrs}><span>${label}</span>${k ? `<span class="am-k">${k}</span>` : ''}</button>`;
+  return `<div class="am-who"><span class="av-c">${esc(avChar())}</span><span><b>${esc(ME ? ME.username : '')}</b><small>${esc(ME ? ROLE[ME.role] || ME.role : '')}</small></span></div>
+    <div class="am-hr"></div>
+    <div class="am-sm">${it('data-gact="reload"', '刷新当前设备', '↻')}${it('data-gact="newtab"', '新标签打开', '⧉')}<div class="am-hr"></div></div>
+    ${h ? `<div class="am-sec">页面</div><div class="am-views">${h.views.map(v => `<button class="am-v${v.on ? ' on' : ''}" role="menuitemradio" aria-checked="${v.on}" data-gview="${esc(v.v)}">${esc(v.label)}${v.n ? `<b>${v.n}</b>` : ''}</button>`).join('')}</div>
+      ${it('data-gcmd="palette"', '命令面板', '⌘K')}${it('data-gcmd="layout"', '布局 / 分屏', h.split ? '已分屏' : '')}
+      ${h.tmux ? it(`data-gterm="${esc(h.tmux)}" title="点击复制：${esc(h.tmux)}"`, '终端', '复制命令') : ''}
+      ${it('data-gact="relpop"', '版本与重启', h.rel.cls ? esc(h.rel.text) : '')}`
+      : `<div class="am-note">${SEL ? '设备页加载后，这里会出现页面切换、终端、⌘K、布局和版本' : '先在左侧选一台设备'}</div>`}
+    <div class="am-hr"></div>
+    <a class="am-i" role="menuitem" href="/?tab=mydev"><span>管理</span><span class="am-k">设备、分享、账号</span></a>
+    ${it('id="logout"', '退出')}`;
+}
+function avChar() { return ME && ME.username ? [...ME.username][0].toUpperCase() : '·'; }
+function renderTop() {
+  const c = $('#cur'); if (!c) return;
+  const ch = crumbsHtml(); if (c._html !== ch) { c.innerHTML = c._html = ch; c.title = curTitle(); }
+  const rc = relCapHtml(curHead()), rb = $('#relcap'); if (rb._html !== rc) rb.innerHTML = rb._html = rc;
+  const pop = $('#relpop'); if (!pop.hidden) { const h = relPopHtml(curHead()); if (pop._html !== h) pop.innerHTML = pop._html = h; }
+  const m = $('#acctMenu'); if (!m.hidden) { const h = acctMenuHtml(); if (m._html !== h) m.innerHTML = m._html = h; }
+}
+function closePops() { $('#acctMenu').hidden = true; $('#relpop').hidden = true; $('#acct').setAttribute('aria-expanded', 'false'); renderTop(); }
+function toggleMenu() {
+  const m = $('#acctMenu'), open = m.hidden;
+  closePops();
+  if (!open) return;
+  m.innerHTML = m._html = acctMenuHtml(); m.hidden = false; $('#acct').setAttribute('aria-expanded', 'true');
+}
+function toggleRel() {
+  const p = $('#relpop'), open = p.hidden;
+  closePops();
+  if (!open) return;
+  p.innerHTML = p._html = relPopHtml(curHead()); p.hidden = false; renderTop();
+}
+function onTopClick(ev) {
+  const t = ev.target instanceof Element ? ev.target : null; if (!t) return;
+  const cb = t.closest('[data-cdev]');
+  if (cb) { ev.preventDefault(); return select(cb.dataset.cdev, cb.dataset.cch, true); }
+  if (t.closest('#acct')) return toggleMenu();
+  if (t.closest('#relbtn')) return toggleRel();
+  const gv = t.closest('[data-gview]');
+  if (gv) { closePops(); return frameCmd('view', gv.dataset.gview); }
+  const gc = t.closest('[data-gcmd]');
+  if (gc) { if (gc.disabled) return; closePops(); return frameCmd(gc.dataset.gcmd); }
+  const gt = t.closest('[data-gterm]');
+  if (gt) { closePops(); return navigator.clipboard ? navigator.clipboard.writeText(gt.dataset.gterm).then(() => toast('已复制：' + gt.dataset.gterm), () => toast(gt.dataset.gterm)) : toast(gt.dataset.gterm); }
+  const ga = t.closest('[data-gact]');
+  if (ga) { const a = ga.dataset.gact; if (a === 'relpop') { $('#acctMenu').hidden = true; return toggleRel(); } closePops(); return $('#' + a).click(); }
+  if (t.closest('#logout')) return logout();
+  if (!t.closest('#acctMenu, #relpop')) { if (!$('#acctMenu').hidden || !$('#relpop').hidden) closePops(); }
+}
+async function logout() { await api('/auth/logout', {}).catch(() => {}); location.replace('/'); }
+
 function curTitle() {
   if (!SEL) return '';
   const d = DEVS.find(x => x.name === SEL.dev); if (!d) return '';
@@ -1209,12 +1374,14 @@ function navFromMessage(ev) {
   return m.ch === SEL.ch ? null : m.ch;
 }
 function onFrameMessage(ev) {
+  const hd = headFromMessage(ev);
+  if (hd) { HEAD[hd.dev] = hd.head; return renderTop(); }
   const ch = navFromMessage(ev);
   if (!ch) return;
   const prev = SEL, d = DEVS.find(x => x.name === SEL.dev);
   SEL = {dev: SEL.dev, ch}; store('mg_sel', SEL);
   if (d) revealWorker(d, prev);
-  renderTree(); $('#cur').textContent = curTitle();
+  renderTree(); renderTop();
 }
 
 function note(html) {
@@ -1234,7 +1401,7 @@ async function select(name, ch, fromClick, focus) {
   SEL = {dev: name, ch: ch || MAIN}; store('mg_sel', SEL);
   revealWorker(d, prev);
   document.body.classList.remove('drawer');
-  renderTree(); $('#cur').textContent = curTitle();
+  renderTree(); renderTop();
   for (const [n, f] of Object.entries(FRAMES)) f.hidden = n !== name;
   if (d.status === 'offline') {
     note(`<div class="card"><h2>${esc(devName(d))} 离线</h2><p class="mute">设备没有连上网关（最后在线 ${ago(d.last_seen)}）。
@@ -1267,7 +1434,7 @@ async function select(name, ch, fromClick, focus) {
   } finally { delete f.dataset.opening; }
 }
 
-function reloadDevice(name) { const f = FRAMES[name]; if (f) { f.remove(); delete FRAMES[name]; } }
+function reloadDevice(name) { const f = FRAMES[name]; if (f) { f.remove(); delete FRAMES[name]; } delete HEAD[name]; }
 
 async function api(path, body) {
   const opt = {method: body === undefined ? 'GET' : 'POST', headers: {}, credentials: 'same-origin'};
@@ -1289,7 +1456,7 @@ async function refresh() {
       if (prev[d.name] === 'offline' && d.status !== 'offline' && FRAMES[d.name]) reloadDevice(d.name);   // 断线重连后重新进入
     }
     for (const n of Object.keys(FRAMES)) if (!DEVS.find(d => d.name === n)) reloadDevice(n);   // 权限被收回
-    renderTree(); $('#cur').textContent = curTitle();
+    renderTree(); renderTop();
     if (SEL && DEVS.find(d => d.name === SEL.dev)) {
       const d = DEVS.find(x => x.name === SEL.dev);
       if (d.status === 'offline' || !FRAMES[SEL.dev] || (prev[SEL.dev] === 'offline')) select(SEL.dev, SEL.ch);
@@ -1304,7 +1471,7 @@ async function refresh() {
 async function boot() {
   try { const r = await api('/auth/me'); ME = r.user; if (r.must_totp) return location.replace('/'); }
   catch (e) { return location.replace('/'); }
-  $('#who').textContent = `${ME.username} · ${ROLE[ME.role] || ME.role}`;
+  $('#avc').textContent = avChar(); $('#acct').title = `${ME.username} · ${ROLE[ME.role] || ME.role}（账号与更多）`;
   loadUserPrefs();
   await loadOrder();
   await refresh();
@@ -1432,7 +1599,9 @@ document.addEventListener('DOMContentLoaded', () => {
     try { const r = await api(`/api/devices/${encodeURIComponent(SEL.dev)}/open`, {}); w.opener = null; w.location = r.url + '#/chat/' + encodeURIComponent(SEL.ch); }
     catch (e) { w.close(); toast(e.message); } };
   $('#reload').onclick = () => { if (SEL) { reloadDevice(SEL.dev); select(SEL.dev, SEL.ch, true); } };
-  $('#logout').onclick = async () => { await api('/auth/logout', {}).catch(() => {}); location.replace('/'); };
+  document.addEventListener('click', onTopClick);
+  document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closePops(); });
+  window.addEventListener('blur', () => setTimeout(() => { if (document.activeElement && document.activeElement.tagName === 'IFRAME') closePops(); }, 0));
   document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
   boot();
 });
@@ -1464,9 +1633,13 @@ document.addEventListener('DOMContentLoaded', () => {
 APP_PAGE = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="referrer" content="same-origin"><title>麻薯远程 · 统一界面</title><style>{STYLE}{APP_STYLE}</style></head>
-<body><header><button class="sm menu" id="menu" title="麻薯、bots 与工作区">☰ Bots</button><b>麻薯远程</b><span class="cur" id="cur"></span>
-<span class="sp"></span><span class="who" id="who"></span><button class="sm" id="reload" title="重新进入当前设备（登录过期或页面卡住时用）">↻</button><button class="sm hide-sm" id="newtab" title="在新标签页打开当前设备">新标签打开</button>
-<a class="sm" href="/?tab=mydev" style="font-size:13px">管理</a><button class="sm" id="logout">退出</button></header>
+<body><header class="gw-top"><button class="sm menu" id="menu" title="麻薯、bots 与工作区">☰</button><b>麻薯远程</b><nav class="crumbs" id="cur" aria-label="当前位置"></nav>
+<span class="sp"></span><span id="relcap"></span>
+<button class="ib hide-sm" id="reload" title="刷新：重新进入当前设备（登录过期或页面卡住时用）" aria-label="刷新当前设备"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg></button>
+<button class="ib hide-sm" id="newtab" title="在新标签页打开当前设备" aria-label="新标签打开"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg></button>
+<div class="acct"><button class="av-btn" id="acct" aria-haspopup="menu" aria-expanded="false" aria-controls="acctMenu" title="账号与更多"><span class="av-c" id="avc">·</span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg></button>
+<div class="menu-pop" id="acctMenu" role="menu" hidden></div></div></header>
+<div class="menu-pop gw-rel" id="relpop" role="dialog" aria-label="版本与发布" hidden></div>
 <div class="shell"><nav id="tree" aria-label="麻薯、bots 与工作区"><div class="gs-top"><div class="side-tools">
 <input id="q" type="search" placeholder="搜索 bot、工作区、设备、worker 或 #编号" aria-label="搜索 bot、工作区、设备、worker 或编号" autocomplete="off">
 <select id="dsel" aria-label="按设备筛选"></select><select id="fsel" aria-label="按状态筛选"></select></div>
