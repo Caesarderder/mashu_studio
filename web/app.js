@@ -610,7 +610,8 @@ function botOfSeq(f, s) { return (s && s.bot) || defBot(f).id; }
 // #64 worker 转交：流转显示「QA → PM」（只在转过的 worker 上出现），悬停看完整记录
 function xferTrail(s) { const t = (s && s.transfers) || []; return t.length ? `${t[0].from_name} → ${t.map((x) => x.to_name).join(' → ')}` : ''; }
 function xferTitle(s) { return ((s && s.transfers) || []).map((t) => `${(t.ts || '').slice(5, 16).replace('T', ' ')} ${t.by}：${t.from_name} → ${t.to_name}${t.note ? `（${t.note}）` : ''}`).join('\n'); }
-function xferTag(s) { const tr = xferTrail(s); return tr ? `<span class="xfer-tag" title="${esc(xferTitle(s))}">${icon('swap', 11)}${esc(tr)}</span>` : ''; }
+// 侧栏窄：只显示「⇆ 现在归谁」放在第二行，完整「A → B」留给头部和悬停
+function xferTag(s, compact) { const tr = xferTrail(s); if (!tr) return ''; const t = s.transfers; return `<span class="xfer-tag" title="${esc(xferTitle(s))}">${icon('swap', 11)}${esc(compact ? t[t.length - 1].to_name : tr)}</span>`; }
 function inboxOfBot(f, b) { const d = defBot(f).id; return inboxOf(f.id).filter((r) => (r.bot || d) === b.id); }
 function brainStateBot(f, b) {
   const need = needOf(inboxOfBot(f, b));
@@ -2005,8 +2006,8 @@ function renderSide() {
       html.push(`<div class="row seq-row ${s.num != null ? 'has-num' : ''} ${current === ch ? 'active' : ''} ${busy ? 'is-busy' : ''} ${fresh ? 'fresh' : ''}" data-go="${esc(ch)}" title="${esc(rowTip)}">
         ${fresh ? '<span class="fresh-dot" title="已完成，还没看结果"></span>' : ''}
         ${s.num != null ? `<span class="seq-num">${esc(s.num)}</span>` : ''}
-        <div class="meta"><div class="t-line"><span class="t">${esc(s.title)}</span>${xferTag(s)}${busy && !['busy', 'stuck', 'apierr'].includes(k) ? pill(liveKey(ch)) : pill(k)}${k === 'archived' ? '' : unreadBadge([ch])}${act}</div>
-          <div class="st-detail ${sDet.text ? sTone : 'dim'}" title="${esc(sDet.full || fallback)}">${busy ? '<span class="dots"><i></i><i></i><i></i></span>' : ''}${subTxt ? `<span class="st-dt">${esc(subTxt)}</span>` : ''}${segBar(s)}${ctxChip(c)}${sDet.age ? `<span class="st-age">${esc(sDet.age)}</span>` : ''}</div></div></div>`);
+        <div class="meta"><div class="t-line"><span class="t">${esc(s.title)}</span>${busy && !['busy', 'stuck', 'apierr'].includes(k) ? pill(liveKey(ch)) : pill(k)}${k === 'archived' ? '' : unreadBadge([ch])}${act}</div>
+          <div class="st-detail ${sDet.text ? sTone : 'dim'}" title="${esc(sDet.full || fallback)}">${busy ? '<span class="dots"><i></i><i></i><i></i></span>' : ''}${xferTag(s, true)}${subTxt ? `<span class="st-dt">${esc(subTxt)}</span>` : ''}${segBar(s)}${ctxChip(c)}${sDet.age ? `<span class="st-age">${esc(sDet.age)}</span>` : ''}</div></div></div>`);
     };
     if (archived.length && !sideFilter) {
       const rows = archived.filter(matches).sort((x, y) => (y.archived_at || 0) - (x.archived_at || 0));
