@@ -3323,30 +3323,33 @@ function renderBatchKickoff() {
   if (!box) return;
   if (current.includes('/')) { box.hidden = true; box._sig = ''; return; }
   const kicks = (state.inbox || []).filter((r) => r.gate === 'kickoff' && r.status === 'open' && !r.stale_reason && r.film_id);
-  const byFilm = new Map();
+  const byBotChannel = new Map();
   for (const r of kicks) {
-    if (current !== MAIN && r.film_id !== current) continue;
-    if (!byFilm.has(r.film_id)) byFilm.set(r.film_id, []);
-    byFilm.get(r.film_id).push(r);
+    const ch = reportCh(r);
+    if (current !== MAIN && ch !== current) continue;
+    if (!byBotChannel.has(ch)) byBotChannel.set(ch, []);
+    byBotChannel.get(ch).push(r);
   }
-  const groups = [...byFilm.entries()].filter(([, arr]) => arr.length >= 2);
+  const groups = [...byBotChannel.entries()].filter(([, arr]) => arr.length >= 2);
   if (!groups.length) { box.hidden = true; box._sig = ''; return; }
   box.hidden = false;
   const sig = `${current}|${groups.map(([fid, arr]) => `${fid}:${arr.map((r) => r.id).join(',')}`).join(';')}`;
   if (box._sig === sig && box.contains(document.activeElement)) return;   // 正在编辑备注或下拉框时不打断焦点
   if (box._sig === sig) {
     // 只更新选中计数
-    groups.forEach(([fid, arr]) => {
-      const btn = box.querySelector(`[data-bk-approve="${fid}"]`);
+    groups.forEach(([ch, arr]) => {
+      const btn = box.querySelector(`[data-bk-approve="${ch}"]`);
       const n = arr.filter((r) => batchKickChecked[r.id] !== false).length;
       if (btn) { btn.textContent = bkLabel(n, arr.length); btn.disabled = n === 0; }
     });
     return;
   }
   box._sig = sig;
-  const html = groups.map(([fid, arr]) => {
+  const html = groups.map(([ch, arr]) => {
+    const fid = arr[0].film_id;
     const f = filmOf(fid);
-    const fTitle = f ? f.title : fid;
+    const bot = f ? botOfCh(f, ch) : null;
+    const label = [f?.title || fid, ch !== fid ? bot?.name : null].filter(Boolean).join(' · ');
     arr.forEach((r) => { if (!(r.id in batchKickChecked)) batchKickChecked[r.id] = true; });
     const nChecked = arr.filter((r) => batchKickChecked[r.id] !== false).length;
     const rowsHtml = arr.map((r) => {
@@ -3354,21 +3357,23 @@ function renderBatchKickoff() {
       const s = f && r.seq_key ? (f.sequences || []).find((x) => x.key === r.seq_key) : null;
       const title = s ? `#${s.num ?? ''} ${s.title}` : (r.summary || `#${r.id}`);
       const goCh = r.seq_key ? `${fid}/${r.seq_key}` : fid;
-      return `<div class="bk-row" data-bk-row="${r.id}" data-bk-film="${esc(fid)}">
-        <label class="bk-chk"><input type="checkbox" data-bk-check="${r.id}" data-bk-film="${esc(fid)}" ${checked ? 'checked' : ''}></label>
+      const brief = kickMetaOf(r)?.kickoff_brief;
+      return `<div class="bk-row" data-bk-row="${r.id}" data-bk-film="${esc(ch)}">
+        <label class="bk-chk"><input type="checkbox" data-bk-check="${r.id}" data-bk-film="${esc(ch)}" aria-label="${esc(title)}" ${checked ? 'checked' : ''}></label>
         <div class="bk-title"><a class="bk-link" data-go="${esc(goCh)}" title="${esc(r.summary || '')}">${esc(title)}</a><span class="bk-rid">#${r.id}</span></div>
         <div class="bk-exec">${kickExecHtml(r)}</div>
+        ${brief ? `<div class="bk-brief">${esc(brief)}</div>` : ''}
         <div class="bk-note">${kickNoteHtml(r, true)}</div>
       </div>`;
     }).join('');
-    return `<div class="bk-group" data-bk-group="${esc(fid)}">
+    return `<div class="bk-group" data-bk-group="${esc(ch)}">
       <div class="bk-head">
         <div class="bk-ht">
-          <label class="bk-all"><input type="checkbox" data-bk-all="${esc(fid)}" ${nChecked === arr.length ? 'checked' : ''}><span>全选</span></label>
-          <b>${current === MAIN ? `${esc(fTitle)} · ` : ''}待批开工（${arr.length} 张）</b>
+          <label class="bk-all"><input type="checkbox" data-bk-all="${esc(ch)}" ${nChecked === arr.length ? 'checked' : ''}><span>全选</span></label>
+          <b>${current === MAIN ? `${esc(label)} · ` : ''}待批开工（${arr.length} 张）</b>
           <span class="bk-sub">可逐行调整执行配置、写备注给执行者，逐张记审计</span>
         </div>
-        <button class="btn primary small" data-bk-approve="${esc(fid)}" ${nChecked === 0 ? 'disabled' : ''}>${bkLabel(nChecked, arr.length)}</button>
+        <button class="btn primary small" data-bk-approve="${esc(ch)}" ${nChecked === 0 ? 'disabled' : ''}>${bkLabel(nChecked, arr.length)}</button>
       </div>
       <div class="bk-rows">${rowsHtml}</div>
     </div>`;
@@ -7240,7 +7245,9 @@ document.addEventListener('click', async (ev) => {
     try {
       const ex = readExecPicker('pt', rolePreset('crew'));
       const d = await api('/api/pitch', { film: t.dataset.film, slug: $('#ptSlug').value.trim(), title: $('#ptTitle').value.trim(), brief: $('#ptBrief').value.trim(), workflow: !!$('#ptFlow')?.checked, exec: ex, bot: t.dataset.bot || undefined });
-      closeModal(); toast(`方案执行者「${d.crew}」排队中`); await refresh(); go(`${t.dataset.film}/${d.key}`);
+      closeModal();
+      toast(d.reused ? (d.crew ? `已复用原功能，接手人「${d.crew}」` : '已复用原功能') : `方案执行者「${d.crew}」排队中`);
+      await refresh(); go(`${t.dataset.film}/${d.key}`);
     } catch (e) { toast(e.message); }
   }
 });
@@ -8398,24 +8405,31 @@ function refreshState(force) {
   });
   return stateRequest;
 }
+let messageRevision = 0;
 function refreshMessages(force) {
   if (messagesRequest) return force ? messagesRequest.then(() => refreshMessages(true)) : messagesRequest;
   const slow = setTimeout(() => syncStatus('messages', '对话更新较慢…'), 2500);
   messagesRequest = (async () => {
     try {
-      // 先画消息，再补卡片详情。已加载的对话只按编号追加新消息。
+      // 新消息按编号追加，原有通报可按修改时间更新。
       let count, after;
       do {
         after = lastId;
-        const data = await api(after ? `/api/messages?after=${after}` : '/api/messages?tail=3000', undefined, 25000);
+        const paging = after ? `after=${after}` : 'tail=3000';
+        const data = await api(`/api/messages?${paging}&revised_after=${messageRevision}`, undefined, 25000);
         count = data.messages.length;
         const first = !messagesSynced;
         messagesSynced = true;
         syncStatus('messages', '');
-        if (!after || count) {
+        if (!after || count || data.revised?.length) {
           const stick = first && !messages.length;
           if (!after) { tailFull = data.messages.length >= TAIL_SIZE; chanPage = {}; }
           messages = after ? messages.concat(data.messages) : data.messages;
+          if (data.revised?.length) {
+            const changes = new Map(data.revised.map((m) => [m.id, m]));
+            messages = messages.map((m) => changes.has(m.id) ? { ...m, ...changes.get(m.id) } : m);
+            data.revised.forEach((m) => { if (m.report_id) delete reports[m.report_id]; });
+          }
           lastId = messages[messages.length - 1]?.id || 0;
           renderAll(stick);
           feedOnNew(data.messages);
@@ -8425,6 +8439,7 @@ function refreshMessages(force) {
           renderAll(false);
           feedOnNew([]);
         }
+        messageRevision = data.revised_through ?? messageRevision;
         refreshReports();
       } while (after && count === 1000);
     } catch (error) { syncFailed('messages', error); }

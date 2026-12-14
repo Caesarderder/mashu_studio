@@ -398,7 +398,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 data = studio.rows(conn, f'SELECT {MSG_COLS} FROM messages WHERE id>? ORDER BY id LIMIT 1000',
                                    int(q.get('after', ['0'])[0]))
-            return self.send_json({'messages': data}, compress=True)
+            payload = {'messages': data}
+            if 'revised_after' in q:
+                since = max(0.0, float(q['revised_after'][0]))
+                through = time.time()
+                revised = studio.rows(conn, f'SELECT {MSG_COLS}, revised_at FROM messages WHERE revised_at>0 '
+                                      'AND revised_at>? AND revised_at<=? ORDER BY revised_at,id LIMIT 1000', since, through)
+                payload.update(revised=revised, revised_through=revised[-1]['revised_at'] if len(revised) == 1000 else through)
+            return self.send_json(payload, compress=True)
         if url.path == '/api/chat-process':
             offset = int(q.get('offset', ['0'])[0])
             keys = [key for key in ('reply', 'camera') if key in q]
@@ -881,9 +888,11 @@ class Handler(BaseHTTPRequestHandler):
             rid = int(data['report_id'])
             old = studio.report(conn, rid)
             trusted = old['kind'] == 'bot-action' and bool(self.workbench_principal(verify_peer=True))
+            trusted_land = old['gate'] == 'land' and bool(self.workbench_principal(verify_peer=True))
             r = studio.answer_report(conn, rid, None, text,
                                      exec_cfg=data.get('exec') or None,
-                                     note=data.get('note') or None, answers=answers, trusted_bot_action=trusted)
+                                     note=data.get('note') or None, answers=answers,
+                                     trusted_bot_action=trusted, trusted_land=trusted_land)
             if r['kind'] == 'bot-action':
                 meta = studio.report_meta(r)
                 return {'ok': True, 'status': r['status'], 'action_status': meta.get('bot_action_status'),
@@ -934,9 +943,11 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 aid = (data.get('cli_account') or '').strip()
                 ex = studio.check_exec({'cli': 'codex', 'account': aid}) if aid else None
+            receipt = {}
             f, key, cam = studio.pitch(conn, data['film'], data['slug'], data['brief'], data.get('title') or None,
-                                          workflow=bool(data.get('workflow')), exec_cfg=ex, bot=data.get('bot') or None)
-            return {'key': key, 'crew': cam['name']}
+                                          workflow=bool(data.get('workflow')), exec_cfg=ex, bot=data.get('bot') or None,
+                                          receipt=receipt)
+            return {'key': key, 'crew': cam['name'] if cam else None, **receipt}
         if path == '/api/bots':
             if (data.get('action') or 'list').strip() != 'list' and not self.user_workbench_peer():
                 studio.fail('permission_denied', '请在已登录的工作台操作 bot，受管会话请使用 mashu bot')
