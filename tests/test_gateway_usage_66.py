@@ -81,7 +81,7 @@ class OfflineLastQuotaTest(unittest.TestCase):
         gw = gwapp.Gateway.__new__(gwapp.Gateway)
         gw.clock = lambda: 1700000000.0
         gw._quota_last = {}
-        gw._ov_cache, gw._ov_inflight = {}, {}
+        gw._ov_cache, gw._ov_inflight, gw._ov_good = {}, {}, {}
         online = {'v': True}
         gw.hub = type('H', (), {'online': lambda self, did: online['v']})()
 

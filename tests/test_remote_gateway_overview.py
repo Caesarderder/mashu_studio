@@ -199,6 +199,26 @@ class OverviewTest(unittest.TestCase):
         self.assertNotIn('projects', devs['studio'])
         self.assertEqual(devs['laptop']['status'], 'ok')
 
+    # 取过一次之后偶尔超时：照用上一次的状态；超过保留时间才报错
+    def test_timeout_keeps_last_good_state(self):
+        self.overview()
+        self.expire_cache()
+        self.m1.delay = 3
+        with mock.patch.object(gwapp, 'OVERVIEW_TIMEOUT', 0.3):
+            d = self.overview()[0]['studio']
+            self.assertEqual((d['status'], d['pending']), ('ok', 3))
+            with mock.patch.object(gwapp, 'OVERVIEW_STALE', 0):
+                self.assertEqual(self.overview()[0]['studio']['status'], 'error')
+
+    # 页面只等一小会儿，但取数不取消：慢设备的结果下一次刷新就能看到
+    def test_slow_fetch_finishes_in_background(self):
+        self.m1.delay = 1
+        with mock.patch.object(gwapp, 'OVERVIEW_TIMEOUT', 0.3):
+            self.assertEqual(self.overview()[0]['studio']['status'], 'error')
+            self.assertTrue(self.env.wait(lambda: self.d1['id'] in self.env.gw._ov_good, 5))
+        self.assertEqual(self.overview()[0]['studio']['status'], 'ok')
+        self.assertEqual(self.m1.state_hits(), 1)
+
     def test_gzip_bomb_capped(self):
         with mock.patch.object(gwapp, 'OVERVIEW_MAX_BYTES', 64 * 1024):
             self.m1.state = {'pad': 'x' * (1024 * 1024)}
