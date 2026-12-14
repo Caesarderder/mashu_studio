@@ -102,6 +102,13 @@ def _since(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 < v < 1e11 else None
 
 
+def _worker_activity(crew, now):
+    if not isinstance(crew, dict):
+        return None
+    stamps = (_since(crew.get(key)) for key in ('last_active', 'last_stop'))
+    return max((stamp for stamp in stamps if stamp is not None and stamp <= now), default=None)
+
+
 def _need(reports):
     if not reports:
         return None
@@ -214,6 +221,7 @@ def summarize_state(st):
     st = st if isinstance(st, dict) else {}
     inbox = [r for r in (st.get('inbox') or []) if isinstance(r, dict)]
     running = dict(claude=0, codex=0)
+    now = time.time()
 
     def count_running(camera, state):
         # 和原侧栏 RUN 口径一致。设备状态已经带有会话 provider。
@@ -239,13 +247,17 @@ def summarize_state(st):
                 continue
             sin = [r for r in fin if r.get('seq_key') == s.get('key')]
             num = s.get('num')
-            state = _need(sin) or SEQ_ST.get(s.get('status'), 'off')
-            count_running(s.get('crew'), state)
+            status = s.get('status')
+            state = _need(sin) or (SEQ_ST.get(status, 'unknown') if isinstance(status, str) and status else 'off')
+            crew = s.get('crew')
+            activity = _worker_activity(crew, now) if state in ('idle', 'off', 'rest') else None
+            count_running(crew, state)
             sessions.append({'key': _s(s.get('key'), 200), 'num': num if isinstance(num, int) else None,
                              'title': _s(s.get('title')), 'state': state,
                              'pending': len(sin), 'detail': _s(s.get('detail')),
                              'detail_since': _since(s.get('detail_since')),
-                             **_ctx_f(s.get('crew')),
+                             **_ctx_f(crew),
+                             **({'last_activity': activity} if activity is not None else {}),
                              'blocker_kind': s.get('blocker_kind') if s.get('blocker_kind') in ('user', 'wait') else None,
                              **({'bot': _s(s.get('bot'), 80)} if s.get('bot') else {})})
         sessions.sort(key=lambda x: (ST_RANK.get(x['state'], 9), -(x['num'] or 0)))
@@ -766,7 +778,7 @@ class Gateway:
         s, u = self.require(req)
         d = self.store.sidebar_order(u['id'])
         return json_response({'devices': d.get('devices') or [], 'bots': d.get('bots') or {}, 'hidden': d.get('hidden') or {},
-                              'pinned': d.get('pinned') or []})
+                              'pinned': d.get('pinned') or [], 'workers': d.get('workers') or {}})
 
     PIN_MAX = 50
 
@@ -798,6 +810,19 @@ class Gateway:
             clean[k] = cls._order_list(x, 500, 200)
         return clean
 
+    @classmethod
+    def _worker_order(cls, v):
+        if not isinstance(v, dict):
+            raise HTTPError(400, 'worker_order 需要是对象')
+        dev, ch, tier = (v.get(k) for k in ('dev', 'ch', 'tier'))
+        if not isinstance(dev, str) or not 0 < len(dev) <= 64 or '\n' in dev:
+            raise HTTPError(400, '设备名不对')
+        if not isinstance(ch, str) or not 0 < len(ch) <= 200 or '\n' in ch:
+            raise HTTPError(400, 'bot 频道不对')
+        if tier not in ('attention', 'running', 'recent', 'other'):
+            raise HTTPError(400, 'worker 分层不对')
+        return '\n'.join((dev, ch, tier)), cls._order_list(v.get('order'), 500, 401)
+
     async def api_sidebar_order_set(self, req):
         """只能写自己账号的侧栏偏好：设备名顺序 devices、每台设备内 bot 频道顺序 bots、被隐藏的 bot hidden（#65）、置顶的 bot pinned（#70）。
         置顶和隐藏互斥由前端保证（同一个请求里一起写两个字段）。按字段合并：请求里带了哪个字段就只覆盖哪个，没带的保持原样（只改排序不清隐藏，只改隐藏不清排序）；不看设备权限（只是显示偏好，不泄露什么）。"""
@@ -815,6 +840,13 @@ class Gateway:
         if 'pinned' in body:
             upd['pinned'] = self._pin_list(body['pinned'])
         cur = self.store.sidebar_order(u['id'])
+        if 'worker_order' in body:
+            key, order = self._worker_order(body['worker_order'])
+            workers = cur.get('workers') or {}
+            workers.pop(key, None)
+            if order:
+                workers[key] = order
+            upd['workers'] = dict(list(workers.items())[-200:])
         cur.update(upd)
         self.store.set_sidebar_order(u['id'], cur)
         return json_response({'ok': True})
