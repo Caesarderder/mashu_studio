@@ -1,4 +1,5 @@
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -23,8 +24,10 @@ class ResetLedgerTests(unittest.TestCase):
         self.assertIsNone(reset_ledger.claim(self.conn, token, 'other', *self.binding[1:], now=101))
         first = reset_ledger.claim(self.conn, token, *self.binding, now=101)
         self.assertTrue(first['new'])
-        with sqlite3.connect(self.path) as other:
+        with closing(sqlite3.connect(self.path)) as other:
             retry = reset_ledger.claim(other, token, *self.binding, now=2000)
+            self.assertEqual(reset_ledger.status(other, token, 'owner')['state'], 'running')
+            self.assertIsNone(reset_ledger.status(other, token, 'other'))
         self.assertFalse(retry['new'])
         self.assertEqual(first['key'], retry['key'])
         self.assertNotIn(token, str(self.conn.execute('SELECT * FROM reset_attempts').fetchall()))
@@ -53,5 +56,5 @@ class ResetLedgerTests(unittest.TestCase):
         first = reset_ledger.prepare(self.conn, *self.binding)
         second = reset_ledger.prepare(self.conn, *other_device)
         self.assertTrue(reset_ledger.claim(self.conn, first, *self.binding)['new'])
-        with sqlite3.connect(self.path) as other:
+        with closing(sqlite3.connect(self.path)) as other:
             self.assertIsNone(reset_ledger.claim(other, second, *other_device))

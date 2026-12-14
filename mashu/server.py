@@ -18,6 +18,7 @@ import re
 import secrets
 import subprocess
 import shutil
+import socket
 import sys
 import tempfile
 import threading
@@ -29,6 +30,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import config_file as cfgfile  # noqa: E402
 import studio  # noqa: E402
 import mail  # noqa: E402
+import codex_reset  # noqa: E402
+import reset_presence  # noqa: E402
+import reset_remote  # noqa: E402
+import reset_service  # noqa: E402
 
 WEB = studio.CODE / 'web'
 STARTED = time.time()     # 服务启动时间：mashu/*.py 比它新，说明代码改过、要重启才生效
@@ -53,6 +58,77 @@ LOCK_STATE = {'holder': None, 'acquired_at': None}     # #97：当前持有 Hand
 FIRST_TICK = {'start': None, 'end': None, 'secs': None}  # #97：进程启动后首拍 studio.tick() 起止时间
 MSG_COLS = 'id, ts, sender, camera_id, camera_name, channel, film_id, seq_key, target, kind, text, report_id, images'
 CHANNEL_PAGE_DEFAULT, CHANNEL_PAGE_MAX = 200, 500
+RESET_READ_SLOTS = threading.BoundedSemaphore(2)
+RESET_ACTION_SLOTS = threading.BoundedSemaphore(2)
+_RESET_SERVICE = None
+_RESET_SERVICE_LOCK = threading.Lock()
+
+
+def reset_account_context(account_id, *, allow_uncertain=False):
+    a = studio.pool().get(account_id) or {}
+    if (a.get('platform') != 'codex' or a.get('kind') == 'api' or a.get('disabled')
+            or not isinstance(a.get('account_ref'), str) or not a.get('account_ref')
+            or not isinstance(a.get('email'), str) or not a.get('email')):
+        return None
+    marker = studio._reset_barrier(a['account_ref'])
+    if marker and marker['uncertain'] and not allow_uncertain:
+        return None
+    home = studio.codex_acct_home(a)
+    info = studio.acct.codex_auth_info(home / 'auth.json')
+    if (not info.get('logged_in') or info.get('account_id') != a['account_ref']
+            or not isinstance(info.get('email'), str) or info['email'].casefold() != a['email'].casefold()):
+        return None
+    return {'id': a['id'], 'account_ref': a['account_ref'], 'email': a['email'],
+            'home': str(home), 'device': socket.gethostname()}
+
+
+def reset_service_instance():
+    global _RESET_SERVICE
+    with _RESET_SERVICE_LOCK:
+        if _RESET_SERVICE is None:
+            def read(home):
+                return codex_reset.read_snapshot(home, executable=studio.cfg('codex') or 'codex')
+
+            def consume(home, account_ref, email, credit_id, key, **kw):
+                return codex_reset.consume_verified(home, account_ref, email, credit_id, key,
+                                                     executable=studio.cfg('codex') or 'codex', **kw)
+
+            def finished(account, outcome):
+                snapshot = read(account['home']) if outcome != 'unknown' else None
+                if snapshot and not codex_reset.public_snapshot(*snapshot, account['account_ref'], account['email']):
+                    snapshot = None
+                studio.reset_quota_barrier(account, outcome, snapshot)
+
+            _RESET_SERVICE = reset_service.ResetService(studio.HOME / 'studio.db', reset_account_context, read,
+                                                         reset_presence.verify, consume, on_start=studio.reset_quota_barrier,
+                                                         on_result=finished,
+                                                         recovery_account=lambda aid: reset_account_context(aid, allow_uncertain=True))
+        return _RESET_SERVICE
+
+
+def reset_reminder(account_id, selected_ref, client):
+    if not isinstance(selected_ref, str) or not re.fullmatch(r'[0-9a-f]{64}', selected_ref):
+        return None
+    account = reset_account_context(account_id, allow_uncertain=True)
+    if not account:
+        return None
+    snapshot = codex_reset.read_snapshot(account['home'], executable=studio.cfg('codex') or 'codex')
+    if not snapshot or not codex_reset.public_snapshot(*snapshot, account['account_ref'], account['email']):
+        return None
+    rows = (snapshot[1].get('rateLimitResetCredits') or {}).get('credits')
+    if not isinstance(rows, list):
+        return None
+    matches = [c for c in rows if isinstance(c, dict) and codex_reset.credit_ref(account['account_ref'], c.get('id')) == selected_ref]
+    if len(matches) != 1:
+        return None
+    credit = matches[0]
+    expiry = credit.get('expiresAt')
+    if credit.get('status') != 'available' or type(expiry) not in (int, float) or not 0 < expiry - time.time() <= 72 * 3600:
+        return False
+    current = reset_account_context(account_id, allow_uncertain=True)
+    if not current or any(current.get(k) != account.get(k) for k in ('account_ref', 'email', 'home')):
+        return None
+    return client.reminder(account['account_ref'], credit['id'], expiry)
 
 
 def channel_messages_page(conn, channel, before='', limit=''):
@@ -309,6 +385,36 @@ class Handler(BaseHTTPRequestHandler):
                                   cache=cache, compress=f.suffix in ('.js', '.css'), etag=etag)
         if not self.api_ok(q):
             return self.send_json({'error': 'forbidden'}, 403)
+        if url.path == '/api/reset/capabilities':
+            if self.headers.get('X-Mashu-Gateway') == '1':
+                return self.send_json({'available': False})
+            if not RESET_READ_SLOTS.acquire(blocking=False):
+                return self.send_json({'available': False})
+            try:
+                client = reset_remote.registered_client()
+                if client:
+                    client.timeout = 3
+                available = bool(client and client.available() and reset_presence.available())
+            finally:
+                RESET_READ_SLOTS.release()
+            return self.send_json({'available': available})
+        if url.path == '/api/reset/details':
+            account = (q.get('account') or [''])[0]
+            if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', account):
+                return self.send_json({'error': '账号无效'}, 400)
+            if not RESET_READ_SLOTS.acquire(blocking=False):
+                return self.send_json({'error': '查询繁忙'}, 429)
+            try:
+                details = studio.codex_reset_details(account)
+            finally:
+                RESET_READ_SLOTS.release()
+            if details:
+                details['device'] = socket.gethostname()
+                client = reset_remote.registered_client()
+                if client:
+                    client.timeout = 3
+                details['remote_available'] = bool(client and client.available())
+            return self.send_json({'details': details})
         if url.path == '/api/events':
             return self.events()
         if url.path == '/api/notes':
@@ -629,6 +735,50 @@ class Handler(BaseHTTPRequestHandler):
         url = urlparse(self.path)
         if not self.api_ok():
             return self.send_json({'error': 'forbidden'}, 403)
+        if url.path in ('/api/reset/prepare', '/api/reset/confirm', '/api/reset/remote', '/api/reset/status', '/api/reset/recover', '/api/reset/remind'):
+            remote = self.headers.get('X-Mashu-Gateway') == '1'
+            if url.path != '/api/reset/remind' and (url.path == '/api/reset/remote') != remote:
+                return self.send_json({'error': '此入口不可用于当前访问方式'}, 403)
+            acquired = False
+            try:
+                size = int(self.headers.get('Content-Length') or 0)
+                if size < 0 or size > 8192:
+                    self.close_connection = True
+                    return self.send_json({'error': '请求过大'}, 413)
+                data = self.body() or {}
+                if not isinstance(data, dict):
+                    return self.send_json({'error': '请求无效'}, 400)
+                service = reset_service_instance()
+                if url.path == '/api/reset/status':
+                    return self.send_json({'status': service.status(data.get('token'))})
+                acquired = RESET_ACTION_SLOTS.acquire(blocking=False)
+                if not acquired:
+                    return self.send_json({'error': '兑换服务忙，请稍后查看结果'}, 429)
+                client = reset_remote.registered_client()
+                if not client:
+                    return self.send_json({'error': '安全协调服务不可用，兑换已禁用'}, 503)
+                if url.path == '/api/reset/remind':
+                    result = reset_reminder(data.get('account'), data.get('ref'), client)
+                    return self.send_json({'remind': result}, 200 if result is not None else 503)
+                if url.path == '/api/reset/prepare':
+                    prepared = service.prepare(data.get('account'), data.get('ref'))
+                    return self.send_json({'confirmation': prepared}, 200 if prepared else 409)
+                if url.path in ('/api/reset/confirm', '/api/reset/recover'):
+                    service.coordinator = client
+                    result = service.confirm(data.get('token')) if url.path == '/api/reset/confirm' else service.recover_local(data.get('token'))
+                else:
+                    owner_id = data.get('owner_id')
+                    if type(owner_id) is not int or owner_id <= 0:
+                        return self.send_json({'error': '授权无效'}, 403)
+                    prepared = service.prepare(data.get('account'), data.get('ref'), actor=f'gateway:{owner_id}')
+                    result = service.confirm_remote(prepared['token'], data.get('grant'), client) if prepared else None
+                return self.send_json({'outcome': result} if result else {'error': '未能验证或执行，未确认扣券'}, 200 if result else 409)
+            except Exception:
+                # Never log grants, account credentials, or raw backend IDs.
+                return self.send_json({'error': '兑换状态暂不可用，请勿重复尝试'}, 503)
+            finally:
+                if acquired:
+                    RESET_ACTION_SLOTS.release()
         if url.path == '/api/bot-memory':      # #61 改 bot 的人格与记忆：只给网页上的用户本人，不占全局锁
             try:
                 code, res = bot_memory_api(studio.db(), self.body() or {}, write=True, peer_pid=self.peer_pid())

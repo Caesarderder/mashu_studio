@@ -692,6 +692,10 @@ background:var(--card-2);border-radius:4px;padding:0 5px}
 .gq-tight.hi .gq-b i,.gq-r.hi .gq-b i{background:var(--red)}
 .gq-tight.hi .gq-p,.gq-r.hi .gq-p{color:var(--red);font-weight:700}
 .gq-e{color:var(--muted)}
+.reset-dialog{border:1px solid var(--line);border-radius:12px;background:var(--card);color:var(--ink);padding:20px;max-width:min(480px,90vw)}
+.reset-dialog::backdrop{background:rgba(0,0,0,.45)}
+.reset-dialog label{display:block;margin:12px 0}.reset-dialog input,.reset-dialog select{display:block;width:100%;margin-top:5px}
+.reset-dialog .reset-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 .gq-devs{width:100%;border-collapse:collapse;margin-top:10px;border-top:1px solid var(--line);text-align:left}
 .gq-devs th,.gq-devs td{padding:4px 0 0;font-weight:400;overflow-wrap:anywhere}
 .gq-devs th:not(:first-child),.gq-devs td{text-align:right;padding-left:8px;font-variant-numeric:tabular-nums}
@@ -1353,6 +1357,8 @@ function cliQuotas(d, cli, now, keepExpired = false) {
   return items.filter(it => it.cli === cli).map(it => ({
     label: it.label,
     resetCredits: it.reset_credits,
+    resetBlocked: it.reset_blocked,
+    account: it.account,
     windows: [['5h', it.h5], ['周', it.wk]].flatMap(([label, w]) => {
       if (!w || !Number.isFinite(w.used) || (!keepExpired && w.resets_at && w.resets_at <= now)) return [];
       return [{ label, used: w.used, resetsAt: w.resets_at }];
@@ -1389,6 +1395,20 @@ function quotaRow(w, now) {
   return `<div class="gq-r ${quotaTone(w.used)}"><span class="gq-l">${w.label}</span>${quotaBar(w.used)}
     <span class="gq-p">${w.used}%</span><span class="gq-rs" title="${esc(rs)}">${rs ? esc(resetShort(w.resetsAt, now) || '已到期') : '—'}</span></div>`;
 }
+const gatewayResetReminderAttempts = new Map();
+function maybeGatewayResetReminders(device, item, now) {
+  if (!device.mine || !live(device) || !item.account) return;
+  for (const credit of item.resetCredits?.credits || []) {
+    if (!credit.ref || !credit.expires_at || credit.expires_at <= now || credit.expires_at - now > 72 * 3600) continue;
+    const key = `${device.name}:${item.account}:${credit.ref}`, ms = Date.now();
+    if ((gatewayResetReminderAttempts.get(key) || 0) > ms) continue;
+    gatewayResetReminderAttempts.set(key, ms + 300000);
+    api(`/api/devices/${encodeURIComponent(device.name)}/reset-remind`, {account:item.account, ref:credit.ref}).then(result => {
+      gatewayResetReminderAttempts.set(key, Infinity);
+      if (result.remind) toast('Codex 重置券将在 72 小时内到期');
+    }).catch(() => {});
+  }
+}
 function quotaHtml(d, per, now) {
   const stale = !live(d);
   const seen = stale ? d.quota_seen_at : d.quota?.at;
@@ -1396,14 +1416,87 @@ function quotaHtml(d, per, now) {
     : (seen && now - seen > 900 ? `${ago(seen)}更新` : '');
   const cards = FOOT_CLIS.map(([cli, label]) => {
     const items = cliQuotas(d, cli, now, stale).filter(it => it.windows.length || it.resetCredits);
+    items.forEach(it => maybeGatewayResetReminders(d, it, now));
     if (!items.length) return `<div class="gq-c"><div class="gq-n">${label}</div><div class="gq-e">暂无额度</div></div>`;
-    return items.map(it => `<div class="gq-c"><div class="gq-n">${esc(it.label)}</div>${it.windows.map(w => quotaRow(w, now)).join('')}${gatewayResetCredits(it.resetCredits, now)}</div>`).join('');
+    return items.map(it => `<div class="gq-c"><div class="gq-n">${esc(it.label)}</div>${it.windows.map(w => quotaRow(w, now)).join('')}${it.resetCredits?.available_count > 0 && it.windows.some(w => w.used >= 90) ? '<div class="gq-e">额度较低，可选择重置券</div>' : ''}${gatewayResetCredits(it.resetCredits, now)}${it.resetBlocked ? '<div class="gq-e">上次兑换结果待核对，暂不可再次兑换</div>' : ''}${d.mine && live(d) && !it.resetBlocked && it.account && it.resetCredits?.available_count > 0 ? `<button class="sm" data-reset-device="${esc(d.name)}" data-reset-account="${esc(it.account)}">立即重置</button>` : ''}</div>`).join('');
   }).join('');
   const running = per.length ? `<table class="gq-devs"><thead><tr><th scope="col">在跑设备</th>
     <th scope="col">Claude</th><th scope="col">Codex</th></tr></thead><tbody>${per.map(x =>
     `<tr><th scope="row">${esc(devName(x))}</th><td>${cliCount(x, 'claude')}</td><td>${cliCount(x, 'codex')}</td></tr>`).join('')}</tbody></table>`
     : '<div class="gq-devs gq-e">没有在线的自有设备</div>';
   return (old ? `<div class="gq-old">${esc(old)}</div>` : '') + cards + running;
+}
+
+async function openGatewayReset(device, account) {
+  try {
+    const data = await api(`/api/devices/${encodeURIComponent(device)}/reset-candidates?account=${encodeURIComponent(account)}`);
+    const d = data.details, dev = DEVS.find(x => x.name === device);
+    const credits = (d?.reset_credits?.credits || []).filter(c => c.challenge)
+      .sort((a, b) => (a.expires_at ?? Infinity) - (b.expires_at ?? Infinity));
+    if (!dev?.mine || !credits.length) return toast(d?.reset_blocked ? '上次兑换结果待核对，暂不可再次兑换' : d?.remote_available === false ? '设备的安全协调服务不可用，暂不能兑换' : '没有可验证的重置券');
+    const fmt = new Intl.DateTimeFormat('zh-CN', {dateStyle:'medium', timeStyle:'short'});
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const expiry = c => c.expires_at == null ? '无到期时间' : `${fmt.format(new Date(c.expires_at * 1000))} ${zone}`;
+    const pct = x => x == null ? '未知' : `${x}%`;
+    const dialog = document.createElement('dialog');
+    dialog.className = 'reset-dialog';
+    dialog.innerHTML = `<form><h2>使用 Codex 重置券</h2>
+      <p>设备：${esc(devName(dev))}<br>账号：${esc(d.email)}<br>范围：Codex 额度重置<br>当前用量：主要 ${esc(pct(d.usage.primary))}，次要 ${esc(pct(d.usage.secondary))}</p>
+      <label>重置券<select name="credit">${credits.map((c, i) => `<option value="${i}">Codex 额度重置券 · ${esc(expiry(c))}</option>`).join('')}</select></label>
+      <p>使用后不可撤销。验证网关账号即确认使用所选券。</p>
+      <label>网关账号密码<input name="password" type="password" autocomplete="current-password" required></label>
+      ${ME?.totp_enabled ? '<label>二次验证码<input name="totp" inputmode="numeric" autocomplete="one-time-code" required></label>' : ''}
+      <div class="reset-actions"><button type="button" data-cancel>取消</button><button type="submit">验证并重置</button></div></form>`;
+    document.body.appendChild(dialog);
+    let busy = false;
+    dialog.addEventListener('close', () => dialog.remove(), {once:true});
+    dialog.addEventListener('cancel', e => { if (busy) e.preventDefault(); });
+    $('[data-cancel]', dialog).onclick = () => { if (!busy) dialog.close(); };
+    $('form', dialog).onsubmit = async e => {
+      e.preventDefault();
+      if (busy) return;
+      const form = e.currentTarget, credit = credits[Number(form.elements.credit.value)];
+      if (!credit) return;
+      busy = true;
+      form.querySelectorAll('button,input,select').forEach(x => x.disabled = true);
+      try {
+        const request = {challenge:credit.challenge, password:form.elements.password.value, totp:form.elements.totp?.value || ''};
+        form.elements.password.value = '';
+        if (form.elements.totp) form.elements.totp.value = '';
+        try { sessionStorage.setItem('mashu.gateway.reset.pending', JSON.stringify({device, challenge:credit.challenge, user:ME.id})); } catch (_) {}
+        let result;
+        try { result = await api(`/api/devices/${encodeURIComponent(device)}/reset-authorize`, request); }
+        finally { request.password = ''; request.totp = ''; }
+        const messages = {reset:'重置完成', alreadyRedeemed:'这次重置已完成', nothingToReset:'当前没有可重置的额度', noCredit:'没有可用重置券', notDispatched:'账号、券或用量已变化，未执行兑换', unknown:'结果未确认，请勿重复尝试'};
+        if (result.outcome !== 'unknown') { try { sessionStorage.removeItem('mashu.gateway.reset.pending'); } catch (_) {} }
+        dialog.close(); toast(messages[result.outcome] || '结果未确认，请勿重复尝试');
+        refresh();
+      } catch (err) {
+        let message = err.status === 403 ? err.message : '结果未确认，请勿重复尝试';
+        if (err.status === 403) { try { sessionStorage.removeItem('mashu.gateway.reset.pending'); } catch (_) {} }
+        if (err.status !== 403) {
+          try {
+            const checked = await api(`/api/devices/${encodeURIComponent(device)}/reset-status`, {challenge:credit.challenge});
+            const messages = {reset:'重置完成', alreadyRedeemed:'这次重置已完成', nothingToReset:'当前没有可重置的额度', noCredit:'没有可用重置券', notDispatched:'账号、券或用量已变化，未执行兑换'};
+            if (checked.status?.outcome && messages[checked.status.outcome]) { message = messages[checked.status.outcome]; sessionStorage.removeItem('mashu.gateway.reset.pending'); }
+          } catch (_) {}
+        }
+        dialog.close(); toast(message);
+      }
+    };
+    dialog.showModal();
+  } catch (err) { toast(err.message); }
+}
+
+async function checkGatewayReset() {
+  let saved; try { saved = JSON.parse(sessionStorage.getItem('mashu.gateway.reset.pending') || 'null'); } catch (_) {}
+  if (!saved || saved.user !== ME?.id || !saved.device || !saved.challenge) return;
+  try {
+    const checked = await api(`/api/devices/${encodeURIComponent(saved.device)}/reset-status`, {challenge:saved.challenge});
+    const messages = {reset:'上次重置已完成', alreadyRedeemed:'上次重置已完成', nothingToReset:'上次没有可重置的额度', noCredit:'上次没有可用重置券', notDispatched:'上次信息已变化，未执行兑换'};
+    if (messages[checked.status?.outcome]) { sessionStorage.removeItem('mashu.gateway.reset.pending'); toast(messages[checked.status.outcome]); }
+    else toast('上次兑换结果待核对，请勿重复尝试');
+  } catch (_) { toast('上次兑换结果待核对，请勿重复尝试'); }
 }
 
 function gatewayResetCredits(c, now) {
@@ -1473,6 +1566,10 @@ function initFoot() {
   footMotion = matchMedia('(prefers-reduced-motion: reduce)');
   toggle.addEventListener('click', foldQuota);
   $('#quota-device').addEventListener('change', ev => { quotaChoice = ev.target.value; renderFoot(); });
+  $('#quota-body').addEventListener('click', ev => {
+    const button = ev.target.closest('[data-reset-device]');
+    if (button) openGatewayReset(button.dataset.resetDevice, button.dataset.resetAccount);
+  });
   bar.addEventListener('pointerenter', scheduleFoot);
   bar.addEventListener('pointerleave', scheduleFoot);
   toggle.addEventListener('focus', scheduleFoot);
@@ -1848,6 +1945,7 @@ async function boot() {
   loadUserPrefs();
   await loadOrder();
   await refresh();
+  checkGatewayReset();
   if (SEL && !DEVS.find(d => d.name === SEL.dev)) SEL = null;
   if (!SEL) { const d = mashuDev() || DEVS.find(x => x.status === 'ok') || DEVS[0]; if (d) SEL = {dev: d.name, ch: MAIN}; }   // 默认打开麻薯
   if (SEL) select(SEL.dev, SEL.ch);

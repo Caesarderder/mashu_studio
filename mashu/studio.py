@@ -4139,6 +4139,8 @@ ACCOUNTS_THREADED = True                              # 测试里设 False：体
 _ACCT_JOB = {}
 _ACCT_Q = {}
 _RESET_Q = codex_reset.SnapshotCache()
+_RESET_BARRIERS = {}
+_RESET_BARRIER_LOCK = threading.Lock()
 _API_MODELS = {}
 
 
@@ -4165,10 +4167,70 @@ def find_codex_rollout(sid):
     return plat.find_codex_session(codex_homes(), sid)[0]
 
 
-def codex_acct_quota(a, *, background=False):
+def _reset_barrier(account_ref):
+    if not isinstance(account_ref, str) or not account_ref:
+        return None
+    with _RESET_BARRIER_LOCK:
+        if account_ref in _RESET_BARRIERS:
+            return _RESET_BARRIERS[account_ref]
+    marker = None
+    db_path = HOME / 'studio.db'
+    if db_path.is_file():
+        try:
+            with contextlib.closing(sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=0.1)) as conn:
+                row = conn.execute("SELECT created,state,outcome FROM reset_attempts WHERE account=? "
+                                   "AND (state IN ('running','unknown') OR outcome IN ('reset','alreadyRedeemed')) "
+                                   'ORDER BY created DESC LIMIT 1', (account_ref,)).fetchone()
+                if row:
+                    marker = {'at': row[0], 'uncertain': row[1] != 'done', 'quota': None}
+        except sqlite3.DatabaseError as exc:
+            if 'no such table' not in str(exc):
+                return {'at': time.time(), 'uncertain': True, 'quota': None}
+    with _RESET_BARRIER_LOCK:
+        return _RESET_BARRIERS.setdefault(account_ref, marker)
+
+
+def _reset_quota_from_snapshot(limits):
+    rl = limits.get('rateLimits') if isinstance(limits, dict) else None
+    if not isinstance(rl, dict):
+        return None
+    out = {'five_hour': None, 'seven_day': None, 'at': time.time()}
+    for name in ('primary', 'secondary'):
+        w = rl.get(name)
+        if not isinstance(w, dict):
+            continue
+        used, minutes = w.get('usedPercent'), w.get('windowDurationMins')
+        if type(used) not in (int, float) or not 0 <= used <= 100 or type(minutes) not in (int, float):
+            continue
+        key = 'five_hour' if 0 < minutes <= 360 else 'seven_day' if minutes >= 1440 else None
+        if key:
+            reset = w.get('resetsAt')
+            reset = reset if type(reset) in (int, float) and 0 < reset <= 253402300799 else None
+            out[key] = {'used_percentage': used, 'window_minutes': minutes, 'resets_at': reset}
+    return out if out['five_hour'] or out['seven_day'] else None
+
+
+def reset_quota_barrier(account, outcome=None, snapshot=None):
+    account_ref = account['account_ref']
+    with _RESET_BARRIER_LOCK:
+        if outcome is None:
+            _RESET_BARRIERS[account_ref] = {'at': time.time(), 'uncertain': True, 'quota': None}
+        else:
+            marker = _RESET_BARRIERS.get(account_ref) or {'at': time.time()}
+            _RESET_BARRIERS[account_ref] = marker
+            marker['uncertain'] = outcome == 'unknown'
+            marker['quota'] = _reset_quota_from_snapshot(snapshot[1]) if snapshot and outcome != 'unknown' else None
+    _RESET_Q.invalidate(account['id'])
+    _ACCT_Q.pop(account['id'], None)
+
+
+def codex_acct_quota(a, *, background=False, record=None):
     """Codex 号的额度：它自己目录里 rollout 的 rate_limits（本机默认号再加上 ~/.codex/sessions）。缓存 60 秒。"""
     if a.get('kind') == 'api':
         return {'billing': 'usage'}
+    barrier = _reset_barrier((record or {}).get('account_ref'))
+    if barrier:
+        return barrier['quota']
     hit = _ACCT_Q.get(a['id'])
     if hit and time.time() - hit[0] < 60:
         return hit[1]
@@ -4183,7 +4245,8 @@ def codex_acct_quota(a, *, background=False):
 
 def codex_acct_reset_credits(a, record):
     """只在后台读取，登录文件或登记账号变化时丢弃旧结果。"""
-    if a.get('kind') == 'api' or a.get('disabled') or not a.get('email') or not record.get('account_ref'):
+    if (a.get('kind') == 'api' or a.get('disabled') or not isinstance(a.get('email'), str) or not a.get('email')
+            or not isinstance(record.get('account_ref'), str) or not record.get('account_ref')):
         return None
     if not ACCOUNTS_THREADED or os.environ.get('MASHU_NO_BG_REFRESH'):
         return None
@@ -4196,6 +4259,7 @@ def codex_acct_reset_credits(a, record):
         return None
 
     def load():
+        started = time.time()
         record = pool().get(a['id']) or {}
         info = acct.codex_auth_info(auth)
         account_id = info.get('account_id')
@@ -4208,9 +4272,54 @@ def codex_acct_reset_credits(a, record):
         current = pool().get(a['id']) or {}
         if (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size) != fingerprint[:4] or current.get('account_ref') != account_id or current.get('email') != a['email'] or current.get('source') != a.get('source') or current.get('disabled'):
             return None
-        return codex_reset.public_snapshot(*snapshot, account_id, a['email'])
+        public = codex_reset.public_snapshot(*snapshot, account_id, a['email'])
+        if public:
+            with _RESET_BARRIER_LOCK:
+                marker = _RESET_BARRIERS.get(account_id)
+                if marker and not marker['uncertain'] and started >= marker['at']:
+                    marker['quota'] = _reset_quota_from_snapshot(snapshot[1])
+        return public
 
     return _RESET_Q.get(a['id'], fingerprint, load)
+
+
+def codex_reset_details(account_id):
+    """按需读取一号的候选券；只返回不可逆的账号摘要和券选择符。"""
+    a = pool().get(account_id) or {}
+    if a.get('platform') != 'codex' or a.get('kind') == 'api' or a.get('disabled') or not a.get('account_ref') or not a.get('email'):
+        return None
+    home = codex_acct_home(a)
+    auth = home / 'auth.json'
+    try:
+        before = auth.stat()
+        info = acct.codex_auth_info(auth)
+        if (not info.get('logged_in') or info.get('account_id') != a['account_ref']
+                or (info.get('email') or '').casefold() != a['email'].casefold()):
+            return None
+        snap = codex_reset.read_snapshot(home, executable=cfg('codex') or 'codex')
+        after = auth.stat()
+        current = pool().get(account_id) or {}
+        if (not snap or (before.st_dev, before.st_ino, before.st_mtime_ns, before.st_size) !=
+                (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size) or current.get('disabled')
+                or any(current.get(k) != a.get(k) for k in ('account_ref', 'email', 'source'))):
+            return None
+        public = codex_reset.public_snapshot(*snap, a['account_ref'], a['email'])
+        if not public:
+            return None
+        limits = snap[1].get('rateLimits') or {}
+        if not isinstance(limits, dict):
+            return None
+        usage = {}
+        for name in ('primary', 'secondary'):
+            w = limits.get(name)
+            value = w.get('usedPercent') if isinstance(w, dict) else None
+            usage[name] = value if type(value) in (int, float) and 0 <= value <= 100 else None
+        account_hash = hashlib.sha256(('mashu-reset-account-v1\0' + a['account_ref']).encode()).hexdigest()
+        marker = _reset_barrier(a['account_ref'])
+        return {'account': a['id'], 'email': a['email'], 'account_hash': account_hash,
+                'reset_credits': public, 'usage': usage, 'reset_blocked': bool(marker and marker['uncertain'])}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
 
 
 def cli_accounts(platform=None, *, background=False):
@@ -4223,8 +4332,10 @@ def cli_accounts(platform=None, *, background=False):
     defaults = {pl: (p.default(pl) or {}).get('id') for pl in acct.PLATFORMS}
     for a in out:
         if a['platform'] == 'codex':
-            a['quota'] = codex_acct_quota(a, background=background)
+            a['quota'] = codex_acct_quota(a, background=background, record=reset_records.get(a['id']))
             a['reset_credits'] = codex_acct_reset_credits(a, reset_records.get(a['id'], {}))
+            marker = _reset_barrier((reset_records.get(a['id']) or {}).get('account_ref'))
+            a['reset_blocked'] = bool(marker and marker['uncertain'])
             if a.get('kind') == 'api':
                 a['models'] = _API_MODELS.get(a['id'], [])
         a['default'] = defaults.get(a['platform']) == a['id']
@@ -17174,7 +17285,7 @@ def status_data(conn, *, background=False):
     # 券数据按当前登录身份实时附加，不能放入 60 秒的 limits 缓存。
     limits = dict(limits or {})
     codex_limits = dict(limits.get('codex') or {})
-    codex_limits['accounts'] = [{k: a.get(k) for k in ('id', 'label', 'email', 'plan', 'kind', 'status', 'status_cn', 'disabled', 'default', 'quota', 'reset_credits')}
+    codex_limits['accounts'] = [{k: a.get(k) for k in ('id', 'label', 'email', 'plan', 'kind', 'status', 'status_cn', 'disabled', 'default', 'quota', 'reset_credits', 'reset_blocked')}
                                 for a in accounts if a.get('platform') == 'codex']
     limits['codex'] = codex_limits
     _trace_mark('quotas')

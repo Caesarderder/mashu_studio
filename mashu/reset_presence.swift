@@ -7,6 +7,7 @@ let context = LAContext()
 context.localizedFallbackTitle = ""
 var error: NSError?
 guard context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error) else { exit(3) }
+if CommandLine.arguments[1] == "--check" { exit(0) }
 let done = DispatchSemaphore(value: 0)
 var allowed = false
 context.evaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, localizedReason: CommandLine.arguments[1]) { ok, _ in

@@ -13,6 +13,7 @@ import uuid
 
 _CREDIT_REF_KEY = secrets.token_bytes(32)
 _UNSET = object()
+_REJECTED = object()
 
 
 def credit_ref(account_id, credit_id):
@@ -47,7 +48,7 @@ def _exchange(home, executable, timeout, messages, gate=None):
                 responses = {}
                 for request in messages:
                     if request['id'] == 4 and (not gate or not gate(responses[2].get('result'), responses[3].get('result'))):
-                        return None
+                        return _REJECTED
                     proc.stdin.write((json.dumps(request) + '\n').encode())
                     proc.stdin.flush()
                     while request['id'] not in responses:
@@ -87,7 +88,7 @@ def _exchange(home, executable, timeout, messages, gate=None):
 
 
 def consume_verified(home, expected_account_id, expected_email, credit_id, idempotency_key,
-                     executable='codex', timeout=20, now=None, expected_expiry=_UNSET):
+                     executable='codex', timeout=20, now=None, expected_expiry=_UNSET, expected_usage=_UNSET):
     """Recheck identity and one selected credit before sending one idempotent consume.
 
     None means no definitive result. Callers must persist the key before invoking and
@@ -120,11 +121,24 @@ def consume_verified(home, expected_account_id, expected_email, credit_id, idemp
         credit = matches[0]
         expiry = credit.get('expiresAt')
         current = time.time() if now is None else now
+        if expected_usage is not _UNSET:
+            windows = limits.get('rateLimits') or {}
+            if not isinstance(windows, dict):
+                return False
+            actual = {}
+            for name in ('primary', 'secondary'):
+                window = windows.get(name)
+                used = window.get('usedPercent') if isinstance(window, dict) else None
+                actual[name] = used if type(used) in (int, float) and 0 <= used <= 100 else None
+            if actual != expected_usage:
+                return False
         return (credit.get('status') == 'available' and credit.get('resetType') == 'codexRateLimits'
                 and 'expiresAt' in credit and (expected_expiry is _UNSET or expiry == expected_expiry) and (expiry is None or
                      (type(expiry) in (int, float) and current < expiry <= 8640000000000)))
 
     responses = _exchange(home, executable, timeout, messages, gate=gate)
+    if responses is _REJECTED:
+        return 'notDispatched'
     result = responses.get(4) if responses else None
     outcome = result.get('outcome') if isinstance(result, dict) else None
     return outcome if outcome in ('reset', 'alreadyRedeemed', 'nothingToReset', 'noCredit') else None
@@ -156,7 +170,7 @@ def public_snapshot(account, limits, expected_account_id, expected_email):
         if not isinstance(c, dict) or c.get('status') != 'available':
             continue
         expires = c.get('expiresAt')
-        if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float)) or not 0 <= expires <= 8640000000000 or not math.isfinite(expires)):
+        if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float)) or not 0 <= expires <= 253402300799 or not math.isfinite(expires)):
             continue
         credits.append({'type': c.get('resetType') if c.get('resetType') == 'codexRateLimits' else 'unknown',
                         'expires_at': expires, 'expiry_known': 'expiresAt' in c,

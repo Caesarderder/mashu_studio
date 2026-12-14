@@ -1933,9 +1933,27 @@ function sideFootHtml() {
       <span class="qf-st" title="同时在岗的子脑${reads ? `；${reads.slice(3)}` : ''}">子脑 <b>${desks.used}/${desks.max}</b></span>
     </div>`;
 }
-function resetCreditsHtml(c) {
-  if (!c) return '<div class="hint">重置券：暂不可用或正在查询</div>';
+const resetReminderAttempts = new Map();
+let resetModalBusy = false;
+function maybeLocalResetReminders(account, credits) {
+  if (REMOTE) return;
+  const now = Date.now();
+  for (const credit of credits) {
+    if (!credit.ref || !credit.expires_at || credit.expires_at * 1000 <= now || credit.expires_at * 1000 - now > 72 * 3600000) continue;
+    const key = `${account}:${credit.ref}`;
+    if ((resetReminderAttempts.get(key) || 0) > now) continue;
+    resetReminderAttempts.set(key, now + 300000);
+    api('/api/reset/remind', {account, ref:credit.ref}).then(result => {
+      resetReminderAttempts.set(key, Infinity);
+      if (result.remind) toast('Codex 重置券将在 72 小时内到期');
+    }).catch(() => {});
+  }
+}
+
+function resetCreditsHtml(c, account, blocked) {
+  if (!c) return blocked ? '<div class="hint">上次兑换结果待核对，暂不可再次兑换</div>' : '<div class="hint">重置券：暂不可用或正在查询</div>';
   const credits = Array.isArray(c.credits) ? c.credits : [];
+  maybeLocalResetReminders(account, credits);
   const fmt = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'medium', timeStyle: 'short'});
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const rows = credits.map(x => {
@@ -1943,7 +1961,75 @@ function resetCreditsHtml(c) {
     const soon = x.expires_at > Date.now() / 1000 && x.expires_at - Date.now() / 1000 <= 72 * 3600;
     return `<div class="hint">${x.type === 'codexRateLimits' ? 'Codex 额度重置券' : '未知类型'} · ${esc(expiry)}${soon ? ' · 即将到期' : ''}</div>`;
   }).join('');
-  return `<div class="hint">重置券：${esc(String(c.available_count))} 次 · 更新于 ${esc(fmt.format(new Date(c.at * 1000)))} ${esc(zone)}</div>${rows}${c.credits === null ? '<div class="hint">券详情暂不可用</div>' : ''}`;
+  const button = !REMOTE && !blocked && c.available_count > 0 && credits.some(x => x.ref && x.type === 'codexRateLimits' && x.expiry_known)
+    ? `<button class="btn small" data-reset-account="${esc(account)}">立即重置</button>` : '';
+  return `<div class="hint">重置券：${esc(String(c.available_count))} 次 · 更新于 ${esc(fmt.format(new Date(c.at * 1000)))} ${esc(zone)}</div>${rows}${c.credits === null ? '<div class="hint">券详情暂不可用</div>' : ''}${blocked ? '<div class="hint">上次兑换结果待核对，暂不可再次兑换</div>' : ''}${button}`;
+}
+
+async function openLocalReset(account) {
+  try {
+    const [result, capability] = await Promise.all([api('/api/reset/details?account=' + encodeURIComponent(account)), api('/api/reset/capabilities')]);
+    const d = result.details, now = Date.now() / 1000;
+    const credits = (d?.reset_credits?.credits || []).filter(x => x.ref && x.type === 'codexRateLimits' && x.expiry_known && (x.expires_at == null || x.expires_at > now))
+      .sort((a, b) => (a.expires_at ?? Infinity) - (b.expires_at ?? Infinity));
+    if (!d || !credits.length) return toast('没有可验证的重置券');
+    const fmt = new Intl.DateTimeFormat('zh-CN', {dateStyle:'medium', timeStyle:'short'});
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const expiry = c => c.expires_at == null ? '无到期时间' : `${fmt.format(new Date(c.expires_at * 1000))} ${zone}`;
+    const pct = x => x == null ? '未知' : `${x}%`;
+    openModal(`<h2>使用 Codex 重置券</h2><div class="form">
+      <p>设备：${esc(d.device)}<br>账号：${esc(d.email)}<br>范围：Codex 额度重置<br>当前用量：主要 ${esc(pct(d.usage.primary))}，次要 ${esc(pct(d.usage.secondary))}</p>
+      <label>重置券<select id="resetCredit">${credits.map((c, i) => `<option value="${i}">Codex 额度重置券 · ${esc(expiry(c))}</option>`).join('')}</select></label>
+      <p>使用后不可撤销。接下来通过本机系统生物识别验证，即确认使用所选券。</p>
+      ${capability.available ? '' : '<p class="hint">系统验证或安全协调服务不可用，暂不能兑换。</p>'}
+      <div class="api-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="resetVerify" ${capability.available ? '' : 'disabled'}>验证并重置</button></div></div>`);
+    $('#resetVerify').onclick = async ev => {
+      const button = ev.currentTarget, selected = credits[Number($('#resetCredit').value)];
+      button.disabled = true;
+      resetModalBusy = true;
+      const cancel = $('[data-close]', $('#modalBox'));
+      if (cancel) cancel.disabled = true;
+      try {
+        const prepared = (await api('/api/reset/prepare', {account, ref:selected.ref})).confirmation;
+        if (!prepared || prepared.account !== d.email || prepared.device !== d.device || prepared.expires_at !== selected.expires_at ||
+            JSON.stringify(prepared.usage) !== JSON.stringify(d.usage)) throw new Error('账号、券或用量已变化，请重新查看');
+        try { sessionStorage.setItem('mashu.reset.pending', prepared.token); } catch (_) {}
+        const r = await api('/api/reset/confirm', {token:prepared.token});
+        const messages = {reset:'重置完成', alreadyRedeemed:'这次重置已完成', nothingToReset:'当前没有可重置的额度', noCredit:'没有可用重置券', notDispatched:'账号、券或用量已变化，未执行兑换', unknown:'结果未确认，请勿重复尝试'};
+        if (r.outcome !== 'unknown') { try { sessionStorage.removeItem('mashu.reset.pending'); } catch (_) {} }
+        resetModalBusy = false;
+        closeModal(); toast(messages[r.outcome] || '结果未确认，请勿重复尝试');
+      } catch (e) { resetModalBusy = false; if (!await checkLocalReset(e.status === 409)) toast(e.message); button.disabled = false; if (cancel) cancel.disabled = false; }
+    };
+  } catch (e) { toast(e.message); }
+}
+
+async function checkLocalReset(definitiveFailure = false) {
+  if (REMOTE) return false;
+  let token; try { token = sessionStorage.getItem('mashu.reset.pending'); } catch (_) {}
+  if (!token) return false;
+  try {
+    const status = (await api('/api/reset/status', {token})).status;
+    const messages = {reset:'上次重置已完成', alreadyRedeemed:'上次重置已完成', nothingToReset:'上次没有可重置的额度', noCredit:'上次没有可用重置券', notDispatched:'上次信息已变化，未执行兑换'};
+    if (messages[status?.outcome]) {
+      sessionStorage.removeItem('mashu.reset.pending'); toast(messages[status.outcome]);
+    } else if (definitiveFailure && status?.state === 'prepared') {
+      sessionStorage.removeItem('mashu.reset.pending');
+      toast('验证未通过，未执行兑换');
+    } else if (status?.recoverable) {
+      toast('上次兑换结果待核对，可继续同一次操作', async () => {
+        try {
+          const result = await api('/api/reset/recover', {token});
+          if (result.outcome && result.outcome !== 'unknown') {
+            sessionStorage.removeItem('mashu.reset.pending');
+            const text = {reset:'重置完成', alreadyRedeemed:'重置已完成', nothingToReset:'当前没有可重置的额度', noCredit:'没有可用重置券'};
+            toast(text[result.outcome] || '已核对');
+          } else toast('结果仍未确认，请勿重复尝试');
+        } catch (_) { toast('结果仍未确认，请勿重复尝试'); }
+      }, '核对并重试');
+    } else toast('上次兑换结果待核对，请勿重复尝试');
+  } catch (_) { toast('上次兑换结果待核对，请勿重复尝试'); }
+  return true;
 }
 
 function quotaPopHtml(prov) {
@@ -1974,7 +2060,8 @@ function quotaPopHtml(prov) {
         return head + quotaBars([
           ['5 小时', q.five_hour ? q.five_hour.used_percentage : null, q.five_hour ? rst(q.five_hour) : '等会话报上来'],
           ['本周', q.seven_day ? q.seven_day.used_percentage : null, q.seven_day ? rst(q.seven_day) : '等会话报上来'],
-        ]) + resetCreditsHtml(a.reset_credits);
+        ]) + (a.reset_credits?.available_count > 0 && [q.five_hour, q.seven_day].some(w => w && w.used_percentage >= 90)
+          ? '<div class="hint">额度较低，可选择重置券</div>' : '') + resetCreditsHtml(a.reset_credits, a.id, a.reset_blocked);
       }).join('');
     } else {
       const c = L.codex || {};
@@ -2032,6 +2119,8 @@ function openQuotaPop(prov) {
   el.innerHTML = quotaPopHtml(prov);
 }
 document.addEventListener('click', (ev) => {
+  const reset = ev.target.closest('[data-reset-account]');
+  if (reset) { ev.stopPropagation(); closeQuotaPop(); openLocalReset(reset.dataset.resetAccount); return; }
   const close = ev.target.closest('[data-qpop-close]');
   if (close) return closeQuotaPop();
   const goBtn = ev.target.closest('[data-qpop-go]');
@@ -6301,8 +6390,8 @@ async function renderSelfIter() {
 }
 
 // ---------- 弹窗 ----------
-function openModal(html) { $('#modalBox').innerHTML = html; $('#modal').hidden = false; }
-function closeModal() { $('#modal').hidden = true; zoomCam = null; $('#modalBox').innerHTML = ''; $('#modalBox').classList.remove('wide', 'api-dialog', 'bm-wide'); if (isViewVisible('wall')) refreshScreens(); }
+function openModal(html) { if (resetModalBusy) return; $('#modalBox').innerHTML = html; $('#modal').hidden = false; }
+function closeModal() { if (resetModalBusy) return; $('#modal').hidden = true; zoomCam = null; $('#modalBox').innerHTML = ''; $('#modalBox').classList.remove('wide', 'api-dialog', 'bm-wide'); if (isViewVisible('wall')) refreshScreens(); }
 function greenlightModal() {
   openModal(`<h2>登记项目：把一个工程文件夹交给麻薯电脑秘书</h2>
     <div class="form"><input id="glPath" placeholder="工程文件夹路径，例如 ~/workspace/my-app"><input id="glTitle" placeholder="项目名（可选，默认用文件夹名）">
@@ -8438,6 +8527,7 @@ const gatewayIdentity = REMOTE ? loadGwMe().then(() => {
   if (messagesSynced || stateLoaded) saveChatCache();
 }) : null;
 refreshState(false).then(pollDetail);
+if (!REMOTE) checkLocalReset();
 (chatCache && gatewayIdentity ? gatewayIdentity : Promise.resolve()).then(() => {
   refreshMessages(false);
   startEvents();

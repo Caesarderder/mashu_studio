@@ -10,6 +10,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mashu'))
 import codex_reset
 import reset_presence
+import reset_ledger
 import studio
 from gateway.app import summarize_quota
 
@@ -88,7 +89,7 @@ for line in sys.stdin:
     if 'id' not in msg: continue
     result = {}
     if msg['id'] == 2: result = {'account': {'type': 'chatgpt', 'email': 'one@example.test'}}
-    if msg['id'] == 3: result = {'accountId': 'account-1', 'rateLimitResetCredits': {'availableCount': 1, 'credits': [
+    if msg['id'] == 3: result = {'accountId': 'account-1', 'rateLimits': {'primary': {'usedPercent': 95}}, 'rateLimitResetCredits': {'availableCount': 1, 'credits': [
         {'id': 'fake-credit', 'status': 'available', 'resetType': 'codexRateLimits', 'expiresAt': 2000000000}]}}
     if msg['id'] == 4:
         open(os.path.join(os.environ['CODEX_HOME'], 'consume.json'), 'w').write(json.dumps(msg['params']))
@@ -98,12 +99,15 @@ for line in sys.stdin:
             script.chmod(0o755)
             key = str(uuid.uuid4())
             kwargs = {'executable': str(script), 'timeout': 8, 'now': 1000000000}
-            self.assertIsNone(codex_reset.consume_verified(tmp, 'other', 'one@example.test', 'fake-credit', key, **kwargs))
+            self.assertEqual(codex_reset.consume_verified(tmp, 'other', 'one@example.test', 'fake-credit', key, **kwargs), 'notDispatched')
             self.assertFalse(log.exists())
-            self.assertIsNone(codex_reset.consume_verified(tmp, 'account-1', 'one@example.test', 'other-credit', key, **kwargs))
+            self.assertEqual(codex_reset.consume_verified(tmp, 'account-1', 'one@example.test', 'other-credit', key, **kwargs), 'notDispatched')
             self.assertFalse(log.exists())
-            self.assertIsNone(codex_reset.consume_verified(tmp, 'account-1', 'one@example.test', 'fake-credit', key,
-                                                           expected_expiry=1999999999, **kwargs))
+            self.assertEqual(codex_reset.consume_verified(tmp, 'account-1', 'one@example.test', 'fake-credit', key,
+                                                          expected_expiry=1999999999, **kwargs), 'notDispatched')
+            self.assertFalse(log.exists())
+            self.assertEqual(codex_reset.consume_verified(tmp, 'account-1', 'one@example.test', 'fake-credit', key,
+                                                          expected_usage={'primary': 90, 'secondary': None}, **kwargs), 'notDispatched')
             self.assertFalse(log.exists())
             self.assertEqual(codex_reset.consume_verified(tmp, 'account-1', 'one@example.test', 'fake-credit', key, **kwargs), 'reset')
             import json
@@ -197,6 +201,50 @@ class ResetAccountIntegrationTests(unittest.TestCase):
                 self.assertIsNone(studio.codex_acct_reset_credits(account, record))
                 read.assert_not_called()
 
+    def test_details_are_bound_to_verified_account_and_hide_raw_ids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / 'auth.json').write_text('{}')
+            record = {'id': 'cx-1', 'platform': 'codex', 'email': 'one@example.test', 'account_ref': 'account-1'}
+            info = {'logged_in': True, 'account_id': 'account-1', 'email': 'one@example.test'}
+            snap = ({'account': {'type': 'chatgpt', 'email': 'one@example.test'}},
+                    {'accountId': 'account-1', 'rateLimits': {'primary': {'usedPercent': 91}},
+                     'rateLimitResetCredits': {'availableCount': 1, 'credits': [
+                         {'id': 'private-credit', 'status': 'available', 'resetType': 'codexRateLimits', 'expiresAt': 2000000000}]}})
+            pool = mock.Mock()
+            pool.get.return_value = record
+            with mock.patch.object(studio, 'pool', return_value=pool), mock.patch.object(studio, 'codex_acct_home', return_value=home), \
+                 mock.patch.object(studio.acct, 'codex_auth_info', return_value=info), \
+                 mock.patch.object(codex_reset, 'read_snapshot', return_value=snap):
+                result = studio.codex_reset_details('cx-1')
+                self.assertEqual(result['usage']['primary'], 91)
+                self.assertNotIn('private-credit', str(result))
+                self.assertNotIn('account-1', str(result))
+                pool.get.side_effect = [record, {**record, 'account_ref': 'changed'}]
+                self.assertIsNone(studio.codex_reset_details('cx-1'))
+
+    def test_post_reset_barrier_survives_restart_and_blocks_old_rollout(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / 'studio.db'
+            conn = sqlite3.connect(db)
+            try:
+                reset_ledger.initialize(conn)
+                token = reset_ledger.prepare(conn, 'owner', 'device', 'account-1', 'fake-credit')
+                reset_ledger.claim(conn, token, 'owner', 'device', 'account-1', 'fake-credit')
+                reset_ledger.finish(conn, token, 'reset')
+            finally:
+                conn.close()
+            account = {'id': 'cx-1', 'email': 'one@example.test', 'account_ref': 'account-1'}
+            with mock.patch.object(studio, 'HOME', Path(tmp)), mock.patch.object(studio, '_RESET_BARRIERS', {}), \
+                 mock.patch.object(studio, '_ACCT_Q', {'cx-1': (time.time(), {'five_hour': {'used_percentage': 99}})}):
+                self.assertIsNone(studio.codex_acct_quota(account, record=account))
+                limits = {'rateLimits': {'primary': {'usedPercent': 10, 'windowDurationMins': 300}}}
+                studio.reset_quota_barrier(account, 'reset', ({}, limits))
+                self.assertEqual(studio.codex_acct_quota(account, record=account)['five_hour']['used_percentage'], 10)
+                studio.reset_quota_barrier(account, 'unknown')
+                self.assertIsNone(studio.codex_acct_quota(account, record=account))
+
 
 class ResetPresenceTests(unittest.TestCase):
     def test_only_os_biometric_success_allows_presence(self):
@@ -210,3 +258,6 @@ class ResetPresenceTests(unittest.TestCase):
             run.reset_mock()
             self.assertFalse(reset_presence.verify('无效\n内容'))
             run.assert_not_called()
+            self.assertFalse(reset_presence.verify('--check'))
+            self.assertTrue(reset_presence.available())
+            self.assertEqual(run.call_args.kwargs['timeout'], 10)

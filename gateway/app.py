@@ -15,7 +15,7 @@ import urllib.parse
 import zlib
 from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 
-from . import mux, portal, security as sec
+from . import mux, portal, security as sec, reset_auth, reset_challenges, reset_grants, reset_reminders
 from .httpd import HTTPError, Response, UPGRADED, html_response, json_response, redirect
 from .store import Store, StoreError
 from .preview import Previews
@@ -24,6 +24,62 @@ from .wsproto import WSClosed, WSConn, accept_key
 
 SAFE_METHODS = ('GET', 'HEAD', 'OPTIONS')
 MAIN_BODY_LIMIT = 1024 * 1024
+
+
+def reset_details_allowed(user, device):
+    return bool(user and device and user.get('id') is not None and user.get('role') != 'guest'
+                and device.get('owner_id') == user.get('id'))
+
+
+def reset_candidate_view(details, account):
+    if not isinstance(details, dict) or details.get('account') != account:
+        return None
+    account_hash, email, credits, usage = (details.get('account_hash'), details.get('email'),
+                                            details.get('reset_credits'), details.get('usage'))
+    if (not isinstance(account_hash, str) or not re.fullmatch('[0-9a-f]{64}', account_hash)
+            or not isinstance(email, str) or not email or len(email) > 200 or not isinstance(credits, dict)
+            or type(credits.get('available_count')) is not int or credits['available_count'] < 0
+            or not isinstance(usage, dict)):
+        return None
+    raw = credits.get('credits')
+    if raw is not None and not isinstance(raw, list):
+        return None
+    rows = None if raw is None else []
+    for c in (raw or [])[:100]:
+        if not isinstance(c, dict):
+            continue
+        ref, expiry = c.get('ref'), c.get('expires_at')
+        if (not isinstance(ref, str) or not re.fullmatch('[0-9a-f]{64}', ref)
+                or (expiry is not None and (type(expiry) not in (int, float) or not 0 <= expiry <= 253402300799))):
+            continue
+        rows.append({'ref': ref, 'type': 'codexRateLimits' if c.get('type') == 'codexRateLimits' else 'unknown',
+                     'expires_at': expiry, 'expiry_known': c.get('expiry_known') is True})
+    windows = {}
+    for key in ('primary', 'secondary'):
+        value = usage.get(key)
+        windows[key] = value if type(value) in (int, float) and 0 <= value <= 100 else None
+    return {'account': account, 'email': email, 'account_hash': account_hash,
+            'reset_credits': {'available_count': credits['available_count'], 'credits': rows}, 'usage': windows,
+            'reset_blocked': details.get('reset_blocked') is True, 'remote_available': details.get('remote_available') is True}
+
+
+def shared_quota(quota):
+    out = dict(quota)
+    items = []
+    for item in quota.get('items', []):
+        if not isinstance(item, dict):
+            continue
+        item = {k: v for k, v in item.items() if k != 'account'}
+        credits = item.get('reset_credits')
+        if isinstance(credits, dict):
+            credits = dict(credits)
+            if isinstance(credits.get('credits'), list):
+                credits['credits'] = [{k: v for k, v in row.items() if k != 'ref'}
+                                      for row in credits['credits'] if isinstance(row, dict)]
+            item['reset_credits'] = credits
+        items.append(item)
+    out['items'] = items
+    return out
 
 
 def policy_paths(target):
@@ -54,6 +110,8 @@ def sensitive_device_file(raw):
     """/api/blob 的 path 参数是不是指向设备上麻薯的状态目录 / 密钥文件（远程拒绝）。"""
     p = (raw or '').replace('\\', '/')
     parts = [x for x in posixpath.normpath('/' + p.lstrip('/')).lower().split('/') if x and x != '.']
+    if '.mashu-remote' in parts:
+        return True
     for i, x in enumerate(parts):
         if x == 'state' and (i + 1 >= len(parts) or parts[i + 1] not in STATE_OPEN_DIRS or i + 2 >= len(parts)):
             return True
@@ -161,8 +219,8 @@ def _gem_win(b):
 
 
 def summarize_quota(lim):
-    """设备 /api/state 里的 limits → 左下角额度摘要（白名单）：只留 CLI 名、账号显示名、5 小时 / 周用量百分比、刷新时间。
-    账号标签含 @（邮箱）一律换成「账号 N」；不带邮箱、令牌、key、套餐、余额以外的任何字段。"""
+    """设备 limits → 左下角白名单摘要；券仅保留次数、类型、期限和不透明选择符。
+    邮箱样标签换成「账号 N」；共享视图另去掉账号编号和券选择符。"""
     lim = lim if isinstance(lim, dict) else {}
     items = []
     cl = lim.get('claude') if isinstance(lim.get('claude'), dict) else (lim if lim.get('five_hour') or lim.get('seven_day') else {})
@@ -191,15 +249,18 @@ def summarize_quota(lim):
                         expiry = credit.get('expires_at')
                         if expiry is not None and (type(expiry) not in (int, float) or not 0 <= expiry <= 8640000000000):
                             continue
+                        ref = credit.get('ref')
                         rows.append({'type': 'codexRateLimits' if credit.get('type') == 'codexRateLimits' else 'unknown',
-                                     'expires_at': expiry, 'expiry_known': credit.get('expiry_known') is True})
+                                     'expires_at': expiry, 'expiry_known': credit.get('expiry_known') is True,
+                                     'ref': ref if isinstance(ref, str) and re.fullmatch('[0-9a-f]{64}', ref) else None})
                     at = raw.get('at')
                     credits = {'available_count': raw['available_count'], 'credits': rows,
                                'at': at if type(at) in (int, float) and 0 < at <= 8640000000000 else None}
             if h5 or wk or credits:
                 name = _s(a.get('label'), 40)
+                aid = a.get('id') if isinstance(a.get('id'), str) and re.fullmatch(r'[A-Za-z0-9_-]{1,80}', a['id']) else None
                 items.append({'cli': 'codex', 'label': 'Codex' + (f' · {name if name and "@" not in name else f"账号 {i}"}' if len(accts) > 1 else ''),
-                              'h5': h5, 'wk': wk, 'reset_credits': credits})
+                              'h5': h5, 'wk': wk, 'reset_credits': credits, 'reset_blocked': a.get('reset_blocked') is True, 'account': aid})
     else:
         h5, wk = _win(cx.get('five_hour')), _win(cx.get('seven_day'))
         if h5 or wk:
@@ -332,6 +393,8 @@ class Gateway:
         self.mail_rate = MAIL_RATE
         self._mail_rate = {}
         self.previews = Previews(self)
+        self.reset_challenges = reset_challenges.Challenges(clock=clock)
+        self.reset_grants = reset_grants.Grants(self.store.conn, clock=clock)
         self._routes = self._build_routes()
 
     # ---------- 基础 ----------
@@ -495,6 +558,10 @@ class Gateway:
         route('GET', r'/api/my/sidebar-order', self.api_sidebar_order)               # #63：侧栏 Bots 的设备顺序 / 组内 bot 顺序；#65：被隐藏的 bot；#70：置顶的 bot（按账号存，POST 按字段合并）
         route('POST', r'/api/my/sidebar-order', self.api_sidebar_order_set)
         route('POST', r'/api/devices/([a-z0-9-]+)/open', self.api_device_open)
+        route('GET', r'/api/devices/([a-z0-9-]+)/reset-candidates', self.api_reset_candidates)
+        route('POST', r'/api/devices/([a-z0-9-]+)/reset-authorize', self.api_reset_authorize)
+        route('POST', r'/api/devices/([a-z0-9-]+)/reset-status', self.api_reset_status)
+        route('POST', r'/api/devices/([a-z0-9-]+)/reset-remind', self.api_reset_remind)
         route('POST', r'/api/devices/([a-z0-9-]+)/preview', self.previews.open)
         route('POST', r'/__preview/start', self.previews.start)
         route('GET', r'/__preview/sandbox', self.previews.sandbox)
@@ -517,6 +584,12 @@ class Gateway:
         route('GET', r'/api/admin/audit', self.api_audit)
         route('GET', r'/api/admin/gateway-audit', self.api_gateway_audit)
         route('GET', r'/device/stats', self.api_device_stats, origin=False)       # #56：设备用自己的密钥取汇总数字（自迭代素材）
+        route('POST', r'/device/reset/claim', self.api_device_reset_claim, origin=False)
+        route('POST', r'/device/reset/capabilities', self.api_device_reset_capabilities, origin=False)
+        route('POST', r'/device/reset/reminder', self.api_device_reset_reminder, origin=False)
+        route('POST', r'/device/reset/finish', self.api_device_reset_finish, origin=False)
+        route('POST', r'/device/reset/local-acquire', self.api_device_reset_local_acquire, origin=False)
+        route('POST', r'/device/reset/local-release', self.api_device_reset_local_release, origin=False)
         route('POST', r'/auth/ui-events', self.api_ui_events)                     # #56：网关页面埋点（只记操作类型）
         route('POST', r'/device/register', self.api_device_register, origin=False)
         return R
@@ -760,6 +833,9 @@ class Gateway:
         for (d, perm), summ in zip(vis, sums):
             v = self.device_view(d, perm)
             v['mine'] = d['owner_id'] == u['id']
+            if not v['mine'] and isinstance(summ.get('quota'), dict):
+                summ = dict(summ)
+                summ['quota'] = shared_quota(summ['quota'])
             v.update(summ)
             v['online'] = summ['status'] != 'offline'
             out.append(v)
@@ -869,9 +945,9 @@ class Gateway:
         self._ov_cache[d['id']] = (time.monotonic(), out)
         return out
 
-    async def _device_get(self, t, target, headers):
+    async def _device_get(self, t, target, headers, *, timeout=OVERVIEW_TIMEOUT):
         """经隧道对设备麻薯发一个 GET，读完响应体（有上限，gzip 自动解）。"""
-        status, rh, body = await t.request('GET', target, headers, b'', header_timeout=OVERVIEW_TIMEOUT)
+        status, rh, body = await t.request('GET', target, headers, b'', header_timeout=timeout)
         chunks, n = [], 0
         try:
             async for c in body:
@@ -913,6 +989,227 @@ class Gateway:
                 raise TunnelError(f'设备返回 {status}')
             return json.loads(data)
         raise TunnelError('设备拒绝访问')
+
+    async def api_reset_candidates(self, req, name):
+        _, user = self.require(req)
+        dev = self.store.device_by_name(name)
+        if not reset_details_allowed(user, dev) or self.store.device_perm(user, dev) != 'control':
+            return json_response({'error': '只有设备所有者可以查看兑换详情'}, 403)
+        account = req.query.get('account') or ''
+        if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', account):
+            return json_response({'error': '账号无效'}, 400)
+        try:
+            await asyncio.wait_for(self._fetch_state(dev), 5)
+            tunnel = self.hub.get(dev['id'])
+            cached = self._dev_tokens.get(dev['id'])
+            if not tunnel or not cached or cached[0] is not tunnel:
+                raise TunnelError('设备离线')
+            status, data = await asyncio.wait_for(
+                self._device_get(tunnel, '/api/reset/details?account=' + quote(account),
+                                 [('X-Mashu-Gateway', '1'), ('X-Mashu-Token', cached[1])], timeout=15), 18)
+            if status != 200:
+                return json_response({'error': '设备未提供兑换详情'}, 503)
+            details = json.loads(data).get('details')
+        except (TunnelError, ValueError, TypeError, AttributeError, asyncio.TimeoutError):
+            return json_response({'error': '设备详情暂不可用'}, 503)
+        _, current = self.main_session(req)
+        latest = self.store.device(dev['id'])
+        if not current or current['id'] != user['id'] or not reset_details_allowed(current, latest) or self.store.device_perm(current, latest) != 'control':
+            return json_response({'error': '设备权限已变化'}, 403)
+        details = reset_candidate_view(details, account)
+        if not details:
+            return json_response({'error': '账号详情不可用'}, 503)
+        for credit in details['reset_credits']['credits'] or []:
+            expiry = credit['expires_at']
+            if (details['remote_available'] and not details['reset_blocked'] and details['reset_credits']['available_count'] > 0 and credit['type'] == 'codexRateLimits'
+                    and credit['expiry_known'] and (expiry is None or expiry > self.clock())
+                    and any(v is not None for v in details['usage'].values())):
+                credit['challenge'] = self.reset_challenges.issue(user['id'], dev['id'], details, credit)
+        return json_response({'details': details})
+
+    async def api_reset_authorize(self, req, name):
+        _, user = self.require(req)
+        dev = self.store.device_by_name(name)
+        if not reset_details_allowed(user, dev) or self.store.device_perm(user, dev) != 'control':
+            return json_response({'error': '只有设备所有者可以兑换'}, 403)
+        data = req.json()
+        token = data.get('challenge')
+        challenge = self.reset_challenges.verify(token, user['id'], dev['id'])
+        if not challenge:
+            return json_response({'error': '确认信息已失效，请重新查看'}, 409)
+        password, code = data.pop('password', None), data.pop('totp', '') or ''
+        req.body = b''
+        try:
+            ok = await reset_auth.verify_owner(self.store, user['id'], dev['id'], password, code,
+                                               window=float(self.cfg.login_window_minutes) * 60,
+                                               user_limit=int(self.cfg.login_max_user_failures),
+                                               ip_limit=int(self.cfg.login_max_ip_failures), ip=req.client_ip)
+        finally:
+            password = code = None
+        if not ok:
+            self.store.audit('reset_auth_failed', user=user['username'], ip=req.client_ip, device=dev['name'], status=403)
+            return json_response({'error': '身份验证失败'}, 403)
+        # Re-read the displayed data and session after the slow password check.
+        old_query = req.query
+        try:
+            req.query = {'account': challenge['account']}
+            response = await self.api_reset_candidates(req, name)
+        finally:
+            req.query = old_query
+        if response.status != 200:
+            return response
+        details = json.loads(response.body).get('details') or {}
+        matches = [x for x in (details.get('reset_credits', {}).get('credits') or []) if x.get('ref') == challenge['ref']]
+        if (len(matches) != 1 or matches[0].get('expires_at') != challenge['expiry'] or not matches[0].get('challenge')
+                or any(details.get(k) != challenge.get(k) for k in ('account', 'account_hash', 'email', 'usage'))
+                or not self.reset_challenges.verify(token, user['id'], dev['id'])):
+            return json_response({'error': '账号、券或用量已变化，请重新查看'}, 409)
+        binding = {k: challenge[k] for k in ('account', 'account_hash', 'email', 'ref', 'expiry', 'usage')}
+        grant = self.reset_grants.issue(user['id'], dev['id'], challenge['account_hash'], challenge['ref'], token, binding)
+        if not grant:
+            return json_response({'error': '这次确认已经使用'}, 409)
+        self.store.audit('reset_authorized', user=user['username'], ip=req.client_ip, device=dev['name'], status=200)
+        tunnel = self.hub.get(dev['id'])
+        cached = self._dev_tokens.get(dev['id'])
+        if not tunnel or not cached or cached[0] is not tunnel:
+            return json_response({'error': '设备离线，未执行兑换'}, 503)
+        payload = json.dumps({'account': challenge['account'], 'ref': challenge['ref'],
+                              'owner_id': user['id'], 'grant': grant}).encode()
+        headers = [('X-Mashu-Gateway', '1'), ('X-Mashu-Token', cached[1]), ('Content-Type', 'application/json')]
+        try:
+            status, _, stream = await tunnel.request('POST', '/api/reset/remote', headers, payload, header_timeout=150)
+            chunks, size = [], 0
+            async def read_response():
+                nonlocal size
+                async for chunk in stream:
+                    size += len(chunk)
+                    if size > 65536:
+                        raise TunnelError('设备响应过大')
+                    chunks.append(chunk)
+            try:
+                await asyncio.wait_for(read_response(), 110)
+            finally:
+                await stream.aclose()
+            result = json.loads(b''.join(chunks))
+        except (TunnelError, ValueError, TypeError, asyncio.TimeoutError):
+            return json_response({'error': '兑换结果未确认，请勿重复尝试'}, 503)
+        outcome = result.get('outcome') if isinstance(result, dict) else None
+        if status == 200 and outcome in ('reset', 'alreadyRedeemed', 'nothingToReset', 'noCredit', 'notDispatched', 'unknown'):
+            self._ov_cache.pop(dev['id'], None)
+            self.store.audit('reset_result', user=user['username'], ip=req.client_ip, device=dev['name'], detail=outcome, status=200)
+            return json_response({'outcome': outcome})
+        return json_response({'error': '兑换结果未确认，请勿重复尝试'}, 503)
+
+    def _reset_device(self, req):
+        auth = req.h.get('authorization') or ''
+        dev = self.store.device_by_key(auth[7:].strip() if auth.lower().startswith('bearer ') else '')
+        owner = self.store.user(dev['owner_id']) if dev and dev.get('owner_id') else None
+        if not dev or dev.get('disabled') or not owner or not self.store.user_active(owner) or owner.get('role') == 'guest':
+            return None
+        return dev
+
+    async def api_reset_status(self, req, name):
+        _, user = self.require(req)
+        dev = self.store.device_by_name(name)
+        if not reset_details_allowed(user, dev) or self.store.device_perm(user, dev) != 'control':
+            return json_response({'error': '没有权限'}, 403)
+        result = self.reset_grants.status(req.json().get('challenge'), user['id'], dev['id'])
+        return json_response({'status': result})
+
+    async def api_reset_remind(self, req, name):
+        _, user = self.require(req)
+        dev = self.store.device_by_name(name)
+        if not reset_details_allowed(user, dev) or self.store.device_perm(user, dev) != 'control':
+            return json_response({'error': '没有权限'}, 403)
+        data = req.json()
+        account, ref = data.get('account'), data.get('ref')
+        if not isinstance(account, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', account) or not isinstance(ref, str) or not re.fullmatch('[0-9a-f]{64}', ref):
+            return json_response({'error': '请求无效'}, 400)
+        try:
+            await asyncio.wait_for(self._fetch_state(dev), 5)
+            tunnel = self.hub.get(dev['id'])
+            cached = self._dev_tokens.get(dev['id'])
+            if not tunnel or not cached or cached[0] is not tunnel:
+                raise TunnelError('设备离线')
+            body = json.dumps({'account': account, 'ref': ref}).encode()
+            status, _, stream = await tunnel.request('POST', '/api/reset/remind',
+                                                      [('X-Mashu-Gateway', '1'), ('X-Mashu-Token', cached[1]),
+                                                       ('Content-Type', 'application/json')], body, header_timeout=35)
+            async def read_body():
+                chunks, size = [], 0
+                async for chunk in stream:
+                    size += len(chunk)
+                    if size > 4096:
+                        raise TunnelError('响应过大')
+                    chunks.append(chunk)
+                return b''.join(chunks)
+            try:
+                result = json.loads(await asyncio.wait_for(read_body(), 35))
+            finally:
+                await stream.aclose()
+        except (TunnelError, ValueError, TypeError, asyncio.TimeoutError):
+            return json_response({'error': '提醒暂不可用'}, 503)
+        _, current = self.main_session(req)
+        latest = self.store.device(dev['id'])
+        if not current or current['id'] != user['id'] or not reset_details_allowed(current, latest) or self.store.device_perm(current, latest) != 'control':
+            return json_response({'error': '设备权限已变化'}, 403)
+        if status != 200 or not isinstance(result, dict) or type(result.get('remind')) is not bool:
+            return json_response({'error': '提醒暂不可用'}, 503)
+        return json_response({'remind': result['remind']})
+
+    async def api_device_reset_claim(self, req):
+        dev = self._reset_device(req)
+        if not dev:
+            return json_response({'error': '设备身份无效'}, 401)
+        data = req.json()
+        result = self.reset_grants.claim(data.get('grant'), dev['owner_id'], dev['id'], data.get('account_hash'), data.get('ref'), data.get('binding'))
+        if not result:
+            return json_response({'error': '授权无效、已失效或账号忙'}, 403)
+        result['owner_id'] = dev['owner_id']
+        return json_response(result)
+
+    async def api_device_reset_capabilities(self, req):
+        return json_response({'ok': True}) if self._reset_device(req) else json_response({'error': '设备身份无效'}, 401)
+
+    async def api_device_reset_reminder(self, req):
+        dev = self._reset_device(req)
+        if not dev:
+            return json_response({'error': '设备身份无效'}, 401)
+        data = req.json()
+        hits = self.__dict__.setdefault('_reset_reminder_hits', {})
+        now = self.clock()
+        hits[dev['id']] = [t for t in hits.get(dev['id'], []) if now - t < 60]
+        if len(hits[dev['id']]) >= 30:
+            return json_response({'error': '请求过于频繁'}, 429)
+        hits[dev['id']].append(now)
+        reminded = reset_reminders.claim(self.store.conn, data.get('account_hash'), data.get('credit_hash'),
+                                         data.get('expires_at'), now=now)
+        return json_response({'remind': reminded})
+
+    async def api_device_reset_finish(self, req):
+        dev = self._reset_device(req)
+        if not dev:
+            return json_response({'error': '设备身份无效'}, 401)
+        data = req.json()
+        if not self.reset_grants.finish(data.get('grant'), dev['owner_id'], dev['id'], data.get('outcome')):
+            return json_response({'error': '授权状态无效'}, 409)
+        return json_response({'ok': True})
+
+    async def api_device_reset_local_acquire(self, req):
+        dev = self._reset_device(req)
+        if not dev:
+            return json_response({'error': '设备身份无效'}, 401)
+        data = req.json()
+        ok = self.reset_grants.local_acquire(dev['owner_id'], dev['id'], data.get('account_hash'), data.get('attempt_hash'))
+        return json_response({'ok': ok}, 200 if ok else 409)
+
+    async def api_device_reset_local_release(self, req):
+        dev = self._reset_device(req)
+        if not dev:
+            return json_response({'error': '设备身份无效'}, 401)
+        data = req.json()
+        ok = self.reset_grants.local_release(dev['owner_id'], dev['id'], data.get('account_hash'), data.get('attempt_hash'))
+        return json_response({'ok': ok}, 200 if ok else 409)
 
     async def api_device_open(self, req, name):
         s, u = self.require(req)
@@ -1684,6 +1981,8 @@ class Gateway:
             return json_response({'username': u['username'], 'role': u['role'], 'perm': perm, 'device': dev['label'] or dev['name'],
                                   'main_origin': self.cfg.main_origin})
         paths = policy_paths(req.target)
+        if paths & {'/api/reset/details', '/api/reset/remind'} and not reset_details_allowed(u, dev):
+            return json_response({'error': '只有设备所有者可以查看兑换详情'}, 403)
         if paths & {x.lower() for x in (self.cfg.deny_paths or [])}:
             self.store.audit('proxy_blocked', user=u['username'], ip=req.client_ip, device=dev['name'],
                              detail=f'{req.method} {req.path}', status=403)
