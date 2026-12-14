@@ -3333,8 +3333,11 @@ function renderBatchKickoff() {
   const groups = [...byBotChannel.entries()].filter(([, arr]) => arr.length >= 2);
   if (!groups.length) { box.hidden = true; box._sig = ''; return; }
   box.hidden = false;
-  const sig = `${current}|${groups.map(([fid, arr]) => `${fid}:${arr.map((r) => r.id).join(',')}`).join(';')}`;
-  if (box._sig === sig && box.contains(document.activeElement)) return;   // 正在编辑备注或下拉框时不打断焦点
+  const sig = JSON.stringify([current, groups.map(([ch, arr]) => [ch, arr.map((r) => {
+    const meta = kickMetaOf(r);
+    return [r.id, meta?.kickoff_brief, meta?.exec];
+  })])]);
+  if (box._sig && box.contains(document.activeElement) && document.activeElement.matches('textarea,select')) return;
   if (box._sig === sig) {
     // 只更新选中计数
     groups.forEach(([ch, arr]) => {

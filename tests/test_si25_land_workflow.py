@@ -170,6 +170,11 @@ class WorkflowTest(fixture.DoneLandGuardBase):
         for value in (cam['name'], '#42', '#43'):
             self.assertIn(value, notices[0]['text'])
         first = studio.create_report(self.conn, 'sequence-done', None, f['id'], key, '初次完成', holder='digest')
-        second = studio.create_report(self.conn, 'sequence-done', None, f['id'], key, '追加完成', holder='digest')
+        second = studio.send_message(self.conn, cam, 'up', '追加完成', msg_type='done')['report']
         self.assertEqual(second['id'], first['id'])
         self.assertEqual(second['text'], '追加完成')
+        task = studio.create_report(self.conn, 'ask', cam, f['id'], key, '普通问题', holder='executive')
+        blocked = studio.create_report(self.conn, 'ask', cam, f['id'], key, '等待真人解锁', holder='executive', msg_type='blocked')
+        self.assertNotEqual(task['id'], blocked['id'])
+        self.assertFalse(studio.report_meta(blocked).get('merged_into'))
+        self.assertTrue(studio.is_blocking_user_card(blocked))

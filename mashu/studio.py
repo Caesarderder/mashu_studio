@@ -323,7 +323,7 @@ CREATE TABLE IF NOT EXISTS approvals(
   report_id INTEGER, granted_by TEXT);
 CREATE TABLE IF NOT EXISTS check_failures(
   id INTEGER PRIMARY KEY, film_id TEXT NOT NULL, seq_key TEXT NOT NULL, stage INTEGER NOT NULL,
-  head TEXT NOT NULL, signature TEXT NOT NULL, checks TEXT NOT NULL, evidence TEXT NOT NULL, at REAL NOT NULL);
+  head TEXT NOT NULL, heads TEXT NOT NULL, signature TEXT NOT NULL, checks TEXT NOT NULL, evidence TEXT NOT NULL, at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS check_failures_signature ON check_failures(film_id, signature);
 CREATE TABLE IF NOT EXISTS check_waivers(
   id INTEGER PRIMARY KEY, failure_id INTEGER NOT NULL REFERENCES check_failures(id), approved_by TEXT NOT NULL,
@@ -3639,6 +3639,16 @@ def _pitch_locked(conn, f, bot_id, slug, brief, title, by, touches, plan, accoun
         if receipt is not None:
             receipt.update(reused=True, kickoff_report=card['id'] if card and card['status'] == 'open' else None)
         data = seq_state(f, key)
+        if by and card and card['status'] == 'open' and exec_cfg and (data.get('exec') != exec_cfg or preset_why):
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                if report(conn, card['id'])['status'] == 'open':
+                    data['exec'] = exec_cfg
+                    if preset_why:
+                        data['preset_why'] = preset_why
+                    save_state(f, key, data)
+                    return _pitch_kickoff(conn, f, key, bot_id, by, data, touches, plan, data.get('preset_why'), receipt,
+                                          update_card=card['id'])
         if by and not card and data.get('kickoff') == 'pending':
             return _pitch_kickoff(conn, f, key, bot_id, by, data, touches, plan, preset_why, receipt)
         if not cam and not kickoff_pending(f, key):
@@ -3728,7 +3738,7 @@ def _pitch_locked(conn, f, bot_id, slug, brief, title, by, touches, plan, accoun
     return f, key, cam
 
 
-def _pitch_kickoff(conn, f, key, bot_id, by, data, touches, plan, preset_why, receipt):
+def _pitch_kickoff(conn, f, key, bot_id, by, data, touches, plan, preset_why, receipt, update_card=None):
     num, title, brief = seq_num(key), data['title'], data.get('summary', '')
     bot_ch = bot_channel(f['id'], bot_id)
     ex = kickoff_exec(conn, f, key)
@@ -3764,10 +3774,22 @@ def _pitch_kickoff(conn, f, key, bot_id, by, data, touches, plan, preset_why, re
         request_crew(conn, f, key, continue_prompt(
             f, key, f'[系统] {who}已批准开工。需求：\n{data2.get("summary") or brief}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
         return f, key, None
-    card = create_report(conn, 'gate', by, f['id'], key, text, summary=f'批准开工 #{num}：{title}', bot=bot_id,
-                  options=['批准开工', '先别'], gate='kickoff', meta=dict(exec=ex,
-                      preset_name=pr_obj['name'] if pr_obj else '', preset_why=preset_why or '',
-                      kickoff_title=f'批准开工 #{num}：{title}', kickoff_brief=brief))
+    summary = f'批准开工 #{num}：{title}'
+    kickoff_meta = dict(exec=ex, preset_name=pr_obj['name'] if pr_obj else '', preset_why=preset_why or '',
+                        kickoff_title=summary, kickoff_brief=brief)
+    if update_card:
+        old = report(conn, update_card)
+        meta = dict(report_meta(old), **kickoff_meta)
+        with conn:
+            updated = conn.execute('UPDATE reports SET meta=?,text=? WHERE id=? AND status="open"',
+                                   (json.dumps(meta, ensure_ascii=False), text, update_card)).rowcount
+            if updated:
+                conn.execute('UPDATE messages SET text=CASE kind WHEN "raised" THEN ? ELSE ? END,revised_at=? '
+                             'WHERE report_id=? AND kind IN ("raised","card")',
+                             (f'{KIND_LABEL["gate"]} #{update_card}：{text}', text, time.time(), update_card))
+        return f, key, active_crew(conn, f['id'], key)
+    card = create_report(conn, 'gate', by, f['id'], key, text, summary=summary, bot=bot_id,
+                         options=['批准开工', '先别'], gate='kickoff', meta=kickoff_meta)
     if receipt is not None:
         receipt['kickoff_report'] = card['id']
     return f, key, None
@@ -5908,6 +5930,8 @@ def is_blocking_user_card(r, allow_closed=False):
         return False
     if r.get('kind') in NOTIFY_KINDS or infer_msg_type(r) in ('fyi', 'done'):
         return False
+    if infer_msg_type(r) == 'blocked':
+        return True
     m = report_meta(r)
     if r.get('gate') in ('kickoff', 'prod', 'irreversible', 'release-plan', 'preview', 'budget', 'land'):
         return True
@@ -6551,7 +6575,8 @@ def is_notify_card(r):
 def is_must_user_card(r):
     """#51 必须单独到用户手上的卡（不并入别的卡）：开工 / 各类闸门 / 阶段确认 / 外部 / --human / 验收 / 上线。"""
     m = report_meta(r)
-    if r.get('gate') or r.get('kind') == 'confirm' or m.get('external') or m.get('human') or m.get('web_only'):
+    if (r.get('gate') or r.get('kind') == 'confirm' or infer_msg_type(r) == 'blocked'
+            or m.get('external') or m.get('human') or m.get('web_only')):
         return True
     if m.get('terminal_prompt'):          # #36：终端确认卡必须单独出卡，用户要看到完整命令
         return True
@@ -7282,8 +7307,7 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=Non
             check_stage = next((s for s in check_data.get('stages', []) if s['id'] == m['stage']), {})
             check_result = check_stage.get('check_result') or {}
             if (check_result.get('failure_id') != m['failure_id']
-                    or not _waiver_failure(conn, check_film, r['seq_key'], m['stage'], check_result)
-                    or own_dirty(check_film, r['seq_key'])):
+                    or not _waiver_failure(conn, check_film, r['seq_key'], m['stage'], check_result)):
                 fail('stale_check', '待放行的检查已变化，请对当前提交重新检查', exit_code=EXIT_CONFLICT)
     if r['gate'] == 'kickoff':
         version = m.get('kickoff_version')
@@ -7317,7 +7341,8 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=Non
                     _grant_check_waiver(conn, failure, who, reason, used=True)
                 data['check_review'] = dict(status='approved', by=who, reason=reason, at=now_iso(),
                                             stage=st_no, evidence=m.get('evidence') or '',
-                                            head=failure['head'] if failure else None)
+                                            head=failure['head'] if failure else None,
+                                            heads=json.loads(failure['heads']) if failure else None)
                 if st and isinstance(st.get('check_result'), dict):
                     st['check_result']['waived_by'] = who
                     st['check_result']['waived_reason'] = reason
@@ -8228,11 +8253,17 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
         if plan.exists() and 'plan.md' not in q:
             q = q + f'\n\n方案（docs/plan.md）：\n{plan.read_text()}'
     if (msg_type == 'fyi' and cam['role'] == 'crew' and key and not legacy_kind and not human and not urgent
-            and not gate and not confirm_stage and not opts and not re_id and not supersedes):
+            and not gate and not confirm_stage and not opts and not re_id and not supersedes and not dedupe_key):
         mid = post(conn, 'crew', f'{film_id}/{key}', 'progress', text, camera=cam)
         return dict(route='progress', addr=dest['addr'], film_id=film_id, seq_key=key, message_id=mid, msg_type='fyi')
+    holder = dest['holder']
+    if (mt == 'done' and cam['role'] == 'crew' and key and not human and not urgent and not gate and not opts
+            and one(conn, 'SELECT id FROM reports WHERE film_id=? AND seq_key=? AND kind="sequence-done" '
+                    'AND holder="digest" AND IFNULL(options,"")=""', film_id, key)
+            and seq_done(seq_state(film(conn, film_id), key))):
+        kind, holder = 'sequence-done', 'digest'
     r = create_report(conn, kind, cam, film_id, key, q, summary, opts, gate, confirm_stage,
-                      holder=dest['holder'], meta=meta, msg_type=mt, to_addr=dest['addr'],
+                      holder=holder, meta=meta, msg_type=mt, to_addr=dest['addr'],
                       supersedes=supersedes, re_id=re_id, dedupe_key=dedupe_key)
     return dict(route='report', addr=dest['addr'], report=r, id=r['id'], holder=r['holder'],
                 msg_type=infer_msg_type(r), kind=r['kind'], deduped=bool(r.get('_deduped')),
@@ -10254,7 +10285,13 @@ def _create_check_review_card(conn, f, key, stage_no, code, evidence, tail):
     )
 
 
-def record_check_failure(conn, f, key, stage, res, head):
+def _check_heads(f, key, repos=None):
+    paths = set(feature_git_repos(f, key) if repos is None else repos)
+    paths.add(set_dir(f, key))
+    return {str(path.resolve()): git_head(path) for path in sorted(paths) if is_git(path)}
+
+
+def record_check_failure(conn, f, key, stage, res, head, heads=None):
     out = res.get('out') or res.get('tail') or ''
     names = release_failed_ids(out)
     if not names:
@@ -10263,8 +10300,11 @@ def record_check_failure(conn, f, key, stage, res, head):
             names.append('caesar_docs.py validate')
     checks = json.dumps(sorted(set(names or ['.mashu/check.sh'])), ensure_ascii=False)
     signature = hashlib.sha256(checks.encode()).hexdigest()
-    cur = conn.execute('INSERT INTO check_failures(film_id,seq_key,stage,head,signature,checks,evidence,at) '
-                       'VALUES(?,?,?,?,?,?,?,?)', (f['id'], key, stage, head, signature, checks, res['path'], time.time()))
+    if heads is None:
+        heads = _check_heads(f, key)
+    cur = conn.execute('INSERT INTO check_failures(film_id,seq_key,stage,head,heads,signature,checks,evidence,at) '
+                       'VALUES(?,?,?,?,?,?,?,?,?)', (f['id'], key, stage, head, json.dumps(heads, sort_keys=True),
+                                                    signature, checks, res['path'], time.time()))
     previous = one(conn, 'SELECT w.id FROM check_waivers w JOIN check_failures x ON x.id=w.failure_id '
                    'WHERE x.film_id=? AND x.signature=? ORDER BY w.id DESC LIMIT 1', f['id'], signature)
     conn.commit()
@@ -10278,7 +10318,9 @@ def record_check_failure(conn, f, key, stage, res, head):
 def _waiver_failure(conn, f, key, stage, check):
     failure = one(conn, 'SELECT * FROM check_failures WHERE id=? AND film_id=? AND seq_key=? AND stage=?',
                   (check or {}).get('failure_id'), f['id'], key, stage)
-    return failure if failure and failure['head'] and failure['head'] == git_head(set_dir(f, key)) else None
+    if not failure or not failure['head'] or failure['head'] != git_head(set_dir(f, key)):
+        return None
+    return failure if json.loads(failure['heads']) == _check_heads(f, key) else None
 
 
 def _grant_check_waiver(conn, failure, by, reason, used=False):
@@ -10294,11 +10336,11 @@ def _consume_check_waiver(conn, f, key, stage, check):
     if not failure or own_dirty(f, key):
         return False
     now = time.time()
-    cur = conn.execute('UPDATE check_waivers SET used_at=? WHERE id=('
-                       'SELECT MAX(id) FROM check_waivers WHERE failure_id=?) AND used_at IS NULL AND expires_at>?',
-                       (now, failure['id'], now))
+    row = conn.execute('UPDATE check_waivers SET used_at=? WHERE id=('
+                       'SELECT MAX(id) FROM check_waivers WHERE failure_id=?) AND used_at IS NULL AND expires_at>? '
+                       'RETURNING approved_by,reason', (now, failure['id'], now)).fetchone()
     conn.commit()
-    return cur.rowcount == 1
+    return dict(row) if row else None
 
 
 SHORTFALL_RE = re.compile(r'未达标|没达标|没到目标|超目标|超出目标|略超|未验证|没验证|没有验证')
@@ -10407,7 +10449,8 @@ def finish_checks(conn, c):
             and int(cr_prev.get('stage') or n) == n
             and not new_commits
             and not own_dirty(f, key)
-            and cr_prev.get('head') == git_head(set_dir(f, key))
+            and (not cr_prev.get('head') or cr_prev['head'] == git_head(set_dir(f, key)))
+            and (not cr_prev.get('heads') or cr_prev['heads'] == _check_heads(f, key, git_repos))
         )
         landed_check = _read_land_check(conn, f, key) if complete and data.get('require_land_approval') else {}
         w = feature_worktree(data) or {}
@@ -10418,12 +10461,13 @@ def finish_checks(conn, c):
             st['check_result'] = dict(ok=True, unconfigured=False, evidence=evidence, at=now_iso(), head=landed_head)
             notes.append(f'自动检查：沿用已合回提交的通过记录（{evidence}）')
         elif waiver:
-            st['check_result']['waived_by'] = '子脑或主脑（查放行履历）'
+            st['check_result'].update(waived_by=waiver['approved_by'], waived_reason=waiver['reason'])
             notes.append('自动检查：已获豁免（用掉了）')
         elif reused_approved:
             notes.append(f'自动检查：沿用子脑已放行结论（{cr_prev.get("reason") or "无新代码改动"}）')
         else:
             checked_head = git_head(set_dir(f, key))
+            checked_heads = _check_heads(f, key, git_repos)
             res = run_check(f, key, n, repos, data.setdefault('docs_baseline', {}), own_files=own_files)
             if not res['unconfigured']:
                 meta_set(conn, f'ran_check:{c["id"]}', time.time())
@@ -10432,9 +10476,9 @@ def finish_checks(conn, c):
                 notes.append('项目还没配置 .mashu/check.sh')
                 notice(conn, f['id'], f'{seq_label(f, key)} 阶段 {n} 跳过项目脚本：.mashu/check.sh 还没配置')
             if not res['ok']:
-                if checked_head != git_head(set_dir(f, key)):
+                if checked_heads != _check_heads(f, key, git_repos):
                     checked_head = ''
-                failure_id = record_check_failure(conn, f, key, n, res, checked_head or '')
+                failure_id = record_check_failure(conn, f, key, n, res, checked_head or '', checked_heads)
                 st['check_result']['failure_id'] = failure_id
                 verdict = _check_failure_attribution(conn, f, key, data, res, committed_own, cam=c)     # docs 失败与其他失败同样归因
                 if verdict['attributed']:
