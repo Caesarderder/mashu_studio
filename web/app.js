@@ -6376,8 +6376,9 @@ async function renderSelfIter() {
   const effs = rep.effects || [];
   const effHtml = effs.length ? `<h3>自动验效（${effs.length}）</h3>${effs.map((e) => `<div class="dec"><div class="dh"><span class="tag ${EFF_CLS[e.verdict] || ''}">${esc(e.verdict)}</span>
       <b>#${e.id}</b><span class="tag">${esc(e.status)}</span><span class="si-target">${esc(e.signal || '')}</span></div><div class="dt">${esc(e.title)}</div>
-      ${e.daily_text ? `<div class="hint" style="margin:4px 0 0">采纳前 ${e.before_days} 天 ${e.before} 次（${e.rate_before}/天）→ 之后 ${e.after_days} 天 ${e.after} 次（${e.rate_after}/天）；每日 ${esc(e.daily_text)}</div>` : ''}
-      ${e.error ? `<div class="hint" style="margin:4px 0 0">${esc(e.error)}</div>` : ''}</div>`).join('')}` : '';
+      ${e.daily_text ? `<div class="hint" style="margin:4px 0 0">落实前 ${e.before_days} 天 ${e.before} 次（${e.rate_before}/天）→ 之后 ${e.after_days} 天 ${e.after} 次（${e.rate_after}/天）；每日 ${esc(e.daily_text)}</div>` : ''}
+      ${[e.exposure_text, e.category_text, e.note, e.suggestion, e.reason, e.error].filter(Boolean).map((line) =>
+        `<div class="hint" style="margin:4px 0 0">${esc(line)}</div>`).join('')}</div>`).join('')}` : '';
   const incHtml = (d.incidents || []).map((i) => `<h3>事故小复盘 #${i.run_id}：${esc((i.incident || {}).title || '')}</h3>
       <div class="dec"><div class="dt">${md(i.summary || '（无总结）')}</div>${(i.incident || {}).detail ? `<div class="hint" style="margin:4px 0 0">${esc(i.incident.detail)}</div>` : ''}</div>
       ${i.items.map(item).join('') || '<div class="hint">没有建议</div>'}`).join('');
@@ -6402,6 +6403,9 @@ async function renderSelfIter() {
         <div class="si-table-wrap"><table><tr><th>会话</th><th>角色</th><th>项目</th><th>目的</th><th>链路</th><th>效果</th><th>说明</th></tr>
         ${sessions.map((s) => `<tr><td>${esc(s.session)}</td><td>${esc(s.role)}</td><td>${esc(s.project)}</td><td>${esc(s.purpose)}</td><td>${esc(s.chain)}</td><td>${esc(s.effect)}</td><td>${esc(s.comment)}</td></tr>`).join('')}</table></div>
       </details>` : ''}` : `<div class="empty">${runs.length ? '这一天还没有可展示的报告' : '还没有自迭代报告'}</div>`}
+    ${rep.docs_governance ? `<details class="chat-fold page-fold" data-dkey="si-docs" ${detailsOpen('si-docs')}>
+      <summary>${icon('chev-r', 13)}文档使用与校验</summary><div class="dec"><div class="dt">${md(rep.docs_governance)}</div></div>
+    </details>` : ''}
     ${runs.length ? `<details class="chat-fold page-fold" data-dkey="si-runs" ${detailsOpen('si-runs')}>
       <summary>${icon('chev-r', 13)}运行记录<span class="fold-count">${runs.length}</span></summary>
       ${runs.map((r) => `<div class="hint si-run">运行 #${r.id} · ${({ tick: '定时', incident: '事故复盘' })[r.trigger] || '手动'} · ${esc(r.model || '')} · <b>${esc(RUN[r.status] || r.status)}</b>

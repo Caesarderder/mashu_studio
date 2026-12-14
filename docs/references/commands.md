@@ -105,6 +105,8 @@ related:
 | `mashu playbook list / show / check / commit / apply / restore` | 工作流管理；目标写 `film:<项目>`（项目默认工作流）、`template:<项目>/<id>`（项目专用模板，在 `<工程>/.mashu/playbooks/`）或 `template:<id>`（麻薯通用模板）。见 [项目资料制作规范](../workflows/project-assets.md) |
 | `mashu retro [项目]` / `mashu digest` / `mashu self-iterate …` | 复盘数据 / 简报数据 / 每日自迭代（`propose --scope … --title … --evidence … --change … [--signal …]` 是 bot 提建议（#56），每个 scope 每天最多 3 条，条目 `source=bot:<scope>`；`effects` 看采纳后的效果，`adopt/cover --signal` 写生效信号，SQL 信号支持 `{{default_session_budget}}` 动态阈值，`supersede <旧编号…> --by <新编号>` 关联被接替条目从接替条目落实时间起算）；**闭环（#55）**：`adopt` 必须带 `--feature "#N"` 或 `--commit <sha>`（调度器 / 规则类落实时还要 `--guard <守护文件>`，`guard-check <编号> [--red-at <修复提交>]` 验证守护在修复前会失败）；`link <编号> --feature/--commit/--guard/--guard-note/--scope/--route` 补挂号（#60 E：`--commit <项目>:<sha>`、`--guard <项目>:<路径>` 挂别的项目的提交和守护，项目按 `mashu status` 的项目 key 解析，`_`/`-` 互换和仓库目录名也认；落实和守护核对到那个项目的仓库里查；不带前缀仍是麻薯仓库）；`route <编号> --route 主脑\|用户` 改分流；`sync` 判落实；`weekly [--dry-run]` 周卡；`overturn <编号>` 推翻主脑的决定；`migrate-recur [--apply]` 把「复发：」链并回原条目；`ledger` 规则台账；`regress [场景] [--times 3]` 回归场景 pass^3；`rule add\|edit\|archive --file 守则.md …` 只能一行一行改规则；`list --scope/--stage/--route` 筛选） |
 
+自迭代验效保留历史信号和决定。结构化会话及上线后故障按等长窗口补充每百会话或每次发布的故障率、分母及项目。主动拦截、正常提醒和需核实的事故声明单列。覆盖不足时显示「看不出」。`event:release-fail@release-health | 下降` 只选上线后自检来源。需要显式指定口径时，`--signal` 接受 JSON，例如 `{"kind":"event","query":"session-end","expect":"下降","project":"demo","exposure":"sessions","category":"fault"}`。可用类别为 `fault`、`miss`、`protection`、`reminder`、`unknown`，分母支持 `sessions`、`releases`。日报、`mashu self-iterate show` 和网页自迭代报告使用同一份验效详情。历史文档校验记录缺少执行结果时显示「未知」。
+
 ## 子脑
 
 | 命令 | 用途 |

@@ -473,6 +473,10 @@ class TestSignal(V2Base):
     def test_evaluate_before_after_and_verdicts(self):
         now = time.time()
         decided = now - 2 * DAY
+        for t in (decided - 3 * DAY, decided - 1.5 * DAY, decided - DAY, decided - 0.5 * DAY,
+                  decided + 0.1 * DAY, decided + 0.2 * DAY, decided + 0.3 * DAY,
+                  decided + 0.4 * DAY, decided + 0.5 * DAY, decided + 0.6 * DAY):
+            self.conn.execute('INSERT INTO cameras(started_at) VALUES(?)', (t,))
         for k in range(6):                                       # 采纳前 3 天 6 次（2/天）
             self.event('launch-fail', decided - (k + 1) * 0.4 * DAY, level='warn')
         self.event('launch-fail', decided + 0.5 * DAY, level='warn')   # 采纳后 2 天 1 次（0.5/天）
@@ -484,7 +488,7 @@ class TestSignal(V2Base):
         self.assertEqual(ev['verdict'], '待观察')                 # 期望降到 0，之后出现 1 次：先只记观察（#55，≥2 次才判复发）
         self.event('launch-fail', decided + 1.0 * DAY, level='warn')
         ev = selfiter.evaluate_signal(self.conn, selfiter.parse_signal('event:launch-fail | 降到0'), decided, now, before_days=3)
-        self.assertEqual(ev['verdict'], '复发')                   # 第 2 次出现
+        self.assertEqual(ev['verdict'], '待观察')               # 故障率下降，尚未归零
         self.conn.execute('DELETE FROM events WHERE ts=(SELECT MAX(ts) FROM events)')
         ev = selfiter.evaluate_signal(self.conn, selfiter.parse_signal('event:launch-fail | 降到0'), now - 2 * 3600, now)
         self.assertEqual(ev['verdict'], '待观察')                 # 落实不到半天
@@ -629,6 +633,7 @@ class TestIncident(V2Base):
         for k in range(3):
             self.audit_at(now - 1200 + k * 60, 'restart-server')
         self.event('release-fail', now - 100, level='warn', code='check_failed', err='检查没过')
+        self.event('release-fail', now - 90, level='warn', code='health_failed', err='线上自检失败')
         self.audit_at(now - 50, 'release-rollback', actor='assistant', detail='b2 -> b1')
         self.assertEqual(self.scan(now), 3)
         keys = [x['key'] for x in self.incidents()]
@@ -641,7 +646,7 @@ class TestIncident(V2Base):
         now = time.time()
         for k in range(3):
             self.audit_at(now - 300 + k, 'restart-server')
-        self.event('release-fail', now - 100, level='warn', code='check_failed', err='x')
+        self.event('release-fail', now - 100, level='warn', code='health_failed', err='x')
         self.scan(now)
         self.assertEqual(sorted(x['status'] for x in self.incidents()), ['capped', 'pending'])
 
@@ -652,7 +657,7 @@ class TestIncident(V2Base):
         evs = studio.rows(self.conn, 'SELECT * FROM events WHERE kind="incident-declared"')
         self.assertEqual(len(evs), 1)
         self.scan()
-        self.assertEqual([x['key'] for x in self.incidents()], ['decide'])
+        self.assertEqual(self.incidents(), [])
 
     def test_incident_run_flow(self):
         self.seed()

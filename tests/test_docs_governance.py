@@ -212,5 +212,6 @@ class DocsGovernanceTests(Base):
             summary = selfiter.docs_sections(self.conn, time.time() - 60)
         self.assertIn('## caesar-docs 漂移\n- 落后 /fake', summary)
         self.assertIn('## docs 使用统计', summary)
-        self.assertIn('首读入口 1 · 阅读合计 2 篇 · validate 1 · docs 写入 1', summary)
+        self.assertIn('首读入口 1 · 阅读合计 2 篇 · docs 写入 1', summary)
+        self.assertIn('通过 0 · 失败 0 · 跳过 0 · 未运行 0 · 未知 1', summary)
         self.assertNotIn('首读入口 是 · 2 篇', summary)    # #19 起不再逐会话列，只留汇总和「改了代码却缺入口 / 回写 / validate」的异常会话

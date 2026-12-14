@@ -51,6 +51,12 @@ related:
 - **能不能选**：Codex、OpenCode 要装了、版本在已验证范围内（`studio.VERIFIED_VERSIONS`：Codex 0.166.x、0.172.x（2026-12-01 真实会话实测安全拦截五项：ls 放行；状态文件、暂存、推送受保护分支、强推被拦）、OpenCode 1.18.x；`studio.json` 的 `platform_versions` 可追加）。不满足的在网页上灰掉并写原因，`set_pref` / 默认设置 / 开工卡都拒绝；偏好里写着但现在不能用且无可用备选的，新会话退回 Claude 并提示。CLI 升级后先实测安全拦截，再把版本加进去。
 - `mashu platforms --check` 看各家状态，并跑一遍安全拦截自检（只验证输入格式转换和判定，不调模型）。
 
+受管 Codex 与 OpenCode 探测到未验证的版本时，按设备、平台和版本在主对话提醒一次。探测暂时失败时等待下一次探测。恢复到已验证版本时记入运行事件，可用状态随平台探测更新。版本门禁与人工实测顺序沿用上文。
+
+会话异常退出按本机 20 秒窗口聚合。相同的进程终止信号或同时消失的一组 tmux 窗格按症状合并。一般退出码与原因未知的单个退出保留各自的记录。忙碌且仍具备恢复条件的子脑和执行者最多同时恢复两个，每个最多自动尝试三次并退避。已结束或暂停、等待审批、鉴权或登录异常的会话由现有流程处理。停止命令也可取消尚未启动的执行者恢复。
+
+调度器在本机 SQLite 自动创建 `recovery_groups` 和 `recovery_jobs`。它用 `meta` 保存平台提醒去重，运行事件包括 `platform-upgrade-blocked`、`platform-upgrade-recovered`、`session-recovery-group` 和 `session-recovery-result`。退出诊断保存退出类别、tmux 状态和人数。回退到上一版后，新表和去重记录可以原样保留。
+
 ## 对照表
 
 | | Claude Code | Gemini（agy） | Codex | OpenCode |
