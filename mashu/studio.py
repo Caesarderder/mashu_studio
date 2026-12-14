@@ -3574,8 +3574,10 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     pb = load_template(playbook.rpartition('/')[2], f) if playbook else (film_playbook(f) if workflow else load_template(DEFAULT_PLAYBOOK))
     slug = slugify(slug)
     request_ref = (request_ref or '').strip()
+    conf = wtree.load_conf(f['path'])
     scope = dict(ref=request_ref, account=account or '', workdir=str((Path(f['path']) / (workdir or '.')).resolve()),
-                 isolated=bool(worktree), touches=sorted(set(touches or [])), playbook=[pb.get('id'), pb.get('version')],
+                 isolated=not workdir and bool(worktree or wants_worktree({}, conf)),
+                 touches=sorted(set(touches or [])), playbook=[pb.get('id'), pb.get('version')],
                  land_approval=bool(require_land_approval))
     # 文件状态、功能号、SQLite 登记和开工卡跨多个提交点，必须由跨进程锁包住整个创建过程。
     lock_dir = HOME / 'pitch-locks'
@@ -3590,6 +3592,7 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
 def _pitch_existing(conn, f, bot_id, slug, brief, plan, scope):
     if not (scope['ref'] or (brief or '').strip() or plan):
         return None
+    conf = wtree.load_conf(f['path'])
     for s in rows(conn, 'SELECT * FROM sequences WHERE film_id=? AND IFNULL(bot,?)=? ORDER BY num DESC',
                   f['id'], MAIN_BOT, bot_id):
         key = s['key']
@@ -3604,7 +3607,8 @@ def _pitch_existing(conn, f, bot_id, slug, brief, plan, scope):
         workflow = data.get('playbook') or {}
         current = dict(ref=saved.get('ref', ''), account=data.get('account') or '',
                        workdir=str((Path(f['path']) / (data.get('workdir') or '.')).resolve()),
-                       isolated=bool(feature_worktree(data) or data.get('worktree_mode') == 'on'),
+                       isolated=not data.get('workdir') and data.get('worktree') is not False
+                       and bool(feature_worktree(data) or wants_worktree(data, conf)),
                        touches=sorted(set(claims.get('touches') or [])) if not claims.get('auto') else [],
                        playbook=[workflow.get('id'), workflow.get('version')],
                        land_approval=bool(data.get('require_land_approval')))
