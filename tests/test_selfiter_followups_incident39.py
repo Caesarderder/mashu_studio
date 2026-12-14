@@ -192,15 +192,15 @@ class ReleaseCheckReuseTest(StableRuntimeBase):
         with mock.patch.object(studio, '_probe_gate', side_effect=gate):
             return studio.release_logged(self.conn, actor='executive', entry='cli', sha=sha, restart=False)
 
-    def test_same_sha_resend_after_probe_failure_skips_full_check(self):
+    def test_same_sha_retry_cannot_reuse_sha_only_pass(self):
         with self.assertRaises(studio.MashuError):
             self._release(self.v2, probe_fails=True)
         self.assertEqual(self._checks(), 1)
         res = self._release(self.v2, probe_fails=False)
-        self.assertEqual(self._checks(), 1, '同一个 sha、上次单测通过，只该重跑测速，不该再跑 check.sh')
+        self.assertEqual(self._checks(), 2, '缺少环境指纹，不能按 SHA 沿用上次检查')
         self.assertEqual(self.probes, [self.v2, self.v2], '测速每次都要重跑')
         self.assertEqual(_git(self.home / 'runtime', 'rev-parse', 'HEAD'), self.v2)
-        self.assertTrue(any('沿用' in x for x in res['checks_ran']))
+        self.assertFalse(any('沿用' in x for x in res['checks_ran']))
 
     def test_new_sha_reruns_full_check(self):
         with self.assertRaises(studio.MashuError):
@@ -223,6 +223,7 @@ class ReleaseCheckReuseTest(StableRuntimeBase):
     def test_expired_pass_reruns_full_check(self):
         with self.assertRaises(studio.MashuError):
             self._release(self.v2, probe_fails=True)
+        studio.release_check_remember(self.v2, 1.0)  # 模拟旧版持久化记录
         d = studio._check_pass_read()
         d[self.v2]['ts'] -= 13 * 3600
         studio._check_pass_file().write_text(json.dumps(d))

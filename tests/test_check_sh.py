@@ -22,6 +22,7 @@ class TestCheckSh(unittest.TestCase):
         shutil.copy2(CHECK_SH, self.tmp / '.mashu' / 'check.sh')
         (self.tmp / 'mashu').mkdir()
         shutil.copy2(ROOT / 'mashu' / 'testlock.py', self.tmp / 'mashu' / 'testlock.py')     # check.sh 的锁在这里（#53）
+        shutil.copy2(ROOT / 'mashu' / 'check_result.py', self.tmp / 'mashu' / 'check_result.py')
         self.lock = self.tmp / 'check.lock'
 
     def _env(self, **extra):

@@ -736,9 +736,10 @@ class TestTickSlowAndIncidentWhere(SelfIter1201Base):
         now = time.time()
         now_iso = selfiter.iso(now - 60)
         # 1) release-fail -> where='release'
-        studio.log_event(self.conn, 'release-fail', level='warn', code='check_failed', err='boom')
-        # 2) decide -> where='manual'
+        studio.log_event(self.conn, 'release-fail', level='warn', code='health_failed', err='boom')
+        # 2) 经核实的启动故障进入事故，普通声明不进入
         studio.log_event(self.conn, 'incident-declared', level='warn', text='手工登记事故')
+        studio.log_event(self.conn, 'incident-declared', level='warn', where='tmux-launch', text='启动失败')
         # 3) restart-clicks -> where='restart-clicks'
         for i in range(3):
             self.conn.execute(
@@ -752,7 +753,8 @@ class TestTickSlowAndIncidentWhere(SelfIter1201Base):
         evs = studio.rows(self.conn, 'SELECT detail FROM events WHERE kind="incident" ORDER BY id')
         by_key = {json.loads(e['detail'])['key']: json.loads(e['detail']).get('where') for e in evs}
         self.assertEqual(by_key.get('release-fail'), 'release')
-        self.assertEqual(by_key.get('decide'), 'manual')
+        self.assertEqual(by_key.get('incident:tmux-launch'), 'incident')
+        self.assertNotIn('decide', by_key)
         self.assertEqual(by_key.get('restart-clicks'), 'restart-clicks')
 
 
@@ -1503,7 +1505,7 @@ class TestStateTiming(SelfIter1202Base):
 
     def test_warn_event_carries_value_sha_and_feature_count(self):
         with mock.patch.object(studio, 'SLOW_STATE_SECONDS', 0.05), \
-                mock.patch.object(studio, 'runtime_info', return_value={'sha': 'feedbee'}):
+                mock.patch.object(studio, 'read_runtime_meta', return_value={'sha': 'feedbee'}):
             studio.timed_status_data(self.conn, 'api', fn=self._slow_fn(0.0), conn_factory=studio.db)
             studio.timed_status_data(self.conn, 'api', fn=self._slow_fn(0.2), conn_factory=studio.db)
         ev = studio.one(self.conn, 'SELECT value, detail FROM events WHERE kind="slow-state" AND level="warn" ORDER BY id DESC LIMIT 1')

@@ -850,6 +850,7 @@ class TestLockTest(unittest.TestCase):
         (self.tmp / 'mashu').mkdir()
         shutil.copy2(ROOT / 'tests' / 'test_00_lock.py', self.tmp / 'tests' / 'test_00_lock.py')
         shutil.copy2(ROOT / 'mashu' / 'testlock.py', self.tmp / 'mashu' / 'testlock.py')
+        shutil.copy2(ROOT / 'mashu' / 'check_result.py', self.tmp / 'mashu' / 'check_result.py')
         (self.tmp / 'tests' / 'test_slow.py').write_text(SLOW_TEST)
         self.mark = self.tmp / 'marks.txt'
         self.env = {k: v for k, v in os.environ.items() if k not in ('MASHU_CHECK_LOCKED', 'MASHU_CHECK_LOCK')}

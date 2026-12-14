@@ -331,7 +331,7 @@ class SummarizeTest(unittest.TestCase):
         out = gwapp.summarize_state({'films': [{'id': 'p', 'sequences': [{'key': 'k', 'status': 'weird'}],
                                                 'producer': None, 'reports': 2}]})
         self.assertEqual(out['projects'][0]['state'], 'relay')
-        self.assertEqual(out['projects'][0]['sessions'][0]['state'], 'off')
+        self.assertEqual(out['projects'][0]['sessions'][0]['state'], 'unknown')
         self.assertEqual(out['assistant']['state'], 'rest')
         self.assertEqual(gwapp.summarize_state(None)['projects'], [])
         self.assertEqual(set(out['projects'][0]), {'id', 'title', 'state', 'pending', 'detail', 'detail_since', 'sessions', 'archived'})

@@ -44,7 +44,7 @@ def node(code):
 
 HEAD = {'views': [{'v': 'chat', 'label': '聊天', 'on': True, 'n': 2}, {'v': 'wall', 'label': '会话监控', 'on': False, 'n': 0}],
         'rel': {'cls': 'pend', 'text': '待发布 3', 'busy': False, 'btnText': '重启服务', 'btnTitle': 't',
-                'lines': [['线上', 'c6ea6d4'], ['待发', 'b0e92ba（3 个提交）']]},
+                'progress': [], 'lines': [['线上', 'c6ea6d4'], ['待发', 'b0e92ba（3 个提交）']]},
         'tmux': 'tmux attach -t mashu-studio', 'split': False}
 
 
@@ -132,7 +132,7 @@ class DeviceSideTest(unittest.TestCase):
         need_node(self)
 
     def test_release_summary_states(self):
-        script = 'let restartBusy = false; let state = {};\n' + js_func(APP_JS, 'runtimeResultView') + js_func(APP_JS, 'releaseSummary') + """
+        script = 'let restartBusy = false; let state = {};\n' + js_func(APP_JS, 'runtimeResultView') + js_func(APP_JS, 'releaseProgressView') + js_func(APP_JS, 'releaseSummary') + """
 const base = {sha: 'c6ea6d4aaa', head: 'c6ea6d4aaa', ahead: 0};
 const run = (rt) => { state = {runtime: rt, server: {}}; return releaseSummary(); };
 console.log(JSON.stringify({
