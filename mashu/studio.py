@@ -18924,12 +18924,51 @@ def save_release_log(sha, out):
         return ''
 
 
-def release_fail_detail(sha, out, head):
-    """发布检查失败的说明：先失败项，再完整日志路径，再输出末尾约 40 行；提示词原文之类的长段落不放开头。"""
+BUDGET_LINE = re.compile(r'^全量单测耗时 (\d+(?:\.\d+)?) 秒，超过 (\d+) 秒，未达标\Z', re.M)
+CHECK_REASONS = dict(tests='用例失败', over_budget='耗时超限', killed='进程被终止',
+                     timeout='检查超时', environment='检查环境异常', unknown='未知检查错误')
+
+
+def slow_test_count(out):
+    match = re.search(r'^慢用例（单个超过 [\d.]+ 秒，(\d+) 个）', out, re.M)
+    return int(match[1]) if match else 0
+
+
+def release_failure_kind(out, returncode=None):
+    out = (out or '').strip()
+    if release_failed_ids(out) or re.search(r'^(?:FAILED \(|ERROR 麻薯单测失败)', out, re.M):
+        return 'tests'
+    if returncode is not None and (returncode < 0 or returncode in (137, 143)):
+        return 'killed'
+    if returncode == 124:
+        return 'timeout'
+    if re.search(r'^(?:ERROR\b|ModuleNotFoundError:|ImportError:|PermissionError:|FileNotFoundError:)|command not found', out, re.M):
+        return 'environment'
+    if re.search(r'^OK(?: \([^\n]*\))?\s*$', out, re.M) and (budget := BUDGET_LINE.search(out)):
+        if float(budget[1]) <= float(budget[2]):
+            return 'unknown'
+        return 'over_budget'
+    return 'unknown'
+
+
+def release_fail_detail(sha, out, head, *, category=None):
+    """第一行供通知及事件使用，保留具体断言和日志路径。"""
+    raw = out or ''
+    out = raw.rstrip()
+    kind = category or release_failure_kind(out)
+    reason = CHECK_REASONS[kind]
+    if kind == 'over_budget':
+        budget = BUDGET_LINE.search(out)
+        load = re.search(r'；load ([\d.]+)，', out)
+        reason += f'，全部用例通过，{budget[1]} 秒 > {budget[2]} 秒'
+        if load:
+            reason += f'，负载 {load[1]}'
     fails = release_failures(out)
-    log = save_release_log(sha, out)
-    tail = '\n'.join((out or '').splitlines()[-40:])
-    text = f'{head}\n失败项：' + ('；'.join(fails) if fails else '（没认出失败项，见日志）')
+    log = save_release_log(sha, raw)
+    tail = '\n'.join(out.splitlines()[-30:])
+    text = f'{head}：{reason}'
+    if fails:
+        text += '\n失败项：' + '；'.join(fails)
     if log:
         text += f'\n完整输出：{log}'
     return text + ('\n\n' + tail if tail else ''), fails, log, tail
@@ -19109,9 +19148,12 @@ def _run_release_check(repo, target_sha, cur_sha=None):
                 out = '\n'.join(x for x in (exc.stdout, exc.stderr) if x).strip()
                 what = (f'发布前检查超时（{target_sha[:7]}，拿到测试锁后超过 {timeout_s}s）' if exc.kind == 'run'
                         else f'发布前检查没排上（{target_sha[:7]}，排队等全机测试锁超过 {int(exc.seconds)}s，前面有人在跑全量）')
-                msg, fails, log, tail = release_fail_detail(target_sha, out, what)
+                count = slow_test_count(out)
+                msg, fails, log, tail = release_fail_detail(target_sha, out, what, category='timeout')
                 fail('check_failed', msg, fix='修复耗时或卡住的检查项并提交后再试' if exc.kind == 'run' else '等前面的全量跑完再重试（bin/mashu-dev test 排队时会打印前面是谁）',
-                     exit_code=EXIT_RULE, data={'sha': target_sha, 'check_output': tail, 'failures': fails, 'log_path': log, 'returncode': -1})
+                     exit_code=EXIT_RULE, data={'sha': target_sha, 'check_output': tail, 'failures': fails, 'log_path': log,
+                                                'returncode': -1, 'category': 'timeout', 'slow_count': count,
+                                                'failed_ids': release_failed_ids(out), 'step': exc.kind})
             proc = types.SimpleNamespace(returncode=rc, stdout=c_out, stderr=c_err)
             combined = '\n'.join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x).strip()
             metrics = testlock.check_result.read(metrics_file)
@@ -19122,14 +19164,16 @@ def _run_release_check(repo, target_sha, cur_sha=None):
             else:
                 release_progress.mark('checks', 'unverified')
             if proc.returncode != 0:
-                msg, fails, log, tail = release_fail_detail(target_sha, combined or f'退出码 {proc.returncode}',
-                                                            f'发布前检查未通过（{target_sha[:7]}）')
+                kind = release_failure_kind(combined, rc)
+                msg, fails, log, tail = release_fail_detail(target_sha, combined or f'退出码 {rc}',
+                                                            f'发布前检查未通过（{target_sha[:7]}）', category=kind)
                 flaky = release_flaky_rerun(wt, combined, env, repo=repo, target_sha=target_sha, cur_sha=cur_sha or '')
                 if flaky:
                     msg += '\n' + flaky_text(flaky)
                 fail('check_failed', msg, fix='修复失败项并提交后再运行 mashu release', exit_code=EXIT_RULE,
                      data={'sha': target_sha, 'check_output': tail, 'failures': fails, 'log_path': log,
-                           'returncode': proc.returncode, 'flaky': flaky})
+                           'returncode': rc, 'flaky': flaky, 'category': kind, 'failed_ids': release_failed_ids(combined),
+                           'suite_seconds': metrics.get('suite_seconds'), 'slow_count': slow_test_count(combined)})
         else:
             release_progress.mark('suite', 'not_applicable')
         probe = _timed_release_probe(wt, target_sha, cur_sha)
@@ -20088,7 +20132,8 @@ def record_release_failure(conn, *, sha='', rollback_sha='', source='probe', cod
                            status_seconds=None, limit=None, cold_limit=None,
                            load=None, ncpu=None, phases=None, cache=None, baseline=None, retest=None, verdict=None,
                            lock_wait=None, lock_holder=None, first_tick=None,
-                           failures=None, log_path=None, diag_path=None, flaky=None, auto_retest=None):
+                           failures=None, log_path=None, diag_path=None, flaky=None, auto_retest=None,
+                           category=None, failed_ids=None, slow_count=None, suite_seconds=None, returncode=None):
     """#97 统一失败处理入口：发布前测速（state_probe / release_gate）与上线后自检（release_health）的所有失败与超时分支共用。
     固定落盘诊断文件（若未已有 record）并写一条 level='warn' 的 release-fail 事件，含目标/回滚 sha、各次耗时、阈值、负载、
     Handler.lock 等待时长与持有者、首拍 tick 起止时间与诊断文件路径。"""
@@ -20128,6 +20173,8 @@ def record_release_failure(conn, *, sha='', rollback_sha='', source='probe', cod
         cache=cache or None, cache_hit=cache_hit, cache_miss=cache_miss,       # #243：各缓存命中/未命中（commits、repos、commit_index）及合计
         baseline=baseline, retest=retest, verdict=verdict or None,
         lock_wait=lock_wait, lock_holder=lock_holder, first_tick=first_tick,
+        category=category, failed_ids=failed_ids or None, slow_count=slow_count,
+        suite_seconds=suite_seconds, returncode=returncode,
         failures=failures or None, log=log_path or None, flaky=flaky or None, auto_retest=auto_retest or None,
     )
     if not diag_path:
@@ -20355,11 +20402,19 @@ def _release_logged(conn, **kw):
                 status_seconds=d.get('status_seconds'), limit=d.get('limit'),
                 load=d.get('load'), ncpu=d.get('ncpu'), phases=d.get('phases'), cache=d.get('cache'),
                 baseline=d.get('baseline'), retest=d.get('retest'), verdict=d.get('verdict'),
+                category=d.get('category'), failed_ids=d.get('failed_ids'), slow_count=d.get('slow_count'),
+                suite_seconds=d.get('suite_seconds'), returncode=d.get('returncode'),
                 failures=d.get('failures'), log_path=d.get('log_path'),
                 flaky=d.get('flaky'), auto_retest=d.get('auto_retest'),
             )
             fails = d.get('failures') or []
-            why = ('失败项：' + '；'.join(fails)) if fails else str(exc.message).splitlines()[0][:200]
+            why = str(exc.message).splitlines()[0][:200]
+            if fails:
+                why += '，失败项：' + '；'.join(fails)
+            if d.get('category') == 'unknown' and d.get('check_output'):
+                tail = acct.redact(d['check_output'])
+                tail = re.sub(r'(?i)https?://\S+|(?:authorization|token|password|api[_-]?key)\s*[:=].*', '[已隐藏]', tail)
+                why += '\n' + tail[-3000:]
             if d.get('flaky'):
                 why += '\n' + flaky_text(d['flaky'])
             _record_runtime_result(dict(status='failed', kind='release', sha=target, online_sha=online_full,
