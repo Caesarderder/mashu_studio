@@ -18302,7 +18302,8 @@ def _run_release_check(repo, target_sha, cur_sha=None):
         combined, skipped, metrics = '', not check_sh.is_file(), {}
         if not skipped:
             env = {k: v for k, v in os.environ.items()
-                   if k not in _PROBE_ENV_DROP + ('MASHU_TMUX', 'MASHU_TMUX_SOCKET')}
+                   if k not in _PROBE_ENV_DROP + ('MASHU_TMUX', 'MASHU_TMUX_SOCKET',
+                                                  'MASHU_AGY_HOOKS', 'MASHU_GEMINI_HOME')}
             env['MASHU_STATE_PROBE'] = 'skip'   # 测速由下面的门禁用真实数据跑，check.sh 里不重复
             metrics_file = wt.parent / 'suite-metrics.json'
             env['MASHU_CHECK_METRICS_FILE'] = str(metrics_file)
