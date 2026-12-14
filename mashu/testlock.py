@@ -21,7 +21,15 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
+from pathlib import Path
+
+try:
+    from . import check_result
+except ImportError:
+    import check_result
 
 DEFAULT_LOCK = '/tmp/mashu-check.lock'
 _HELD = []          # 拿到锁的 fd 留在进程里直到退出
@@ -328,7 +336,16 @@ def default_jobs():
     return min(4, max(1, (os.cpu_count() or 2) // 2))
 
 
-def suite(start='tests', jobs=None, say=_say, budget=SUITE_BUDGET):
+def _suite_env():
+    env = {k: v for k, v in os.environ.items() if k not in check_result.SUITE_DROP}
+    if env.get('PYTHONPYCACHEPREFIX'):
+        env.pop('PYTHONDONTWRITEBYTECODE', None)
+    else:
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
+    return dict(env, MASHU_CHECK_LOCKED='1', MASHU_NO_BG_REFRESH='1')
+
+
+def suite(start='tests', jobs=None, say=_say, budget=SUITE_BUDGET, *, pass_fds=()):
     """全量并行跑 start 目录下的单测。返回退出码；打印总数、失败全文、总耗时（超 budget 警告）和超过 SLOW_TEST 秒的用例。"""
     import concurrent.futures
     import re
@@ -339,8 +356,9 @@ def suite(start='tests', jobs=None, say=_say, budget=SUITE_BUDGET):
     except ValueError:
         say(f'ERROR 非法 MASHU_TEST_JOBS={os.environ.get("MASHU_TEST_JOBS")!r}')
         return 2
-    env = dict(os.environ, MASHU_CHECK_LOCKED='1', MASHU_NO_BG_REFRESH='1')
-    p = subprocess.run([sys.executable, '-c', _LIST_SRC, start], capture_output=True, text=True, env=env)
+    env = _suite_env()
+    p = subprocess.run([sys.executable, '-c', _LIST_SRC, start], capture_output=True, text=True, env=env,
+                       pass_fds=pass_fds)
     try:
         ids = json.loads(p.stdout.strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -360,11 +378,12 @@ def suite(start='tests', jobs=None, say=_say, budget=SUITE_BUDGET):
         est, name, tids = u
         a = time.time()
         r = subprocess.run(['nice', '-n', '10', sys.executable, '-c', _RUN_SRC, start, *tids],
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env, cwd=os.path.dirname(start))
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+                           cwd=os.path.dirname(start), pass_fds=pass_fds)
         return name, r.returncode, r.stdout or '', time.time() - a
 
     results = []
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(units))) as ex:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(jobs, len(units)))) as ex:
         for fut in concurrent.futures.as_completed([ex.submit(run_unit, u) for u in units]):
             results.append(fut.result())
     total, failed, seen, slow = 0, [], {}, []
@@ -407,11 +426,110 @@ def suite(start='tests', jobs=None, say=_say, budget=SUITE_BUDGET):
     return 0
 
 
+def _suite_metrics(record, requested, shared=False):
+    mark = os.environ.get('MASHU_CHECK_METRICS_FILE')
+    if mark:
+        check_result.write(mark, dict(
+            attempt=record.get('attempt'), key=record.get('key'), shared=shared,
+            queue_seconds=round(max(0, min(record['started'], time.time()) - requested), 3),
+            wall_seconds=round(time.time() - max(requested, record['started']), 3),
+            reported_at=time.time(),
+            suite_seconds=record['suite_seconds'], status=record['status'],
+        ))
+
+
+def run_suite(start='tests', *, serial=False, strict=False):
+    requested = time.time()
+    try:
+        entered = float(os.environ.get('MASHU_CHECK_REQUESTED_AT') or requested)
+    except ValueError:
+        entered = requested
+    if not requested - 3600 <= entered <= requested:
+        entered = requested
+    fingerprint = check_result.identity(start, serial)
+
+    def finish(record, shared=False):
+        _suite_metrics(record, requested, shared)
+        return record['rc'] or int(strict and record['status'] == 'over_budget')
+
+    def perform(group=None):
+        # acquire() 标记开始，旧版发布检查也可以读取。
+        inherited = os.environ.get('MASHU_CHECK_LOCKED') == '1'
+        fd = acquire('全量单测 ' + os.getcwd())
+        started = time.time()
+        if group:
+            group.update(started=started, state='running')
+        pass_fds = tuple(f for f in (fd, group.lease.fileno() if group else None) if f is not None)
+        output = []
+
+        def say(line):
+            output.append(line)
+            _say(line)
+
+        try:
+            with tempfile.TemporaryDirectory(prefix='mashu-check-gemini.') as temp:
+                defaults = {'MASHU_AGY_HOOKS': f'{temp}/hooks.json',
+                            'MASHU_GEMINI_HOME': f'{temp}/antigravity-cli',
+                            'PYTHONPYCACHEPREFIX': f'{temp}/bytecode'}
+                original = {k: os.environ.get(k) for k in defaults
+                            if k == 'PYTHONPYCACHEPREFIX' or not os.environ.get(k)}
+                os.environ.update({k: defaults[k] for k in original})
+                try:
+                    if serial:
+                        env = _suite_env()
+                        run = subprocess.run(['nice', '-n', '10', sys.executable, '-m', 'unittest',
+                                              'discover', '-s', start], env=env, text=True,
+                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, pass_fds=pass_fds)
+                        rc = run.returncode
+                        say(run.stdout)
+                    else:
+                        rc = suite(start, say=say, pass_fds=pass_fds)
+                finally:
+                    for key, value in original.items():
+                        if value is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = value
+        finally:
+            if not inherited:
+                os.environ.pop('MASHU_CHECK_LOCKED', None)
+        seconds = round(time.time() - started, 3)
+        status = 'failed' if rc else 'over_budget' if seconds > SUITE_BUDGET else 'passed'
+        if status == 'over_budget':
+            say(f'全量单测耗时 {seconds:.3f} 秒，超过 {SUITE_BUDGET} 秒，未达标')
+        record = dict(rc=rc, status=status, started=started, suite_seconds=seconds, finished=time.time())
+        if group:
+            # 等锁或执行期间工作区、解释器或环境有变化时，已登记的调用方各自重跑。
+            state = 'finished' if check_result.identity(start, serial) == fingerprint else 'invalidated'
+            group.update(**record, state=state, output=output if state == 'finished' else [])
+            return finish(dict(check_result.read(group.path), **record))
+        attempt = uuid.uuid4().hex
+        return finish(dict(record, attempt=attempt))
+
+    if not fingerprint:
+        return perform()
+    with check_result.Group(lock_path(), fingerprint) as group:
+        if group.claim(entered):
+            return perform(group)
+        _say('同一提交和检查环境已有全量，等待共享结果')
+        registration = _enqueue(lock_path())
+        try:
+            result = group.result(_mark_started)
+        finally:
+            _dequeue(registration)
+        if result and check_result.identity(start, serial) == fingerprint:
+            for line in result['output']:
+                _say(line)
+            return finish(result, shared=True)
+    _say('原检查已退出或环境有变化，重新登记全量')
+    return run_suite(start, serial=serial, strict=strict)
+
+
 if __name__ == '__main__':
     argv = sys.argv[1:]
     if argv[:1] == ['--suite']:
-        acquire('全量单测 ' + os.getcwd())
-        sys.exit(suite(*(argv[1:2] or ['tests'])))
+        sys.exit(run_suite(*(argv[1:2] or ['tests']), serial='--serial' in argv[2:],
+                           strict='--strict-budget' in argv[2:]))
     if argv[:1] == ['--']:
         argv = argv[1:]
     if not argv:

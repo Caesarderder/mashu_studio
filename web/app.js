@@ -2444,7 +2444,28 @@ function releaseSummary() {
   if (res && !busy) lines.push(['上次', res.text]);           // 进行中时 runtimeResultView 报的就是进行中那件事，不重复
   if (rt && rt.quarantined_head) lines.push(['注意', '仓库最新提交上次自检失败已隔离，需修复后提交新版本']);
   if (rt && rt.dirty) lines.push(['工作区', '有未提交改动（不影响线上快照）']);
-  return { cls, text, lines, busy, stale, btnText, btnTitle };
+  const progress = (rt?.release_progress || []).map(releaseProgressView);
+  if (!cls && progress.length) {
+    cls = progress.some(p => p.problem) ? 'bad' : 'recent';
+    text = '发布进度';
+  }
+  return { cls, text, lines, busy, stale, btnText, btnTitle, progress };
+}
+function releaseProgressView(item) {
+  const names = { lock: '重任务排队', load: '负载', queue: '测试排队', suite: '全量单测', checks: '其他检查',
+    probe: '状态测速', device: '设备', gateway: '网关', push: '推送', total: '本次操作' };
+  const states = { waiting: '等待中', running: '进行中', verifying: '自检中', completed: '已完成',
+    unverified: '未验证', not_applicable: '不适用', over_budget: '超时限', failed: '失败',
+    deferred: '已推迟', cancelled: '已中断', rollback: '已回滚' };
+  const events = item.events || {};
+  const rows = Object.entries(names).flatMap(([key, title]) => {
+    const event = events[key];
+    if (!event) return [];
+    const duration = Number.isFinite(event.seconds) ? ` · ${event.seconds.toFixed(1)} 秒` : '';
+    return [[title, `${states[event.status] || '未验证'}${duration}${event.reason ? ` · ${event.reason}` : ''}`]];
+  });
+  return { title: `${item.feature} · ${String(item.sha || '').slice(0, 7)}`, rows,
+    problem: Object.values(events).some(e => ['failed', 'over_budget', 'rollback', 'cancelled'].includes(e.status)) };
 }
 function relCapHtml(rel) {
   if (!rel.cls) return '';
@@ -2452,6 +2473,7 @@ function relCapHtml(rel) {
 }
 function relPopHtml(rel) {
   return `<div class="rp-hd">版本与发布</div><dl class="rp-dl">${rel.lines.map((l) => `<dt>${esc(l[0])}</dt><dd>${esc(l[1])}</dd>`).join('') || '<dt>线上</dt><dd>未知</dd>'}</dl>
+    ${rel.progress.map((item, i) => `<details class="rp-attempt" ${i === 0 ? 'open' : ''}><summary>${esc(item.title)}</summary><dl class="rp-dl">${item.rows.map(([label, value]) => `<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`).join('')}</dl></details>`).join('')}
     <p class="rp-note">换版本由主脑执行 mashu-dev release；「重启服务」只重启不换版本。</p>
     <div class="rp-acts"><button class="btn restart-btn${rel.busy ? ' busy' : ''}" data-restart ${rel.busy ? 'disabled' : ''} title="${esc(rel.btnTitle)}">${icon('restart', 14)}<span>${esc(rel.btnText)}</span></button></div>`;
 }

@@ -645,6 +645,10 @@ border-radius:11px;box-shadow:0 8px 28px rgba(0,0,0,.13);font-size:13px;color:va
 .gw-rel{position:fixed;top:40px;right:12px;width:min(340px,calc(100vw - 16px));padding:12px 14px}
 .gw-rel .rp-hd{font-weight:650;margin-bottom:8px}
 .gw-rel .rp-dl{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;margin:0;font-size:12.5px}
+.gw-rel{max-height:min(75vh,620px);overflow-y:auto}
+.gw-rel .rp-attempt{margin-top:10px;border-top:1px solid var(--line);padding-top:8px}
+.gw-rel .rp-attempt summary{cursor:pointer;overflow-wrap:anywhere;font-weight:600}
+.gw-rel .rp-attempt dl{margin-top:6px}
 .gw-rel dt{color:var(--mute);white-space:nowrap}.gw-rel dd{margin:0;min-width:0;overflow-wrap:anywhere}
 .gw-rel .rp-note{margin:8px 0;color:var(--mute);font-size:11.5px}.gw-rel .rp-acts{display:flex;justify-content:flex-end}
 .shell{flex:1;display:flex;min-height:0}
@@ -1757,7 +1761,7 @@ function initFoot() {
 // 设备页内嵌时自己的顶栏整条隐藏：它的页签、发布摘要、终端命令、布局状态经同一条 postMessage 通道报上来（mashu:head），
 // 这里画进胶囊和头像菜单；点菜单回 {type:'mashu:cmd', cmd} 给那台设备的 iframe，执行仍在设备页里（发布 / 重启接口不变）。
 let HEAD = {};            // 设备名 → 内嵌页最近一次报的顶栏摘要
-const REL_CLS = ['pend', 'busy', 'bad'];
+const REL_CLS = ['pend', 'busy', 'bad', 'recent'];
 const clip = (x, n) => typeof x === 'string' ? x.slice(0, n) : '';
 function cleanHead(h) {
   if (!h || typeof h !== 'object') return null;
@@ -1767,7 +1771,11 @@ function cleanHead(h) {
   const r = h.rel && typeof h.rel === 'object' ? h.rel : {};
   const rel = {cls: REL_CLS.includes(r.cls) ? r.cls : '', text: clip(r.text, 30), busy: r.busy === true, btnText: clip(r.btnText, 20) || '重启服务',
     btnTitle: clip(r.btnTitle, 400), lines: (Array.isArray(r.lines) ? r.lines : []).slice(0, 10)
-      .filter(l => Array.isArray(l) && typeof l[0] === 'string' && typeof l[1] === 'string').map(l => [l[0].slice(0, 12), l[1].slice(0, 240)])};
+      .filter(l => Array.isArray(l) && typeof l[0] === 'string' && typeof l[1] === 'string').map(l => [l[0].slice(0, 12), l[1].slice(0, 240)]),
+    progress: (Array.isArray(r.progress) ? r.progress : []).slice(0, 12).filter(p => p && typeof p.title === 'string')
+      .map(p => ({title: clip(p.title, 100), rows: (Array.isArray(p.rows) ? p.rows : []).slice(0, 10)
+        .filter(l => Array.isArray(l) && typeof l[0] === 'string' && typeof l[1] === 'string')
+        .map(l => [clip(l[0], 12), clip(l[1], 260)])}))};
   return {views, rel, ...(h.previewTabs === true ? {previewTabs:true} : {}), ...(h.workbench === true ? {workbench:true} : {}),
     tmux: /^tmux attach -t [\w.:-]{1,60}$/.test(h.tmux || '') ? h.tmux : '', split: h.split === true};
 }
@@ -1818,6 +1826,7 @@ function relPopHtml(h) {
   const r = (h && h.rel) || {lines: [], busy: false, btnText: '重启服务', btnTitle: ''};
   return `<div class="rp-hd">版本与发布 · ${esc((SEL && devName(DEVS.find(x => x.name === SEL.dev) || {name: SEL.dev})) || '')}</div>
     <dl class="rp-dl">${r.lines.map(l => `<dt>${esc(l[0])}</dt><dd>${esc(l[1])}</dd>`).join('') || '<dt>线上</dt><dd>设备页还没报上来</dd>'}</dl>
+    ${(r.progress || []).map((item, i) => `<details class="rp-attempt" ${i === 0 ? 'open' : ''}><summary>${esc(item.title)}</summary><dl class="rp-dl">${item.rows.map(([label, value]) => `<dt>${esc(label)}</dt><dd>${esc(value)}</dd>`).join('')}</dl></details>`).join('')}
     <p class="rp-note">换版本由主脑执行 mashu-dev release；「重启服务」只重启不换版本。</p>
     <div class="rp-acts"><button class="sm" data-gcmd="restart" ${r.busy || !h ? 'disabled' : ''} title="${esc(r.btnTitle)}">${esc(r.btnText)}</button></div>`;
 }

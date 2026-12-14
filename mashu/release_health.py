@@ -371,6 +371,25 @@ def notify(cfg, result):
 def run(cfg, fetch=fetch_state, sleep=time.sleep, clock=time.time, do_rollback=rollback, do_notify=notify):
     guard(cfg)
     result = check(cfg, fetch=fetch, sleep=sleep, clock=clock)
+    attempt = cfg.get('release_attempt')
+    if not attempt:
+        return _apply_result(cfg, result, fetch, sleep, clock, do_rollback, do_notify)
+    # Launched with -c from the project root, independent of the new runtime snapshot.
+    from mashu import check_result, release_progress
+    with check_result.locked(Path(cfg['home']) / '.release.lock'):
+        meta = _read_meta(cfg)
+        if meta.get('sha') != cfg['new_sha'] or meta.get('release_attempt') != attempt:
+            return dict(result, stale=True)
+        result = _apply_result(cfg, result, fetch, sleep, clock, do_rollback, None)
+        status = 'completed' if result['ok'] else 'rollback' if result.get('rolled_back') else 'failed'
+        release_progress.receipt(cfg['home'], cfg['new_sha'], 'device', status, attempt=attempt,
+                                 reason=None if result['ok'] else f'{result.get("step") or "设备自检"}未通过',
+                                 seconds=clock() - cfg['switched_at'])
+    do_notify(cfg, result)
+    return result
+
+
+def _apply_result(cfg, result, fetch, sleep, clock, do_rollback, do_notify):
     if result['ok']:
         mark_healthy(cfg, result)
     else:
@@ -392,7 +411,8 @@ def run(cfg, fetch=fetch_state, sleep=time.sleep, clock=time.time, do_rollback=r
                         sleep(1)
         else:
             _mark_health_failed(cfg, result.get('reason') or '')
-    do_notify(cfg, result)
+    if do_notify:
+        do_notify(cfg, result)
     return result
 
 

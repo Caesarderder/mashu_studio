@@ -50,6 +50,8 @@ related:
 - 禁止 `git stash`、`git checkout .`、`git restore .`、`git reset --hard`、`git clean -f`、`git add -A`、`git add .`、`git commit -a`（会被拦截）。
 - 提交只加自己改过的文件：`git add <文件…> && git commit -m "[<项目>#<编号>] 说明"`。
 
+批量转码、缩略图和媒体验证走 `bin/mashu-dev heavy`。发布和媒体作业共用槽位，批处理每处理一个文件让出一次。用 `bin/mashu-dev heavy status` 查看等候与执行状态。
+
 ## 完成与交接
 
 1. `mashu feature set <阶段号> 已完成`（直接做的功能阶段号是 1）
