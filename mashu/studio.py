@@ -50,6 +50,7 @@ import platforms as plat  # noqa: E402   Codex / OpenCode 的纯函数部分
 import live_parsers as lp  # noqa: E402   Gemini / Codex / OpenCode 实时会话解析（#8）
 import accounts as acct  # noqa: E402   账号池：Codex / Gemini 多账号（#4）
 import docs_governance as docs  # noqa: E402
+import session_recovery as recovery  # noqa: E402
 import devpush  # noqa: E402
 import skill_sync as skills_dist  # noqa: E402
 import worktrees as wtree  # noqa: E402   执行者按功能开的 git worktree（#23）
@@ -417,6 +418,7 @@ def db():
                  "ELSE 'fyi' END WHERE msg_type IS NULL OR msg_type=''")
     conn.executescript(EVENTS_SCHEMA)
     conn.executescript(UI_EVENTS_SCHEMA)
+    conn.executescript(recovery.SCHEMA)
     conn.commit()
     return conn
 
@@ -3711,7 +3713,7 @@ def camera_title(conn, cam):
     return f'{cam["name"]} · {title} #{seq_num(cam["seq_key"]) or cam["seq_key"]} · {cam["crew_role"] or "执行者"}'
 
 
-def create_camera(conn, role, film_id, key, prompt, resume_sid=None, last_from=None, name=None, quiet=False, bot=None):
+def create_camera(conn, role, film_id, key, prompt, resume_sid=None, last_from=None, name=None, quiet=False, bot=None, *, commit=True):
     """新建机位（排队）；由调度器 tick 按棚位启动。执行者默认沿用这个功能上一个执行者的名字（restart 才换人）。"""
     f = film(conn, film_id) if film_id else None
     crew_role, stage_no = None, None
@@ -3732,12 +3734,13 @@ def create_camera(conn, role, film_id, key, prompt, resume_sid=None, last_from=N
                        'claude_sid, last_from, updated, bot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (role, film_id, key, name, crew_role, stage_no, 'queued', prompt, resume_sid, resume_sid, last_from,
                         time.time(), bot if role == 'producer' else None))
-    conn.commit()
+    if commit:
+        conn.commit()
     cam = camera(conn, cur.lastrowid)
     if role == 'crew' and not quiet:
         post(conn, 'system', f'{film_id}/{key}', 'handover',
              f'{stage_def(data, stage_no)["name"]} · 「{name}」以{crew_role}身份排队' if not resume_sid else f'「{name}」排队（恢复上次会话）',
-             camera=cam)
+             camera=cam, commit=commit)
     return cam
 
 
@@ -4125,7 +4128,7 @@ def relaunch(conn, c, forced=False):
         prompt = producer_prompt(f, f'[系统] 你是{"子脑" if cam_bot(c) == MAIN_BOT else "这个 bot"}换上的新会话。{tip}', bot_of_cam(conn, c))
     else:
         prompt = continue_prompt(f, c['seq_key'], f'[系统] {tip}')
-    new = create_camera(conn, c['role'], c['film_id'], c['seq_key'], prompt, name=c['name'], quiet=True, bot=cam_bot(c))
+    new = create_camera(conn, c['role'], c['film_id'], c['seq_key'], prompt, last_from='handoff', name=c['name'], quiet=True, bot=cam_bot(c))
     post(conn, 'system', channel_of(c), 'handover',
          f'—— 上下文交接{"（强制）" if forced else ""}：「{c["name"]}」换新会话接着做，交接见 {p} ——', camera=new)
     if c['pane'] and c['pane'] in alive_panes():
@@ -10570,27 +10573,6 @@ def health_guard(conn):
             health_alert(conn, f'{title}：{stalled / 60:.0f} 分钟没有任何进展，可能卡住了（如果它在跑渲染这类长命令可以忽略；网页会话监控里能看它的屏幕）')
 
 
-def auto_resume_lost(conn, cams):
-    """忙碌中意外掉线的子脑 / 执行者：自动带“接着做”的消息恢复（执行者优先 --resume 原会话），并提醒用户。"""
-    names = []
-    for c in cams:
-        if c['role'] == 'crew':
-            if crash_looping(conn, 'crew', c['film_id'], c['seq_key']):
-                continue
-            target = f'crew:{c["film_id"]}/{c["seq_key"]}'
-        elif c['role'] == 'producer':
-            if crash_looping(conn, 'producer', c['film_id'], bot=cam_bot(c)):
-                continue
-            target = target_of(c)
-        else:
-            continue
-        post(conn, 'system', channel_of(c), 'notice', '你的会话刚才意外退出（多半是网络或 API 中断），已自动恢复。'
-             '先看一眼刚才做到哪，再从断点接着做；不用回复这条。', target=target)
-        names.append(camera_title(conn, c))
-    if names:
-        health_alert(conn, f'{len(names)} 个会话正在干活时意外掉线（多半是网络或 API 中断），已自动恢复：' + '；'.join(names))
-
-
 def watch_stages(conn):
     """观察状态文件：阶段刚完成 / 功能完成 → 生成通报类上报（首次见到只记录）。"""
     for f in films(conn):
@@ -11809,9 +11791,13 @@ def tmux_place_pane(conn, c, win, wname, args, cmd):
 
 def _launch_guard(conn, c):
     """单个会话启动失败不拖垮整个 tick：记下来，下一拍还在排队就再试。"""
+    if not recovery.launch_allowed(conn, c):
+        return None
     try:
         launch(conn, c['id'])
     except Exception as exc:
+        if c['last_from'] == 'health-recovery':
+            end_camera(conn, c['id'], 'recovery-launch-failed')
         note_launch_failure(conn, c, exc)
         return None
     if _LAUNCH_FAIL['sig']:
@@ -12109,30 +12095,25 @@ def _tick(conn, steps=None):
             return
         log_event(conn, 'tick-accept-mass-exit', level='warn', value=len(gone_now), total=len(live_now))
     _MASS_GONE_SKIPS[0] = 0
-    lost_busy = []
-    for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("running","idle")'):
-        if c['pane'] in alive:
-            continue
+    mass_missing = len(gone_now) >= 2 and not any(c["pane"] in alive for c in live_now)
+    for c in gone_now:
         if c['wrap_reason']:
             handle_wrap(conn, c)
             if camera(conn, c['id'])['state'] != 'ended':
                 end_camera(conn, c['id'], 'exited')
             continue
+        if c['role'] in ('crew', 'producer'):
+            recovery.record_exit(conn, c, launch_exit_code(c['id']), mass_missing=mass_missing)
         end_camera(conn, c['id'], 'exited')
-        if c['role'] != 'assistant':
-            notice(conn, channel_of(c), f'「{c["name"]}」的会话退出了；给它发消息会自动恢复')
-            event(conn, c['film_id'], c['seq_key'], f'warn|「{c["name"]}」的会话意外退出，发消息会自动恢复')
-            if c['last_active'] > c['last_stop']:
-                lost_busy.append(c)
-    if lost_busy:
-        auto_resume_lost(conn, lost_busy)
     if steps is not None:
         steps['reap_lost'] = time.time() - s_cam
+    _run('session_recovery', recovery.tick, conn)
     _run('ensure_assistant', ensure_assistant, conn)
     _run('auto_confirm', auto_confirm_dialogs, conn)
     _run('terminal_prompts', terminal_prompt_tick, conn, alive)     # #36：终端选择框 → 网页卡片
     _run('resume_prompts', resume_prompts, conn)
     _run('health_guard', health_guard, conn)
+    _run('platform_upgrade', platform_upgrade_tick, conn)
     _run('watch_stages', watch_stages, conn)
     _run('context_guard', context_guard, conn)
     _run('reconcile_agy_stops', reconcile_agy_stops, conn, alive)
@@ -13048,9 +13029,14 @@ def cli_version(prov):
         v = _cli_version_probe(exe)
         _PLAT_CACHE[key] = (time.time(), v)
         return v
+    _refresh_cli_version(prov, exe, key)
+    return hit[1]
+
+
+def _refresh_cli_version(prov, exe, key):
     with _PLAT_LOCK:
         if key in _PLAT_REFRESHING:
-            return hit[1]
+            return
         _PLAT_REFRESHING.add(key)
 
     def _refresh():
@@ -13061,7 +13047,6 @@ def cli_version(prov):
                 _PLAT_REFRESHING.discard(key)
 
     threading.Thread(target=_refresh, name=f'cli-version-{prov}', daemon=True).start()
-    return hit[1]
 
 
 def platform_status(prov):
@@ -13072,15 +13057,66 @@ def platform_status(prov):
     if prov in ('claude', 'gemini'):
         return dict(ok=True, reason='', version=None)
     ver = cli_version(prov)
+    return _managed_platform_status(prov, ver)
+
+
+def _managed_platform_status(prov, ver):
     if not ver:
-        return dict(ok=False, reason=f'没装 {PROV_LABEL[prov]} CLI（找不到 {cfg(PROV_EXE[prov])}）', version=None)
+        return dict(ok=False, code='probe_unavailable',
+                    reason=f'未能读取 {PROV_LABEL[prov]} CLI 版本，请检查安装或稍后再试', version=None)
     allowed = tuple(VERIFIED_VERSIONS.get(prov, ())) + tuple((cfg('platform_versions') or {}).get(prov) or ())
     if not any(ver == a or ver.startswith(a + '.') for a in allowed):
-        return dict(ok=False, reason=f'{PROV_LABEL[prov]} {ver} 没做过安全拦截实测（已验证：{" / ".join(allowed)}.x），'
-                                     '不能当麻薯的会话用；实测后在 studio.json 的 platform_versions 里加上', version=ver)
+        return dict(ok=False, code='unverified_version',
+                    reason=f'{PROV_LABEL[prov]} {ver} 没做过安全拦截实测（已验证：{" / ".join(allowed)}.x），'
+                           '不能当麻薯的会话用；实测后在 studio.json 的 platform_versions 里加上', version=ver)
     if prov == 'opencode' and not (CODE / 'integrations' / 'opencode' / 'mashu.js').exists():
-        return dict(ok=False, reason='缺少麻薯的 OpenCode 插件 integrations/opencode/mashu.js', version=ver)
+        return dict(ok=False, code='missing_integration',
+                    reason='缺少麻薯的 OpenCode 插件 integrations/opencode/mashu.js', version=ver)
     return dict(ok=True, reason='', version=ver)
+
+
+_PLATFORM_UPGRADE_TICK = [0.0]
+
+
+def platform_upgrade_tick(conn, now=None):
+    """主动巡检受管 CLI。冷启动也使用后台探测，通知和去重标记在同一事务提交。"""
+    if os.environ.get('MASHU_NO_BG_REFRESH'):
+        return
+    now = time.time() if now is None else now
+    if now - _PLATFORM_UPGRADE_TICK[0] < 20:
+        return
+    _PLATFORM_UPGRADE_TICK[0] = now
+    device = hashlib.sha256(os.uname().nodename.encode()).hexdigest()[:16]
+    for prov in VERIFIED_VERSIONS:
+        exe = cfg(PROV_EXE[prov])
+        key = ('ver', exe)
+        hit = _PLAT_CACHE.get(key)
+        if hit is None or now - hit[0] >= 600:
+            _refresh_cli_version(prov, exe, key)
+            continue
+        status = _managed_platform_status(prov, hit[1])
+        version = status['version']
+        active_key = f'platform-upgrade-active:{device}:{prov}'
+        if status['ok']:
+            previous = meta_get(conn, active_key)
+            if previous:
+                conn.execute('DELETE FROM meta WHERE k=?', (active_key,))
+                log_event(conn, 'platform-upgrade-recovered', provider=prov, version=version, previous=previous)
+                conn.commit()
+            continue
+        if status['code'] != 'unverified_version' or meta_get(conn, active_key) == version:
+            continue
+        once = f'platform-upgrade-notified:{device}:{prov}:{version}'
+        with conn:
+            meta_set(conn, active_key, version, commit=False)
+            inserted = conn.execute('INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)', (once, str(now))).rowcount
+            if inserted:
+                text = (f'{status["reason"]}。当前状态为待实测，建议先运行 `mashu platforms --check` 自检，'
+                        '再按平台说明做真实会话拦截实测。恢复已验证版本后可用。')
+                post(conn, 'assistant', 'assistant', 'reply', '⚠️ ' + text, commit=False)
+        if inserted:
+            mac_notify('麻薯 · CLI 版本待验证', text)
+            log_event(conn, 'platform-upgrade-blocked', level='warn', provider=prov, version=version)
 
 
 def codex_model_info():
@@ -19762,6 +19798,8 @@ def cmd_cut(args):
     f, s = resolve_ref(conn, args.ref)
     cam = active_crew(conn, f['id'], s['key'])
     if not cam:
+        cam = recovery.pending_crew(conn, f['id'], s['key'])
+    if not cam:
         out_ok(dict(stopped=False, film=f['id'], key=s['key']), '这功能没有在拍的执行者', as_json=getattr(args, 'json', False))
         return
     who_c = caller(conn)
@@ -19782,6 +19820,7 @@ def cmd_cut(args):
                             cfm_cmd, changes=[f'停止执行者「{cam["name"]}」（当前存在生效中的 {ap["gate"]} 批准）'])
     if not seq_done(seq_state(f, s['key'])) and not wrote_handoff(cam):
         auto_handoff(conn, cam, f'执行者被停止前没写 handoff.md；停止原因：{why}')   # 功能没做完就停：留一份最小交接，下一个人不用从 diff 猜
+    recovery.cancel(conn, cam['id'])
     end_camera(conn, cam['id'], 'cut', why)
     who = actor_label(who_c)
     notice(conn, f'{f["id"]}/{s["key"]}', f'{who}停止「{cam["name"]}」：{why}')

@@ -188,7 +188,8 @@ def usage_events(tool, args):
     if tool != 'Bash':
         return []
     command = args.get('command') or args.get('cmd') or ''
-    if not isinstance(command, str) or not re.search(r'docs[/.]|caesar_docs\.py|check\.sh', command):
+    if not isinstance(command, str) or not re.search(
+            r'\.md|caesar[-_]docs|check\.sh|verify|validate|\bcheck\b', command):
         return []
     events = []
     for line in command.splitlines():
@@ -203,22 +204,63 @@ def usage_events(tool, args):
                 continue
             if not words:
                 continue
-            if any(Path(word).name == 'caesar_docs.py' and words[index + 1:index + 2] == ['validate']
-                   for index, word in enumerate(words)):
-                events.append(('validate', ''))
             command_name = Path(words[0].lstrip('(')).name
             if command_name in ('cat', 'head', 'tail', 'sed', 'nl', 'less', 'bat', 'rg'):
                 mode = 'write' if command_name == 'sed' and any(word.startswith('-i') for word in words[1:]) else 'read'
                 events.extend((mode, word) for word in words[1:] if word.endswith('.md'))
+    if validation_candidate(command):
+        events.append(('validation_attempt', ''))
     return events
+
+
+_VALIDATE_DIRECT = re.compile(
+    r'(?:^|[&;|\n])\s*(?:[\w./-]*/)?(?:python(?:3(?:\.\d+)?)?\s+(?:-u\s+)?)?'
+    r'(?:[\w./-]*/)?caesar[-_]docs(?:\.py)?\s+validate(?:\s|$)')
+_VERIFY_WRAPPER = re.compile(
+    r'(?:^|[&;|\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*'
+    r'(?:(?:(?:bash|sh|zsh)\s+)?(?:[\w./-]*/)?check\.sh\b|'
+    r'(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?(?:verify|check|validate)(?=[:\s]|$)|'
+    r'(?:make|just|task)\s+(?:verify|check|validate)(?=[:\s]|$))')
+_VALIDATED = re.compile(r'^knowledge map valid: \d+ managed nodes; \d+ legacy documents \(content not validated\)$', re.M)
+_FAILED = re.compile(r'^ERROR knowledge-map validation failed:|^caesar_docs: |^docs validation failed\b|^knowledge map invalid\b', re.I | re.M)
+_SKIPPED = re.compile(r'^(?:docs validation skipped\b|skipping (?:caesar-docs|docs validation)\b|跳过文档校验)', re.I | re.M)
+VALIDATION_LABELS = dict(passed='通过', failed='失败', skipped='跳过', not_run='未运行', unknown='未知')
+
+
+def validation_candidate(command):
+    if not isinstance(command, str):
+        return ''
+    if _VALIDATE_DIRECT.search(command):
+        return 'direct'
+    if _VERIFY_WRAPPER.search(command):
+        return 'wrapper'
+    return ''
+
+
+def validation_result(summary, command, output=None, success=None):
+    """Record correlated tool-result evidence. A pre-tool call is only an attempt."""
+    route = validation_candidate(command)
+    if not route:
+        return
+    output = (output or '').replace('\r', '')
+    if _SKIPPED.search(output):
+        status = 'skipped'
+    elif _FAILED.search(output) or (route == 'direct' and success is False):
+        status = 'failed'
+    elif _VALIDATED.search(output) and success is True:
+        status = 'passed'
+    else:
+        status = 'unknown'
+    counts = summary.setdefault('validation', {})
+    counts[status] = counts.get(status, 0) + 1
 
 
 def update_usage(summary, tool, args, root, cwd):
     changed = False
     for action, path in usage_events(tool, args):
-        if action == 'validate':
-            if not summary.get('validated'):
-                summary['validated'] = changed = True
+        if action == 'validation_attempt':
+            if not summary.get('validation_attempt'):
+                summary['validation_attempt'] = changed = True
             continue
         full = Path(cwd) / path
         try:

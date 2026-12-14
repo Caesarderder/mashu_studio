@@ -16,6 +16,7 @@ import threading
 import time
 import traceback
 
+import selfiter_metrics as metrics
 import studio
 from studio import cfg, one, rows
 
@@ -259,12 +260,18 @@ def incident_candidates(conn, now):
             out.append((f'error:{where}', 'error', f'同一处报错连续 {ERROR_RUN} 次：{where}',
                         short(str(d.get('err') or ''), 300), e['ts']))
     try:
-        for e in rows(conn, 'SELECT * FROM events WHERE kind="release-fail" AND ts>? ORDER BY id', hour)[-1:]:
-            d = json.loads(e['detail'] or '{}')
-            out.append(('release-fail', 'release', f'发布失败：{d.get("code") or ""}', short(str(d.get('err') or ''), 300), e['ts']))
-        for e in rows(conn, 'SELECT * FROM events WHERE kind="incident-declared" AND ts>? ORDER BY id', hour)[-1:]:
-            d = json.loads(e['detail'] or '{}')
-            out.append(('decide', 'decide', '主脑记录了事故', short(str(d.get('text') or ''), 300), e['ts']))
+        for kind in ('release-fail', 'incident-declared'):
+            for e in rows(conn, 'SELECT * FROM events WHERE kind=? AND ts>? ORDER BY id DESC', kind, hour):
+                d = json.loads(e['detail'] or '{}')
+                if metrics.classify(kind, e['level'], d) != 'fault':
+                    continue
+                if kind == 'release-fail':
+                    out.append((kind, 'release', f'发布后故障：{d.get("code") or ""}',
+                                short(str(d.get('err') or ''), 300), e['ts']))
+                else:
+                    out.append((f'incident:{d.get("where") or kind}', 'incident', '已核实的事故',
+                                short(str(d.get('text') or ''), 300), e['ts']))
+                break
     except Exception:
         pass
     for a in rows(conn, 'SELECT * FROM audit WHERE action="release-rollback" AND ts>? ORDER BY id', hour_iso)[-1:]:
@@ -390,7 +397,15 @@ def parse_signal(v):
         if ';' in q or not re.match(r'(?is)\s*(select|with)\b', q):
             raise ValueError('sql 信号只能是一条 SELECT')
         query = q
-    return dict(kind=kind, query=query, expect=norm_trend(v.get('expect')))
+    out = dict(kind=kind, query=query, expect=norm_trend(v.get('expect')))
+    for key, allowed in (('exposure', ('sessions', 'releases')), ('category', tuple(metrics.LABELS))):
+        if v.get(key):
+            if kind != 'event' or v[key] not in allowed:
+                raise ValueError(f'{key} 仅用于 event 信号，取值为 {" / ".join(allowed)}')
+            out[key] = v[key]
+    if kind == 'event' and isinstance(v.get('project'), str) and v['project'].strip():
+        out['project'] = v['project'].strip()
+    return out
 
 
 def signal_text(sig):
@@ -398,7 +413,9 @@ def signal_text(sig):
         return '（无）'
     if sig['kind'] == 'none':
         return '无法量化'
-    return f'{sig["kind"]}:{sig["query"]} | {sig["expect"]}'
+    label = f'{sig["kind"]}:{sig["query"]} | {sig["expect"]}'
+    options = [sig[k] for k in ('project', 'category', 'exposure') if sig.get(k)]
+    return f'{label}（{" / ".join(options)}）' if options else label
 
 
 def load_signal(raw):
@@ -428,7 +445,7 @@ def signal_sql(sig):
         if level.strip():
             sql, a = sql + ' AND level=?', a + [level.strip()]
         if where.strip():
-            sql, a = sql + " AND json_extract(detail, '$.where') LIKE ?", a + [f'%{where.strip()}%']
+            sql, a = sql + " AND json_valid(detail) AND COALESCE(json_extract(detail, '$.where'), json_extract(detail, '$.source')) LIKE ?", a + [f'%{where.strip()}%']
         return sql, a
     if k == 'audit':
         action, _, actor = q.partition('@')
@@ -504,10 +521,13 @@ def signal_problems(conn, sig):
                 warns.append('这个信号近 30 天一次都没命中过：验效会判「看不出」。确认事件名 / 动作名没拼错，或换一个有数据的信号')
         except ValueError as exc:
             errs.append(f'信号查不了：{exc}')
+    suggestion = metrics.advice(sig)
+    if suggestion:
+        warns.append(suggestion)
     return errs, warns
 
 
-def evaluate_signal(conn, sig, decided_ts, now=None, before_days=None, new_sessions_only=False):
+def evaluate_signal(conn, sig, decided_ts, now=None, before_days=None, new_sessions_only=False, project=None):
     """落实前 N 天（默认 7，配置 self_iterate_baseline_days）vs 落实后到现在：次数、日均、每日计数、判定。
     样本门槛（#55）：落实前后都不足 min_sample（默认 3）次判「看不出」；「降到 0」类落实后 1 次、7 天内只算「观察」，≥2 次才判复发。
     new_sessions_only：只改了提示词 / 规则的，event 信号只数新启动的会话，其余信号落实后留 grace 小时让旧会话退场。"""
@@ -516,7 +536,22 @@ def evaluate_signal(conn, sig, decided_ts, now=None, before_days=None, new_sessi
     min_n = int(cfg('self_iterate_min_sample') or 3)
     start = decided_ts - before_days * 86400
     skip = decided_ts + (float(cfg('self_iterate_prompt_grace_hours') or 0) * 3600 if new_sessions_only and sig['kind'] != 'event' else 0)
-    ts = [t for t in signal_times(conn, sig, new_after=decided_ts if new_sessions_only else None) if start <= t <= now]
+    name = sig['query'].partition('@')[0].partition('/')[0].strip()
+    suggestion = metrics.advice(sig)
+    category = sig.get('category', 'fault')
+    project = sig.get('project') or project
+    classified = sig['kind'] == 'event' and (name in (
+        metrics.SESSION_SIGNALS | metrics.PROTECTIONS | metrics.REMINDERS | {'release-fail'})
+        or sig.get('exposure') or sig.get('category') or project)
+    counts = {}
+    if classified:
+        sql, args = signal_sql(sig)
+        if new_sessions_only:
+            sql += ' AND (ts < ? OR camera_id IS NULL OR camera_id IN (SELECT id FROM cameras WHERE started_at >= ?))'
+            args += [decided_ts, decided_ts]
+        ts, counts = metrics.select_events(metrics.event_details(conn, sql, args, start, now), project, category)
+    else:
+        ts = [t for t in signal_times(conn, sig, new_after=decided_ts if new_sessions_only else None) if start <= t <= now]
     before = [t for t in ts if t < decided_ts]
     after = [t for t in ts if t >= skip]
     after_days = max(0.0, (now - skip) / 86400)
@@ -545,8 +580,22 @@ def evaluate_signal(conn, sig, decided_ts, now=None, before_days=None, new_sessi
         verdict = '复发'
     else:
         verdict = '生效' if ra <= rb * 0.5 else '未见效'
-    return dict(before=len(before), after=len(after), before_days=before_days, after_days=round(after_days, 1),
-                rate_before=round(rb, 2), rate_after=round(ra, 2), daily=daily, verdict=verdict, note=note)
+    out = dict(before=len(before), after=len(after), before_days=before_days, after_days=round(after_days, 1),
+               rate_before=round(rb, 2), rate_after=round(ra, 2), daily=daily, verdict=verdict, note=note)
+    if classified:
+        out['category_counts'] = counts
+        out['category_text'] = ' · '.join(f'{label} {counts.get(key, 0)}' for key, label in metrics.LABELS.items())
+        out.update(metrics.compare(conn, sig, ts, start, decided_ts, skip, now,
+                                   min_n=min_n, project=project)
+                   or dict(verdict='看不出', note='缺少匹配的业务量分母'))
+    broad = name in ('incident-declared', 'release-fail') and '@' not in sig['query'] and not sig.get('category')
+    if broad and classified:
+        out.update(verdict='看不出', note='信号涵盖不同故障或保护场景，收窄后再判断')
+    elif (suggestion and (not classified or not ts)) or category in ('protection', 'reminder', 'unknown'):
+        out.update(verdict='看不出', note='信号缺少可归因的故障或漏报证据')
+    if suggestion:
+        out['suggestion'] = suggestion
+    return out
 
 
 def daily_text(daily, decided_day):
@@ -679,7 +728,12 @@ def effects(conn, now=None, days=14):
             out.append(dict(base, verdict='无信号' if not sig else '无法量化'))
             continue
         try:
-            ev = evaluate_signal(conn, sig, decided, now, new_sessions_only=new_only)
+            scope = x.get('scope') or ''
+            project_key = scope.removeprefix('项目:') if scope.startswith('项目:') else (
+                scope.removeprefix('bot:').partition('/')[0] if scope.startswith('bot:') else '')
+            project = studio.film(conn, project_key) if project_key else None
+            ev = evaluate_signal(conn, sig, decided, now, new_sessions_only=new_only,
+                                 project=(project or {}).get('id') or project_key or None)
         except ValueError as exc:
             out.append(dict(base, verdict='查询出错', error=str(exc)))
             continue
@@ -687,7 +741,7 @@ def effects(conn, now=None, days=14):
                 and not user_active_since(conn, decided, now):
             ev['verdict'] = '看不出'               # 信号靠用户行为，采纳后用户一条消息、一个操作都没有：0 次说明不了什么
         out.append(dict(base, **ev, daily_text=daily_text(ev['daily'], (base['decided_at'] or '')[:10])))
-    order = {'复发': 0, '未见效': 1, '查询出错': 2, '生效': 3, '待观察': 4, '待守护': 5, '待落实': 5, '待挂号': 5, '看不出': 6, '无法量化': 7, '无信号': 8}
+    order = {'复发': 0, '未见效': 1, '查询出错': 2, '生效': 3, '待观察': 4, '待守护': 5, '待落实': 5, '待挂号': 5, '持平': 6, '看不出': 6, '无法量化': 7, '无信号': 8}
     res = sorted(out, key=lambda e: (order.get(e['verdict'], 9), e['id']))
     try:
         studio.meta_set(conn, 'selfiter_effects_last', json.dumps({str(e['id']): e['verdict'] for e in res}))
@@ -710,10 +764,11 @@ def effect_line(e):
         return f'- {head} · 信号 {e["signal"]} → 查询出错：{short(e.get("error"), 160)}'
     if not e.get('daily_text') and e.get('reason'):
         return f'- {head} → **{e["verdict"]}**（{e["reason"]}）'
+    extra = ' · '.join(e[k] for k in ('exposure_text', 'category_text', 'suggestion') if e.get(k))
     cover = '（当时判「已覆盖」，也算复发）' if e['verdict'] in ('复发', '未见效') and e['status'] == '已覆盖' else ''
     return (f'- {head} · 信号 {short(e["signal"], 200)} · 落实 {e["decided_at"][5:16]}：落实前 {e["before_days"]:g} 天 {e["before"]} 次'
             f'（{e["rate_before"]}/天）→ 之后 {e["after_days"]} 天 {e["after"]} 次（{e["rate_after"]}/天）；每日 {e["daily_text"]}'
-            f' → **{e["verdict"]}**{cover}' + (f'（{e["note"]}）' if e.get('note') else ''))
+            f' → **{e["verdict"]}**{cover}' + (f'（{e["note"]}）' if e.get('note') else '') + (f' · {extra}' if extra else ''))
 
 
 def sec_effects(conn, effs=None):
@@ -1113,18 +1168,96 @@ def sec_changes(conn, since):
     return '\n'.join(out)
 
 
-def claude_docs_usage(transcript, root):
-    seen = {}
+def _docs_tool_text(content):
+    if isinstance(content, str):
+        return content
+    return '\n'.join(x.get('text', '') for x in content if isinstance(x, dict) and x.get('type') == 'text') \
+        if isinstance(content, list) else ''
+
+
+def claude_docs_usage(transcript, root, since=None):
+    seen, validations = {}, {}
     for entry in studio.read_transcript(transcript):
-        if entry.get('type') != 'assistant' or entry.get('isSidechain'):
+        if not isinstance(entry, dict) or entry.get('isSidechain'):
             continue
+        stamp = ts_of(entry.get('timestamp'))
+        if since and (stamp is None or stamp < since):
+            continue
+        seen['observed'] = True
         content = (entry.get('message') or {}).get('content')
         for tool in content if isinstance(content, list) else []:
-            if tool.get('type') == 'tool_use' and isinstance(tool.get('input'), dict):
-                studio.docs.update_usage(seen, tool.get('name', ''), tool['input'], root, entry.get('cwd') or root)
-                path = str(tool['input'].get('file_path') or tool['input'].get('notebook_path') or '')
+            if not isinstance(tool, dict):
+                continue
+            if entry.get('type') == 'assistant' and tool.get('type') == 'tool_use' and isinstance(tool.get('input'), dict):
+                args = tool['input']
+                studio.docs.update_usage(seen, tool.get('name', ''), args, root, entry.get('cwd') or root)
+                path = str(args.get('file_path') or args.get('notebook_path') or '')
                 if tool.get('name') in CODE_TOOLS and path and not path.endswith('.md'):
                     seen['code_edits'] = seen.get('code_edits', 0) + 1
+                command = args.get('command')
+                if tool.get('id') and studio.docs.validation_candidate(command):
+                    validations[tool['id']] = command
+            elif entry.get('type') == 'user' and tool.get('type') == 'tool_result':
+                command = validations.pop(tool.get('tool_use_id'), None)
+                if command:
+                    studio.docs.validation_result(seen, command, _docs_tool_text(tool.get('content')),
+                                                  success=not tool.get('is_error', False))
+    for command in validations.values():
+        studio.docs.validation_result(seen, command)
+    return seen
+
+
+def codex_docs_usage(transcript, root, since=None):
+    seen, validations = {}, {}
+    for entry in studio.read_transcript(transcript):
+        if not isinstance(entry, dict):
+            continue
+        stamp = ts_of(entry.get('timestamp'))
+        if since and (stamp is None or stamp < since):
+            continue
+        item = entry.get('payload') or {}
+        if entry.get('type') != 'response_item' or not isinstance(item, dict):
+            continue
+        seen['observed'] = True
+        kind = item.get('type')
+        call_id = item.get('call_id')
+        if kind in ('function_call', 'custom_tool_call') and item.get('name') in (
+                'exec_command', 'shell', 'local_shell', 'unified_exec', 'exec'):
+            if kind == 'custom_tool_call':
+                tool, command = studio.plat._js_cmd(item.get('input'))
+                args = dict(command=command) if tool == 'Bash' else {}
+            else:
+                try:
+                    args = json.loads(item.get('arguments') or '{}')
+                except ValueError:
+                    continue
+            if not isinstance(args, dict):
+                continue
+            command = args.get('cmd') or args.get('command')
+            if isinstance(command, list):
+                command = ' '.join(str(part) for part in command)
+            studio.docs.update_usage(seen, 'Bash', {'command': command}, root, args.get('workdir') or root)
+            if call_id and studio.docs.validation_candidate(command):
+                validations[call_id] = command
+        elif kind in ('function_call_output', 'custom_tool_call_output') and call_id in validations:
+            command = validations.pop(call_id)
+            raw = item.get('output') or ''
+            output = _docs_tool_text(raw)
+            try:
+                data = json.loads(output)
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                meta = data.get('metadata')
+                code = data.get('exit_code', meta.get('exit_code') if isinstance(meta, dict) else None)
+                stdout = data.get('output') or data.get('stdout')
+                output = (_docs_tool_text(stdout) if stdout else output) + '\n' + _docs_tool_text(data.get('stderr'))
+            else:
+                match = re.search(r'^(?:Process exited with code|Exit code:) (-?\d+)\s*$', output, re.M)
+                code = int(match[1]) if match else None
+            studio.docs.validation_result(seen, command, output, code == 0 if code is not None else None)
+    for command in validations.values():
+        studio.docs.validation_result(seen, command)
     return seen
 
 
@@ -1176,34 +1309,61 @@ def docs_sections(conn, since):
     if not drift:
         lines.append('所有已登记安装位置一致。')
     totals, odd = {}, []
-    cameras = rows(conn, '''SELECT c.*, m.v AS docs_usage FROM cameras c
-                           LEFT JOIN meta m ON m.k='docs-usage:' || c.id
+    cameras = rows(conn, '''SELECT c.*, m.v AS docs_usage,
+                           EXISTS(SELECT 1 FROM cameras prev WHERE prev.id<c.id
+                                  AND prev.role=c.role AND prev.film_id IS c.film_id
+                                  AND prev.seq_key IS c.seq_key AND prev.bot IS c.bot
+                                  AND prev.started_at IS NOT NULL) AS has_previous
+                           FROM cameras c LEFT JOIN meta m ON m.k='docs-usage:' || c.id
                            WHERE c.started_at>? OR c.last_active>? ORDER BY c.id''', since, since)
     for cam in cameras:
-        project, role = cam['film_id'] or '全局', studio.LEVEL_LABEL.get(cam['role'], cam['role'])
-        counts = totals.setdefault((project, role), [0, 0, 0, 0, 0, 0, 0])
-        counts[0] += 1
+        f = studio.f_of(conn, cam)
+        project = cam['film_id'] or '全局'
+        role = studio.LEVEL_LABEL.get(cam['role'], cam['role'])
+        prompt = cam['prompt'] or ''
+        handoff = (cam['resume_sid'] or cam['last_from'] in ('handoff', 'health-recovery')
+                   or ('前任（同一个你）已交接' in prompt and 'handoff.md' in prompt))
+        mode = '交接续做' if handoff else '按需' if cam['has_previous'] else '首次'
+        counts = totals.setdefault((project, role, mode), dict(total=0, observed=0, first=0, read=0, edited=0, coded=0))
+        counts['total'] += 1
         seen = json.loads(cam['docs_usage'] or '{}')
-        if studio.cam_provider(conn, cam) == 'claude':
-            f = studio.f_of(conn, cam)
-            root = Path(f['path']).resolve() if f else studio.CODE
-            seen = claude_docs_usage(studio.transcript_file(conn, cam), root) or seen
-        if not seen:
-            continue
-        counts[1] += 1
+        provider = studio.cam_provider(conn, cam)
+        reader = {'claude': claude_docs_usage, 'codex': codex_docs_usage}.get(provider)
+        if reader:
+            try:
+                root = Path(studio.camera_cwd(conn, cam)).resolve() if f else studio.CODE
+            except RuntimeError:
+                root = Path(f['path']).resolve() if f else studio.CODE
+            parsed = reader(studio.transcript_file(conn, cam), root, cam['started_at'] if cam['resume_sid'] else None)
+            seen = dict(seen, **parsed)
         read = seen.get('read') or []
-        first = bool(read and read[0].endswith('docs/indexes/docs.md'))
-        num, validated, edited, code = len(read), bool(seen.get('validated')), bool(seen.get('edited')), seen.get('code_edits') or 0
-        for index, value in enumerate((first, num, validated, edited, bool(code)), 2):
-            counts[index] += value
-        miss = [name for name, ok in (('首读入口', first), ('docs 回写', edited), ('validate', validated)) if not ok]
-        if code and miss:     # 只列异常：改了代码却没读入口 / 没回写 / 没校验
-            odd.append(f'- #{cam["id"]} {project} · {role} · 改代码 {code} 处 · 读 {num} 篇 · 缺 {"、".join(miss)}')
-    lines += ['', '## docs 使用统计', '按项目与角色汇总可观察的直接阅读、校验和写入工具调用（只统计 Claude 会话的代码改动）。']
-    lines += [f'- {project} · {role} · 会话 {total}（有记录 {observed}） · 首读入口 {first} · 阅读合计 {read} 篇 · '
-              f'validate {validated} · docs 写入 {edited} · 改了代码 {coded}'
-              for (project, role), (total, observed, first, read, validated, edited, coded) in sorted(totals.items())]
-    lines += ['', f'### 异常会话（改了代码却缺入口 / 回写 / validate，{len(odd)} 个）'] + (odd[:20] or ['无'])
+        first = bool(read and read[0].endswith(str(studio.docs.ENTRY)))
+        edited, code = bool(seen.get('edited')), seen.get('code_edits') or 0
+        validation = seen.get('validation') or {}
+        if not validation:
+            unknown = not seen.get('observed') or seen.get('validated') or seen.get('validation_attempt')
+            validation = {'unknown' if unknown else 'not_run': 1}
+        for key in validation:
+            counts[key] = counts.get(key, 0) + 1
+        counts['observed'] += bool(seen)
+        counts['first'] += first and mode == '首次'
+        counts['read'] += len(read)
+        counts['edited'] += edited
+        counts['coded'] += bool(code)
+        miss = []
+        if code and f and mode == '首次' and not first and (Path(f['path']) / studio.docs.ENTRY).is_file():
+            miss.append('首次未观察到先读入口')
+        if edited and not validation.get('passed') and any(validation.get(x) for x in ('failed', 'skipped', 'not_run')):
+            miss.append('文档改动缺少通过的校验')
+        if miss:
+            odd.append(f'- #{cam["id"]} {project} · {role} · {mode} · {"、".join(miss)}')
+    lines += ['', '## docs 使用统计', '按项目、角色和会话入口汇总。阅读与写入来自工具记录，校验通过需要关联的执行结果。']
+    for (project, role, mode), counts in sorted(totals.items()):
+        status = ' · '.join(f'{label} {counts.get(key, 0)}' for key, label in studio.docs.VALIDATION_LABELS.items())
+        lines.append(f'- {project} · {role} · {mode} · 会话 {counts["total"]}（有记录 {counts["observed"]}） · '
+                     f'首读入口 {counts["first"]} · 阅读合计 {counts["read"]} 篇 · docs 写入 {counts["edited"]} · '
+                     f'改了代码 {counts["coded"]} · 校验 {status}')
+    lines += ['', f'### 异常会话（{len(odd)} 个）'] + (odd[:20] or ['无'])
     if len(odd) > 20:
         lines.append(f'- 其余 {len(odd) - 20} 个略')
     return '\n'.join(lines)
