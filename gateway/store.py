@@ -8,6 +8,7 @@ import sqlite3
 import time
 
 from . import security as sec
+from .superadmin_store import StoreError, SuperadminStore
 
 ROLES = ('admin', 'member', 'guest')
 PERMS = ('read', 'control')
@@ -65,15 +66,11 @@ MAIL_THREAD_DAYS = 7          # 消息记录（去重、回信授权）留 7 天
 GATEWAY_AUDIT_DAYS = 90
 
 
-class StoreError(ValueError):
-    pass
-
-
 def _row(r):
     return dict(r) if r is not None else None
 
 
-class Store:
+class Store(SuperadminStore):
     def __init__(self, path, clock=time.time):
         self.path = str(path)
         self.clock = clock
@@ -84,6 +81,7 @@ class Store:
         self.conn.execute('PRAGMA foreign_keys=ON')
         self.conn.executescript(SCHEMA)
         self._migrate()
+        self.migrate_superadmin()
 
     def _migrate(self):
         cols = {r['name'] for r in self.q('PRAGMA table_info(devices)')}
@@ -98,6 +96,8 @@ class Store:
             # #50 设备身份：Ed25519 公钥（hex）；登记后 sig_required=1，建隧道必须签名
             self.x('ALTER TABLE devices ADD COLUMN pubkey TEXT')
             self.x('ALTER TABLE devices ADD COLUMN sig_required INTEGER NOT NULL DEFAULT 0')
+        if 'connection_epoch' not in cols:
+            self.x('ALTER TABLE devices ADD COLUMN connection_epoch INTEGER NOT NULL DEFAULT 0')
         # 旧数据没有主人：归第一个管理员
         if self.one('SELECT 1 FROM devices WHERE owner_id IS NULL LIMIT 1'):
             admin = self.one("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1")
@@ -138,7 +138,9 @@ class Store:
     def users(self):
         return self.q('SELECT * FROM users ORDER BY id')
 
-    def set_password(self, uid, password):
+    def set_password(self, uid, password, *, verified_self=False):
+        if not verified_self and uid == self.superadmin_id():
+            raise StoreError('超级管理员账号受保护')
         problem = sec.password_problem(password)
         if problem:
             raise StoreError(problem)
@@ -148,6 +150,10 @@ class Store:
         u = self.user(uid)
         if not u:
             raise StoreError('没有这个用户')
+        if self.is_superadmin(u):
+            raise StoreError('超级管理员账号受保护')
+        if u['guest_link_id'] and role not in (None, 'guest'):
+            raise StoreError('限时访客必须沿用访客身份')
         if role is not None:
             if role not in ROLES:
                 raise StoreError('角色不对')
@@ -168,12 +174,15 @@ class Store:
         u = self.user(uid)
         if not u:
             raise StoreError('没有这个用户')
+        if self.is_superadmin(u):
+            raise StoreError('超级管理员账号受保护')
         if u['role'] == 'admin' and self.admin_count() <= 1:
             raise StoreError('不能删除最后一个管理员')
         self.kill_user_sessions(uid)
         for d in self.devices_owned(uid):         # 账号删了，它名下的设备一起删（设备密钥随之失效）
             self.delete_device(d['id'])
         self.x('DELETE FROM grants WHERE user_id=?', (uid,))
+        self.x('DELETE FROM gateway_link_guest_share WHERE user_id=?', (uid,))
         self.x('DELETE FROM sidebar_order WHERE user_id=?', (uid,))
         self.x('UPDATE guest_links SET revoked=1 WHERE created_by=?', (uid,))
         self.x('DELETE FROM users WHERE id=?', (uid,))
@@ -202,6 +211,8 @@ class Store:
 
     def totp_confirm(self, uid, code):
         u = self.user(uid)
+        if self.is_superadmin(u) and u['totp_enabled']:
+            raise StoreError('超级管理员二次验证已启用')
         if not u or not u['totp_pending']:
             raise StoreError('先生成二次验证密钥')
         c = sec.totp_verify(u['totp_pending'], code, at=self.clock())
@@ -211,9 +222,13 @@ class Store:
 
     def totp_force(self, uid, secret):
         """初始化命令用：直接启用给定密钥。"""
+        if uid == self.superadmin_id():
+            raise StoreError('超级管理员账号受保护')
         self.x('UPDATE users SET totp_secret=?, totp_pending=NULL, totp_enabled=1, totp_last=NULL WHERE id=?', (secret, uid))
 
     def totp_disable(self, uid):
+        if uid == self.superadmin_id():
+            raise StoreError('超级管理员账号受保护')
         self.x('UPDATE users SET totp_secret=NULL, totp_pending=NULL, totp_enabled=0, totp_last=NULL WHERE id=?', (uid,))
 
     def totp_check(self, u, code):
@@ -282,22 +297,27 @@ class Store:
                       'WHERE d.owner_id=? ORDER BY d.name', (uid,))
 
     def shares(self, did):
-        return self.q('SELECT g.user_id, g.perm, u.username, u.role FROM grants g JOIN users u ON u.id=g.user_id '
-                      "WHERE g.device_id=? AND (u.role!='guest' OR u.guest_link_id IS NULL) ORDER BY u.username", (did,))
+        return self.q('SELECT g.user_id, g.perm, u.username, u.role, u.disabled, u.guest_link_id, '
+                      'l.expires, l.revoked FROM grants g JOIN users u ON u.id=g.user_id '
+                      'LEFT JOIN guest_links l ON l.id=u.guest_link_id WHERE g.device_id=? ORDER BY u.username', (did,))
 
     def update_device(self, did, label=None, disabled=None):
         if label is not None:
             self.x('UPDATE devices SET label=? WHERE id=?', (str(label)[:60], did))
         if disabled is not None:
-            self.x('UPDATE devices SET disabled=? WHERE id=?', (1 if disabled else 0, did))
+            value = 1 if disabled else 0
+            self.x('UPDATE devices SET disabled=?, connection_epoch=connection_epoch+(disabled!=?) WHERE id=?',
+                   (value, value, did))
         return self.device(did)
 
     def delete_device(self, did):
+        self.clear_device_links(did)
         self.x('DELETE FROM grants WHERE device_id=?', (did,))
         self.x('DELETE FROM device_codes WHERE device_id=?', (did,))
         self.x('DELETE FROM sessions WHERE device_id=?', (did,))
         self.x('DELETE FROM tickets WHERE device_id=?', (did,))
-        self.x('DELETE FROM mailbox WHERE to_device=?', (did,))
+        self.x('DELETE FROM mailbox WHERE from_device=? OR to_device=?', (did, did))
+        self.x('DELETE FROM mail_threads WHERE from_device=? OR to_device=?', (did, did))
         self.x('DELETE FROM devices WHERE id=?', (did,))
 
     def new_device_code(self, did, ttl=3600):
@@ -314,12 +334,13 @@ class Store:
         if not row or row['used'] or row['expires'] < self.clock():
             raise StoreError('设备码无效或已过期')
         dev = self.device(row['device_id'])
-        if not dev:
-            raise StoreError('设备已删除')
+        if not dev or dev['disabled']:
+            raise StoreError('设备已删除或停用')
         key = 'mdk_' + sec.new_token(32)
-        self.x('UPDATE device_codes SET used=1 WHERE code_hash=?', (row['code_hash'],))
-        self.x('UPDATE devices SET key_hash=? WHERE id=?', (sec.token_hash(key), dev['id']))
         self.set_device_pubkey(dev['id'], pubkey)
+        self.x('UPDATE device_codes SET used=1 WHERE code_hash=?', (row['code_hash'],))
+        self.x('UPDATE devices SET key_hash=?, connection_epoch=connection_epoch+1 WHERE id=?', (sec.token_hash(key), dev['id']))
+        self.invalidate_device_access(dev['id'])
         return self.device(dev['id']), key
 
     def set_device_pubkey(self, did, pubkey):
@@ -354,6 +375,7 @@ class Store:
 
     def delete_grant(self, uid, did):
         self.x('DELETE FROM grants WHERE user_id=? AND device_id=?', (uid, did))
+        self.x('DELETE FROM gateway_link_guest_share WHERE user_id=? AND device_id=?', (uid, did))
 
     def grants(self, uid=None):
         sql = ('SELECT g.user_id, g.device_id, g.perm, u.username, d.name device FROM grants g '
@@ -366,42 +388,44 @@ class Store:
         """账号此刻能不能用：未停用；访客还要求链接未撤销、未过期。"""
         if not u or u['disabled']:
             return False
-        if u['role'] == 'guest' and u['guest_link_id']:       # 自助注册的访客（没有链接）只看是否停用
+        if u['guest_link_id']:       # 限时账号始终随原链接失效
             link = self.guest_link(u['guest_link_id'])
-            if not link or link['revoked'] or link['expires'] < self.clock():
+            if not link or link['revoked'] or link['expires'] <= self.clock():
                 return False
         return True
 
-    def device_perm(self, u, dev):
-        """账号对设备的权限：'control' / 'read' / None。
-        设备主人是 control；其他人（包括管理员）只有被主人分享（或经主人的访客链接）才有权限。
-        自助注册的访客（没有访客链接）只看主人分配的授权；降级成访客的人不再因主人身份拥有设备。"""
+    def device_perm(self, u, dev, *, browser=True):
+        """统一计算访问权限。服务端设备连接沿用实际所有权与分享。"""
         if not dev or dev['disabled'] or not self.user_active(u):
             return None
-        if dev['owner_id'] == u['id'] and u['role'] != 'guest':
+        if (dev['owner_id'] == u['id'] and u['role'] != 'guest' and not u['guest_link_id']
+                or browser and self.is_superadmin(u)):
             return 'control'
         g = self.one('SELECT perm FROM grants WHERE user_id=? AND device_id=?', (u['id'], dev['id']))
         if not g:
             return None
         perm = g['perm']
-        if u['role'] == 'guest' and u['guest_link_id']:
+        if u['guest_link_id']:
             link = self.guest_link(u['guest_link_id'])
-            if dev['id'] not in json.loads(link['devices'] or '[]') or dev['owner_id'] != link['created_by']:
+            scoped = self.one('SELECT owner_id FROM gateway_link_guest_share WHERE user_id=? AND device_id=?',
+                              (u['id'], dev['id']))
+            if not self.link_covers(link, dev) and not (scoped and scoped['owner_id'] == dev['owner_id']):
                 return None
             if link['perm'] == 'read':
                 perm = 'read'
         return perm
 
     # ---- 访客链接 ----
-    def create_guest_link(self, created_by, device_ids, perm='read', ttl_hours=24, max_uses=1, label=''):
+    def create_guest_link(self, created_by, device_ids, perm='read', ttl_hours=24, max_uses=1, label='', *, across_owners=False):
         if perm not in PERMS:
             raise StoreError('权限只能是 read 或 control')
-        ids = []
+        devices = {}
         for did in device_ids or []:
-            if not self.device(int(did)):
+            dev = self.device(int(did))
+            if not dev:
                 raise StoreError(f'设备 {did} 不存在')
-            ids.append(int(did))
-        if not ids:
+            devices[dev['id']] = dev['owner_id']
+        if not devices:
             raise StoreError('至少选一台设备')
         ttl_hours = float(ttl_hours)
         max_uses = int(max_uses)
@@ -411,9 +435,34 @@ class Store:
             raise StoreError('使用次数 1–100')
         token = 'mgl_' + sec.new_token(24)
         cur = self.x('INSERT INTO guest_links(token_hash, label, perm, devices, expires, max_uses, created_by, created) '
-                     'VALUES(?,?,?,?,?,?,?,?)', (sec.token_hash(token), (label or '')[:60], perm, json.dumps(ids),
+                     'VALUES(?,?,?,?,?,?,?,?)', (sec.token_hash(token), (label or '')[:60], perm, self.encode_link_devices(devices),
                                                  self.clock() + ttl_hours * 3600, max_uses, created_by, self.clock()))
+        if across_owners:
+            for did, owner_id in devices.items():
+                self.x('INSERT INTO gateway_link_scope VALUES(?,?,?)', (cur.lastrowid, did, owner_id))
         return self.guest_link(cur.lastrowid), token
+
+    @staticmethod
+    def encode_link_devices(ids):
+        return json.dumps(list(ids))
+
+    @staticmethod
+    def link_devices(link):
+        return json.loads(link['devices'] or '[]')
+
+    def link_covers(self, link, dev):
+        if dev['id'] not in self.link_devices(link):
+            return False
+        scope = self.one('SELECT owner_id FROM gateway_link_scope WHERE link_id=? AND device_id=?', (link['id'], dev['id']))
+        return dev['owner_id'] == (scope['owner_id'] if scope else link['created_by'])
+
+    def set_temporary_share(self, user, device, perm):
+        link = self.guest_link(user['guest_link_id'])
+        if not link or (link['perm'] == 'read' and perm != 'read'):
+            raise StoreError('权限不能超过原访客链接')
+        self.set_grant(user['id'], device['id'], perm)
+        self.x('INSERT OR REPLACE INTO gateway_link_guest_share VALUES(?,?,?)',
+               (user['id'], device['id'], device['owner_id']))
 
     def guest_link(self, lid):
         return self.one('SELECT * FROM guest_links WHERE id=?', (lid,))
@@ -425,15 +474,17 @@ class Store:
         return self.q('SELECT * FROM guest_links ORDER BY id DESC')
 
     def guest_link_usable(self, link):
-        return bool(link) and not link['revoked'] and link['expires'] >= self.clock() and link['uses'] < link['max_uses']
+        return (bool(link) and not link['revoked'] and link['expires'] > self.clock()
+                and link['uses'] < link['max_uses'] and bool(self.link_devices(link)))
 
     def redeem_guest_link(self, token, username, password):
         link = self.guest_link_by_token(token)
         if not self.guest_link_usable(link):
             raise StoreError('访客链接无效、已过期或已用完')
         u = self.create_user(username, password, role='guest', guest_link_id=link['id'], note=f'访客链接 #{link["id"]}')
-        for did in json.loads(link['devices']):
-            if self.device(did):
+        for did in self.link_devices(link):
+            dev = self.device(did)
+            if dev and self.link_covers(link, dev):
                 self.set_grant(u['id'], did, link['perm'])
         self.x('UPDATE guest_links SET uses=uses+1 WHERE id=?', (link['id'],))
         return u
@@ -510,6 +561,8 @@ class Store:
         self.x('DELETE FROM tickets WHERE expires<?', (now,))
         self.x('DELETE FROM login_failures WHERE ts<?', (now - 86400,))
         self.x('DELETE FROM device_codes WHERE expires<?', (now - 86400,))
+        self.x('DELETE FROM gateway_admin_confirmation WHERE expires<=?', (now,))
+        self.x('DELETE FROM gateway_superadmin_proof WHERE expires<=?', (now,))
         self.x('DELETE FROM audit WHERE ts<?', (now - 90 * 86400,))
         self.x('DELETE FROM gateway_audit WHERE at<?', (now - GATEWAY_AUDIT_DAYS * 86400,))
         self.x('DELETE FROM mail_threads WHERE created<?', (now - MAIL_THREAD_DAYS * 86400,))

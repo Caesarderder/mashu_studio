@@ -74,6 +74,10 @@ def main(argv=None):
     p.add_argument('--password-env', action='store_true')
     p = sub.add_parser('reset-totp')
     p.add_argument('username')
+    p = sub.add_parser('superadmin-bind', help='用本人网关会话生成的核对码绑定唯一超级管理员')
+    p.add_argument('identity', help='本人在网页核对所得的不可复用账号标识')
+    p = sub.add_parser('superadmin-revoke', help='撤销绑定并注销该账号的全部会话')
+    p.add_argument('identity')
     args = ap.parse_args(argv)
     cfg = cfgmod.load(args.config)
     if args.cmd == 'serve':
@@ -114,21 +118,40 @@ def main(argv=None):
             print(f'  bin/mashu-remote register {code} {gw_cmd} && bin/mashu-remote install')
         elif args.cmd == 'users':
             for u in store.users():
-                print(f'{u["id"]:>4}  {u["username"]:<20} {u["role"]:<7} totp={u["totp_enabled"]} disabled={u["disabled"]}')
+                role = store.effective_role(u)
+                print(f'{u["id"]:>4}  {u["username"]:<20} {role:<10} totp={u["totp_enabled"]} disabled={u["disabled"]}')
         elif args.cmd == 'passwd':
             u = store.user_by_name(args.username)
             if not u:
                 sys.exit('没有这个用户')
-            store.set_password(u['id'], _password(args, '新密码'))
-            store.kill_user_sessions(u['id'])
+            if store.is_superadmin(u):
+                sys.exit('超级管理员受保护，请先按恢复流程撤销绑定')
+            password = _password(args, '新密码')
+            with store.write_transaction():
+                latest = store.user_by_name(args.username)
+                if not latest or latest['pw_hash'] != u['pw_hash'] or store.is_superadmin(latest):
+                    raise StoreError('账号或权限已变更，请重新核对')
+                store.set_password(latest['id'], password)
+                store.kill_user_sessions(latest['id'])
             print('已重置，旧登录已全部失效')
         elif args.cmd == 'reset-totp':
             u = store.user_by_name(args.username)
             if not u:
                 sys.exit('没有这个用户')
-            store.totp_disable(u['id'])
-            store.kill_user_sessions(u['id'])
+            with store.write_transaction():
+                u = store.user_by_name(args.username)
+                if not u or store.is_superadmin(u):
+                    raise StoreError('账号不存在或超级管理员受保护，请核对恢复流程')
+                store.totp_disable(u['id'])
+                store.kill_user_sessions(u['id'])
             print('已重置二次验证；管理员下次登录后需要重新绑定')
+        elif args.cmd == 'superadmin-bind':
+            proof = getpass.getpass('本人会话生成的核对码：') if sys.stdin.isatty() else sys.stdin.readline().strip()
+            name = store.bind_superadmin(args.identity, proof, float(cfg.session_idle_hours) * 3600)
+            print(f'已绑定 {name}，请本人重新登录网关')
+        elif args.cmd == 'superadmin-revoke':
+            name = store.revoke_superadmin(args.identity)
+            print(f'已撤销 {name} 的超级管理员权限及全部登录')
     except StoreError as exc:
         sys.exit(str(exc))
     return 0

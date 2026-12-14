@@ -196,7 +196,7 @@ class Previews:
 
 
 class CheckedStream:
-    def __init__(self, body, check, revalidate):
+    def __init__(self, body, check, revalidate=None):
         self.body, self.check = body, check
         self.revalidate = revalidate
         self.last = time.monotonic()
@@ -211,7 +211,7 @@ class CheckedStream:
             while not (await asyncio.wait([pending], timeout=0.5))[0]:
                 self.check()
             data = pending.result()
-            if time.monotonic() - self.last >= 0.5:
+            if self.revalidate and time.monotonic() - self.last >= 0.5:
                 await self.revalidate()  # 包括上游已发完、慢浏览器仍在读取的部分
                 self.last = time.monotonic()
             self.check()

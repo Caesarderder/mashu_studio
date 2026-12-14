@@ -4,7 +4,7 @@ km_type: reference
 domain: mashu
 status: active
 owner: mashu
-last_verified: 2026-12-13
+last_verified: 2026-12-14
 source_of_truth:
   - mashu/studio.py
   - mashu/server.py
@@ -161,6 +161,8 @@ main 冻结开关（#60 D）：`mashu worktree freeze on --reason "…" [--allow
 - 兑换确认：本机 `GET /api/reset/capabilities` 检查系统生物识别和已登记 HTTPS 网关；`POST /api/reset/prepare`、`/api/reset/confirm`、`/api/reset/status` 仅本机网页使用，系统生物识别即唯一确认，不采集系统密码。网关主站 `GET /api/devices/<name>/reset-candidates`、`POST .../reset-authorize`、`POST .../reset-status` 只给设备所有者；网关密码及已启用的 TOTP 在网关验证，不转发到设备。设备用登记密钥和 HTTPS 验证短时单用授权，账号、券、期限及用量必须一致；账号跨设备互斥。请求结果不明时先重新核对同一张券和用量，只复用同一幂等键重试一次，不换券；仍不明则保留锁。没有可用验证 / 安全协调时禁用兑换；未实现自动重置。设备数据库 `reset_attempts` 及网关数据库 `reset_grants`、`reset_account_locks`、`reset_challenge_uses` 按需 `CREATE IF NOT EXISTS` 创建，旧版不需迁移已有账号；停用可不调用这些接口或回滚本功能代码。
 - 跨设备互斥要求相关设备登记到同一 HTTPS 网关；网关不可达、设备未登记或本机不支持生物识别时，本机兑换不可用。结果不明的本机操作在原授权有效期内可通过状态提示核对并复用原键恢复；网关侧结果不明时保留锁，先核对，不自动解除。
 - 到期提醒：额度面板展示券详情时，`POST /api/reset/remind`（网关主站经 `POST /api/devices/<name>/reset-remind`、仅设备所有者）重新核对账号与券的有效期；距到期不超过 72 小时时通过设备认证让网关按账号与券的摘要原子去重，首次返回 `remind: true`。网关 `reset_reminder_key`、`reset_reminders` 表按需创建，只存密钥和不可逆摘要，不存原始券 ID；网关不可用时稍后再查，不购买或使用券。
+
+- 网关超级管理员（#85）：`python3 -m gateway --config <配置路径> superadmin-bind <账号标识>` 由部署负责人用本人会话的短时核对码显式绑定唯一账号，`superadmin-revoke <账号标识>` 撤销并注销会话。超管可管理全部设备及账号，敏感变更在原接口上以短时确认和本人凭据复核。新增设备转移、解绑、部署核对 API 及数据库迁移见[网关超级管理员](gateway-superadmin.md)。
 
 ## 工作台能力清单
 

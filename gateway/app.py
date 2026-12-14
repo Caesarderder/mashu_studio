@@ -19,7 +19,8 @@ from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 from . import mux, portal, security as sec, reset_auth, reset_challenges, reset_grants, reset_reminders
 from .httpd import HTTPError, Response, UPGRADED, html_response, json_response, redirect
 from .store import Store, StoreError
-from .preview import Previews
+from .preview import CheckedStream, Previews
+from .superadmin import ACTIONS, AdminActions
 from .tunnel import Hub, Tunnel, TunnelError
 from .wsproto import WSClosed, WSConn, accept_key
 
@@ -396,6 +397,7 @@ class Gateway:
         self.previews = Previews(self)
         self.reset_challenges = reset_challenges.Challenges(clock=clock)
         self.reset_grants = reset_grants.Grants(self.store.conn, clock=clock)
+        self.admin_actions = AdminActions(self)
         self._routes = self._build_routes()
 
     # ---------- 基础 ----------
@@ -523,9 +525,9 @@ class Gateway:
         return s, u
 
     def user_view(self, u):
-        return {'id': u['id'], 'username': u['username'], 'role': u['role'], 'totp_enabled': bool(u['totp_enabled']),
+        return {'id': u['id'], 'username': u['username'], 'role': self.store.effective_role(u), 'totp_enabled': bool(u['totp_enabled']),
                 'disabled': bool(u['disabled']), 'note': u['note'] or '', 'created': u['created'],
-                'guest_link_id': u['guest_link_id'], 'totp_required': self.totp_needed(u)}
+                'guest_link_id': u['guest_link_id'], 'totp_required': self.totp_needed(u) or self.store.is_superadmin(u)}
 
     def device_view(self, d, perm=None):
         t = self.hub.get(d['id'])
@@ -549,6 +551,7 @@ class Gateway:
         route('POST', r'/auth/logout', self.api_logout)
         route('POST', r'/auth/logout-all', self.api_logout_all)
         route('POST', r'/auth/password', self.api_password)
+        route('POST', r'/api/superadmin/deployment-proof', self.admin_actions.deployment_proof)
         route('POST', r'/auth/totp/setup', self.api_totp_setup)
         route('POST', r'/auth/totp/confirm', self.api_totp_confirm)
         route('POST', r'/auth/totp/disable', self.api_totp_disable)
@@ -576,6 +579,8 @@ class Gateway:
         route('POST', r'/api/my/devices', self.api_device_create)
         route('POST', r'/api/my/devices/(\d+)', self.api_device_update)
         route('POST', r'/api/my/devices/(\d+)/code', self.api_device_code)
+        route('POST', r'/api/my/devices/(\d+)/transfer', self.api_device_transfer)
+        route('POST', r'/api/my/devices/(\d+)/unlink', self.api_device_unlink)
         route('DELETE', r'/api/my/devices/(\d+)', self.api_device_delete)
         route('POST', r'/api/my/devices/(\d+)/shares', self.api_share_set)
         route('POST', r'/api/my/devices/(\d+)/shares/delete', self.api_share_delete)
@@ -619,6 +624,8 @@ class Gateway:
             if origin and req.method not in SAFE_METHODS and not self.origin_ok(req):
                 return json_response({'error': '来源校验失败'}, 403)
             try:
+                if fn.__name__ in ACTIONS:
+                    return await self.admin_actions.dispatch(fn, req, m.groups())
                 return await fn(req, *m.groups())
             except StoreError as exc:
                 return json_response({'error': str(exc)}, 400)
@@ -672,7 +679,10 @@ class Gateway:
         if not ok:
             self.store.audit('login_fail', user=username, ip=ip, status=401)
             return json_response({'error': '用户名或密码不对'}, 401)
-        u = self.store.user(u['id'])        # 算哈希期间账号可能被停用 / 改了二次验证，按最新的判断
+        saved_hash = u['pw_hash']
+        u = self.store.user(u['id'])        # 哈希校验完成后检查凭据仍是同一版本
+        if u and u['pw_hash'] != saved_hash:
+            return json_response({'error': '凭据已变更，请重新登录'}, 401)
         if not self.store.user_active(u):
             self.store.forget_failures(pending)
             self.store.audit('login_inactive', user=username, ip=ip, status=403)
@@ -740,15 +750,32 @@ class Gateway:
 
     async def api_password(self, req):
         s, u = self.require(req, allow_restricted=True)
+        if self.store.is_superadmin(u):
+            return await self.admin_actions.dispatch(self.api_admin_password, req, ())
         data = req.json()
         loop = asyncio.get_running_loop()
         if not await loop.run_in_executor(None, sec.verify_password, str(data.get('old') or ''), u['pw_hash']):
             return json_response({'error': '原密码不对'}, 400)
-        self.store.set_password(u['id'], str(data.get('new') or ''))
+        with self.store.write_transaction():
+            current, user = self.main_session(req)
+            if not current or user['pw_hash'] != u['pw_hash'] or self.store.is_superadmin(user):
+                raise HTTPError(403, '登录或凭据已变更')
+            return self._change_own_password(req, current, user)
+
+    def api_admin_password(self, req):
+        s, u = self.require(req)
+        if not self.store.is_superadmin(u):
+            raise HTTPError(403, '仅限超级管理员')
+        return self._change_own_password(req, s, u)
+
+    def _change_own_password(self, req, s, u):
+        self.store.set_password(u['id'], str(req.json().get('new') or ''), verified_self=True)
         # 改密码后踢掉其他会话，保留当前这个
         for other in self.store.sessions_of(u['id']):
-            if other['id_hash'] != s['id_hash'] and other['kind'] == 'main':
+            if other['id_hash'] != s['id_hash'] and (other['kind'] == 'main' or self.store.is_superadmin(u)):
                 self.store.kill_session_hash(other['id_hash'])
+        if self.store.is_superadmin(u):
+            self.store.x('DELETE FROM tickets WHERE session_hash=?', (s['id_hash'],))
         self.store.audit('password_change', user=u['username'], ip=req.client_ip)
         return json_response({'ok': True})
 
@@ -763,18 +790,25 @@ class Gateway:
 
     async def api_totp_confirm(self, req):
         s, u = self.require(req, allow_restricted=True)
+        if self.store.is_superadmin(u) and u['totp_enabled']:
+            raise HTTPError(403, '超级管理员二次验证已启用')
         self.store.totp_confirm(u['id'], str(req.json().get('code') or ''))
         self.store.audit('totp_enable', user=u['username'], ip=req.client_ip)
         return json_response({'ok': True})
 
     async def api_totp_disable(self, req):
         s, u = self.require(req)
-        if self.totp_needed(u):
+        if self.totp_needed(u) or self.store.is_superadmin(u):
             return json_response({'error': '你的身份必须开启二次验证'}, 400)
         loop = asyncio.get_running_loop()
         if not await loop.run_in_executor(None, sec.verify_password, str(req.json().get('password') or ''), u['pw_hash']):
             return json_response({'error': '密码不对'}, 400)
-        self.store.totp_disable(u['id'])
+        with self.store.write_transaction():
+            current, user = self.main_session(req)
+            if (not current or user['pw_hash'] != u['pw_hash'] or self.totp_needed(user)
+                    or self.store.is_superadmin(user)):
+                raise HTTPError(403, '登录或权限已变更')
+            self.store.totp_disable(u['id'])
         self.store.audit('totp_disable', user=u['username'], ip=req.client_ip)
         return json_response({'ok': True})
 
@@ -814,12 +848,17 @@ class Gateway:
         out = []
         for d in self.store.devices():
             perm = self.store.device_perm(u, d)
-            if perm:
-                v = self.device_view(d, perm)
-                v['mine'] = d['owner_id'] == u['id']
-                out.append(v)
+            if perm or self.store.is_superadmin(u):
+                out.append(self.browser_device_view(u, d, perm))
         out.sort(key=lambda v: (not v['mine'], v['owner'], v['name']))
         return json_response({'devices': out})
+
+    def browser_device_view(self, user, device, perm):
+        view = self.device_view(device, perm)
+        view['mine'] = device['owner_id'] == user['id']
+        view['access_source'] = ('owner' if view['mine'] else 'superadmin' if self.store.is_superadmin(user)
+                                 else 'share')
+        return view
 
     async def api_overview(self, req):
         """统一界面的设备树：当前账号可见的每台设备 + 在线设备的项目 / 会话状态摘要。"""
@@ -827,13 +866,22 @@ class Gateway:
         vis = []
         for d in self.store.devices():
             perm = self.store.device_perm(u, d)
-            if perm:
+            if perm or self.store.is_superadmin(u):
                 vis.append((d, perm))
         sums = await asyncio.gather(*(self.device_summary(d) for d, _ in vis))
+        current, u = self.require(req)
+        if current['id_hash'] != s['id_hash']:
+            raise HTTPError(401, '请重新登录')
         out = []
-        for (d, perm), summ in zip(vis, sums):
-            v = self.device_view(d, perm)
-            v['mine'] = d['owner_id'] == u['id']
+        latest = {d['id']: d for d in self.store.devices()}
+        for (original, _), summ in zip(vis, sums):
+            d = latest.get(original['id'])
+            if not d or any(d[k] != original[k] for k in ('name', 'owner_id', 'key_hash', 'created', 'connection_epoch')):
+                continue
+            perm = self.store.device_perm(u, d)
+            if not perm and not self.store.is_superadmin(u):
+                continue
+            v = self.browser_device_view(u, d, perm)
             if not v['mine'] and isinstance(summ.get('quota'), dict):
                 summ = dict(summ)
                 summ['quota'] = shared_quota(summ['quota'])
@@ -914,6 +962,8 @@ class Gateway:
 
     async def device_summary(self, d):
         did = d['id']
+        if d.get('disabled'):
+            return {'status': 'offline'}
         if not self.hub.online(did):
             self._ov_cache.pop(did, None)
             return {'status': 'offline', **self._last_quota(did)}
@@ -924,7 +974,10 @@ class Gateway:
         if fut is None:
             fut = asyncio.ensure_future(self._summary_fetch(d))
             self._ov_inflight[did] = fut
-            fut.add_done_callback(lambda _f, did=did: self._ov_inflight.pop(did, None))
+            def forget(done):
+                if self._ov_inflight.get(did) is done:
+                    self._ov_inflight.pop(did, None)
+            fut.add_done_callback(forget)
         return await asyncio.shield(fut)
 
     def _last_quota(self, did):
@@ -932,18 +985,21 @@ class Gateway:
         return {'quota': hit[1], 'quota_seen_at': int(hit[0])} if hit else {}
 
     async def _summary_fetch(self, d):
+        did = d['id']
+        task = asyncio.current_task()
         try:
             st = await asyncio.wait_for(self._fetch_state(d), OVERVIEW_TIMEOUT)
             out = {'status': 'ok', **summarize_state(st)}
-            if (out.get('quota') or {}).get('items'):
-                self._quota_last[d['id']] = (self.clock(), out['quota'])
+            if self._ov_inflight.get(did) is task and (out.get('quota') or {}).get('items'):
+                self._quota_last[did] = (self.clock(), out['quota'])
         except asyncio.TimeoutError:
             out = {'status': 'error', 'error': '设备响应超时', **self._last_quota(d['id'])}
         except TunnelError as exc:
             out = {'status': 'offline', **self._last_quota(d['id'])} if not self.hub.online(d['id']) else {'status': 'error', 'error': _s(exc, 80), **self._last_quota(d['id'])}
         except Exception:
             out = {'status': 'error', 'error': '取数失败', **self._last_quota(d['id'])}
-        self._ov_cache[d['id']] = (time.monotonic(), out)
+        if self._ov_inflight.get(did) is task:
+            self._ov_cache[did] = (time.monotonic(), out)
         return out
 
     async def _device_get(self, t, target, headers, *, timeout=OVERVIEW_TIMEOUT):
@@ -1218,7 +1274,11 @@ class Gateway:
         perm = self.store.device_perm(u, d) if d else None
         if not perm:
             self.store.audit('open_denied', user=u['username'], ip=req.client_ip, device=name, status=403)
-            return json_response({'error': '没有这台设备的权限'}, 403)
+            disabled = d and d['disabled'] and self.store.is_superadmin(u)
+            return json_response({'error': '请先启用这台设备' if disabled else '没有这台设备的权限',
+                                  'code': 'device_disabled' if disabled else 'device_denied'}, 403)
+        if self.store.is_superadmin(u):
+            self.store.audit('superadmin_open', user=u['username'], ip=req.client_ip, device=name, status=200)
         t = self.store.new_ticket(s['id_hash'], d['id'])
         return json_response({'url': f"{self.cfg.device_origin(d)}/__gw/enter?t={quote(t)}", 'perm': perm,
                               'online': self.hub.online(d['id'])})
@@ -1243,7 +1303,7 @@ class Gateway:
             out.append(v)
         return json_response({'users': out})
 
-    async def api_user_create(self, req):
+    def api_user_create(self, req):
         s, me = self.require(req, admin=True)
         data = req.json()
         role = str(data.get('role') or 'member')
@@ -1252,7 +1312,7 @@ class Gateway:
         self.store.audit('user_create', user=me['username'], ip=req.client_ip, detail=f"{u['username']} ({role})")
         return json_response({'user': self.user_view(u)})
 
-    async def api_user_update(self, req, uid):
+    def api_user_update(self, req, uid):
         s, me = self.require(req, admin=True)
         uid = _int(uid)
         data = req.json()
@@ -1273,19 +1333,18 @@ class Gateway:
                                 (',password' if data.get('password') else ''))
         return json_response({'user': self.user_view(self.store.user(uid))})
 
-    async def api_user_delete(self, req, uid):
+    def api_user_delete(self, req, uid):
         s, me = self.require(req, admin=True)
         uid = _int(uid)
         if uid == me['id']:
             return json_response({'error': '不能删除自己'}, 400)
         u = self.store.user(uid)
-        for d in self.store.devices_owned(uid):
-            await self.hub.drop(d['id'])
+        req.gateway_device_drops.update(d['id'] for d in self.store.devices_owned(uid))
         self.store.delete_user(uid)
         self.store.audit('user_delete', user=me['username'], ip=req.client_ip, detail=u['username'] if u else str(uid))
         return json_response({'ok': True})
 
-    async def api_user_kick(self, req, uid):
+    def api_user_kick(self, req, uid):
         s, me = self.require(req, admin=True)
         uid = _int(uid)
         u = self.store.user(uid)
@@ -1300,30 +1359,36 @@ class Gateway:
         d = self.store.device(_int(did))
         if not d:
             raise HTTPError(404, '没有这台设备')
-        if d['owner_id'] != me['id'] and not (admin_ok and me['role'] == 'admin'):
+        if d['owner_id'] != me['id'] and not (admin_ok and me['role'] == 'admin' or self.store.is_superadmin(me)):
             raise HTTPError(403, '只有设备主人可以操作')
         return d
 
     def _member(self, req):
         s, me = self.require(req)
-        if me['role'] == 'guest':
+        if me['role'] == 'guest' or me['guest_link_id']:
             raise HTTPError(403, '访客不能绑定或分享设备')
         return s, me
 
-    def owned_view(self, d):
-        v = self.device_view(d, 'control')
-        v['shares'] = self.store.shares(d['id'])
+    def owned_view(self, d, *, temporary=False):
+        v = self.device_view(d, None if d['disabled'] else 'control')
+        v['shares'] = [s for s in self.store.shares(d['id']) if temporary or not s['guest_link_id']]
         return v
 
     async def api_my_devices(self, req):
         s, me = self._member(req)
+        if self.store.is_superadmin(me):
+            devices = [self.owned_view(d, temporary=True) for d in self.store.devices()]
+            for d in devices:
+                d['mine'] = d['owner_id'] == me['id']
+                d['access_source'] = 'owner' if d['mine'] else 'superadmin'
+            return json_response({'devices': devices, 'others': []})
         mine = [self.owned_view(d) for d in self.store.devices_owned(me['id'])]
         others = []
         if me['role'] == 'admin':
             others = [self.device_view(d, None) for d in self.store.devices() if d['owner_id'] != me['id']]
         return json_response({'devices': mine, 'others': others})
 
-    async def api_device_create(self, req):
+    def api_device_create(self, req):
         s, me = self._member(req)
         data = req.json()
         d = self.store.create_device(str(data.get('name') or ''), str(data.get('label') or ''), owner_id=me['id'],
@@ -1336,65 +1401,105 @@ class Gateway:
     def register_command(self, code):
         return f'bin/mashu-remote register {code} --gateway {self.cfg.main_origin} && bin/mashu-remote install'
 
-    async def api_device_update(self, req, did):
+    def api_device_update(self, req, did):
         s, me = self._member(req)
         data = req.json()
-        d = self._owned_device(me, did, admin_ok=set(data) <= {'disabled'})
-        d = self.store.update_device(d['id'], label=data.get('label'), disabled=data.get('disabled'))
+        previous = self._owned_device(me, did, admin_ok=set(data) <= {'disabled'})
+        d = self.store.update_device(previous['id'], label=data.get('label'), disabled=data.get('disabled'))
+        if d['disabled'] != previous['disabled'] or data.get('disabled'):
+            self.store.invalidate_device_access(d['id'])
         if data.get('disabled'):
-            await self.hub.drop(d['id'])
+            self.store.x('DELETE FROM device_codes WHERE device_id=?', (d['id'],))
+            req.gateway_device_drops.add(d['id'])
         self.store.audit('device_update', user=me['username'], ip=req.client_ip, device=d['name'],
                          detail=','.join(data))
         return json_response({'ok': True})
 
-    async def api_device_code(self, req, did):
+    def api_device_code(self, req, did):
         s, me = self._member(req)
         d = self._owned_device(me, did)
         code = self.store.new_device_code(d['id'])
         self.store.audit('device_code', user=me['username'], ip=req.client_ip, device=d['name'])
         return json_response({'code': code, 'command': self.register_command(code)})
 
-    async def api_device_delete(self, req, did):
+    def api_device_delete(self, req, did):
         s, me = self._member(req)
         d = self._owned_device(me, did, admin_ok=True)
-        await self.hub.drop(d['id'])
+        req.gateway_device_drops.add(d['id'])
         self.store.delete_device(d['id'])
         self.store.audit('device_delete', user=me['username'], ip=req.client_ip, device=d['name'])
         return json_response({'ok': True})
 
+    def api_device_unlink(self, req, did):
+        _, me = self._member(req)
+        if not self.store.is_superadmin(me):
+            raise HTTPError(403, '仅限超级管理员')
+        d = self._owned_device(me, did)
+        self.store.unlink_device(d['id'])
+        req.gateway_device_drops.add(d['id'])
+        return json_response({'ok': True})
+
+    def api_device_transfer(self, req, did):
+        _, me = self._member(req)
+        if not self.store.is_superadmin(me):
+            raise HTTPError(403, '仅限超级管理员')
+        d = self._owned_device(me, did)
+        data = req.json()
+        target = self.store.user_by_name(str(data.get('username') or ''))
+        if not self.store.user_active(target) or target['role'] == 'guest' or target['guest_link_id']:
+            raise HTTPError(400, '请指定一个已启用的正式账号')
+        if target['id'] == d['owner_id']:
+            raise HTTPError(400, '该账号已经是设备主人')
+        self.store.transfer_device(d['id'], d['owner_id'], target['id'], data.get('keep_shares') is True)
+        req.gateway_device_drops.add(d['id'])
+        return json_response({'ok': True})
+
+    async def drop_managed_devices(self, devices):
+        # 先摘下全部旧隧道，再等待关闭，避免在 await 中继续使用旧连接。
+        old = []
+        for did in devices:
+            tunnel = self.hub.get(did)
+            if tunnel:
+                self.hub.detach(did, tunnel)
+                old.append(tunnel)
+            self._ov_cache.pop(did, None)
+            self._quota_last.pop(did, None)
+            self._ov_inflight.pop(did, None)
+            self._dev_tokens.pop(did, None)
+        await asyncio.gather(*(tunnel.close() for tunnel in old), return_exceptions=True)
+
     # --- 分享：主人把自己的设备分享给其他账号 ---
-    async def api_share_set(self, req, did):
+    def api_share_set(self, req, did):
         s, me = self._member(req)
         d = self._owned_device(me, did)
         data = req.json()
         target = self.store.user_by_name(str(data.get('username') or ''))
         if not target or not self.store.user_active(target):
             return json_response({'error': '没有这个账号'}, 404)
-        if target['id'] == me['id']:
-            return json_response({'error': '不用分享给自己'}, 400)
-        if target['role'] == 'guest' and target['guest_link_id']:
-            return json_response({'error': '访客链接来的访客不能直接分享，请用访客链接'}, 400)
+        if target['id'] in (me['id'], d['owner_id']):
+            return json_response({'error': '该账号已经拥有设备权限'}, 400)
         perm = str(data.get('perm') or 'read')
-        self.store.set_grant(target['id'], d['id'], perm)
-        if perm == 'read':     # 降成只读即时生效：重新进设备
-            self._kill_device_sessions(target['id'], d['id'])
+        if target['guest_link_id']:
+            if not self.store.is_superadmin(me):
+                return json_response({'error': '访客链接来的访客不能直接分享，请用访客链接'}, 400)
+            self.store.set_temporary_share(target, d, perm)
+        else:
+            self.store.set_grant(target['id'], d['id'], perm)
+        self.store.invalidate_device_access(d['id'], target['id'])
         self.store.audit('share_set', user=me['username'], ip=req.client_ip, device=d['name'],
                          detail=f"{target['username']} {perm}")
-        return json_response({'ok': True, 'shares': self.store.shares(d['id'])})
+        return json_response({'ok': True, 'shares': self.owned_view(d, temporary=self.store.is_superadmin(me))['shares']})
 
-    async def api_share_delete(self, req, did):
+    def api_share_delete(self, req, did):
         s, me = self._member(req)
         d = self._owned_device(me, did)
         uid = _int(req.json().get('user_id'))
         self.store.delete_grant(uid, d['id'])
-        self._kill_device_sessions(uid, d['id'])
+        self.store.invalidate_device_access(d['id'], uid)
         target = self.store.user(uid)
         self.store.audit('share_delete', user=me['username'], ip=req.client_ip, device=d['name'],
                          detail=target['username'] if target else str(uid))
-        return json_response({'ok': True, 'shares': self.store.shares(d['id'])})
-
-    def _kill_device_sessions(self, uid, did):
-        self.store.x("DELETE FROM sessions WHERE user_id=? AND device_id=? AND kind='device'", (uid, did))
+        return json_response({'ok': True, 'shares': self.owned_view(d, temporary=self.store.is_superadmin(me))['shares']})
 
     # --- 访客链接：主人给自己的设备发；管理员能看到并撤销全部 ---
     def link_view(self, link):
@@ -1415,20 +1520,22 @@ class Gateway:
             links = [x for x in links if x['created_by'] == me['id']]
         return json_response({'links': [self.link_view(x) for x in links]})
 
-    async def api_link_create(self, req):
+    def api_link_create(self, req):
         s, me = self._member(req)
         data = req.json()
         ids = data.get('devices') or []
+        if not isinstance(ids, list):
+            raise HTTPError(400, '请选择设备')
         for did in ids:
             self._owned_device(me, did)
         link, token = self.store.create_guest_link(me['id'], ids, str(data.get('perm') or 'read'),
                                                    data.get('ttl_hours') or 24, data.get('max_uses') or 1,
-                                                   str(data.get('label') or ''))
+                                                   str(data.get('label') or ''), across_owners=self.store.is_superadmin(me))
         self.store.audit('guest_link_create', user=me['username'], ip=req.client_ip,
                          detail=f"#{link['id']} {link['perm']} devices={link['devices']}")
         return json_response({'link': self.link_view(link), 'url': f'{self.cfg.main_origin}/guest/{token}'})
 
-    async def api_link_revoke(self, req, lid):
+    def api_link_revoke(self, req, lid):
         s, me = self._member(req)
         link = self.store.guest_link(_int(lid))
         if not link:
@@ -1441,8 +1548,11 @@ class Gateway:
 
     async def api_audit(self, req):
         self.require(req, admin=True)
-        rows_ = self.store.audit_log(min(500, _int(req.query.get('limit') or 200)), req.query.get('before'))
-        return json_response({'audit': [r for r in rows_ if r.get('action') != 'ui']})     # 埋点行（#56）不进审计页
+        limit = max(1, min(500, _int(req.query.get('limit') or 200)))
+        before = _int(req.query['before']) if 'before' in req.query else None
+        rows_ = self.store.audit_log(limit + 1, before)
+        return json_response({'audit': [r for r in rows_[:limit] if r.get('action') != 'ui'],
+                              'before': rows_[limit - 1]['id'] if len(rows_) > limit else None})
 
     # --- #56 自迭代素材：只给汇总数字，不给任何正文、账号名、IP ---
     DENY_ACTIONS = ('login_fail', 'login_locked', 'login_totp_fail', 'login_inactive', 'device_connect_fail', 'device_register_fail',
@@ -1517,12 +1627,13 @@ class Gateway:
         try:
             data = req.json()
             pub = data.get('pubkey') if isinstance(data.get('pubkey'), str) else None
-            dev, key = self.store.redeem_device_code(str(data.get('code') or ''), pubkey=pub)
+            with self.store.write_transaction():
+                dev, key = self.store.redeem_device_code(str(data.get('code') or ''), pubkey=pub)
         except StoreError as exc:
             self.store.record_failure('ip:' + ip)
             self.store.audit('device_register_fail', ip=ip, status=400)
             return json_response({'error': str(exc)}, 400)
-        await self.hub.drop(dev['id'])       # 旧密钥作废，旧连接一起断
+        await self.drop_managed_devices({dev['id']})
         self.store.audit('device_register', ip=ip, device=dev['name'], detail='带公钥' if dev.get('pubkey') else '')
         return json_response({'device': dev['name'], 'key': key, 'gateway': self.cfg.main_origin,
                               'url': self.cfg.device_origin(dev)})
@@ -1562,7 +1673,14 @@ class Gateway:
                 except Exception:
                     pass
                 return UPGRADED
+        current = self.store.device_by_key(key)
+        if (not current or current['id'] != dev['id'] or current['owner_id'] != dev['owner_id']
+                or current['connection_epoch'] != dev['connection_epoch']):
+            await tunnel.close()
+            return UPGRADED
         await self.hub.attach(dev['id'], tunnel)
+        if self.hub.get(dev['id']) is not tunnel:
+            return UPGRADED
         self.store.touch_device(dev['id'])
         self.store.audit('device_online', ip=req.client_ip, device=dev['name'], detail='已签名' if tunnel.verified else '')
         self._mail_start()
@@ -1572,7 +1690,8 @@ class Gateway:
             await tunnel.run()
         finally:
             self.hub.detach(dev['id'], tunnel)
-            if self.store.device(dev['id']):
+            current = self.store.device(dev['id'])
+            if current and current['key_hash'] == dev['key_hash'] and current['connection_epoch'] == dev['connection_epoch']:
                 self.store.touch_device(dev['id'])
             self.store.audit('device_offline', ip=req.client_ip, device=dev['name'])
         return UPGRADED
@@ -1623,7 +1742,7 @@ class Gateway:
         """没登记公钥的设备（老设备第一次升级）：连上后用令牌 + 签名把公钥登记上，以后就必须签名。"""
         if tunnel.verified:
             return
-        dev = self.store.device(tunnel.device['id'])
+        dev = self._current_tunnel_device(tunnel)
         if not dev or dev.get('pubkey'):
             return            # 已经登记过：只能走挂隧道前的校验，这里不接受换公钥
         pub = str(m.get('pub') or '').lower()
@@ -1644,6 +1763,17 @@ class Gateway:
         asyncio.ensure_future(self._mail_hello(tunnel))
 
     # ---------- #50 设备邮箱 ----------
+    def _current_tunnel_device(self, tunnel):
+        snapshot = tunnel.device
+        did = snapshot['id']
+        if self.hub.get(did) is not tunnel:
+            return None
+        device = self.store.device(did)
+        if (device and not device['disabled'] and device['key_hash'] == snapshot['key_hash']
+                and device['connection_epoch'] == snapshot['connection_epoch']):
+            return device
+        return None
+
     def mail_queued(self, did):
         r = self.store.one('SELECT COUNT(*) n FROM mailbox WHERE to_device=? AND expires>?', (did, self.clock()))
         return r['n'] if r else 0
@@ -1657,12 +1787,16 @@ class Gateway:
             asyncio.ensure_future(self._mail_op(tunnel, op, m))
 
     async def _mail_hello(self, tunnel):
+        if not self._current_tunnel_device(tunnel):
+            return
         await tunnel.send_ctrl({'op': 'hello', 'caps': [CAP_MAIL], 'account': tunnel.account,
                                 'device': tunnel.device['name'], 'verified': bool(tunnel.verified)})
         if self.mail_queued(tunnel.device['id']):
             await tunnel.send_ctrl({'op': 'wake'})
 
     async def _mail_op(self, tunnel, op, m):
+        if not self._current_tunnel_device(tunnel):
+            return
         rid = m.get('rid')
         try:
             if not tunnel.verified:
@@ -1681,7 +1815,8 @@ class Gateway:
         except Exception as exc:          # 网关内部出错：回失败，设备留在 outbox 里稍后重发
             res = {'ok': False, 'code': 'internal', 'error': f'网关内部错误：{type(exc).__name__}', 'retry': True}
         res.update(op=op + '.r', rid=rid)
-        await tunnel.send_ctrl(res)
+        if self._current_tunnel_device(tunnel):
+            await tunnel.send_ctrl(res)
 
     def mail_put(self, tunnel, msg):
         dev = self.store.device(tunnel.device['id'])
@@ -1743,7 +1878,7 @@ class Gateway:
                               to_device=target['name'])
             perm = 'reply'
         else:
-            perm = self.store.device_perm(owner, target)
+            perm = self.store.device_perm(owner, target, browser=False)
             if not perm:
                 return reject('route_denied', f'账号 {account} 没有设备 {target["name"]} 的权限', to_device=target['name'])
             if perm == 'read' and typ != 'ask':
@@ -1819,7 +1954,7 @@ class Gateway:
         target = self.store.device(to_did)
         if not src or src['disabled'] or not owner or not self.store.user_active(owner) or owner['role'] == 'guest':
             return '发件设备或账号已停用'
-        perm = self.store.device_perm(owner, target) if target else ''
+        perm = self.store.device_perm(owner, target, browser=False)
         if not perm:
             return f'账号 {owner["username"]} 对设备 {target["name"] if target else "?"} 的分享已撤销'
         if perm == 'read' and item.get('type') != 'ask':
@@ -1910,7 +2045,7 @@ class Gateway:
             return {'ok': False, 'code': 'visitor', 'error': '访客账号（或已停用的账号）不能发消息'}
         vis = []
         for d in self.store.devices():
-            perm = self.store.device_perm(owner, d)
+            perm = self.store.device_perm(owner, d, browser=False)
             if perm:
                 vis.append((d, perm))
         sums = await asyncio.gather(*(self.device_summary(d) for d, _ in vis), return_exceptions=True)
@@ -1936,7 +2071,7 @@ class Gateway:
             return None, None, None
         u = self.store.user(s['user_id'])
         perm = self.store.device_perm(u, dev)
-        if not perm:
+        if not perm or self.must_totp(u):
             return s, u, None
         return s, u, perm
 
@@ -1979,9 +2114,11 @@ class Gateway:
             if perm != 'control':
                 return json_response({'error': '只读权限，不能操作'}, 403)
         if req.path == '/__gw/me':       # 设备页右上角显示「当前网关账号」，点击回主站账号管理
-            return json_response({'username': u['username'], 'role': u['role'], 'perm': perm, 'device': dev['label'] or dev['name'],
+            return json_response({'username': u['username'], 'role': self.store.effective_role(u), 'perm': perm, 'device': dev['label'] or dev['name'],
                                   'main_origin': self.cfg.main_origin})
         paths = policy_paths(req.target)
+        if '/api/reset/remote' in paths:
+            return json_response({'error': '兑换须从网关本人验证入口发起', 'code': 'owner_confirmation_required'}, 403)
         if paths & {'/api/reset/details', '/api/reset/remind'} and not reset_details_allowed(u, dev):
             return json_response({'error': '只有设备所有者可以查看兑换详情'}, 403)
         if paths & {x.lower() for x in (self.cfg.deny_paths or [])}:
@@ -2018,7 +2155,20 @@ class Gateway:
             status, rh, body = await tunnel.request(req.method, req.target, headers, req.body)
         except TunnelError as exc:
             return json_response({'error': f'设备转发失败：{exc}'}, 502)
-        if req.method not in SAFE_METHODS or self.cfg.audit_reads:
+        def check_access():
+            latest = self.store.device(dev['id'])
+            if (not latest or latest['connection_epoch'] != dev['connection_epoch']
+                    or self.hub.get(dev['id']) is not tunnel or self._device_session(req, latest)[2] != perm):
+                raise HTTPError(403, '设备访问权限已变更')
+        try:
+            check_access()
+        except HTTPError as exc:
+            if hasattr(body, 'aclose'):
+                await body.aclose()
+            return json_response({'error': str(exc), 'code': 'device_access_changed'}, exc.status)
+        if hasattr(body, 'aclose'):
+            body = CheckedStream(body, check_access)
+        if req.method not in SAFE_METHODS or self.cfg.audit_reads or self.store.is_superadmin(u):
             self.store.audit('proxy', user=u['username'], ip=req.client_ip, device=dev['name'],
                              detail=f'{req.method} {req.path}', status=status)
         return Response(status, body, self._response_headers(rh) + self.device_frame_headers())
