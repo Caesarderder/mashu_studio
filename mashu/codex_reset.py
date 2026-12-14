@@ -1,5 +1,6 @@
 """Codex reset-credit protocol helpers. Never purchase or redeem during reads."""
 import json
+import math
 import os
 import selectors
 import subprocess
@@ -15,8 +16,9 @@ def read_snapshot(home, executable='codex', timeout=12):
     ]
     env = dict(os.environ, CODEX_HOME=str(home))
     try:
-        with subprocess.Popen([executable, 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                              stderr=subprocess.DEVNULL, env=env) as proc:
+        proc = subprocess.Popen([executable, 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, env=env)
+        try:
             with selectors.DefaultSelector() as sel:
                 sel.register(proc.stdout, selectors.EVENT_READ)
                 deadline = time.monotonic() + timeout
@@ -48,8 +50,15 @@ def read_snapshot(home, executable='codex', timeout=12):
                     if request['id'] == 1:
                         proc.stdin.write(b'{"method":"initialized"}\n')
                         proc.stdin.flush()
-                proc.terminate()
                 return responses[2].get('result'), responses[3].get('result')
+        finally:
+            # A server can close stdout or ignore SIGTERM while remaining alive.
+            # Always reap it without allowing Popen's context manager to wait forever.
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            proc.stdin.close()
+            proc.stdout.close()
     except (OSError, subprocess.SubprocessError):
         return None
 
@@ -63,7 +72,8 @@ def public_snapshot(account, limits, expected_account_id, expected_email):
         return None
     if not expected_account_id or limits.get('accountId') != expected_account_id:
         return None
-    if not expected_email or (identity.get('email') or '').casefold() != expected_email.casefold():
+    email = identity.get('email')
+    if not isinstance(email, str) or not isinstance(expected_email, str) or not expected_email or email.casefold() != expected_email.casefold():
         return None
     summary = limits.get('rateLimitResetCredits')
     if not isinstance(summary, dict):
@@ -79,8 +89,8 @@ def public_snapshot(account, limits, expected_account_id, expected_email):
         if not isinstance(c, dict) or c.get('status') != 'available':
             continue
         expires = c.get('expiresAt')
-        if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float))):
+        if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float)) or not math.isfinite(expires)):
             continue
         credits.append({'type': c.get('resetType') if c.get('resetType') == 'codexRateLimits' else 'unknown',
-                        'expires_at': expires})
+                        'expires_at': expires, 'expiry_known': 'expiresAt' in c})
     return {'available_count': count, 'credits': credits, 'at': time.time()}
