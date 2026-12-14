@@ -80,7 +80,7 @@ class ParallelWorktreeCollabBase(unittest.TestCase):
 
     def _run_cmd_pitch(self, producer, slug, brief, *, touches=None, worktree=False, as_json=False, title=None):
         plan_file = self.base / f'plan-{slug}.md'
-        plan_file.write_text('# 方案\n\n- token 预算：单会话 8000 万，合计 1.6 亿\n')
+        plan_file.write_text('# 方案\n用户原话覆盖：无\n\n- token 预算：单会话 8000 万，合计 1.6 亿\n')
         ns = argparse.Namespace(
             film='demo',
             slug=slug,

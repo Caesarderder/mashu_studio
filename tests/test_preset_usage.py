@@ -54,7 +54,7 @@ class TestPresetUsage(PlatBase):
     def test_cli_feature_guidance_and_kickoff_reason(self):
         producer = studio.create_camera(self.conn, 'producer', 'builda', None, '测试派工')
         plan = self.tmp / 'plan.md'
-        plan.write_text('# 摘要\n测试选择依据')
+        plan.write_text('# 摘要\n测试选择依据\n用户原话覆盖：无')
         args = ('new-feature', 'builda', 'dispatch', '--brief', '测试派工', '--plan', str(plan), '--json')
         with mock.patch.object(studio, 'caller', return_value=producer), mock.patch.object(studio, 'read_limits', return_value={}):
             default = json.loads(self.cli(*args))

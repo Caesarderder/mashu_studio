@@ -16768,6 +16768,46 @@ def _pretool(tool, ti):
          f' --recommend 审批 --why "…"`，然后结束本轮；审批后 {cfg("approval_ttl_hours")} 小时内可执行（代码变了要重新审批）。' + range_txt)
 
 
+def user_direction_lines(conn, film_id, since='', key=None, recent=False):
+    query = '''SELECT seq_key, ts, id, text, 0 AS decided FROM messages
+               WHERE film_id=:film AND sender='executive' AND kind='chat' AND ts>=:since AND seq_key<>''
+               UNION ALL SELECT seq_key, ts, id, summary, 1 FROM decisions
+               WHERE film_id=:film AND actor='crew' AND ts>=:since AND seq_key<>''
+               ORDER BY ts DESC, id DESC'''
+    grouped = {}
+    for seq, stamp, _, text, decided in conn.execute(query, {'film': film_id, 'since': since}):
+        if key and seq != key:
+            continue
+        group = grouped.setdefault((seq, decided), [])
+        if (recent and len(group) >= 5) or not text or (not decided and is_progress_ask(text)):
+            continue
+        label = '执行者决定' if decided else '用户原话'
+        group.append(f'#{seq.split("-", 1)[0]} {stamp} {label}：{text}')
+    return grouped
+
+
+def user_direction_context(conn, project):
+    groups = user_direction_lines(conn, project['id'], recent=True)
+    if not groups:
+        return ''
+    active = {seq['key'] for seq in sequences(conn, project)}
+    for key in active.intersection(seq for seq, _ in groups):
+        archived = meta_get(conn, f'archive:{project["id"]}/{key}')
+        if archived and archived == done_stamp(seq_state(project, key)):
+            active.remove(key)
+    lines = [group[index] for index in range(5) for (key, _), group in groups.items()
+             if key in active and index < len(group)]
+    if not lines:
+        return ''
+    section = '【功能频道用户原话与决定（历史记录）】\n'
+    for line in lines:
+        width = min(220, 1499 - len(section))
+        if width < 50:
+            break
+        section += (line if len(line) <= width else line[:width - 1] + '…') + '\n'
+    return section
+
+
 def session_context(conn, c):
     """SessionStart（新会话 / 压缩 / 恢复 / 清空）时补回角色状态。"""
     def head(p, n):
@@ -16796,6 +16836,7 @@ def session_context(conn, c):
     if c['role'] == 'producer':
         return (f'[上下文恢复 · 子脑] 项目 {f["title"]}（{f["path"]}）\n项目说明：\n{head(d / "README.md", 5000)}\n\n'
                 f'{brain_profile("producer", f, cam_bot(c))[:2400]}\n{project_codex(f)[:2200]}\n{parallel_roster(conn, f)}\n'
+                + user_direction_context(conn, f)
                 + ('' if brainmem.paths(f['path'], cam_bot(c))['memory'].is_file() else f'项目笔记（节选）：\n{tail(d / "producer-notes.md", 1500)}\n\n')
                 + f'你手上的上报：{len(open_reports(conn, "producer", f["id"], cam_bot(c)))} 个（mashu reports）；项目状态：mashu status {f["id"]}'
                 + '\n\n' + preset_quick_reference()
@@ -20337,18 +20378,31 @@ def cmd_scan(args):
     out_ok(dict(candidates=found), '\n'.join(lines), as_json=getattr(args, 'json', False))
 
 
+def checked_plan(conn, path, film_id, key=None):
+    pfile = Path(path).expanduser()
+    if not pfile.is_file():
+        fail('not_found', f'找不到方案文件：{pfile}', fix='检查 --plan 路径是否存在', exit_code=EXIT_NOT_FOUND)
+    plan = pfile.read_text()
+    prefix = f'plan_at:{film_id}/'
+    since = meta_get(conn, prefix + key, '') if key else one(
+        conn, 'SELECT MAX(v) AS stamp FROM meta WHERE instr(k, ?)=1', prefix)['stamp'] or ''
+    stamp = now_iso()
+    groups = user_direction_lines(conn, film_id, since, key)
+    lines = [line for group in groups.values() for line in group]
+    review = '上次方案以来的用户原话与决定：\n' + ('\n'.join(lines) or '无')
+    if not re.search(r'(?m)^[ \t]*(?:[-*] )?用户原话覆盖：[ \t]*\S', plan):
+        fail('usage_error', review + '\n方案缺少有效的「用户原话覆盖：…」行',
+             fix='逐条标明原话对应的方案位置，没有新原话写「用户原话覆盖：无」', exit_code=EXIT_USAGE)
+    return plan, review, stamp
+
+
 def cmd_pitch(args):
     conn = db()
     c = caller(conn)
     plan = None
-    if c:
-        if not args.plan:
-            fail('missing_plan', '麻薯开功能要带方案：先和用户把需求、技术方案谈清楚，写成文件后 --plan <文件>；开好后等用户批准开工',
-                 fix=f'mashu new-feature {args.film} {args.slug} --brief "…" --plan <方案文件>', exit_code=EXIT_RULE)
-        pfile = Path(args.plan).expanduser()
-        if not pfile.is_file():
-            fail('not_found', f'找不到方案文件：{pfile}', fix='检查 --plan 路径是否存在', exit_code=EXIT_NOT_FOUND)
-        plan = pfile.read_text()     # 方案没写 token 预算不再拒发：pitch() 按类型补默认并在频道说明（#175）
+    if c and not args.plan:
+        fail('missing_plan', '麻薯开功能要带方案：先和用户把需求、技术方案谈清楚，写成文件后 --plan <文件>；开好后等用户批准开工',
+             fix=f'mashu new-feature {args.film} {args.slug} --brief "…" --plan <方案文件>', exit_code=EXIT_RULE)
     preset_arg = getattr(args, 'preset', None)
     preset_why = ' '.join((getattr(args, 'preset_why', None) or '').split())
     if preset_arg and (args.cli or getattr(args, 'cli_account', None)):
@@ -20366,6 +20420,8 @@ def cmd_pitch(args):
             ex['code_mode'] = True
     else:
         ex = {k: v for k, v in dict(cli=args.cli, model=args.model, effort=args.effort, account=getattr(args, 'cli_account', None)).items() if v}
+    if args.plan:
+        plan, review, stamp = checked_plan(conn, args.plan, args.film)
     receipt = {}
     try:
         f, key, cam = pitch(conn, args.film, args.slug, args.brief, args.title, by=c, playbook=args.playbook, workflow=args.workflow,
@@ -20390,6 +20446,10 @@ def cmd_pitch(args):
                    camera=dict(id=cam['id'], name=cam['name'], state=cam['state']) if cam else None,
                    worktree_advice=advice, **receipt)
     adv_line = ''
+    if plan:
+        meta_set(conn, f'plan_at:{f["id"]}/{key}', stamp)
+        payload['plan_review'] = review
+        adv_line = '\n' + review
     if advice:
         peer_str = '、'.join(f'#{p["num"]}' for p in advice['peers'])
         reason_str = '；'.join(advice['reasons'])
@@ -20738,9 +20798,17 @@ def cmd_note(args):
     conn = db()
     c = caller(conn)
     f, s = resolve_ref(conn, args.ref)
-    text = read_text_arg(args.text, label='补充指令')
+    if args.plan:
+        if args.text is not None or (c and (c['role'] == 'crew' or (c['role'] == 'producer' and c['film_id'] != f['id']))):
+            fail('usage_error', '请由本项目子脑或主脑单独发送 --plan，不附加正文', exit_code=EXIT_USAGE)
+        text, review, stamp = checked_plan(conn, args.plan, f['id'], s['key'])
+    else:
+        text = read_text_arg(args.text, label='补充指令')
     res = send_message(conn, c, f'{f["id"]}#{s["num"]}', text, msg_type='fyi')
-    out_ok(res, '已排入投递（没有在拍的执行者时会自动启动）', as_json=getattr(args, 'json', False))
+    if args.plan:
+        meta_set(conn, f'plan_at:{f["id"]}/{s["key"]}', stamp)
+        res['plan_review'] = review
+    out_ok(res, (review + '\n' if args.plan else '') + '已排入投递（没有在拍的执行者时会自动启动）', as_json=getattr(args, 'json', False))
 
 
 def cmd_memo(args):
@@ -20829,7 +20897,11 @@ def cmd_answer(args):
 
 def cmd_decide(args):
     conn = db()
-    c = my_camera(conn, ['producer', 'assistant'])
+    c = my_camera(conn, ['producer', 'assistant', 'crew'])
+    if c['role'] == 'crew':
+        if args.film not in (None, c['film_id']) or args.seq not in (None, c['seq_key']):
+            fail('permission_denied', '执行者只能记录自己功能的决定', exit_code=EXIT_RULE)
+        args.seq = c['seq_key']
     text = read_text_arg(args.text, label='决策内容')
     record_decision(conn, c, args.film or c['film_id'], args.seq, text, args.why or '', ratify=args.ratify)
     if c['role'] == 'assistant' and '事故' in text:      # 主脑记事故 → 自迭代当场做一次小复盘
@@ -22703,7 +22775,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('--brief', required=True); s.add_argument('--title'); s.add_argument('--playbook', help='用哪个工作流模板（先找本项目 .mashu/playbooks/，再找麻薯通用模板）')
     s.add_argument('--workflow', action='store_true', help='按项目的专门工作流分阶段（默认直接做，不分阶段）')
     s.add_argument('--touches', nargs='+', help='预计改动范围（glob），重叠时通知双方与子脑协调分工')
-    s.add_argument('--plan', help='方案文件（需求 + 技术方案 + 验收标准，已和用户谈清楚）；麻薯开功能必填，开好后等用户批准开工')
+    s.add_argument('--plan', help='方案文件（需求 + 技术方案 + 验收标准 + 用户原话覆盖：…，已和用户谈清楚）；麻薯开功能必填，开好后等用户批准开工')
     s.add_argument('--request-ref', help='外部工单或请求的稳定编号，供同一方案与范围复用')
     s.add_argument('--require-land-approval', action='store_true', help='合回前需要用户本人批准已验证的提交')
     s.add_argument('--account', help='归哪个账号（项目有 .mashu/accounts.json 时；不写按 accounts.json 的 features / 改动范围推）')
@@ -22734,7 +22806,8 @@ def build_parser(include_selfiter=True):
             s.add_argument('--reason', help='为什么停、接下来等谁（agent 调用时必填，显示在功能频道）')
             s.add_argument('--confirm', action='store_true', help='确认停止（有生效中的上线 / 不可逆批准时必填）')
             s.add_argument('--force', action='store_true', help='同 --confirm（兼容旧写法）')
-    s = add('note', help='给执行者补充指令（兼容别名，等价于 send <项目>#<编号>）'); s.add_argument('ref'); s.add_argument('text')
+    s = add('note', help='给执行者补充指令或发送新方案'); s.add_argument('ref'); s.add_argument('text', nargs='?')
+    s.add_argument('--plan', help='含「用户原话覆盖：…」行的方案文件')
     s = add('memo', help='主脑给子脑的指示（兼容别名，等价于 send <项目>）'); s.add_argument('film'); s.add_argument('text')
     s = add('say', help='麻薯在主对话里说话'); s.add_argument('text')
     s = add('ask', help='请示（兼容别名，等价于 send up --type ask）'); s.add_argument('question'); s.add_argument('--summary'); s.add_argument('--options')
