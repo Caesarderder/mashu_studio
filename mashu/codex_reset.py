@@ -1,11 +1,26 @@
 """Codex reset-credit protocol helpers. Never purchase or redeem during reads."""
 import json
+import hashlib
+import hmac
 import math
 import os
+import secrets
 import selectors
 import subprocess
 import threading
 import time
+import uuid
+
+_CREDIT_REF_KEY = secrets.token_bytes(32)
+_UNSET = object()
+
+
+def credit_ref(account_id, credit_id):
+    """An opaque process-local selector; never expose the backend credit ID."""
+    if not isinstance(account_id, str) or not isinstance(credit_id, str) or not credit_id:
+        return None
+    msg = json.dumps([account_id, credit_id], separators=(',', ':'), ensure_ascii=True).encode()
+    return hmac.new(_CREDIT_REF_KEY, msg, hashlib.sha256).hexdigest()
 
 
 def read_snapshot(home, executable='codex', timeout=12):
@@ -15,6 +30,11 @@ def read_snapshot(home, executable='codex', timeout=12):
         {'id': 2, 'method': 'account/read', 'params': {'refreshToken': False}},
         {'id': 3, 'method': 'account/rateLimits/read', 'params': {'excludeResetCreditDetails': False}},
     ]
+    responses = _exchange(home, executable, timeout, messages)
+    return (responses[2], responses[3]) if responses else None
+
+
+def _exchange(home, executable, timeout, messages, gate=None):
     env = dict(os.environ, CODEX_HOME=str(home))
     try:
         proc = subprocess.Popen([executable, 'app-server'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -26,6 +46,8 @@ def read_snapshot(home, executable='codex', timeout=12):
                 pending = b''
                 responses = {}
                 for request in messages:
+                    if request['id'] == 4 and (not gate or not gate(responses[2].get('result'), responses[3].get('result'))):
+                        return None
                     proc.stdin.write((json.dumps(request) + '\n').encode())
                     proc.stdin.flush()
                     while request['id'] not in responses:
@@ -43,7 +65,7 @@ def read_snapshot(home, executable='codex', timeout=12):
                                 msg = json.loads(line)
                             except ValueError:
                                 continue
-                            if isinstance(msg, dict) and msg.get('id') in (1, 2, 3):
+                            if isinstance(msg, dict) and msg.get('id') in (1, 2, 3, 4):
                                 responses[msg['id']] = msg
                     if 'error' in responses[request['id']]:
                         proc.kill()
@@ -51,7 +73,7 @@ def read_snapshot(home, executable='codex', timeout=12):
                     if request['id'] == 1:
                         proc.stdin.write(b'{"method":"initialized"}\n')
                         proc.stdin.flush()
-                return responses[2].get('result'), responses[3].get('result')
+                return {i: message.get('result') for i, message in responses.items()}
         finally:
             # A server can close stdout or ignore SIGTERM while remaining alive.
             # Always reap it without allowing Popen's context manager to wait forever.
@@ -62,6 +84,50 @@ def read_snapshot(home, executable='codex', timeout=12):
             proc.stdout.close()
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def consume_verified(home, expected_account_id, expected_email, credit_id, idempotency_key,
+                     executable='codex', timeout=20, now=None, expected_expiry=_UNSET):
+    """Recheck identity and one selected credit before sending one idempotent consume.
+
+    None means no definitive result. Callers must persist the key before invoking and
+    must not automatically use another credit on an uncertain result.
+    """
+    if not isinstance(credit_id, str) or not credit_id:
+        return None
+    try:
+        uuid.UUID(idempotency_key)
+    except (TypeError, ValueError, AttributeError):
+        return None
+    messages = [
+        {'id': 1, 'method': 'initialize', 'params': {'clientInfo': {'name': 'mashu', 'title': '麻薯', 'version': '1'}, 'capabilities': None}},
+        {'id': 2, 'method': 'account/read', 'params': {'refreshToken': False}},
+        {'id': 3, 'method': 'account/rateLimits/read', 'params': {'excludeResetCreditDetails': False}},
+        {'id': 4, 'method': 'account/rateLimitResetCredit/consume',
+         'params': {'creditId': credit_id, 'idempotencyKey': idempotency_key}},
+    ]
+
+    def gate(account, limits):
+        public = public_snapshot(account, limits, expected_account_id, expected_email)
+        if not public or public['available_count'] < 1:
+            return False
+        details = limits['rateLimitResetCredits'].get('credits')
+        if not isinstance(details, list):
+            return False
+        matches = [c for c in details if isinstance(c, dict) and c.get('id') == credit_id]
+        if len(matches) != 1:
+            return False
+        credit = matches[0]
+        expiry = credit.get('expiresAt')
+        current = time.time() if now is None else now
+        return (credit.get('status') == 'available' and credit.get('resetType') == 'codexRateLimits'
+                and 'expiresAt' in credit and (expected_expiry is _UNSET or expiry == expected_expiry) and (expiry is None or
+                     (type(expiry) in (int, float) and current < expiry <= 8640000000000)))
+
+    responses = _exchange(home, executable, timeout, messages, gate=gate)
+    result = responses.get(4) if responses else None
+    outcome = result.get('outcome') if isinstance(result, dict) else None
+    return outcome if outcome in ('reset', 'alreadyRedeemed', 'nothingToReset', 'noCredit') else None
 
 
 def public_snapshot(account, limits, expected_account_id, expected_email):
@@ -93,7 +159,8 @@ def public_snapshot(account, limits, expected_account_id, expected_email):
         if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float)) or not 0 <= expires <= 8640000000000 or not math.isfinite(expires)):
             continue
         credits.append({'type': c.get('resetType') if c.get('resetType') == 'codexRateLimits' else 'unknown',
-                        'expires_at': expires, 'expiry_known': 'expiresAt' in c})
+                        'expires_at': expires, 'expiry_known': 'expiresAt' in c,
+                        'ref': credit_ref(expected_account_id, c.get('id'))})
     return {'available_count': count, 'credits': credits, 'at': time.time()}
 
 
@@ -102,12 +169,13 @@ class SnapshotCache:
     def __init__(self, ttl=60, workers=2):
         self.ttl, self.workers = ttl, workers
         self.lock = threading.Lock()
-        self.entries, self.pending, self.current = {}, set(), {}
+        self.entries, self.pending, self.current, self.generation = {}, set(), {}, {}
 
     def get(self, account_key, fingerprint, load):
-        key = (account_key, fingerprint)
         with self.lock:
-            self.current[account_key] = fingerprint
+            generation = self.generation.get(account_key, 0)
+            key = (account_key, fingerprint, generation)
+            self.current[account_key] = (fingerprint, generation)
             for old in list(self.entries):
                 if old[0] == account_key and old != key:
                     del self.entries[old]
@@ -126,6 +194,14 @@ class SnapshotCache:
         except Exception:
             value = None
         with self.lock:
-            if self.current.get(key[0]) == key[1]:
+            if self.current.get(key[0]) == (key[1], key[2]):
                 self.entries[key] = (time.monotonic(), value)
             self.pending.discard(key)
+
+    def invalidate(self, account_key):
+        with self.lock:
+            self.generation[account_key] = self.generation.get(account_key, 0) + 1
+            self.current.pop(account_key, None)
+            for key in list(self.entries):
+                if key[0] == account_key:
+                    del self.entries[key]

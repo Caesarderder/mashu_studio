@@ -3,11 +3,13 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mashu'))
 import codex_reset
+import reset_presence
 import studio
 from gateway.app import summarize_quota
 
@@ -25,6 +27,8 @@ class ResetSnapshotTests(unittest.TestCase):
         result = self.snapshot()
         self.assertEqual(result['available_count'], 1)
         self.assertNotIn('secret-id', str(result))
+        self.assertEqual(result['credits'][0]['ref'], codex_reset.credit_ref('account-1', 'secret-id'))
+        self.assertNotEqual(result['credits'][0]['ref'], codex_reset.credit_ref('other', 'secret-id'))
         self.limits['rateLimitResetCredits']['credits'] = None
         self.assertIsNone(self.snapshot()['credits'])
 
@@ -73,6 +77,38 @@ for line in sys.stdin:
             self.assertEqual(result, ({'request': 'account/read'}, {'request': 'account/rateLimits/read'}))
             self.assertLess(time.monotonic() - started, 8)
 
+    def test_consume_is_bound_to_verified_account_and_specific_credit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / 'codex'
+            log = Path(tmp) / 'consume.json'
+            script.write_text('''#!/usr/bin/env python3
+import json, os, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg: continue
+    result = {}
+    if msg['id'] == 2: result = {'account': {'type': 'chatgpt', 'email': 'one@example.test'}}
+    if msg['id'] == 3: result = {'accountId': 'account-1', 'rateLimitResetCredits': {'availableCount': 1, 'credits': [
+        {'id': 'fake-credit', 'status': 'available', 'resetType': 'codexRateLimits', 'expiresAt': 2000000000}]}}
+    if msg['id'] == 4:
+        open(os.path.join(os.environ['CODEX_HOME'], 'consume.json'), 'w').write(json.dumps(msg['params']))
+        result = {'outcome': 'reset'}
+    print(json.dumps({'id': msg['id'], 'result': result}), flush=True)
+''')
+            script.chmod(0o755)
+            key = str(uuid.uuid4())
+            kwargs = {'executable': str(script), 'timeout': 8, 'now': 1000000000}
+            self.assertIsNone(codex_reset.consume_verified(tmp, 'other', 'one@example.test', 'fake-credit', key, **kwargs))
+            self.assertFalse(log.exists())
+            self.assertIsNone(codex_reset.consume_verified(tmp, 'account-1', 'one@example.test', 'other-credit', key, **kwargs))
+            self.assertFalse(log.exists())
+            self.assertIsNone(codex_reset.consume_verified(tmp, 'account-1', 'one@example.test', 'fake-credit', key,
+                                                           expected_expiry=1999999999, **kwargs))
+            self.assertFalse(log.exists())
+            self.assertEqual(codex_reset.consume_verified(tmp, 'account-1', 'one@example.test', 'fake-credit', key, **kwargs), 'reset')
+            import json
+            self.assertEqual(json.loads(log.read_text()), {'creditId': 'fake-credit', 'idempotencyKey': key})
+
 
 class ResetCacheTests(unittest.TestCase):
     def test_limits_parallel_reads_and_discards_old_identity(self):
@@ -94,7 +130,23 @@ class ResetCacheTests(unittest.TestCase):
         self.assertTrue(finished.wait(2))
         worker.join(2)
         with cache.lock:
-            self.assertNotIn(('one', 'old'), cache.entries)
+            self.assertFalse(any(k[:2] == ('one', 'old') for k in cache.entries))
+
+    def test_invalidation_discards_inflight_snapshot(self):
+        cache = codex_reset.SnapshotCache(workers=1)
+        started, release = threading.Event(), threading.Event()
+        def read():
+            started.set()
+            release.wait(5)
+            return {'available_count': 1}
+        cache.get('one', 'identity', read)
+        self.assertTrue(started.wait(2))
+        worker = next(t for t in threading.enumerate() if t.name == 'codex-reset-read')
+        cache.invalidate('one')
+        release.set()
+        worker.join(2)
+        with cache.lock:
+            self.assertFalse(cache.entries)
 
     def test_timeout_kills_server(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,3 +196,17 @@ class ResetAccountIntegrationTests(unittest.TestCase):
                 read.reset_mock()
                 self.assertIsNone(studio.codex_acct_reset_credits(account, record))
                 read.assert_not_called()
+
+
+class ResetPresenceTests(unittest.TestCase):
+    def test_only_os_biometric_success_allows_presence(self):
+        with mock.patch.object(reset_presence.sys, 'platform', 'darwin'), \
+             mock.patch.object(reset_presence.subprocess, 'run') as run:
+            run.return_value.returncode = 1
+            self.assertFalse(reset_presence.verify('确认重置设备和账号的券'))
+            run.return_value.returncode = 0
+            self.assertTrue(reset_presence.verify('确认重置设备和账号的券'))
+            self.assertIs(run.call_args.kwargs['stdin'], reset_presence.subprocess.DEVNULL)
+            run.reset_mock()
+            self.assertFalse(reset_presence.verify('无效\n内容'))
+            run.assert_not_called()
