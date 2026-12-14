@@ -1330,10 +1330,7 @@ def docs_sections(conn, since):
         provider = studio.cam_provider(conn, cam)
         reader = {'claude': claude_docs_usage, 'codex': codex_docs_usage}.get(provider)
         if reader:
-            try:
-                root = Path(studio.camera_cwd(conn, cam)).resolve() if f else studio.CODE
-            except RuntimeError:
-                root = Path(f['path']).resolve() if f else studio.CODE
+            root = (studio.set_dir(f, cam['seq_key']) if f else studio.CONTENT).resolve()
             parsed = reader(studio.transcript_file(conn, cam), root, cam['started_at'] if cam['resume_sid'] else None)
             seen = dict(seen, **parsed)
         read = seen.get('read') or []
