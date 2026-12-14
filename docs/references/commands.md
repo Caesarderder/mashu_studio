@@ -101,6 +101,7 @@ related:
 | --- | --- |
 | `mashu new-feature <项目> <英文slug> --brief "需求原文" --plan <方案文件> [--title "中文标题"] [--workflow] [--touches <glob…>] [--account <id>] [--workdir <子目录>] [--preset <名或id>] [--cli claude\|gemini\|codex\|opencode] [--cli-account <id>] [--model <模型>] [--effort low\|medium\|high\|xhigh\|max] [--budget <合计>]` | 新建功能（默认直接做）；`--budget`（功能合计 token，含缓存读写）存进 `state.budget`（单会话预算已于 12-02 取消，`--session-budget` 仅兼容旧命令、被忽略）；未传时自动从 `--plan` 里的「token 预算」行解析，都没有就按类型补默认（开发类 5000 万、调研/文档类 2000 万，项目 rules.md 的「token 上限」优先）并在频道说明，不再拒发，开工审批卡上可改，同一项目 ≥2 张待批开工卡可在网页顶部合并批量批准；优先用 `--preset <名或id>` 指定模型池预设（`mashu preset list` 可查，不能和 `--cli / --cli-account` 同时给），也可用 `--cli / --model / --effort` 单独指定，写进开工审批卡，用户可以在卡上改了再批准；批准时的配置存进 state.json 的 `exec`，执行者按它启动；`--workdir` 让执行者在工程里的某个已存在子目录里启动（项目适配器也可能在开功能时自己设，见 [项目资料制作规范](../workflows/project-assets.md)「项目适配器」）；麻薯开的功能必须带 `--plan`（需求 + 技术方案，已和用户谈清楚），开好后自动申请用户「批准开工」，批准后执行者才启动；`--touches` 预先声明改动范围，重叠时通知双方和子脑；`--account` 归哪个账号（项目有 `.mashu/accounts.json` 时，id 不存在会报错并列出可选；不写按 accounts.json 推，见 [项目资料制作规范](../workflows/project-assets.md)「accounts.json」）；有账号的项目 `mashu status` 的功能行带账号名 |
 | `mashu new-feature … --preset <名或id> --preset-why "一句理由"` | 按任务选择执行者预设并在功能状态和开工卡上记录理由。省略 `--preset` 和 `--cli` 时，命令仍可开功能，输出派工提示和预设速查 |
+| `mashu new-feature … [--request-ref <工单编号>] [--require-land-approval]` | 同一项目和 bot 下，按请求标识、有效方案内容、需求和工作区范围复用在办功能。需本人批准合回时同时启用独立 worktree。JSON 含 `reused`（命中时）和 `kickoff_report`（有开工卡时） |
 | `mashu start / stop / restart <项目>/<编号>` | 启动 / 停止 / 换新执行者（restart 会换一个新名字；有生效批准时 stop 需 `--confirm`） |
 | `mashu send #<编号> "…"`（旧 `note`） | 给执行者补充指令 |
 | `mashu feature status --ref <项目>/<编号>` | 看某个功能的状态 |
@@ -109,7 +110,8 @@ related:
 | `mashu feature block --wait --text "等主脑发布…"` | 标「等待」（`blocker_kind=wait`）：等主脑 / 子脑 / 别的功能 / 外部服务推进，用户不用管；收工行为同阻塞，状态显示「等待」、归入「执行中」筛选，不进「需要我」和 KPI 阻塞。请示超时挂起（`等请示 #N 回复`）按回复人自动定：在用户手上 = 阻塞，在子脑 / 主脑手上 = 等待 |
 | `mashu feature block --until-done '#30,#32' --text "等…"` | 显示「等待」（`blocker_kind=wait`）。等同项目其他功能：全部完成 / 归档或相对登记时有新提交后，调度器（`feature_wait_tick`，约 15 秒一拍）自动清阻塞、写审计与频道通知并唤醒等待方；依赖已满足时拒收（`already_satisfied`）。执行者 `sleep` 超 300 秒 / `watch` / cron 类排程会被 PreToolUse 拦截并记 `poll-detected` 事件 |
 | `mashu inbox` / `reply` / `forward` / `close` | 处理收件箱；`forward <id> user` 发到项目对话给用户；`close` 清理过时卡 |
-| `mashu waive <项目>/<编号> --reason "…"` | 自动检查失败但不是这个功能造成的，豁免一次 |
+| `mashu waive <项目>/<编号> --reason "…"` | 子脑或主脑针对当前提交实际发生的检查失败，登记一次两小时内生效的放行 |
+| `mashu waive <项目>/<编号> --history` | 查原放行原因、批准者、提交、失败项和同项目观察次数。旧记录缺字段时显示未知 |
 | `mashu send boss "…"`（旧 `report`） | 跨项目的事交给主脑 |
 | `mashu decide "…" [--seq <编号-名称>]` / `mashu priority …` | 记决定 / 本项目优先级 |
 | `mashu playbook show film:<项目>` / `mashu retro <项目>` | 看工作流 / 复盘数据 |
@@ -124,6 +126,12 @@ related:
 功能 worktree（见 [项目资料制作规范](../workflows/project-assets.md)「功能 worktree」）：子脑决定隔离的功能，执行者在独立 worktree 里做。`mashu worktree status` 查看自己的 worktree（分支、比 main 多 / 落后几个提交、未提交文件）；功能完成时 `mashu finish` 会自动合回，失败时按提示处理后再 finish。执行者不能自己开关，需要隔离就 `mashu send up` 说明理由。
 
 main 冻结开关（#60 D）：`mashu worktree freeze on --reason "…" [--allow <功能编号…>] [--project <项目>]` / `freeze off` / `freeze status`。只有子脑、主脑和终端里的用户能开关（执行者调用被拒，status 可看）；状态存在 `state/freeze/<项目>.json`（开启人、原因、时间、白名单），法典顶部的冻结行由开关自动生成（不写回 codex.md）。冻结时所有标完成即合回的路径（`feature set 已完成`、`finish`、适配器 done、自动收工）只标完成、不合回：worktree 记 `frozen_pending`，状态显示「已完成·等解冻合回」，子脑收一条提示（同一功能一次），不算合回失败；白名单里的功能照常合回；`mashu worktree land` 冻结时拒绝（`code=frozen`），子脑 / 主脑带 `--force-frozen --reason "…"` 才合并记 `freeze-force-land` 事件。`freeze off` 列出等合回的功能（按完成先后）并给子脑一张清单，不自动批量合。
+
+启用了本人合回审批的功能，用 `mashu worktree request-land [--project <项目> --feature <编号>]` 为通过检查的提交申请工作台审批。已有独立 worktree 的功能可由子脑登记 `mashu worktree require-approval --feature <编号>`。目标分支前进后，在功能 worktree 合并目标分支、重新检查并请本人批准。手动合回和自动完成共用校验，冻结和本人批复分别生效。批准记录由 `land` 卡及其检查快照关联。
+
+`/api/pitch` 可返回 `reused` 和原功能编号。`/api/messages?revised_after=<时间戳>` 返回原地更新的消息及 `revised_through` 游标。忽略新字段的旧客户端在重新加载时读到更新。
+
+旧版功能继续读原状态。新版增写 `pitch_scope`、可选 `require_land_approval` 及检查失败关联；数据库启动时新增 `check_failures`、`check_waivers`。回滚前先暂停所有仍待本人批准的功能，以免旧版按原有规则合回。保留记录供审计，恢复新版后继续核验。
 
 收工保护（#60 C）：功能已完成的执行者在跑测试或在全机测试锁上排队（`mashu/testlock.py` 排队登记 `<锁>.queue/<pid>.json` 和持有者文件，按 `MASHU_SESSION` 或 worktree 目录认会话；持有者要真拿着锁才算），或它的 worktree 有未提交改动时（在主检出里做的功能不查，分不清是谁的改动），调度器不收工（`linger-hold` 事件）；有未提交改动的给执行者频道和子脑各发一条提示（同一功能一次）。最多扣 2 小时，到点照常收工并给子脑发卡（`linger-hold-expire`）。
 

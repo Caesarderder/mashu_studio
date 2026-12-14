@@ -530,7 +530,7 @@ class TestPostDoneFollowupAndExitBeforeArchive(SelfIter1130Base):
             studio.archive_all_done(self.conn, 'demo')
             self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM audit WHERE action="archive"')['n'], n_arch)
 
-        # 用户给已完成功能 k1 发消息 → #57：只写事件和协作板，不附范围重叠，不发子脑 / 频道消息，也不打扰声明范围重叠的执行者 c2
+        # 追加说明沿用功能频道通报，不打扰声明范围重叠的执行者 c2。
         studio.user_chat(self.conn, f'demo/{k1}', '顺便改成横屏', f'crew:demo/{k1}')
         p_msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target="producer:demo" AND text LIKE "%收尾后追加中%"')
         self.assertEqual(len(p_msgs), 0)
@@ -539,7 +539,9 @@ class TestPostDoneFollowupAndExitBeforeArchive(SelfIter1130Base):
         self.assertIsNotNone(ev_f)
         self.assertEqual(json.loads(ev_f['detail'])['overlaps'], [])
         board, _ = studio.board_page(f, None, 20)
-        self.assertTrue(any('收尾后追加中' in e['text'] for e in board))
+        self.assertFalse(any('收尾后追加中' in e['text'] for e in board))
+        notified = studio.rows(self.conn, 'SELECT channel FROM messages WHERE text LIKE "%收尾后追加中%"')
+        self.assertEqual(notified, [{'channel': f'demo/{k1}'}])
 
         # 手动归档 k1 前确认会话已退出（c1 状态变为 ended 后才归档）
         studio.web_seq_action(self.conn, f, k1, 'archive', {})
@@ -832,7 +834,7 @@ class TestPostDoneFollowupDedupe(SelfIter1201Base):
 
         evs = studio.rows(self.conn, 'SELECT * FROM events WHERE kind="post-done-followup" AND seq_key=?', k1)
         self.assertEqual(len(evs), 1)
-        # #57：收尾后追加中只写协作板和事件，不再发子脑 / 项目频道消息
+        # 原功能频道通报原地更新，子脑不另收一条消息。
         p_msgs = studio.rows(self.conn, 'SELECT * FROM messages WHERE target="producer:demo" AND text LIKE "%收尾后追加中%"')
         self.assertEqual(len(p_msgs), 0)
 

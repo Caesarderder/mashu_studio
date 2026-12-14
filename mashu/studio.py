@@ -182,7 +182,7 @@ LEVEL_LABEL = {'crew': '执行者', 'producer': '子脑', 'assistant': '主脑',
                'external': '外部'}
 ASSISTANT_SUB = '麻薯'           # 每个项目的子脑也是麻薯（同一个人格、同一份记忆），只是专注于一个项目
 GATES = {'prod': '生产操作 / 受保护分支', 'irreversible': '不可逆操作', 'preview': '进入测试环境',
-         'release-plan': '发布计划', 'budget': '追加预算', 'kickoff': '开工（派执行者）'}
+         'release-plan': '发布计划', 'budget': '追加预算', 'kickoff': '开工（派执行者）', 'land': '合回已验证提交'}
 KIND_LABEL = {'ask': '请示', 'confirm': '申请进入下一阶段', 'gate': '申请审批', 'tell': '通报', 'report': '汇报',
               'stage-done': '阶段完成', 'sequence-done': '功能完成', 'bot-action': 'bot 管理'}
 MUST_PASS = ('stage-done', 'sequence-done')       # 只能往上交，不能就地结案
@@ -322,6 +322,14 @@ CREATE TABLE IF NOT EXISTS reports(
 CREATE TABLE IF NOT EXISTS approvals(
   id INTEGER PRIMARY KEY AUTOINCREMENT, film_id TEXT, seq_key TEXT, gate TEXT, granted_at REAL, expires_at REAL,
   report_id INTEGER, granted_by TEXT);
+CREATE TABLE IF NOT EXISTS check_failures(
+  id INTEGER PRIMARY KEY, film_id TEXT NOT NULL, seq_key TEXT NOT NULL, stage INTEGER NOT NULL,
+  head TEXT NOT NULL, heads TEXT NOT NULL, signature TEXT NOT NULL, checks TEXT NOT NULL, evidence TEXT NOT NULL, at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS check_failures_signature ON check_failures(film_id, signature);
+CREATE TABLE IF NOT EXISTS check_waivers(
+  id INTEGER PRIMARY KEY, failure_id INTEGER NOT NULL REFERENCES check_failures(id), approved_by TEXT NOT NULL,
+  reason TEXT NOT NULL, approved_at REAL NOT NULL, expires_at REAL NOT NULL, used_at REAL);
+CREATE INDEX IF NOT EXISTS check_waivers_failure ON check_waivers(failure_id);
 CREATE TABLE IF NOT EXISTS decisions(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT, actor TEXT, actor_name TEXT, film_id TEXT, seq_key TEXT, summary TEXT,
   why TEXT, status TEXT DEFAULT '待追认', review_note TEXT, reviewed_at TEXT);
@@ -405,10 +413,12 @@ def db():
                        ('cameras', 'handoff_at REAL'), ('cameras', 'effort TEXT'), ('cameras', 'pref_applied TEXT'),
                        ('cameras', 'ctx_window INTEGER'), ('cameras', 'health TEXT'), ('cameras', 'health_at REAL'),
                        ('cameras', 'health_note TEXT'), ('peer_waits', 'timed_out_at REAL'),
-                       ('messages', 'images TEXT'), ('cameras', 'bot TEXT'), ('sequences', 'bot TEXT'),
+                       ('messages', 'images TEXT'), ('messages', 'revised_at REAL NOT NULL DEFAULT 0'),
+                       ('cameras', 'bot TEXT'), ('sequences', 'bot TEXT'),
                        ('reports', 'bot TEXT')):
         if col.split()[0] not in {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}:
             conn.execute(f'ALTER TABLE {table} ADD COLUMN {col}')
+    conn.execute('CREATE INDEX IF NOT EXISTS messages_revised ON messages(revised_at) WHERE revised_at>0')
     # 旧数据按 kind / gate / confirm_stage 回填 msg_type（只填 NULL 行，幂等）
     conn.execute("UPDATE reports SET msg_type=CASE "
                  "WHEN gate IS NOT NULL AND gate!='' THEN 'approve' "
@@ -1616,8 +1626,8 @@ def prepare_worktree(conn, c):
     try:
         res = wtree.ensure(f['path'], Path(w['path']) if w else worktree_home(f, key), key, conf or {}, log)
     except wtree.WorktreeError as e:
-        if w:
-            raise RuntimeError(f'{seq_label(f, key)} 的 worktree {w["path"]} 重建失败：{e.msg}')
+        if w or data.get('require_land_approval'):
+            raise RuntimeError(f'{seq_label(f, key)} 的隔离 worktree 无法准备：{e.msg}')
         data['worktree'] = False
         save_state(f, key, data)
         log_event(conn, 'worktree-fail', c, level='warn', err=e.msg)
@@ -1645,7 +1655,141 @@ def wants_worktree(data, conf=None):
     return bool(conf and conf.get('enabled'))
 
 
-def land_feature_worktree(f, key, data, outcome=None):
+def _land_candidate(f, key, w):
+    base = w.get('base') or 'main'
+    root = str(Path(f['path']).resolve())
+    worktree = str(Path(w['path']).resolve())
+    return dict(film=f['id'], key=key, root=root, worktree=worktree, branch=w['branch'], base=base,
+                head=git(worktree, 'rev-parse', 'HEAD', check=False),
+                base_sha=git(root, 'rev-parse', f'refs/heads/{base}', check=False))
+
+
+def _read_land_check(conn, f, key):
+    return json.loads(meta_get(conn, f'land-check:{f["id"]}/{key}') or '{}')
+
+
+def _land_check_current(check, candidate):
+    return (check.get('candidate') == candidate and bool(candidate['head'] and candidate['base_sha'])
+            and check.get('expires_at', 0) > time.time() and check.get('ok') is True)
+
+
+def _land_suite_result(candidate):
+    """读取 #77 同一提交和环境的单测记录。没有该接口或精确记录时由项目检查给出结论。"""
+    if candidate['film'] != 'mashu' or not (CODE / 'mashu' / 'check_result.py').is_file():
+        return {}
+    script = (
+        'import json, os, sys; sys.path.insert(0, sys.argv[1]); import check_result, testlock; '
+        'fp = check_result.identity("tests", serial=os.environ.get("MASHU_TEST_SERIAL") == "1"); '
+        'print(json.dumps(check_result.results(testlock.lock_path(), fp)))'
+    )
+    env = dict(os.environ, MASHU_NO_BG_REFRESH='1')
+    try:
+        result = subprocess.run([sys.executable, '-B', '-c', script, str(CODE / 'mashu')],
+                                cwd=candidate['worktree'], env=env, capture_output=True, text=True, timeout=10)
+        suite = json.loads(result.stdout) if result.returncode == 0 else {}
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    return (suite if suite.get('sha') == candidate['head'] and suite.get('state') == 'finished'
+            and suite.get('scope') == 'tests' else {})
+
+
+def _approved_land(conn, f, key, w):
+    candidate = _land_candidate(f, key, w)
+    check = _read_land_check(conn, f, key)
+    if not _land_check_current(check, candidate):
+        raise wtree.WorktreeError('approval_stale', '当前提交与目标基线缺少有效的通过检查')
+    approved = one(conn, '''
+        SELECT a.id FROM approvals a JOIN reports r ON r.id=a.report_id
+        WHERE a.film_id=? AND a.seq_key=? AND a.gate='land' AND a.granted_by='executive'
+          AND a.expires_at>? AND a.payload=? AND r.film_id=a.film_id AND r.seq_key=a.seq_key
+          AND r.gate='land' AND r.status='answered'
+          AND r.id=(SELECT MAX(id) FROM reports WHERE film_id=a.film_id AND seq_key=a.seq_key AND gate='land')
+        ''', f['id'], key, time.time(), json.dumps(check, sort_keys=True))
+    if not approved:
+        raise wtree.WorktreeError('approval_required', '当前提交尚未收到有效的用户本人合回批复')
+    suite = _land_suite_result(candidate)
+    if suite and (suite.get('status') != 'passed' or suite.get('rc') != 0):
+        raise wtree.WorktreeError('approval_stale', '同一检查环境下的最新全量单测未通过或超过时限')
+    return candidate
+
+
+def _land_precheck(f, key, w, force_frozen=False):
+    if not force_frozen and freeze_blocks(f, key):
+        raise wtree.WorktreeError('frozen', '目标分支冻结中')
+    data = seq_state(f, key)
+    if data and data.get('require_land_approval'):
+        if feature_worktree(data) != w:
+            raise wtree.WorktreeError('approval_stale', '功能的工作区记录已变化')
+        conn = sqlite3.connect(HOME / 'studio.db', timeout=15)
+        conn.row_factory = sqlite3.Row
+        try:
+            return _approved_land(conn, f, key, w)
+        finally:
+            conn.close()
+    return None
+
+
+def request_feature_land(conn, f, key, data):
+    w = feature_worktree(data)
+    if not data.get('require_land_approval') or not w:
+        raise ValueError('这个功能未启用独立 worktree 的本人合回审批')
+    lock_dir = HOME / 'land-check-locks'
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with (lock_dir / f'{f["id"]}-{key}').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _request_feature_land_locked(conn, f, key, data, w)
+
+
+def _request_feature_land_locked(conn, f, key, data, w):
+    candidate = _land_candidate(f, key, w)
+    if (not candidate['head'] or not candidate['base_sha'] or wtree.repo_branch(w['path']) != w['branch']
+            or wtree.dirty_files(w['path'])):
+        raise ValueError('请切到功能分支，提交自己的全部改动后再申请')
+    if candidate['head'] == candidate['base_sha']:
+        raise ValueError('当前分支没有待合回的提交')
+    if _git_output(f['path'], 'merge-base', '--is-ancestor', candidate['base_sha'], candidate['head'])[0]:
+        raise ValueError(f'请先在功能 worktree 上 git merge {candidate["base"]}，解决冲突并提交')
+    check = _read_land_check(conn, f, key)
+    if not _land_check_current(check, candidate):
+        stage = data['stages'][-1]['id']
+        res = run_check(f, key, stage)
+        if not res['ok'] or res['unconfigured']:
+            raise ValueError(f'合回检查需要实际通过的项目检查（记录 {res["path"]}）')
+        if _land_candidate(f, key, w) != candidate or wtree.dirty_files(w['path']):
+            raise ValueError('检查期间提交、工作区或目标变了，请核对 git status 后重新申请')
+        check = dict(candidate=candidate, ok=True, evidence=res['path'],
+                     expires_at=time.time() + cfg('approval_ttl_hours') * 3600)
+    suite = _land_suite_result(candidate)
+    if suite and (suite.get('status') != 'passed' or suite.get('rc') != 0):
+        raise ValueError('同一检查环境下的最新全量单测未通过或超过时限')
+    if suite:
+        check = dict(check, suite={k: suite[k] for k in ('attempt', 'key', 'tree', 'finished', 'suite_seconds') if k in suite})
+    with wtree.land_lock(f['path']):
+        if _land_candidate(f, key, w) != candidate or not _land_check_current(check, candidate):
+            raise ValueError('待合内容已变，请重新申请')
+        latest = one(conn, 'SELECT * FROM reports WHERE film_id=? AND seq_key=? AND gate="land" ORDER BY id DESC LIMIT 1',
+                     f['id'], key)
+        if latest and report_meta(latest).get('land_check') == check:
+            if latest['status'] == 'open':
+                return latest
+            try:
+                _approved_land(conn, f, key, w)
+            except wtree.WorktreeError:
+                pass
+            else:
+                return latest
+        meta_set(conn, f'land-check:{f["id"]}/{key}', json.dumps(check, ensure_ascii=False))
+        return create_report(conn, 'gate', None, f['id'], key,
+                             f'{seq_label(f, key)} 申请合回 {candidate["base"]}\n'
+                             f'提交 {candidate["head"]}\n目标基线 {candidate["base_sha"]}\n'
+                             f'通过的检查见 {check["evidence"]}' +
+                             (f'\n全量单测 {suite["suite_seconds"]} 秒（{suite["attempt"]}）' if suite else ''),
+                             summary=f'批准 {seq_label(f, key)} 合回 {candidate["base"]}',
+                             options=['批准合回', '驳回合回'], gate='land', holder='executive', need='executive',
+                             meta=dict(land_check=check, web_only=True))
+
+
+def land_feature_worktree(f, key, data, outcome=None, *, force_frozen=False):
     """把功能 worktree 的分支合回主检出。返回 (成功?, 说明)；没有 worktree 时 (True, '')。成功会写 landed_at / landed_sha。
     outcome：后台合回线程的结果（wtree.land 的返回值或 WorktreeError），给了就不再同步合回（#49 跟进）。"""
     w = feature_worktree(data)
@@ -1656,7 +1800,8 @@ def land_feature_worktree(f, key, data, outcome=None):
     try:
         if outcome is None:
             try:
-                outcome = wtree.land(f['path'], w['path'], w['branch'], w.get('base'))
+                outcome = wtree.land(f['path'], w['path'], w['branch'], w.get('base'),
+                                     precheck=lambda: _land_precheck(f, key, w, force_frozen))
             except wtree.WorktreeError:
                 raise
             except Exception as exc:          # 兜住意外异常：别让一次合回打断整拍调度
@@ -1671,6 +1816,9 @@ def land_feature_worktree(f, key, data, outcome=None):
             'root_dirty': '主检出里有别人的未提交改动挡住了快进合并：mashu send up 请子脑处理',
             'locked': f'别的功能正在合回，稍等一两分钟{again}',
             'ff_failed': f'稍后{again}；连续失败就 mashu send up 请子脑看主检出',
+            'approval_required': '运行 mashu worktree request-land，等用户在工作台批复，再合回。',
+            'approval_stale': f'核对 git status 和目标分支；若目标已前进，先 git merge {w.get("base") or "main"}，'
+                              '完成检查后运行 mashu worktree request-land，再请用户批准。',
         }.get(e.code, 'mashu send up 请子脑处理')
         return False, f'合回 {w.get("base") or "main"} 失败：{e.msg}。{fix}'
     w['landed_at'] = now_iso()
@@ -1725,14 +1873,9 @@ def _land_job(f, key, w):
             return None
         job = dict(out=None, head=head, started=time.time())
 
-        def frozen(f=f, key=key):
-            st = freeze_blocks(f, key)
-            if st:
-                raise wtree.WorktreeError('frozen', f'main 冻结中（{st.get("reason") or "未写原因"}）')
-
         def run(job=job, path=f['path'], wt=w['path'], branch=w['branch'], base=w.get('base')):
             try:
-                job['out'] = wtree.land(path, wt, branch, base, precheck=frozen)
+                job['out'] = wtree.land(path, wt, branch, base, precheck=lambda: _land_precheck(f, key, w))
             except wtree.WorktreeError as e:
                 job['out'] = e
             except Exception as e:
@@ -3356,8 +3499,10 @@ def sync_feature_dirs(conn, f, force=False):
             continue
         slug = key.split('-', 1)[1]
         created = st.get('created_at') or (st.get('stages') or [{}])[0].get('updated_at') or st.get('updated_at') or now_iso()
-        conn.execute('INSERT OR IGNORE INTO sequences(film_id, key, num, slug, title, brief, branch, created_at) VALUES(?,?,?,?,?,?,?,?)',
-                     (f['id'], key, num, slug, st.get('title') or slug, st.get('summary') or '', '', created))
+        bid = st.get('pitch_bot')
+        bot = bid if bid and find_bot(conn, f['id'], bid) else None
+        conn.execute('INSERT OR IGNORE INTO sequences(film_id, key, num, slug, title, brief, branch, created_at, bot) VALUES(?,?,?,?,?,?,?,?,?)',
+                     (f['id'], key, num, slug, st.get('title') or slug, st.get('summary') or '', '', created, bot))
         known[key] = num
         added.append((num, key, st.get('title') or slug))
     if added:
@@ -3399,11 +3544,15 @@ def sync_all_feature_dirs(conn, force=False):
 
 
 def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workflow=False, touches=None, plan=None, account=None,
-          workdir=None, exec_cfg=None, budget=None, worktree=False, bot=None, preset_why=None):
+          workdir=None, exec_cfg=None, budget=None, worktree=False, bot=None, preset_why=None, request_ref=None,
+          require_land_approval=False, receipt=None):
     """新建一个功能：默认直接做（不分阶段）；workflow=True 用项目的专门工作流，playbook=<模板id> 用指定模板。
     by=麻薯（主脑 / 子脑）开的功能先不派执行者：带着方案（plan，需求 + 技术方案）申请用户批准开工，批准后才启动。
     budget 参数已于 12-03 取消（功能不再有 token 预算），保留只为兼容旧调用，忽略。"""
     f = require_film(conn, film_id)
+    if require_land_approval and workdir:
+        raise ValueError('合回审批需要项目根目录的独立 worktree，不能使用 --workdir')
+    worktree = bool(worktree or require_land_approval)
     # #58 功能挂在哪个 bot 名下：指定的 > 子脑自己 > 执行者所属功能的 bot > 默认 bot
     if bot:
         b = find_bot(conn, f['id'], bot)
@@ -3416,7 +3565,6 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
         bot_id = seq_bot(conn, f['id'], by.get('seq_key'))
     else:
         bot_id = default_bot_id(conn, f['id'])
-    bot_ch = bot_channel(f['id'], bot_id)
     acc = film_accounts(f)
     if account and acc and account not in {a['id'] for a in acc['accounts']}:
         raise ValueError(f'没有账号「{account}」，可选：' + '、'.join(f'{a["id"]}（{a["name"]}）' for a in acc['accounts']))
@@ -3426,7 +3574,87 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     exec_cfg = check_exec(exec_cfg) if exec_cfg else None
     pb = load_template(playbook.rpartition('/')[2], f) if playbook else (film_playbook(f) if workflow else load_template(DEFAULT_PLAYBOOK))
     slug = slugify(slug)
+    request_ref = (request_ref or '').strip()
+    conf = wtree.load_conf(f['path'])
+    scope = dict(ref=request_ref, account=account or '', workdir=str((Path(f['path']) / (workdir or '.')).resolve()),
+                 isolated=not workdir and bool(worktree or wants_worktree({}, conf)),
+                 touches=sorted(set(touches or [])), playbook=[pb.get('id'), pb.get('version')],
+                 land_approval=bool(require_land_approval))
+    # 文件状态、功能号、SQLite 登记和开工卡跨多个提交点，必须由跨进程锁包住整个创建过程。
+    lock_dir = HOME / 'pitch-locks'
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_key = hashlib.sha256(str(Path(f['path']).resolve()).encode()).hexdigest()
+    with (lock_dir / lock_key).open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _pitch_locked(conn, f, bot_id, slug, brief, title, by, touches, plan, account, workdir,
+                             exec_cfg, worktree, preset_why, pb, scope, receipt)
+
+
+def _pitch_existing(conn, f, bot_id, slug, brief, plan, scope):
+    if not (scope['ref'] or (brief or '').strip() or plan):
+        return None
+    conf = wtree.load_conf(f['path'])
+    for s in rows(conn, 'SELECT * FROM sequences WHERE film_id=? AND IFNULL(bot,?)=? ORDER BY num DESC',
+                  f['id'], MAIN_BOT, bot_id):
+        key = s['key']
+        data = seq_state(f, key)
+        if not data or seq_done(data) or seq_flag(conn, f, key, 'archive', data) or data.get('kickoff') == 'rejected':
+            continue
+        saved = data.get('pitch_scope') or {}
+        # 老功能没有请求编号。只有明确的同一份方案和同一有效范围才回收复用。
+        if not saved and (not plan or scope['ref']):
+            continue
+        claims = data.get('claims') or {}
+        workflow = data.get('playbook') or {}
+        current = dict(ref=saved.get('ref', ''), account=data.get('account') or '',
+                       workdir=str((Path(f['path']) / (data.get('workdir') or '.')).resolve()),
+                       isolated=not data.get('workdir') and data.get('worktree') is not False
+                       and bool(feature_worktree(data) or wants_worktree(data, conf)),
+                       touches=sorted(set(claims.get('touches') or [])) if not claims.get('auto') else [],
+                       playbook=[workflow.get('id'), workflow.get('version')],
+                       land_approval=bool(data.get('require_land_approval')))
+        if current != scope:
+            continue
+        if not (scope['ref'] or plan) and s['slug'] != slug:
+            continue
+        if (data.get('summary') or '').strip() != (brief or '').strip():
+            continue
+        planfile = seq_dir(f, key) / 'docs' / 'plan.md'
+        stored_plan = planfile.read_text(errors='replace') if planfile.is_file() else ''
+        if stored_plan.strip() != (plan or '').strip():
+            continue
+        card = one(conn, 'SELECT id,status FROM reports WHERE film_id=? AND seq_key=? AND gate="kickoff" ORDER BY id DESC LIMIT 1',
+                   f['id'], key)
+        cam = active_crew(conn, f['id'], key) or last_camera(conn, 'crew', f['id'], key)
+        return key, cam, card
+    return None
+
+
+def _pitch_locked(conn, f, bot_id, slug, brief, title, by, touches, plan, account, workdir,
+                  exec_cfg, worktree, preset_why, pb, scope, receipt):
+    bot_ch = bot_channel(f['id'], bot_id)
     sync_feature_dirs(conn, f, force=True)
+    existing = _pitch_existing(conn, f, bot_id, slug, brief, plan, scope)
+    if existing:
+        key, cam, card = existing
+        if receipt is not None:
+            receipt.update(reused=True, kickoff_report=card['id'] if card and card['status'] == 'open' else None)
+        data = seq_state(f, key)
+        if by and card and card['status'] == 'open' and exec_cfg and (data.get('exec') != exec_cfg or preset_why):
+            with conn:
+                conn.execute('BEGIN IMMEDIATE')
+                if report(conn, card['id'])['status'] == 'open':
+                    data['exec'] = exec_cfg
+                    if preset_why:
+                        data['preset_why'] = preset_why
+                    save_state(f, key, data)
+                    return _pitch_kickoff(conn, f, key, bot_id, by, data, touches, plan, data.get('preset_why'), receipt,
+                                          update_card=card['id'])
+        if by and not card and data.get('kickoff') == 'pending':
+            return _pitch_kickoff(conn, f, key, bot_id, by, data, touches, plan, preset_why, receipt)
+        if not cam and not kickoff_pending(f, key):
+            cam, _ = request_crew(conn, f, key, continue_prompt(f, key, brief))
+        return f, key, cam
     num = next_feature_num(conn, f)
     key = f'{num}-{slug}'
     d = seq_dir(f, key)
@@ -3434,6 +3662,10 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     (d / 'docs').mkdir(exist_ok=True)
     (d / 'tests').mkdir(exist_ok=True)
     data = new_seq_state(key, title or slug, brief, pb)
+    data['pitch_scope'] = scope
+    data['pitch_bot'] = bot_id
+    if scope['land_approval']:
+        data['require_land_approval'] = True
     if touches:
         data['claims'] = dict(touches=list(touches), declared_at=now_iso())
     elif not by:       # 用户从网页开的功能 / 会话没写范围：先只认领自己的资料夹，不和别的功能互相排队；写了别的文件会自动记进范围
@@ -3448,6 +3680,10 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
         data['exec'] = exec_cfg
     if preset_why:
         data['preset_why'] = preset_why
+    if by:
+        data['kickoff'] = 'pending'
+    if plan:
+        (d / 'docs' / 'plan.md').write_text(plan)
     save_state(f, key, data)
     upd = adapter_call(conn, f, 'on_new', feature_view(conn, f, key))     # 项目适配器：建工作目录、绑定外部单号……
     if isinstance(upd, dict) and upd:
@@ -3455,12 +3691,10 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
     if data.get('workdir') and not set_dir_ok(f, data['workdir']):
         log_event(conn, 'adapter-error', level='error', film=f['id'], seq=key, where='on_new', err=f'工作目录无效：{data["workdir"]}')
         data.pop('workdir')
-    if by:
-        data['kickoff'] = 'pending'
-        if plan:
-            (d / 'docs' / 'plan.md').write_text(plan)
+    if scope['land_approval']:
+        data.pop('workdir', None)
     save_state(f, key, data)
-    conn.execute('INSERT INTO sequences(film_id, key, num, slug, title, brief, branch, created_at, bot) VALUES(?,?,?,?,?,?,?,?,?)',
+    conn.execute('INSERT OR IGNORE INTO sequences(film_id, key, num, slug, title, brief, branch, created_at, bot) VALUES(?,?,?,?,?,?,?,?,?)',
                  (f['id'], key, num, slug, title or slug, brief, '', now_iso(), bot_id))
     conn.commit()
     channel = f'{f["id"]}/{key}'
@@ -3478,44 +3712,7 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
         notice(conn, channel, add_note)
     elif by:
         notice(conn, bot_ch, f'{LEVEL_LABEL.get(by["role"], by["role"])}「{by["name"]}」开了#{num}：{title or slug}，等用户批准开工')
-        ex = kickoff_exec(conn, f, key)
-        pr_obj = preset_by_id(ex.get('preset')) if ex.get('preset') else None
-        exec_txt = (f'预设「{pr_obj["name"]}」（{exec_label(ex["cli"], ex["model"], ex["effort"])}）' if pr_obj
-                    else exec_label(ex['cli'], ex['model'], ex['effort']))
-        conf = wtree.load_conf(f['path'])
-        if data.get('workdir'):
-            ws_txt = f'指定目录（{data["workdir"]}）'
-        elif wants_worktree(data, conf):
-            ws_txt = f'独立 worktree（`{wtree.branch_name(key)}`）'
-        else:
-            adv = _worktree_advice(conn, f, key, touches)
-            if adv['should_consider']:
-                peer_str = '、'.join(f'#{p["num"]}' for p in adv['peers'])
-                if any('范围重叠' in r for r in adv['reasons']):
-                    ws_txt = f'主工作区（与 {peer_str} 存在范围重叠，开工前可按需隔离）'
-                else:
-                    ws_txt = f'主工作区（与 {peer_str} 并发且命中热点/范围未明，开工前可按需隔离）'
-            else:
-                ws_txt = '主工作区'
-        why_line = f'选择理由：{preset_why}\n' if preset_why else ''
-        text = (f'申请开工 {seq_label(f, key)}：{title or slug}\n\n执行者：{exec_txt}\n{why_line}'
-                f'工作区：{ws_txt}'
-                + f'\n\n需求：{brief}'
-                + (f'\n\n方案（docs/plan.md）：\n{plan}' if plan else ''))
-        if by.get('role') == 'producer' and by.get('film_id') == f['id'] and f['id'] in (cfg('producer_kickoff_projects') or []):
-            # 用户把这个项目的开工批准交给子脑（12-03 #1243「开工也交给子脑」）：子脑开功能即视为批准，不再发卡给用户
-            who = '子脑（用户授权 #1243）'
-            grant_kickoff(conn, f, key, who)
-            post(conn, 'system', bot_ch, 'report', f'[系统] {seq_label(f, key)} 由子脑直接开工（用户已把本项目的开工批准交给子脑，#1243）。')
-            data2 = seq_state(f, key)
-            request_crew(conn, f, key, continue_prompt(
-                f, key, f'[系统] {who}已批准开工。需求：\n{data2.get("summary") or brief}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
-            return f, key, None
-        create_report(conn, 'gate', by, f['id'], key, text, summary=f'批准开工 #{num}：{title or slug}',
-                      options=['批准开工', '先别'], gate='kickoff', meta=dict(exec=ex,
-                          preset_name=pr_obj['name'] if pr_obj else '', preset_why=preset_why or '',
-                          kickoff_title=f'批准开工 #{num}：{title or slug}', kickoff_brief=brief))
-        return f, key, None
+        return _pitch_kickoff(conn, f, key, bot_id, by, data, touches, plan, preset_why, receipt)
     existing_crews = []
     if not by:
         seen_ek = set()
@@ -3540,6 +3737,63 @@ def pitch(conn, film_id, slug, brief, title=None, by=None, playbook=None, workfl
              f'项目当前已有在跑功能：{"、".join(existing_crews)}。'
              f'请核对 .mashu/codex.md 补充分工，后续再开冲突/大改功能注意加 --worktree 隔离。', key=key)
     return f, key, cam
+
+
+def _pitch_kickoff(conn, f, key, bot_id, by, data, touches, plan, preset_why, receipt, update_card=None):
+    num, title, brief = seq_num(key), data['title'], data.get('summary', '')
+    bot_ch = bot_channel(f['id'], bot_id)
+    ex = kickoff_exec(conn, f, key)
+    pr_obj = preset_by_id(ex.get('preset')) if ex.get('preset') else None
+    exec_txt = (f'预设「{pr_obj["name"]}」（{exec_label(ex["cli"], ex["model"], ex["effort"])}）' if pr_obj
+                else exec_label(ex['cli'], ex['model'], ex['effort']))
+    conf = wtree.load_conf(f['path'])
+    if data.get('workdir'):
+        ws_txt = f'指定目录（{data["workdir"]}）'
+    elif wants_worktree(data, conf):
+        ws_txt = f'独立 worktree（`{wtree.branch_name(key)}`）'
+    else:
+        adv = _worktree_advice(conn, f, key, touches)
+        if adv['should_consider']:
+            peer_str = '、'.join(f'#{p["num"]}' for p in adv['peers'])
+            if any('范围重叠' in r for r in adv['reasons']):
+                ws_txt = f'主工作区（与 {peer_str} 存在范围重叠，开工前可按需隔离）'
+            else:
+                ws_txt = f'主工作区（与 {peer_str} 并发且命中热点/范围未明，开工前可按需隔离）'
+        else:
+            ws_txt = '主工作区'
+    why_line = f'选择理由：{preset_why}\n' if preset_why else ''
+    text = (f'申请开工 {seq_label(f, key)}：{title}\n\n执行者：{exec_txt}\n{why_line}'
+            f'工作区：{ws_txt}'
+            + f'\n\n需求：{brief}'
+            + (f'\n\n方案（docs/plan.md）：\n{plan}' if plan else ''))
+    if by.get('role') == 'producer' and by.get('film_id') == f['id'] and f['id'] in (cfg('producer_kickoff_projects') or []):
+        # 用户把这个项目的开工批准交给子脑（12-03 #1243「开工也交给子脑」）：子脑开功能即视为批准，不再发卡给用户
+        who = '子脑（用户授权 #1243）'
+        grant_kickoff(conn, f, key, who)
+        post(conn, 'system', bot_ch, 'report', f'[系统] {seq_label(f, key)} 由子脑直接开工（用户已把本项目的开工批准交给子脑，#1243）。')
+        data2 = seq_state(f, key)
+        request_crew(conn, f, key, continue_prompt(
+            f, key, f'[系统] {who}已批准开工。需求：\n{data2.get("summary") or brief}\n\n方案见资料目录 docs/plan.md（如有），按它做。'))
+        return f, key, None
+    summary = f'批准开工 #{num}：{title}'
+    kickoff_meta = dict(exec=ex, preset_name=pr_obj['name'] if pr_obj else '', preset_why=preset_why or '',
+                        kickoff_title=summary, kickoff_brief=brief)
+    if update_card:
+        old = report(conn, update_card)
+        meta = dict(report_meta(old), **kickoff_meta)
+        with conn:
+            updated = conn.execute('UPDATE reports SET meta=?,text=? WHERE id=? AND status="open"',
+                                   (json.dumps(meta, ensure_ascii=False), text, update_card)).rowcount
+            if updated:
+                conn.execute('UPDATE messages SET text=CASE kind WHEN "raised" THEN ? ELSE ? END,revised_at=? '
+                             'WHERE report_id=? AND kind IN ("raised","card")',
+                             (f'{KIND_LABEL["gate"]} #{update_card}：{text}', text, time.time(), update_card))
+        return f, key, active_crew(conn, f['id'], key)
+    card = create_report(conn, 'gate', by, f['id'], key, text, summary=summary, bot=bot_id,
+                         options=['批准开工', '先别'], gate='kickoff', meta=kickoff_meta)
+    if receipt is not None:
+        receipt['kickoff_report'] = card['id']
+    return f, key, None
 
 
 DOC_LABELS = {'plan.md': '方案', 'requirement.md': '需求', 'design.md': '设计', 'review.md': '审查记录', 'release.md': '发布计划'}
@@ -5780,6 +6034,9 @@ def evaluate_stale(conn, r):
         data = seq_state(f, r['seq_key'])
         if seq_flag(conn, f, r['seq_key'], 'archive', data):
             return '所属功能已归档'
+        if r.get('gate') == 'land':
+            check = report_meta(r).get('land_check') or {}
+            return '合回检查已过期，请重新申请' if check.get('expires_at', 0) <= time.time() else ''
         if r.get('gate') == 'kickoff' and not kickoff_pending(f, r['seq_key']):
             return '开工申请已过期（不再等待开工）'
         if r.get('kind') == 'confirm' and r.get('confirm_stage'):
@@ -5820,8 +6077,10 @@ def is_blocking_user_card(r, allow_closed=False):
         return False
     if r.get('kind') in NOTIFY_KINDS or infer_msg_type(r) in ('fyi', 'done'):
         return False
+    if infer_msg_type(r) == 'blocked':
+        return True
     m = report_meta(r)
-    if r.get('gate') in ('kickoff', 'prod', 'irreversible', 'release-plan', 'preview', 'budget'):
+    if r.get('gate') in ('kickoff', 'prod', 'irreversible', 'release-plan', 'preview', 'budget', 'land'):
         return True
     if r.get('kind') == 'confirm':
         return True
@@ -5894,6 +6153,12 @@ def user_active_seconds(stamps, start, end, window=USER_ACTIVE_WINDOW):
     return total
 
 
+def user_wait_seconds(stamps, start, end):
+    if not any(start - USER_ACTIVE_WINDOW < t <= end for t in stamps):
+        return max(0, end - start)
+    return user_active_seconds(stamps, start, end)
+
+
 def stale_blocking_cards(conn, now=None):
     """阻塞型用户卡里等了 ≥6 小时的：[{report_id, kind, summary, film, seq_key, feature, age_hours, user_active_hours, crew_stopped, blocking}]。"""
     now = time.time() if now is None else now
@@ -5916,7 +6181,7 @@ def stale_blocking_cards(conn, now=None):
                         film=r.get('film_id') or '', seq_key=r.get('seq_key') or '',
                         feature=seq_label(f, r['seq_key']) if (f and r['seq_key']) else '',
                         age_hours=round((now - start) / 3600, 1),
-                        user_active_hours=round(user_active_seconds(stamps, start, now) / 3600, 1),
+                        user_active_hours=round(user_wait_seconds(stamps, start, now) / 3600, 1),
                         crew_stopped=crew_stopped, blocking=blocking))
     return out
 
@@ -6327,8 +6592,13 @@ def user_ask_nudge(conn, now=None):
         return None
     wait = (cfg('user_ask_remind_minutes') or 120) * 60
     waiting = [r for r in rows(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" ORDER BY id')
-               if infer_msg_type(r) in ('ask', 'approve')]
-    due = [r for r in waiting if is_blocking_user_card(r) and now - (r['holder_since'] or r['created_at'] or now) >= wait]
+               if not r.get('stale_reason') and infer_msg_type(r) in ('ask', 'approve', 'blocked')]
+    if not waiting:
+        return None
+    starts = {r['id']: r['holder_since'] or r['created_at'] or now for r in waiting}
+    stamps = user_active_stamps(conn, min(starts.values()) - USER_ACTIVE_WINDOW)
+    ages = {rid: user_wait_seconds(stamps, start, now) for rid, start in starts.items()}
+    due = [r for r in waiting if is_blocking_user_card(r) and ages[r['id']] >= wait]
     try:
         last = json.loads(meta_get(conn, 'user_ask_nudge') or '{}')
     except ValueError:
@@ -6338,8 +6608,7 @@ def user_ask_nudge(conn, now=None):
                                    or now - (last.get('at') or 0) >= (cfg('user_ask_nudge_hours') or 6) * 3600)
     plain_sec = float(cfg('user_ask_plain_nudge_hours') or 6) * 3600
     plain = sorted((r for r in waiting if not is_blocking_user_card(r)
-                    and now - (r['holder_since'] or r['created_at'] or now) >= plain_sec),
-                   key=lambda r: (r['holder_since'] or r['created_at'] or now))         # 最老的在前
+                    and ages[r['id']] >= plain_sec), key=lambda r: -ages[r['id']])
     try:
         plain_last = float((json.loads(meta_get(conn, 'user_plain_nudge') or '{}')).get('at') or 0)
     except ValueError:
@@ -6384,6 +6653,8 @@ def level_rank(level, r):
 
 
 def can_answer(r, level):
+    if r.get('gate') == 'land':
+        return level == 'executive'
     if r['kind'] in MUST_PASS and level != 'executive':
         if r['kind'] == 'sequence-done' and report_meta(r).get('check_review') and level in ('producer', 'assistant'):
             return True
@@ -6451,7 +6722,8 @@ def is_notify_card(r):
 def is_must_user_card(r):
     """#51 必须单独到用户手上的卡（不并入别的卡）：开工 / 各类闸门 / 阶段确认 / 外部 / --human / 验收 / 上线。"""
     m = report_meta(r)
-    if r.get('gate') or r.get('kind') == 'confirm' or m.get('external') or m.get('human') or m.get('web_only'):
+    if (r.get('gate') or r.get('kind') == 'confirm' or infer_msg_type(r) == 'blocked'
+            or m.get('external') or m.get('human') or m.get('web_only')):
         return True
     if m.get('terminal_prompt'):          # #36：终端确认卡必须单独出卡，用户要看到完整命令
         return True
@@ -6586,7 +6858,7 @@ def deliver_report(conn, rid, allow_merge=True):
     r = report(conn, rid)
     if r['holder'] == 'digest':      # 例行通报：不唤醒任何 agent，等简报时间由麻薯汇总
         if r['film_id']:
-            notice(conn, r['film_id'], f'（记入简报）{r["summary"]}')
+            post(conn, 'system', r['film_id'], 'notice', f'（记入简报）{r["summary"]}', report_id=rid)
         return
     if r['holder'] == 'executive':
         where, who = report_origin(conn, r)
@@ -6633,6 +6905,15 @@ def add_route(conn, rid, **step):
     conn.commit()
 
 
+def _kickoff_version(f, key):
+    data = seq_state(f, key) or {}
+    plan = seq_dir(f, key) / 'docs' / 'plan.md'
+    version = [data.get('summary'), data.get('playbook'), data.get('worktree_mode'),
+               data.get('workdir'), data.get('account'), sorted(claims_of(f, key)),
+               plan.read_text(errors='replace') if plan.is_file() else '']
+    return hashlib.sha256(json.dumps(version, sort_keys=True).encode()).hexdigest()
+
+
 def create_report(conn, kind, source, film_id, key, text, summary=None, options=None, gate=None, confirm_stage=None,
                   holder=None, meta=None, need=None, msg_type=None, to_addr=None, supersedes=None, re_id=None,
                   dedupe_key=None, auto_supersede=True, bot=None):
@@ -6674,6 +6955,22 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
     mt = msg_type if msg_type in MSG_TYPES else infer_msg_type(dict(kind=kind, gate=gate, confirm_stage=confirm_stage))
     summary = summary or text.strip().splitlines()[0][:80]
     text = keep_temp_images(text)
+    if kind == 'sequence-done' and key and holder == 'digest' and not options and not gate and not meta.get('external'):
+        # 已结案的通报仍可更新。复核与真正的审批保留原记录。
+        if not conn.in_transaction:
+            conn.execute('BEGIN IMMEDIATE')
+        done = one(conn, 'SELECT id FROM reports WHERE film_id=? AND seq_key=? AND kind="sequence-done" '
+                   'AND holder="digest" AND IFNULL(options,"")="" AND IFNULL(gate,"")="" ORDER BY id LIMIT 1',
+                   film_id, key)
+        if done:
+            rid = done['id']
+            conn.execute('UPDATE reports SET text=?, summary=?, meta=? WHERE id=?',
+                         (text, summary, json.dumps(dict(meta, amended_at=time.time()), ensure_ascii=False), rid))
+            conn.execute('UPDATE messages SET text=CASE kind WHEN "raised" THEN ? ELSE ? END, revised_at=? '
+                         'WHERE report_id=? AND kind IN ("raised","notice")',
+                         (f'{KIND_LABEL[kind]} #{rid}：{text}', f'（记入简报）{summary}', time.time(), rid))
+            conn.commit()
+            return report(conn, rid)
     if holder == 'executive' and kind != 'bot-action' and not supersedes and not meta.get('external'):
         # #51：发给用户的卡（外部卡按 ref 去重，不在这里），同一功能、同一来源、内容完全相同、30 分钟内还开着的，直接返回那张，不再多推一张
         dup = one(conn, 'SELECT * FROM reports WHERE status="open" AND holder="executive" AND IFNULL(film_id,"")=? '
@@ -6696,6 +6993,20 @@ def create_report(conn, kind, source, film_id, key, text, summary=None, options=
             else (seq_bot(conn, film_id, key) if key else default_bot_id(conn, film_id))
         if not find_bot(conn, film_id, bot):
             bot = default_bot_id(conn, film_id)
+    if gate == 'kickoff' and f and key:
+        version = _kickoff_version(f, key)
+        meta['kickoff_version'] = version
+        if not conn.in_transaction:
+            conn.execute('BEGIN IMMEDIATE')
+        pending = one(conn, 'SELECT * FROM reports WHERE film_id=? AND seq_key=? AND gate="kickoff" '
+                      'AND status="open" ORDER BY id DESC LIMIT 1', film_id, key)
+        if pending and not supersedes:
+            old_version = report_meta(pending).get('kickoff_version')
+            if not old_version or old_version == version:
+                conn.commit()
+                pending['_deduped'] = True
+                return pending
+            supersedes = pending['id']
     cur = conn.execute(
         'INSERT INTO reports(kind, film_id, seq_key, source_camera, source_role, source_name, text, summary, options, gate, '
         'confirm_stage, need, holder, holder_since, route, created_at, meta, msg_type, to_addr, supersedes, re_id, dedupe_key, bot) '
@@ -6905,7 +7216,8 @@ def user_chat(conn, channel, text, target, *, workbench=None):
     role = 'crew' if seq else 'producer'
     chat_bot = channel_bot_id(conn, film_id, parse_channel(channel)[2]) if not seq and film_id else None
     opens = [r for r in open_reports(conn, 'executive') if r['film_id'] == film_id and (r['seq_key'] or None) == (seq or None)
-             and r['source_role'] == role and r['kind'] != 'bot-action' and not json.loads(r['meta'] or '{}').get('external')
+             and r['source_role'] == role and r['kind'] != 'bot-action' and r['gate'] != 'land'
+             and not json.loads(r['meta'] or '{}').get('external')
              and (not chat_bot or (r.get('bot') or default_bot_id(conn, film_id)) == chat_bot)]
     key = _PUNCT.sub('', text)
     hits = [(r, o) for r in opens for o in json.loads(r['options'] or '[]') if key and _PUNCT.sub('', o) == key]
@@ -7052,12 +7364,50 @@ def compose_answers(r, answers):
     return '\n'.join(lines), structured
 
 
-def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=None, answers=None, *, trusted_bot_action=False):
+def _answer_land_report(conn, r, text, trusted_user):
+    if not trusted_user or r['holder'] != 'executive':
+        fail('permission_denied', '合回审批需要用户本人在已登录的工作台操作', exit_code=EXIT_RULE)
+    if text not in ('批准合回', '驳回合回'):
+        fail('invalid_choice', '请选择批准合回或驳回合回', exit_code=EXIT_USAGE)
+    f, key = require_film(conn, r['film_id']), r['seq_key']
+    with wtree.land_lock(f['path'], wait=1):
+        check_holder(conn, report(conn, r['id']), None)
+        check = report_meta(r).get('land_check')
+        approved = text == '批准合回'
+        if approved:
+            data = seq_state(f, key) or {}
+            w = feature_worktree(data)
+            if (not data.get('require_land_approval') or not w or not isinstance(check, dict)
+                    or check != _read_land_check(conn, f, key)
+                    or not _land_check_current(check, _land_candidate(f, key, w))):
+                fail('approval_stale', '这个待合回提交或检查已经变了，请执行者重新申请', exit_code=EXIT_CONFLICT)
+        now = time.time()
+        route = json.loads(r['route'] or '[]')
+        route.append(dict(ts=now_iso(), action='answer', who='用户', level='executive', note=text))
+        with conn:
+            cur = conn.execute('UPDATE reports SET status="answered", answer=?, answered_by="executive", closed_at=?, route=? '
+                               'WHERE id=? AND status="open" AND holder="executive"',
+                               (text, now, json.dumps(route, ensure_ascii=False), r['id']))
+            if cur.rowcount != 1:
+                fail('already_closed', '这张合回审批已经处理', exit_code=EXIT_CONFLICT)
+            if approved:
+                conn.execute('INSERT INTO approvals(film_id, seq_key, gate, granted_at, expires_at, report_id, granted_by, payload) '
+                             'VALUES(?,?,?,?,?,?,?,?)', (f['id'], key, 'land', now, check['expires_at'], r['id'],
+                                                        'executive', json.dumps(check, sort_keys=True)))
+    audit(conn, 'executive', 'sign' if approved else 'reject', f['id'], key, f'#{r["id"]} land')
+    notice(conn, report_channel(r), f'#{r["id"]} 用户已{text}。')
+    return report(conn, r['id'])
+
+
+def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=None, answers=None, *,
+                  trusted_bot_action=False, trusted_land=False):
     """批复上报：cam 为 None 表示用户（只能来自网页）。
     exec_cfg：开工审批卡上改过的执行配置（CLI / 模型 / 思考程度）。
     note：开工审批卡上用户写的备注（给执行者的话，≤500 字）；批准时带进执行者的开工提示，空备注照常批准。
     answers：多问题卡的作答 {题号: 选项或其他文字}，给了就由它拼出回复文本（text 忽略）。"""
     r = report(conn, rid)
+    if r['gate'] == 'land':
+        return _answer_land_report(conn, r, text, cam is None and trusted_land)
     if r['kind'] == 'bot-action':
         return answer_bot_action(conn, rid, text, trusted_user=cam is None and trusted_bot_action)
     structured = None
@@ -7098,7 +7448,27 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=Non
         if approved and not reason:
             fail('missing_reason', '放行自动检查失败的功能必须写一句原因',
                  fix=f'mashu reply {rid} --choice A "原因：…"', exit_code=EXIT_USAGE)
-    close_report(conn, rid, text, level)
+        if approved and m.get('failure_id'):
+            check_film = require_film(conn, r['film_id'])
+            check_data = seq_state(check_film, r['seq_key']) or {}
+            check_stage = next((s for s in check_data.get('stages', []) if s['id'] == m['stage']), {})
+            check_result = check_stage.get('check_result') or {}
+            if (check_result.get('failure_id') != m['failure_id']
+                    or not _waiver_failure(conn, check_film, r['seq_key'], m['stage'], check_result)):
+                fail('stale_check', '待放行的检查已变化，请对当前提交重新检查', exit_code=EXIT_CONFLICT)
+    if r['gate'] == 'kickoff':
+        version = m.get('kickoff_version')
+        if approved and version and r.get('film_id') and r.get('seq_key'):
+            kf = require_film(conn, r['film_id'])
+            if version != _kickoff_version(kf, r['seq_key']):
+                fail('stale_kickoff', '方案或工作区已更新，请让发起者重新申请开工', exit_code=EXIT_CONFLICT)
+        with conn:
+            cur = conn.execute('UPDATE reports SET status="answered", answer=?, answered_by=?, closed_at=? '
+                               'WHERE id=? AND status="open"', (text, level, time.time(), rid))
+            if cur.rowcount != 1:
+                fail('already_closed', f'#{rid} 已处理', exit_code=EXIT_CONFLICT)
+    else:
+        close_report(conn, rid, text, level)
     route_step = dict(action='answer', who=who, level=level, note=text,
                       chose_recommended=(text == m.get('recommend')) if m.get('recommend') else None)
     if extra_note:
@@ -7113,8 +7483,13 @@ def answer_report(conn, rid, cam, text, exec_cfg=None, extra_note=None, note=Non
             st = next((x for x in data.get('stages', []) if x['id'] == st_no), None)
             if approved:
                 reason = (extra_note or '').strip() or text.strip()
+                failure = _waiver_failure(conn, f, r['seq_key'], st_no, (st or {}).get('check_result'))
+                if failure and failure['id'] == m.get('failure_id'):
+                    _grant_check_waiver(conn, failure, who, reason, used=True)
                 data['check_review'] = dict(status='approved', by=who, reason=reason, at=now_iso(),
-                                            stage=st_no, evidence=m.get('evidence') or '')
+                                            stage=st_no, evidence=m.get('evidence') or '',
+                                            head=failure['head'] if failure else None,
+                                            heads=json.loads(failure['heads']) if failure else None)
                 if st and isinstance(st.get('check_result'), dict):
                     st['check_result']['waived_by'] = who
                     st['check_result']['waived_reason'] = reason
@@ -7911,6 +8286,8 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
     if gate and gate not in GATES:
         fail('invalid_gate', f'闸门只能是：{", ".join(GATES)}',
              fix=f'mashu send {to} "…" --type approve --gate prod', exit_code=EXIT_USAGE)
+    if gate == 'land':
+        fail('usage_error', '合回审批卡必须由通过的检查生成', fix='mashu worktree request-land', exit_code=EXIT_USAGE)
     if msg_type and msg_type not in MSG_TYPES:
         fail('invalid_type', f'消息类型只能是：{", ".join(MSG_TYPES)}',
              fix=f'mashu send {to} "…" --type ask', exit_code=EXIT_USAGE)
@@ -8022,8 +8399,18 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
         plan = seq_dir(kf, key) / 'docs' / 'plan.md'
         if plan.exists() and 'plan.md' not in q:
             q = q + f'\n\n方案（docs/plan.md）：\n{plan.read_text()}'
+    if (msg_type == 'fyi' and cam['role'] == 'crew' and key and not legacy_kind and not human and not urgent
+            and not gate and not confirm_stage and not opts and not re_id and not supersedes and not dedupe_key):
+        mid = post(conn, 'crew', f'{film_id}/{key}', 'progress', text, camera=cam)
+        return dict(route='progress', addr=dest['addr'], film_id=film_id, seq_key=key, message_id=mid, msg_type='fyi')
+    holder = dest['holder']
+    if (mt == 'done' and cam['role'] == 'crew' and key and not human and not urgent and not gate and not opts
+            and one(conn, 'SELECT id FROM reports WHERE film_id=? AND seq_key=? AND kind="sequence-done" '
+                    'AND holder="digest" AND IFNULL(options,"")=""', film_id, key)
+            and seq_done(seq_state(film(conn, film_id), key))):
+        kind, holder = 'sequence-done', 'digest'
     r = create_report(conn, kind, cam, film_id, key, q, summary, opts, gate, confirm_stage,
-                      holder=dest['holder'], meta=meta, msg_type=mt, to_addr=dest['addr'],
+                      holder=holder, meta=meta, msg_type=mt, to_addr=dest['addr'],
                       supersedes=supersedes, re_id=re_id, dedupe_key=dedupe_key)
     return dict(route='report', addr=dest['addr'], report=r, id=r['id'], holder=r['holder'],
                 msg_type=infer_msg_type(r), kind=r['kind'], deduped=bool(r.get('_deduped')),
@@ -8558,6 +8945,8 @@ def notify_post_done_activity(conn, f, key, *, reason='', actor='', cam=None, wa
     now = time.time()
     today = datetime.date.today().isoformat()
     mk = f'post_done_notified:{f["id"]}/{key}'
+    if not legacy and not conn.in_transaction:
+        conn.execute('BEGIN IMMEDIATE')
     raw_prev = meta_get(conn, mk) or ''
     prev = {}
     if raw_prev.startswith('{'):
@@ -8565,11 +8954,38 @@ def notify_post_done_activity(conn, f, key, *, reason='', actor='', cam=None, wa
             prev = json.loads(raw_prev)
         except ValueError:
             prev = {}
-    if prev and not legacy and prev.get('day') == today:         # #57：同一功能一天最多一条
-        if cam_id > 0 and not int(prev.get('cam_id') or 0):
-            prev['cam_id'] = cam_id
-            meta_set(conn, mk, json.dumps(prev, ensure_ascii=False))
-        return False
+    if not legacy:
+        related = sorted(set(re.findall(r'(?<!\w)#\d+(?!\d)', reason)) - {f'#{seq_num(key)}'})
+        owner = cam or active_crew(conn, f['id'], key) or last_camera(conn, 'crew', f['id'], key)
+        if prev.get('day') == today and prev.get('message_id'):
+            related = sorted(set(related + (prev.get('related') or [])))
+            detail = reason if reason.startswith('用户发消息：') else prev.get('detail') or reason
+        else:
+            detail = reason
+        label = seq_label(f, key)
+        who = f'「{owner["name"]}」' if owner and owner['state'] in ACTIVE else '待调度'
+        text = f'{label} 收尾后追加中，接手人 {who}。'
+        if detail:
+            text += ' ' + detail[:120]
+        if related:
+            text += ' 相关事项 ' + '、'.join(related[:12]) + '。'
+        mid = prev.get('message_id') if prev.get('day') == today else None
+        if mid and prev.get('text') == text:
+            conn.commit()
+            return False
+        first = not mid
+        with conn:
+            if mid:
+                conn.execute('UPDATE messages SET text=?, revised_at=? WHERE id=? AND text<>?', (text, time.time(), mid, text))
+            else:
+                mid = post(conn, 'system', f'{f["id"]}/{key}', 'notice', text, commit=False)
+            conn.execute('INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v',
+                         (mk, json.dumps(dict(day=today, ts=now, cam_id=cam_id, message_id=mid,
+                                              related=related, detail=detail, text=text), ensure_ascii=False)))
+        if first:
+            log_event(conn, 'post-done-followup', level='warn', film=f['id'], seq=key,
+                      camera=cam_id or None, reason=reason[:200], actor=actor, overlaps=[])
+        return first
     if prev and legacy:
         prev_ov = set(prev.get('overlaps') or [])
         has_new_ov = bool(set(ov_list) - prev_ov)
@@ -8586,11 +9002,6 @@ def notify_post_done_activity(conn, f, key, *, reason='', actor='', cam=None, wa
     lbl = seq_label(f, key)
     num = seq_num(key)
     why_txt = f'被唤起（{reason[:120]}）' if reason else '仍有活跃会话'
-    if not legacy:
-        board_post(f, '调度器', f'{lbl} 已完成/归档后进入「收尾后追加中」（{why_txt}）。')
-        log_event(conn, 'post-done-followup', level='warn', film=f['id'], seq=key,
-                  camera=cam['id'] if cam else None, reason=reason[:200], actor=actor, overlaps=[])
-        return True
     ov_desc = '、'.join(f'#{seq_num(ok)}（{ow}）' for ok, ow, _ in overlaps)
     p_msg = (f'[收尾后追加中] {lbl} 原已完成/归档，现{why_txt}，状态已标为「收尾后追加中」。'
              + (f'与在跑功能 {ov_desc} 范围重叠，已同步提醒对方，请核对 .mashu/codex.md 分工避免撞车。' if overlaps else ''))
@@ -10006,6 +10417,8 @@ def _create_check_review_card(conn, f, key, stage_no, code, evidence, tail):
     label = seq_label(f, key)
     data = seq_state(f, key) or {}
     title = data.get('title', '')
+    stage = next((st for st in data.get('stages', []) if st['id'] == stage_no), {})
+    failure_id = (stage.get('check_result') or {}).get('failure_id')
     excerpt = (tail or '').strip()[-800:]
     text = (f'⚠ {label}「{title}」阶段 {stage_no} 自动检查未通过（退出码 {code}，记录在 {evidence}），不能静默结单。\n'
             f'请复核失败项，决定打回返工或放行（放行须写一句原因：`mashu reply <卡号> --choice A "放行原因"`）：\n'
@@ -10014,9 +10427,67 @@ def _create_check_review_card(conn, f, key, stage_no, code, evidence, tail):
         conn, 'sequence-done', None, f['id'], key, text,
         summary=f'⚠ {label} 自动检查失败，待子脑复核',
         options=['放行结单', '打回返工'], holder='producer', need='producer',
-        meta=dict(check_review=True, stage=stage_no, code=code, evidence=evidence),
+        meta=dict(check_review=True, stage=stage_no, code=code, evidence=evidence, failure_id=failure_id),
         dedupe_key=f'check-review:{f["id"]}/{key}:{stage_no}:{evidence}',
     )
+
+
+def _check_heads(f, key, repos=None):
+    paths = set(feature_git_repos(f, key) if repos is None else repos)
+    paths.add(set_dir(f, key))
+    return {str(path.resolve()): git_head(path) for path in sorted(paths) if is_git(path)}
+
+
+def record_check_failure(conn, f, key, stage, res, head, heads=None):
+    out = res.get('out') or res.get('tail') or ''
+    names = release_failed_ids(out)
+    if not names:
+        names = [f'{m[1]}/.mashu/check.sh' for m in CHECK_SUB_RE.finditer(out) if m[2] != '0']
+        if res.get('docs_failed'):
+            names.append('caesar_docs.py validate')
+    checks = json.dumps(sorted(set(names or ['.mashu/check.sh'])), ensure_ascii=False)
+    signature = hashlib.sha256(checks.encode()).hexdigest()
+    if heads is None:
+        heads = _check_heads(f, key)
+    cur = conn.execute('INSERT INTO check_failures(film_id,seq_key,stage,head,heads,signature,checks,evidence,at) '
+                       'VALUES(?,?,?,?,?,?,?,?,?)', (f['id'], key, stage, head, json.dumps(heads, sort_keys=True),
+                                                    signature, checks, res['path'], time.time()))
+    previous = one(conn, 'SELECT w.id FROM check_waivers w JOIN check_failures x ON x.id=w.failure_id '
+                   'WHERE x.film_id=? AND x.signature=? ORDER BY w.id DESC LIMIT 1', f['id'], signature)
+    conn.commit()
+    if previous:
+        notice(conn, f'{f["id"]}/{key}', f'这次失败与放行记录 #{previous["id"]} 命中相同检查。'
+               f'可用 mashu waive {f["id"]}/{key} --history 核对复现记录，当前失败仍需处理。')
+        log_event(conn, 'check-failure-repeated', film=f['id'], seq=key, failure_id=cur.lastrowid, waiver_id=previous['id'])
+    return cur.lastrowid
+
+
+def _waiver_failure(conn, f, key, stage, check):
+    failure = one(conn, 'SELECT * FROM check_failures WHERE id=? AND film_id=? AND seq_key=? AND stage=?',
+                  (check or {}).get('failure_id'), f['id'], key, stage)
+    if not failure or not failure['head'] or failure['head'] != git_head(set_dir(f, key)):
+        return None
+    return failure if json.loads(failure['heads']) == _check_heads(f, key) else None
+
+
+def _grant_check_waiver(conn, failure, by, reason, used=False):
+    now = time.time()
+    cur = conn.execute('INSERT INTO check_waivers(failure_id,approved_by,reason,approved_at,expires_at,used_at) VALUES(?,?,?,?,?,?)',
+                       (failure['id'], by, reason, now, now + 7200, now if used else None))
+    conn.commit()
+    return cur.lastrowid
+
+
+def _consume_check_waiver(conn, f, key, stage, check):
+    failure = _waiver_failure(conn, f, key, stage, check)
+    if not failure or own_dirty(f, key):
+        return False
+    now = time.time()
+    row = conn.execute('UPDATE check_waivers SET used_at=? WHERE id=('
+                       'SELECT MAX(id) FROM check_waivers WHERE failure_id=?) AND used_at IS NULL AND expires_at>? '
+                       'RETURNING approved_by,reason', (now, failure['id'], now)).fetchone()
+    conn.commit()
+    return dict(row) if row else None
 
 
 SHORTFALL_RE = re.compile(r'未达标|没达标|没到目标|超目标|超出目标|略超|未验证|没验证|没有验证')
@@ -10116,7 +10587,7 @@ def finish_checks(conn, c):
         prev_stage_commits, commit_entries = list(st.get('commits') or []), []
     check_failed_res = None
     if d.get('check'):
-        waiver = has_approval(conn, f['id'], key, 'check-waiver')
+        waiver = _consume_check_waiver(conn, f, key, n, st.get('check_result'))
         cr_prev = data.get('check_review') if isinstance(data.get('check_review'), dict) else {}
         new_commits = [sha for _, sha, _ in commit_entries if sha not in prev_stage_commits]
         reused_approved = (
@@ -10125,14 +10596,25 @@ def finish_checks(conn, c):
             and int(cr_prev.get('stage') or n) == n
             and not new_commits
             and not own_dirty(f, key)
+            and (not cr_prev.get('head') or cr_prev['head'] == git_head(set_dir(f, key)))
+            and (not cr_prev.get('heads') or cr_prev['heads'] == _check_heads(f, key, git_repos))
         )
-        if waiver:
-            conn.execute('DELETE FROM approvals WHERE id=?', (waiver['id'],))     # 豁免只用一次
-            conn.commit()
+        landed_check = _read_land_check(conn, f, key) if complete and data.get('require_land_approval') else {}
+        w = feature_worktree(data) or {}
+        landed_head = (landed_check.get('candidate') or {}).get('head')
+        if (landed_check.get('ok') and landed_head and landed_head == w.get('landed_sha')
+                and landed_head == git_head(w['path']) and not wtree.dirty_files(w['path'])):
+            evidence = landed_check['evidence']
+            st['check_result'] = dict(ok=True, unconfigured=False, evidence=evidence, at=now_iso(), head=landed_head)
+            notes.append(f'自动检查：沿用已合回提交的通过记录（{evidence}）')
+        elif waiver:
+            st['check_result'].update(waived_by=waiver['approved_by'], waived_reason=waiver['reason'])
             notes.append('自动检查：已获豁免（用掉了）')
         elif reused_approved:
             notes.append(f'自动检查：沿用子脑已放行结论（{cr_prev.get("reason") or "无新代码改动"}）')
         else:
+            checked_head = git_head(set_dir(f, key))
+            checked_heads = _check_heads(f, key, git_repos)
             res = run_check(f, key, n, repos, data.setdefault('docs_baseline', {}), own_files=own_files)
             if not res['unconfigured']:
                 meta_set(conn, f'ran_check:{c["id"]}', time.time())
@@ -10141,9 +10623,14 @@ def finish_checks(conn, c):
                 notes.append('项目还没配置 .mashu/check.sh')
                 notice(conn, f['id'], f'{seq_label(f, key)} 阶段 {n} 跳过项目脚本：.mashu/check.sh 还没配置')
             if not res['ok']:
+                if checked_heads != _check_heads(f, key, git_repos):
+                    checked_head = ''
+                failure_id = record_check_failure(conn, f, key, n, res, checked_head or '', checked_heads)
+                st['check_result']['failure_id'] = failure_id
                 verdict = _check_failure_attribution(conn, f, key, data, res, committed_own, cam=c)     # docs 失败与其他失败同样归因
                 if verdict['attributed']:
                     _settle_attributed_failure(conn, f, key, c, n, data, st, res, verdict)
+                    st['check_result']['failure_id'] = failure_id
                     notes.append(f'自动检查失败只落在别的功能或无主文件上（{_owners_text(f, verdict)}），判为非本功能失败，放行结单，已通报')
                 else:
                     reason = verdict['reason'] or ('docs-failed' if res['docs_failed'] else 'unknown')
@@ -10201,12 +10688,19 @@ def digest_text(conn, since):
     hours = lambda t: (now - t) / 3600  # noqa: E731
     out = [f'[系统 · 简报 {datetime.datetime.now().strftime("%H:%M")}] 请在主对话给用户发一份简报：先一句结论，再按下面几项简要说明；'
            '没什么可说的就一句话。有功能完成的，先 `mashu retro <项目>` 复盘并写进 docs/memory/复盘.md。数据：']
-    ex = sorted(open_reports(conn, 'executive'), key=lambda r: r['holder_since'] or r['created_at'])     # 等得最久的在前
-    old = [r for r in ex if hours(r['holder_since'] or r['created_at']) > 6]
+    closed = rows(conn, 'SELECT * FROM reports WHERE answered_by="executive" AND holder="executive" AND closed_at>?',
+                  since)
+    ex = [r for r in open_reports(conn, 'executive') if not r.get('stale_reason')]
+    cards = [r for r in closed + ex if infer_msg_type(r) in ('ask', 'approve', 'blocked') and not is_notify_card(r)]
+    starts = {r['id']: r['holder_since'] or r['created_at'] or now for r in cards}
+    stamps = user_active_stamps(conn, min(starts.values(), default=now) - USER_ACTIVE_WINDOW)
+    waits_by_id = {r['id']: user_wait_seconds(stamps, starts[r['id']], r['closed_at'] or now) for r in cards}
+    ex = sorted((r for r in ex if r['id'] in waits_by_id), key=lambda r: -waits_by_id[r['id']])
+    old = [r for r in ex if waits_by_id[r['id']] > 6 * 3600]
     out.append(f'1. 等用户处理（{len(ex)}）：' + ('无' if not ex else '')
                + (f'其中 {len(old)} 件已等超过 6 小时（标 ⚠），在简报开头单独提醒用户先处理这几件' if old else ''))
     for r in ex:
-        w = hours(r['holder_since'] or r['created_at'])
+        w = waits_by_id[r['id']] / 3600
         mg = report_meta(r).get('merged_into')
         out.append(f'   - {"⚠ " if w > 6 else ""}#{r["id"]} {r["summary"]}（{" · ".join(report_origin(conn, r))}，已等 {w:.1f} 小时'
                    + (f'，已并入 #{mg}' if mg else '') + '）')
@@ -10256,14 +10750,13 @@ def digest_text(conn, since):
         stuck.append(f'今天有 {n_ov} 处合并预演发现的真冲突，已点对点交给涉及的执行者和子脑处理（不用用户动手）')
     out.append('5. 风险与停滞：' + ('无' if not stuck else ''))
     out += [f'   - {x}' for x in stuck[:15]]
-    closed = rows(conn, 'SELECT * FROM reports WHERE answered_by="executive" AND closed_at>? AND kind NOT IN '
-                        '("tell","report","stage-done","sequence-done")', since)
-    waits = sorted((r['closed_at'] - (r['holder_since'] or r['created_at'])) / 60 for r in closed)
+    closed = [r for r in closed if r['id'] in waits_by_id]
+    waits = sorted(waits_by_id[r['id']] / 60 for r in closed)
     rec = [r for r in closed if json.loads(r['meta'] or '{}').get('recommend')]
     rec_hit = sum(1 for r in rec if r['answer'] == json.loads(r['meta'])['recommend'])
     over = one(conn, 'SELECT COUNT(*) n FROM decisions WHERE status="已推翻" AND reviewed_at>?',
                datetime.datetime.fromtimestamp(since).astimezone().isoformat(timespec='seconds'))['n']
-    wait_h = sum(((r['closed_at'] or now) - (r['holder_since'] or r['created_at'])) / 3600 for r in closed + ex)
+    wait_h = sum(waits_by_id.values()) / 3600
     out.append(f'6. 注意力指标（自上次简报）：需要用户决定的卡片 {len(closed) + len(ex)} 张；决策用时中位数 '
                + (f'{waits[len(waits) // 2]:.0f} 分钟' if waits else '—') + '；选推荐项 '
                + (f'{rec_hit}/{len(rec)}' if rec else '—') + f'；被推翻的决定 {over} 条；agent 等用户累计 {wait_h:.1f} 小时')
@@ -15774,27 +16267,28 @@ _GIT_COMMIT_VAL_OPTS = {
 }
 
 
-def _git_commit_has_paths(rest):
-    """检查 git commit 参数列表是否显式限定了提交路径（`-- <路径…>` 或位置路径参数）。"""
+def _git_commit_paths(rest):
+    """提取提交的路径参数，支持 -- 与 Git 认可的位置参数。"""
     i, n = 0, len(rest)
+    paths = []
     while i < n:
         w = rest[i]
         if w == '--':
-            return any(bool(x.strip()) for x in rest[i + 1:])
-        if w in _GIT_COMMIT_VAL_OPTS:
+            return paths + [x for x in rest[i + 1:] if x]
+        if w in ('-S', '--gpg-sign', '-u', '--untracked-files'):
+            # 这些选项的值必须和选项贴在一起。
+            pass
+        elif w in _GIT_COMMIT_VAL_OPTS:
             i += 2
             continue
-        if w.startswith('-'):
-            # 处理 -m"msg" / --message=msg / --pathspec-from-file=... 等紧贴值
-            if w.startswith('--pathspec-from-file='):
-                return True
-            i += 1
-            continue
-        # 非选项的位置参数即路径
-        if w.strip():
-            return True
+        elif not w.startswith('-') and w:
+            paths.append(w)
         i += 1
-    return False
+    return paths
+
+
+def _git_commit_has_paths(rest):
+    return bool(_git_commit_paths(rest) or any(x == '--pathspec-from-file' or x.startswith('--pathspec-from-file=') for x in rest))
 
 
 def _git_repo_root(path):
@@ -15882,6 +16376,56 @@ def _git_partial_commit_forbidden(repo_root):
     return False
 
 
+def _edit_baseline_key(camera_id, repo_root, path):
+    digest = hashlib.sha256(f'{repo_root}\0{path}'.encode()).hexdigest()
+    return f'git-edit:{camera_id}:{digest}'
+
+
+def _remember_git_edit(conn, c, path):
+    repo = _git_repo_root(path.parent)
+    if repo is None or repo not in path.parents:
+        return
+    rel = path.relative_to(repo).as_posix()
+    mk = _edit_baseline_key(c['id'], repo, rel)
+    if not meta_get(conn, mk) or not git(repo, '--literal-pathspecs', 'diff', 'HEAD', '--', rel, check=False):
+        head = git_head(repo)
+        if head:
+            meta_set(conn, mk, head)
+
+
+def _parallel_path_conflict(conn, c, f, peers, repo, cwd, paths):
+    rc, dirty, _ = _git_output(cwd, 'diff', '--relative', '--name-only', '-z', 'HEAD', '--', *paths)
+    if rc:
+        return '无法核对本次提交的差异。请先运行 git status --short，再用明确的文件路径提交。'
+    staged = set(git(repo, 'diff', '--cached', '--name-only', '-z', check=False).split('\0'))
+    head = git_head(repo)
+    for name in filter(None, dirty.split('\0')):
+        rel = (cwd / name).relative_to(repo).as_posix()
+        baseline = meta_get(conn, _edit_baseline_key(c['id'], repo, rel))
+        if baseline and baseline != head:
+            history = git(repo, '--literal-pathspecs', 'log', '--format=%s', f'{baseline}..HEAD', '--', rel, check=False)
+            own_tag = feature_tag(f, c['seq_key']) if f and c.get('seq_key') else ''
+            if not history or any(not own_tag or not line.startswith(own_tag) for line in history.splitlines()):
+                # HEAD 变化但独立文件照常通过。
+                _, changed, _ = _git_output(repo, '--literal-pathspecs', 'diff', '--name-only', baseline, head, '--', rel)
+                if changed or history:
+                    return (f'开始编辑后 HEAD 上的同一文件已有新提交。先用 git log --oneline -- <文件> 和 '
+                            'git diff HEAD -- <文件> 核对，再通过 mashu send #编号 协调；保留当前差异，合并双方内容后由双方确认提交人。')
+        for peer_film, peer in peers:
+            if peer['id'] == c['id']:
+                continue
+            peer_head = meta_get(conn, _edit_baseline_key(peer['id'], repo, rel))
+            if not peer_head:
+                continue
+            if peer_head != head:
+                latest = git(repo, '--literal-pathspecs', 'log', '-1', '--format=%s', f'{peer_head}..HEAD', '--', rel, check=False)
+                if latest.startswith(feature_tag(peer_film, peer['seq_key'])):
+                    continue
+            return ('另一位执行者也编辑过待提交文件，且文件仍有' + ('暂存' if rel in staged else '未提交') +
+                    '差异。请用 git diff --cached -- <文件> 和 git diff HEAD -- <文件> 核对，再联系对方确认各自修改和提交顺序。')
+    return None
+
+
 def parallel_commit_guard(conn, c, f, cmd, workdir=None):
     """同一仓库有 ≥2 个活跃执行者时，拦下不带 `-- <路径>` 的 `git commit`，返回正确写法。"""
     if not cmd or 'git' not in cmd or 'commit' not in cmd:
@@ -15907,8 +16451,6 @@ def parallel_commit_guard(conn, c, f, cmd, workdir=None):
         sub, rest = _git_sub(a)
         if sub != 'commit':
             continue
-        if _git_commit_has_paths(rest):
-            continue
         # 解析 git -C <dir>
         target_dir = cur_dir
         i = 1
@@ -15927,6 +16469,17 @@ def parallel_commit_guard(conn, c, f, cmd, workdir=None):
         if repo_root and _git_partial_commit_forbidden(repo_root):
             continue          # 合并 / cherry-pick / revert 进行中，git 不允许带路径的部分提交，拦了也没有可行写法（#1267）
         peers = _active_crews_in_repo(conn, repo_root, film_id=f['id'] if f else None)
+        if _git_commit_has_paths(rest):
+            opts = rest[:rest.index('--')] if '--' in rest else rest
+            if len(peers) >= 2 and any(w in ('-i', '--include', '--pathspec-from-file') or w.startswith('--pathspec-from-file=')
+                                       for w in opts):
+                return '共享暂存区有并行会话。请核对 git diff --cached，再使用 git commit -m "说明" -- <明确的文件路径>。'
+            paths = _git_commit_paths(rest)
+            if paths and repo_root and target_dir.is_relative_to(repo_root):
+                conflict = _parallel_path_conflict(conn, c, f, peers, repo_root, target_dir, paths)
+                if conflict:
+                    return conflict
+            continue
         if len(peers) >= 2:
             others = '、'.join(f'#{seq_num(cm["seq_key"])}「{cm["name"]}」' for _, cm in peers
                                if not (cm['film_id'] == c.get('film_id') and cm['seq_key'] == c.get('seq_key')))
@@ -16029,6 +16582,7 @@ def edit_guard(conn, c, f, fp):
         board_post(f, '写入提醒', msg)
     if '.local' in Path(rel).parts:      # 被 git 忽略的本机产物（评测输出等）不算改动范围（自迭代 #131）
         return None
+    _remember_git_edit(conn, c, p)
     if not any(claim_match(rel, x) for x in claims_of(f, key)):
         data = seq_state(f, key)
         if data is not None:
@@ -16126,12 +16680,12 @@ def _pretool(tool, ti):
     if tool == 'Bash':
         bad = forbidden_git(ti.get('command', ''))
         if bad:
-            audit(conn, actor_label(c), 'blocked-git', c['film_id'], c['seq_key'], ti.get('command', '')[:300])
+            audit(conn, actor_label(c), 'blocked-git', c['film_id'], c['seq_key'], bad)
             return deny(f'禁止 {bad}：这个工作目录里同时有其他功能在改，这条命令会动到别人的改动。'
                         '只操作你自己的文件：git add <具体文件>、git commit <具体文件>、git diff <路径>。需要干净环境就 mashu tell 告诉子脑。')
         pcommit = parallel_commit_guard(conn, c, f, ti.get('command', ''), ti.get('workdir'))
         if pcommit:
-            audit(conn, actor_label(c), 'blocked-git', c['film_id'], c['seq_key'], ti.get('command', '')[:300])
+            audit(conn, actor_label(c), 'blocked-git', c['film_id'], c['seq_key'], 'commit-scope-or-overlap')
             return deny(pcommit)
     if c['role'] == 'crew':
         poll = poll_guard(tool, ti)
@@ -19812,13 +20366,21 @@ def cmd_pitch(args):
             ex['code_mode'] = True
     else:
         ex = {k: v for k, v in dict(cli=args.cli, model=args.model, effort=args.effort, account=getattr(args, 'cli_account', None)).items() if v}
+    receipt = {}
     try:
         f, key, cam = pitch(conn, args.film, args.slug, args.brief, args.title, by=c, playbook=args.playbook, workflow=args.workflow,
                             touches=args.touches, plan=plan, account=args.account, workdir=args.workdir, exec_cfg=ex or None,
                             budget=getattr(args, 'budget', None), worktree=getattr(args, 'worktree', False),
-                            bot=getattr(args, 'bot', None), preset_why=preset_why)
+                            bot=getattr(args, 'bot', None), preset_why=preset_why, request_ref=getattr(args, 'request_ref', None),
+                            require_land_approval=getattr(args, 'require_land_approval', False), receipt=receipt)
     except ValueError as exc:
         fail('pitch_failed', str(exc), fix='mashu help new-feature', exit_code=EXIT_ERR)
+    if receipt.get('reused'):
+        rid = receipt.get('kickoff_report')
+        details = f'，待批开工卡 #{rid}' if rid else (f'，接手人「{cam["name"]}」' if cam else '')
+        out_ok(dict(film=f['id'], key=key, kickoff_pending=bool(rid), **receipt),
+               f'已复用 {seq_label(f, key)}（{key}）{details}。', as_json=getattr(args, 'json', False))
+        return
     if c:
         record_decision(conn, c, f['id'], key, f'开新功能 {seq_label(f, key)}：{args.title or args.slug}（等用户批准开工）')
     advice = _worktree_advice(conn, f, key, args.touches) if (c and not getattr(args, 'worktree', False)) else None
@@ -19826,7 +20388,7 @@ def cmd_pitch(args):
         advice = None
     payload = dict(film=f['id'], key=key, label=seq_label(f, key), kickoff_pending=not cam,
                    camera=dict(id=cam['id'], name=cam['name'], state=cam['state']) if cam else None,
-                   worktree_advice=advice)
+                   worktree_advice=advice, **receipt)
     adv_line = ''
     if advice:
         peer_str = '、'.join(f'#{p["num"]}' for p in advice['peers'])
@@ -20077,6 +20639,8 @@ def cmd_send(args):
                    as_json=getattr(args, 'json', False))
     elif res['route'] == 'note':
         out_ok(payload, '已排入投递（没有在拍的执行者时会自动启动）', as_json=getattr(args, 'json', False))
+    elif res['route'] == 'progress':
+        out_ok(payload, '已更新功能频道进度', as_json=getattr(args, 'json', False))
     elif res['route'] == 'memo':
         out_ok(payload, f'已发给 {res["film_title"]} 子脑（没在运行会自动启动）', as_json=getattr(args, 'json', False))
     elif res['route'] == 'bot':
@@ -20397,6 +20961,8 @@ def cmd_worktree(args):
         fail('not_found', f'找不到功能 {key}', fix='mashu status', exit_code=EXIT_NOT_FOUND)
     w = feature_worktree(data)
     if args.action in ('on', 'off'):
+        if args.action == 'off' and data.get('require_land_approval'):
+            fail('permission_denied', '需本人批准合回的功能必须保留独立 worktree', exit_code=EXIT_RULE)
         if c and c['role'] == 'crew':
             fail('permission_denied', '隔离不隔离由子脑决定；需要的话 mashu send up 说明理由', fix='mashu send up "…"', exit_code=EXIT_RULE)
         set_worktree_mode(conn, f, key, data, args.action)
@@ -20411,6 +20977,26 @@ def cmd_worktree(args):
                                                  if conf_on else '在工程目录里直接做（子脑可在执行者开工前 mashu worktree on --feature 这个功能）'),
                as_json=as_json)
         return
+    if args.action == 'request-land':
+        try:
+            card = request_feature_land(conn, f, key, data)
+        except (ValueError, wtree.WorktreeError) as exc:
+            fail('land_request_failed', str(exc), exit_code=EXIT_RULE)
+        out_ok(dict(report_id=card['id'], status=card['status']), f'合回审批卡 #{card["id"]}', as_json=as_json)
+        return
+    if args.action == 'require-approval':
+        if c and (c['role'] == 'crew' or (c['role'] == 'producer' and
+                  (c['film_id'] != f['id'] or cam_bot(c) != seq_bot(conn, f['id'], key)))):
+            fail('permission_denied', '合回审批由用户、所属子脑或主脑登记', exit_code=EXIT_RULE)
+        with wtree.land_lock(f['path']):
+            latest = seq_state(f, key)
+            if not feature_worktree(latest):
+                fail('invalid_state', '登记本人合回审批需要已有独立 worktree', exit_code=EXIT_RULE)
+            latest['require_land_approval'] = True
+            save_state(f, key, latest)
+        audit(conn, actor_label(c), 'land-approval-required', f['id'], key)
+        out_ok(dict(feature=key, require_land_approval=True), '已登记本人合回审批', as_json=as_json)
+        return
     if args.action == 'land':
         fz = freeze_blocks(f, key)
         if fz and not getattr(args, 'force_frozen', False):
@@ -20423,7 +21009,7 @@ def cmd_worktree(args):
                 fail('permission_denied', '冻结期间强行合回只能由子脑或主脑做', fix='mashu send up "…"', exit_code=EXIT_RULE)
             log_event(conn, 'freeze-force-land', level='warn', film=f['id'], seq=key, by=actor_label(c) if c else '终端',
                       why=(getattr(args, 'reason', None) or '')[:200])
-        ok, info = land_feature_worktree(f, key, data)
+        ok, info = land_feature_worktree(f, key, data, force_frozen=bool(fz))
         if not ok:
             fail('land_failed', info, exit_code=EXIT_CONFLICT)
         out_ok(dict(feature=key, landed=True, info=info, worktree=feature_worktree(seq_state(f, key))),
@@ -21381,14 +21967,45 @@ def cmd_claim(args):
 
 def cmd_waive(args):
     conn = db()
-    c = my_camera(conn, ['producer', 'assistant'])
     f, s = resolve_ref(conn, args.ref)
-    conn.execute('INSERT INTO approvals(film_id, seq_key, gate, granted_at, expires_at, granted_by) VALUES(?,?,?,?,?,?)',
-                 (f['id'], s['key'], 'check-waiver', time.time(), time.time() + 7200, c['role']))
-    conn.commit()
-    record_decision(conn, c, f['id'], s['key'], f'豁免 {seq_label(f, s["key"])} 一次自动检查', args.reason)
-    out_ok(dict(film=f['id'], key=s['key'], reason=args.reason, ttl_seconds=7200),
-           '已豁免（2 小时内有效，已记入决策记录）', as_json=getattr(args, 'json', False))
+    key = s['key']
+    as_json = getattr(args, 'json', False)
+    if getattr(args, 'history', False):
+        items = rows(conn, '''
+            SELECT w.*, x.seq_key, x.stage, x.head, x.checks, x.evidence,
+                   (SELECT COUNT(*) FROM check_failures y WHERE y.film_id=x.film_id AND y.signature=x.signature) AS occurrences
+            FROM check_waivers w JOIN check_failures x ON x.id=w.failure_id
+            WHERE x.film_id=? AND (x.seq_key=? OR x.signature IN
+                (SELECT signature FROM check_failures WHERE film_id=? AND seq_key=?))
+            ORDER BY w.id DESC
+            ''', f['id'], key, f['id'], key)
+        for item in items:
+            item['checks'] = json.loads(item['checks'])
+        legacy = rows(conn, 'SELECT granted_at, granted_by FROM approvals WHERE film_id=? AND seq_key=? AND gate="check-waiver"',
+                      f['id'], key)
+        for item in legacy:
+            item.update(head=None, checks=None, occurrences=None)
+        lines = [f'#{x["id"]} · {x["seq_key"]} · {x["head"] or "提交未知"} · {"、".join(x["checks"])} · '
+                 f'观察 {x["occurrences"]} 次 · {x["approved_by"]} · {x["reason"]}' for x in items]
+        lines.extend('旧放行记录 · 提交、检查项和观察次数未知' for _ in legacy)
+        out_ok(dict(items=items, legacy=legacy), '\n'.join(lines) or '暂无放行记录', as_json=as_json)
+        return
+    c = my_camera(conn, ['producer', 'assistant'])
+    if c['role'] == 'producer' and (c['film_id'] != f['id'] or cam_bot(c) != seq_bot(conn, f['id'], key)):
+        fail('permission_denied', '只能放行所属 bot 的功能检查', exit_code=EXIT_RULE)
+    reason = (args.reason or '').strip()
+    if not reason:
+        fail('missing_reason', '请用 --reason 说明本次放行原因', exit_code=EXIT_USAGE)
+    data = seq_state(f, key) or {}
+    failed_stage = next((st for st in reversed(data.get('stages') or [])
+                         if (st.get('check_result') or {}).get('ok') is False), {})
+    failure = _waiver_failure(conn, f, key, failed_stage.get('id'), failed_stage.get('check_result'))
+    if not failure or own_dirty(f, key):
+        fail('stale_check', '当前提交没有可放行的失败记录，请先对齐提交并重新检查', exit_code=EXIT_RULE)
+    wid = _grant_check_waiver(conn, failure, actor_label(c), reason)
+    record_decision(conn, c, f['id'], key, f'放行 {seq_label(f, key)} 检查失败（记录 #{wid}）', reason)
+    out_ok(dict(film=f['id'], key=key, waiver_id=wid, reason=reason, ttl_seconds=7200),
+           f'放行记录 #{wid} 已登记，两小时内可用一次', as_json=as_json)
 
 
 def cmd_digest(args):
@@ -22087,6 +22704,8 @@ def build_parser(include_selfiter=True):
     s.add_argument('--workflow', action='store_true', help='按项目的专门工作流分阶段（默认直接做，不分阶段）')
     s.add_argument('--touches', nargs='+', help='预计改动范围（glob），重叠时通知双方与子脑协调分工')
     s.add_argument('--plan', help='方案文件（需求 + 技术方案 + 验收标准，已和用户谈清楚）；麻薯开功能必填，开好后等用户批准开工')
+    s.add_argument('--request-ref', help='外部工单或请求的稳定编号，供同一方案与范围复用')
+    s.add_argument('--require-land-approval', action='store_true', help='合回前需要用户本人批准已验证的提交')
     s.add_argument('--account', help='归哪个账号（项目有 .mashu/accounts.json 时；不写按 accounts.json 的 features / 改动范围推）')
     s.add_argument('--workdir', help='执行者的工作目录：工程文件夹里已存在的子目录（相对路径）；不写就是工程根目录。项目适配器开功能时也可能自己设')
     s.add_argument('--worktree', action='store_true', help='子脑判断这个功能要隔离（和别的功能同时改热点文件、周期长、要反复试验）：执行者在独立 git worktree 里做，完成时自动合回')
@@ -22159,7 +22778,8 @@ def build_parser(include_selfiter=True):
     s = add('ac', help='验收标准'); s.add_argument('action', choices=['add', 'pass', 'fail', 'list'])
     s.add_argument('arg', nargs='?', help='add：内容；pass/fail：AC 编号'); s.add_argument('--evidence'); s.add_argument('--ref')
     s = add('worktree', help='功能的隔离 worktree：子脑决定 on / off，查看 status，手动合回 land（#23）；main 冻结开关 freeze on|off|status（#60）')
-    s.add_argument('action', nargs='?', default='status', choices=['status', 'land', 'on', 'off', 'freeze'])
+    s.add_argument('action', nargs='?', default='status',
+                   choices=['status', 'land', 'request-land', 'require-approval', 'on', 'off', 'freeze'])
     s.add_argument('op', nargs='?', help='freeze：on / off / status')
     s.add_argument('--feature'); s.add_argument('--project')
     s.add_argument('--reason', help='freeze on：冻结原因；land --force-frozen：强行合回的原因')
@@ -22219,7 +22839,8 @@ def build_parser(include_selfiter=True):
     s = add('peer', help='联系同项目执行者（兼容别名，等价于 send #N）'); s.add_argument('ref'); s.add_argument('text'); s.add_argument('--fyi', action='store_true', help='只通知，不等对方回复')
     s = add('codex', help='查看工程法典或追加子脑约定'); s.add_argument('action', choices=['note'], nargs='?'); s.add_argument('text', nargs='?')
     s.add_argument('--ref')
-    s = add('waive', help='豁免一次自动检查'); s.add_argument('ref'); s.add_argument('--reason', required=True)
+    s = add('waive', help='放行一次已记录的检查失败，或查看放行履历'); s.add_argument('ref'); s.add_argument('--reason')
+    s.add_argument('--history', action='store_true', help='查看放行和相同检查的复现次数')
     s = add('digest', help='简报数据'); s.add_argument('--send', action='store_true')
     s = add('release', help='发布已提交版本到 state/runtime/ 快照并重启服务（只给主脑和用户）')
     s.add_argument('--sha', help='指定发布的提交（默认 HEAD）')

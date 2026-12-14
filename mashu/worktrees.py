@@ -296,9 +296,31 @@ def land(root, wt, branch, base=None, lock_wait=None, precheck=None):
     返回 dict(landed=提交数, sha)；失败抛 WorktreeError（code: dirty / conflict / root_dirty / detached / ff_failed / locked）。"""
     root = Path(root).resolve()
     with land_lock(root, lock_wait):
-        if precheck:
-            precheck()
+        pinned = precheck() if precheck else None
+        if pinned:
+            return _land_pinned(root, wt, branch, base or pinned['base'], pinned)
         return _land_locked(root, wt, branch, base)
+
+
+def _land_pinned(root, wt, branch, base, approved):
+    """快进到已批准的对象，锁内复核源和目标。基线变化时由执行者重新合并并验收。"""
+    head, base_sha = approved['head'], approved['base_sha']
+    if (repo_branch(root) != base or repo_branch(wt) != branch
+            or _git(root, 'rev-parse', f'refs/heads/{base}')[1] != base_sha
+            or _git(wt, 'rev-parse', 'HEAD')[1] != head):
+        raise WorktreeError('approval_stale', '待合入提交或目标基线已变化')
+    dirty = dirty_files(wt)
+    if dirty:
+        raise WorktreeError('dirty', 'worktree 里还有未提交的改动', dirty)
+    if _git(root, 'merge-base', '--is-ancestor', base_sha, head)[0]:
+        raise WorktreeError('approval_stale', '待合入提交还未包含目标基线')
+    rc, count, _ = _git(root, 'rev-list', '--count', f'{base_sha}..{head}')
+    if rc:
+        raise WorktreeError('approval_stale', '无法计算已批准的提交范围')
+    rc, _, err = _git(root, 'merge', '--ff-only', head)
+    if rc:
+        raise WorktreeError('root_dirty' if 'overwritten' in err else 'ff_failed', '已批准的提交无法快进到目标分支')
+    return dict(landed=int(count), sha=head)
 
 
 def _land_locked(root, wt, branch, base):

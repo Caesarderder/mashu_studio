@@ -6,4 +6,5 @@
 - 读需求 → 直接改 → 自测（有 `check.sh` 就跑）→ 只提交自己改的文件；拿不准先说思路再做，真定不了再 `mashu send up --type ask`。要拍板的发 `--options` 卡，不写「回 A/B/C」。
 - 交验收成果：**直接说出来**，首段写结论，证据最多 3 件，长文档给路径。改了界面、游戏、动效：按页截图（动效加短录屏 `📎 [名](绝对路径)`），用 `mashu send up "结论\n![说明](绝对路径)" --type ask --options "确认|还要改（写清哪页哪里）" --recommend A` 请确认；**收到确认前不标完成、不 finish**。
 - 做完对照验收标准：`mashu feature set 1 已完成` → `mashu handoff --now … --next "无" --files … --evidence … --docs …` → `mashu finish --reason "完成"`。
+- 已批参考图附同尺寸对照。
 - 收到「继续 …」按状态摘要和 handoff.md 接着做。

@@ -187,7 +187,7 @@ class TestRealConflict(OverlapBase):
 
 class TestPostDoneOncePerDay(OverlapBase):
     def test_once_a_day_and_no_overlap_attached(self):
-        """AC-3：同一功能一天最多一条，不附范围重叠，不发频道。"""
+        """同一功能一天只更新原功能频道通报，不另推协作板或重叠会话。"""
         f, k1, c1 = studio.pitch(self.conn, 'demo', 'pd1', '做完的', touches=['mashu/studio.py'])
         _, k2, c2 = studio.pitch(self.conn, 'demo', 'pd2', '在跑的', touches=['mashu/studio.py'])
         self._set_running(c1)
@@ -196,16 +196,17 @@ class TestPostDoneOncePerDay(OverlapBase):
         st['stages'][0]['status'] = '已完成'
         studio.save_state(f, k1, st)
         self.assertTrue(studio.notify_post_done_activity(self.conn, f, k1, reason='用户发消息', actor='executive', cam=c1))
-        self.assertEqual(self._count('SELECT COUNT(*) n FROM messages WHERE text LIKE "%收尾后追加%"'), 0)
+        self.assertEqual(self._count('SELECT COUNT(*) n FROM messages WHERE text LIKE "%收尾后追加%"'), 1)
         self.assertEqual(self._count('SELECT COUNT(*) n FROM peer_inbox'), 0)
         ev = studio.one(self.conn, 'SELECT * FROM events WHERE kind="post-done-followup"')
         self.assertEqual(json.loads(ev['detail'])['overlaps'], [])
         board, _ = studio.board_page(f, None, 20)
-        self.assertNotIn('重叠', ' '.join(e['text'] for e in board if '收尾后追加中' in e['text']))
+        self.assertFalse(any('收尾后追加中' in e['text'] for e in board))
         # 同一天再唤起（不同会话）不再记
         c1b = dict(c1, id=c1['id'] + 1000)
         self.assertFalse(studio.notify_post_done_activity(self.conn, f, k1, reason='又被唤起', actor='x', cam=c1b))
         self.assertEqual(self._count('SELECT COUNT(*) n FROM events WHERE kind="post-done-followup"'), 1)
+        self.assertEqual(self._count('SELECT COUNT(*) n FROM messages WHERE text LIKE "%收尾后追加%"'), 1)
         # 换一天可以再记一次
         mk = f'post_done_notified:{f["id"]}/{k1}'
         prev = json.loads(studio.meta_get(self.conn, mk))

@@ -1839,6 +1839,7 @@ details.sd-sec summary { cursor: pointer; }
 .bk-link { color: var(--text); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .bk-link:hover { color: var(--accent); text-decoration: underline; }
 .bk-rid { color: var(--faint); font-size: 11.5px; font-weight: 400; }
+.bk-brief { flex: 1 1 100%; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
 .bk-exec .kick-exec { margin: 0; padding: 0; border: 0; background: transparent; gap: 4px; }
 .bk-exec .kick-exec .ke-l { display: none; }
 .bk-exec .kick-exec select { height: 24px; font-size: 12px; max-width: 150px; }
