@@ -110,11 +110,14 @@ related:
 | `mashu inbox` / `reply` / `forward` / `close` | 处理收件箱；`forward <id> user` 发到项目对话给用户；`close` 清理过时卡 |
 | `mashu waive <项目>/<编号> --reason "…"` | 自动检查失败但不是这个功能造成的，豁免一次 |
 | `mashu send boss "…"`（旧 `report`） | 跨项目的事交给主脑 |
-| `mashu decide "…" [--seq <编号-名称>]` / `mashu priority …` | 记决定 / 本项目优先级 |
+| `mashu decide "…" [--seq <编号-名称>]` / `mashu priority …` | 主脑、子脑可记决定；执行者只能记自己功能，默认已执行 / 本项目优先级 |
+| `mashu note <项目>/<编号> --plan <文件>` | 发送新方案正文，列出本功能上次方案以来的原话和执行者决定；`new-feature --plan` 按项目最近一次方案对照。两者都须单列「用户原话覆盖：逐条对应位置」（无新增写「用户原话覆盖：无」），缺行报 `usage_error`。成功后用 meta `plan_at:<项目>/<功能键>` 记时间，无需迁移。普通 `note <项目>/<编号> "补充"` 不更新时间。 |
 | `mashu playbook show film:<项目>` / `mashu retro <项目>` | 看工作流 / 复盘数据 |
 | `mashu schedule [list\|add\|enable\|disable\|run\|rm]` | 定时任务（#23）：到点把一段话投给主脑（`--to boss`）、本项目子脑（`--to <项目>`）或执行者（`--to <项目>/<功能>`）。`--when` 写 `hourly` / `daily HH:MM` / `weekdays HH:MM` / `weekly mon HH:MM` / 5 段 cron；`--precheck "命令"` 在项目目录里先跑，退出码不是 0 就跳过（记为 skipped_precheck，不唤醒 agent）；新建默认停用，`--enable` 或 `enable <id>` 才开；停机错过的一次在 `--grace` 分钟（默认 30）内补跑，超过记为 missed。子脑只能管本项目的，执行者不能用。定义存在主配置 `settings.schedules`，运行记录在数据库 meta 的 `schedule:<id>`；网页在主脑右栏「管理定时任务」 |
 
 ## 执行者
+
+用户定方向、范围或设计：当轮 `mashu decide "用户原话"` 并 `mashu send up "用户原话" --type fyi`。
 
 `mashu me` 查看身份与可发对象；`mashu inbox` 查看待办与点对点消息；`mashu send @crew "进展"`（旧 `sync`）发布项目进展；`mashu send #<编号> "消息" --type ask|fyi`（旧 `peer`）发给在线同项目执行者并抄送子脑（`ask` 记为等待对方回复，`fyi` 只通知不等回复）；`mashu codex` 显示法典和当前分工，子脑可用 `mashu codex note "约定"` 追加。
 

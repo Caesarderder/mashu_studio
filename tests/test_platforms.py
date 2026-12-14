@@ -507,7 +507,7 @@ class TestKickoffExec(PlatBase):
 
     def _plan(self):
         p = self.tmp / 'plan.md'
-        p.write_text('# 方案\ntoken 上限：合计 3000万\n')
+        p.write_text('# 方案\n用户原话覆盖：无\ntoken 上限：合计 3000万\n')
         return p
 
 
