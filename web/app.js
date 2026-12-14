@@ -1956,16 +1956,15 @@ function resetCreditsHtml(c, account, blocked) {
   if (!c) return blocked ? '<div class="hint">上次兑换结果待核对，暂不可再次兑换</div>' : '<div class="hint">重置券：暂不可用或正在查询</div>';
   const credits = Array.isArray(c.credits) ? c.credits : [];
   maybeLocalResetReminders(account, credits);
-  const fmt = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'medium', timeStyle: 'short'});
-  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const fmt = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', timeZoneName:'shortOffset'});
   const rows = credits.map(x => {
-    const expiry = !x.expiry_known ? '期限未知' : x.expires_at == null ? '无到期时间' : `${fmt.format(new Date(x.expires_at * 1000))} ${zone}`;
+    const expiry = !x.expiry_known ? '期限未知' : x.expires_at == null ? '无到期时间' : fmt.format(new Date(x.expires_at * 1000));
     const soon = x.expires_at > Date.now() / 1000 && x.expires_at - Date.now() / 1000 <= 72 * 3600;
     return `<div class="hint">${x.type === 'codexRateLimits' ? 'Codex 额度重置券' : '未知类型'} · ${esc(expiry)}${soon ? ' · 即将到期' : ''}</div>`;
   }).join('');
   const button = !REMOTE && !blocked && c.available_count > 0 && credits.some(x => x.ref && x.type === 'codexRateLimits' && x.expiry_known)
     ? `<button class="btn small" data-reset-account="${esc(account)}">立即重置</button>` : '';
-  return `<div class="hint">重置券：${esc(String(c.available_count))} 次 · 更新于 ${esc(fmt.format(new Date(c.at * 1000)))} ${esc(zone)}</div>${rows}${c.credits === null ? '<div class="hint">券详情暂不可用</div>' : ''}${blocked ? '<div class="hint">上次兑换结果待核对，暂不可再次兑换</div>' : ''}${button}`;
+  return `<div class="reset-credit-info"><div class="hint">重置券：${esc(String(c.available_count))} 次 · 更新于 ${esc(fmt.format(new Date(c.at * 1000)))}</div>${rows}${c.credits === null ? '<div class="hint">券详情暂不可用</div>' : ''}${blocked ? '<div class="hint">上次兑换结果待核对，暂不可再次兑换</div>' : ''}${button}</div>`;
 }
 
 async function openLocalReset(account) {
@@ -1975,13 +1974,12 @@ async function openLocalReset(account) {
     const credits = (d?.reset_credits?.credits || []).filter(x => x.ref && x.type === 'codexRateLimits' && x.expiry_known && (x.expires_at == null || x.expires_at > now))
       .sort((a, b) => (a.expires_at ?? Infinity) - (b.expires_at ?? Infinity));
     if (!d || !credits.length) return toast('没有可验证的重置券');
-    const fmt = new Intl.DateTimeFormat('zh-CN', {dateStyle:'medium', timeStyle:'short'});
-    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const expiry = c => c.expires_at == null ? '无到期时间' : `${fmt.format(new Date(c.expires_at * 1000))} ${zone}`;
+    const fmt = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', timeZoneName:'shortOffset'});
+    const expiry = c => c.expires_at == null ? '无到期时间' : fmt.format(new Date(c.expires_at * 1000));
     const pct = x => x == null ? '未知' : `${x}%`;
     openModal(`<h2>使用 Codex 重置券</h2><div class="form">
       <p>设备：${esc(d.device)}<br>账号：${esc(d.email)}<br>范围：Codex 额度重置<br>当前用量：主要 ${esc(pct(d.usage.primary))}，次要 ${esc(pct(d.usage.secondary))}</p>
-      <label>重置券<select id="resetCredit">${credits.map((c, i) => `<option value="${i}">Codex 额度重置券 · ${esc(expiry(c))}</option>`).join('')}</select></label>
+      <label>重置券<select id="resetCredit">${credits.map((c, i) => `<option value="${i}">${esc(expiry(c))}</option>`).join('')}</select></label>
       <p>使用后不可撤销。接下来通过本机系统生物识别验证，即确认使用所选券。</p>
       ${capability.available ? '' : '<p class="hint">系统验证或安全协调服务不可用，暂不能兑换。</p>'}
       <div class="api-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="resetVerify" ${capability.available ? '' : 'disabled'}>验证并重置</button></div></div>`);

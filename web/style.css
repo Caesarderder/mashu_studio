@@ -331,6 +331,9 @@ details.bubble[open] summary { margin-bottom: 6px; }
 .modal-box.api-dialog { width: min(600px, 94vw); }
 .modal-box .screen { height: auto; min-height: 60vh; font-size: 12px; overflow: auto; border-radius: 10px; }
 .hint { color: var(--muted); font-size: 12.5px; margin: 0 0 14px; line-height: 1.6; }
+.reset-credit-info { margin: 4px 0 14px; }
+.reset-credit-info .hint { margin: 2px 0; }
+.reset-credit-info button { margin-top: 5px; }
 
 /* ---------- 表格 ---------- */
 table { border-collapse: collapse; width: 100%; font-size: 13px; margin-bottom: 20px; background: var(--card); border-radius: 12px; overflow: hidden; box-shadow: var(--shadow); }

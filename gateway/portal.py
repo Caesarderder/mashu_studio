@@ -1434,15 +1434,14 @@ async function openGatewayReset(device, account) {
     const credits = (d?.reset_credits?.credits || []).filter(c => c.challenge)
       .sort((a, b) => (a.expires_at ?? Infinity) - (b.expires_at ?? Infinity));
     if (!dev?.mine || !credits.length) return toast(d?.reset_blocked ? '上次兑换结果待核对，暂不可再次兑换' : d?.remote_available === false ? '设备的安全协调服务不可用，暂不能兑换' : '没有可验证的重置券');
-    const fmt = new Intl.DateTimeFormat('zh-CN', {dateStyle:'medium', timeStyle:'short'});
-    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const expiry = c => c.expires_at == null ? '无到期时间' : `${fmt.format(new Date(c.expires_at * 1000))} ${zone}`;
+    const fmt = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', timeZoneName:'shortOffset'});
+    const expiry = c => c.expires_at == null ? '无到期时间' : fmt.format(new Date(c.expires_at * 1000));
     const pct = x => x == null ? '未知' : `${x}%`;
     const dialog = document.createElement('dialog');
     dialog.className = 'reset-dialog';
     dialog.innerHTML = `<form><h2>使用 Codex 重置券</h2>
       <p>设备：${esc(devName(dev))}<br>账号：${esc(d.email)}<br>范围：Codex 额度重置<br>当前用量：主要 ${esc(pct(d.usage.primary))}，次要 ${esc(pct(d.usage.secondary))}</p>
-      <label>重置券<select name="credit">${credits.map((c, i) => `<option value="${i}">Codex 额度重置券 · ${esc(expiry(c))}</option>`).join('')}</select></label>
+      <label>重置券<select name="credit">${credits.map((c, i) => `<option value="${i}">${esc(expiry(c))}</option>`).join('')}</select></label>
       <p>使用后不可撤销。验证网关账号即确认使用所选券。</p>
       <label>网关账号密码<input name="password" type="password" autocomplete="current-password" required></label>
       ${ME?.totp_enabled ? '<label>二次验证码<input name="totp" inputmode="numeric" autocomplete="one-time-code" required></label>' : ''}
@@ -1501,9 +1500,8 @@ async function checkGatewayReset() {
 
 function gatewayResetCredits(c, now) {
   if (!c) return '';
-  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const fmt = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'medium', timeStyle: 'short'});
-  const when = ts => `${fmt.format(new Date(ts * 1000))} ${zone}`;
+  const fmt = new Intl.DateTimeFormat('zh-CN', {year:'numeric', month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit', timeZoneName:'shortOffset'});
+  const when = ts => fmt.format(new Date(ts * 1000));
   const rows = (Array.isArray(c.credits) ? c.credits : []).map(x => {
     const expiry = !x.expiry_known ? '期限未知' : x.expires_at == null ? '无到期时间' : when(x.expires_at);
     const soon = x.expires_at > now && x.expires_at - now <= 72 * 3600;
