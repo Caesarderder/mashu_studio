@@ -1406,9 +1406,10 @@ class Gateway:
         data = req.json()
         previous = self._owned_device(me, did, admin_ok=set(data) <= {'disabled'})
         d = self.store.update_device(previous['id'], label=data.get('label'), disabled=data.get('disabled'))
-        if d['disabled'] != previous['disabled'] or data.get('disabled'):
+        if (previous['disabled'] and not d['disabled']) or (data.get('disabled') and self.store.is_superadmin(me)):
             self.store.invalidate_device_access(d['id'])
         if data.get('disabled'):
+            self.store.x('DELETE FROM tickets WHERE device_id=?', (d['id'],))
             self.store.x('DELETE FROM device_codes WHERE device_id=?', (d['id'],))
             req.gateway_device_drops.add(d['id'])
         self.store.audit('device_update', user=me['username'], ip=req.client_ip, device=d['name'],
@@ -1485,7 +1486,8 @@ class Gateway:
             self.store.set_temporary_share(target, d, perm)
         else:
             self.store.set_grant(target['id'], d['id'], perm)
-        self.store.invalidate_device_access(d['id'], target['id'])
+        if perm == 'read' or self.store.is_superadmin(me):
+            self.store.invalidate_device_access(d['id'], target['id'])
         self.store.audit('share_set', user=me['username'], ip=req.client_ip, device=d['name'],
                          detail=f"{target['username']} {perm}")
         return json_response({'ok': True, 'shares': self.owned_view(d, temporary=self.store.is_superadmin(me))['shares']})
