@@ -49,6 +49,7 @@ import config_file as cfgfile  # noqa: E402   主配置文件、迁移、加密�
 import platforms as plat  # noqa: E402   Codex / OpenCode 的纯函数部分
 import live_parsers as lp  # noqa: E402   Gemini / Codex / OpenCode 实时会话解析（#8）
 import accounts as acct  # noqa: E402   账号池：Codex / Gemini 多账号（#4）
+import codex_reset  # noqa: E402
 import docs_governance as docs  # noqa: E402
 import devpush  # noqa: E402
 import skill_sync as skills_dist  # noqa: E402
@@ -4137,6 +4138,7 @@ GEMINI_SINGLE = ('Gemini 只管本机 agy 当前登录的这一个号（续期 +
 ACCOUNTS_THREADED = True                              # 测试里设 False：体检同步跑
 _ACCT_JOB = {}
 _ACCT_Q = {}
+_RESET_Q = codex_reset.SnapshotCache()
 _API_MODELS = {}
 
 
@@ -4179,16 +4181,50 @@ def codex_acct_quota(a, *, background=False):
     return q
 
 
+def codex_acct_reset_credits(a, record):
+    """只在后台读取，登录文件或登记账号变化时丢弃旧结果。"""
+    if a.get('kind') == 'api' or a.get('disabled') or not a.get('email') or not record.get('account_ref'):
+        return None
+    if not ACCOUNTS_THREADED or os.environ.get('MASHU_NO_BG_REFRESH'):
+        return None
+    home = codex_acct_home(a)
+    auth = home / 'auth.json'
+    try:
+        st = auth.stat()
+        fingerprint = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, a['email'], a.get('source'), record['account_ref'])
+    except OSError:
+        return None
+
+    def load():
+        record = pool().get(a['id']) or {}
+        info = acct.codex_auth_info(auth)
+        account_id = info.get('account_id')
+        if not info.get('logged_in') or not account_id or record.get('account_ref') != account_id or account_id != fingerprint[6] or record.get('email') != a['email'] or info.get('email', '').casefold() != a['email'].casefold():
+            return None
+        snapshot = codex_reset.read_snapshot(home, executable=cfg('codex') or 'codex')
+        if not snapshot:
+            return None
+        after = auth.stat()
+        current = pool().get(a['id']) or {}
+        if (after.st_dev, after.st_ino, after.st_mtime_ns, after.st_size) != fingerprint[:4] or current.get('account_ref') != account_id or current.get('email') != a['email'] or current.get('source') != a.get('source') or current.get('disabled'):
+            return None
+        return codex_reset.public_snapshot(*snapshot, account_id, a['email'])
+
+    return _RESET_Q.get(a['id'], fingerprint, load)
+
+
 def cli_accounts(platform=None, *, background=False):
     """账号池（不含令牌）：Codex 号带上各自 rollout 里的额度，标出默认号、Gemini 钥匙串里现在是哪个号。"""
     p = pool()
     if not p.exists():
         return []
     out = p.view(platform)
+    reset_records = {a['id']: a for a in p.list('codex')} if any(a.get('platform') == 'codex' for a in out) else {}
     defaults = {pl: (p.default(pl) or {}).get('id') for pl in acct.PLATFORMS}
     for a in out:
         if a['platform'] == 'codex':
             a['quota'] = codex_acct_quota(a, background=background)
+            a['reset_credits'] = codex_acct_reset_credits(a, reset_records.get(a['id'], {}))
             if a.get('kind') == 'api':
                 a['models'] = _API_MODELS.get(a['id'], [])
         a['default'] = defaults.get(a['platform']) == a['id']
@@ -17135,6 +17171,12 @@ def status_data(conn, *, background=False):
     # 项目状态先用已有额度，钥匙串和历史记录扫描由后台补齐。
     limits = read_limits(background=background)
     accounts = cli_accounts(background=background)
+    # 券数据按当前登录身份实时附加，不能放入 60 秒的 limits 缓存。
+    limits = dict(limits or {})
+    codex_limits = dict(limits.get('codex') or {})
+    codex_limits['accounts'] = [{k: a.get(k) for k in ('id', 'label', 'email', 'plan', 'kind', 'status', 'status_cn', 'disabled', 'default', 'quota', 'reset_credits')}
+                                for a in accounts if a.get('platform') == 'codex']
+    limits['codex'] = codex_limits
     _trace_mark('quotas')
     runtime = runtime_info(git_timeout=0.5 if background else 15)
     runtime['pending_release'] = pending_release_safe(conn, runtime)     # #12：侧栏提示「有新代码待主脑发布」

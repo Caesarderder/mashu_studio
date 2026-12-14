@@ -179,10 +179,27 @@ def summarize_quota(lim):
             if q.get('billing') == 'usage':
                 continue
             h5, wk = _win(q.get('five_hour')), _win(q.get('seven_day'))
-            if h5 or wk:
+            raw = a.get('reset_credits')
+            credits = None
+            if isinstance(raw, dict) and type(raw.get('available_count')) is int and raw['available_count'] >= 0:
+                details = raw.get('credits')
+                if details is None or isinstance(details, list):
+                    rows = None if details is None else []
+                    for credit in (details or [])[:100]:
+                        if not isinstance(credit, dict):
+                            continue
+                        expiry = credit.get('expires_at')
+                        if expiry is not None and (type(expiry) not in (int, float) or not 0 <= expiry <= 8640000000000):
+                            continue
+                        rows.append({'type': 'codexRateLimits' if credit.get('type') == 'codexRateLimits' else 'unknown',
+                                     'expires_at': expiry, 'expiry_known': credit.get('expiry_known') is True})
+                    at = raw.get('at')
+                    credits = {'available_count': raw['available_count'], 'credits': rows,
+                               'at': at if type(at) in (int, float) and 0 < at <= 8640000000000 else None}
+            if h5 or wk or credits:
                 name = _s(a.get('label'), 40)
                 items.append({'cli': 'codex', 'label': 'Codex' + (f' · {name if name and "@" not in name else f"账号 {i}"}' if len(accts) > 1 else ''),
-                              'h5': h5, 'wk': wk})
+                              'h5': h5, 'wk': wk, 'reset_credits': credits})
     else:
         h5, wk = _win(cx.get('five_hour')), _win(cx.get('seven_day'))
         if h5 or wk:

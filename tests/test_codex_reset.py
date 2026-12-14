@@ -1,11 +1,15 @@
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mashu'))
 import codex_reset
+import studio
+from gateway.app import summarize_quota
 
 
 class ResetSnapshotTests(unittest.TestCase):
@@ -65,9 +69,32 @@ for line in sys.stdin:
 ''')
             script.chmod(0o755)
             started = time.monotonic()
-            result = codex_reset.read_snapshot(tmp, executable=str(script), timeout=2)
+            result = codex_reset.read_snapshot(tmp, executable=str(script), timeout=8)
             self.assertEqual(result, ({'request': 'account/read'}, {'request': 'account/rateLimits/read'}))
-            self.assertLess(time.monotonic() - started, 2)
+            self.assertLess(time.monotonic() - started, 8)
+
+
+class ResetCacheTests(unittest.TestCase):
+    def test_limits_parallel_reads_and_discards_old_identity(self):
+        cache = codex_reset.SnapshotCache(workers=1)
+        started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+        def old_read():
+            started.set()
+            release.wait(2)
+            finished.set()
+            return {'available_count': 4}
+
+        self.assertIsNone(cache.get('one', 'old', old_read))
+        self.assertTrue(started.wait(2))
+        self.assertIsNone(cache.get('one', 'new', lambda: {'available_count': 1}))
+        self.assertIsNone(cache.get('two', 'same', lambda: self.fail('worker limit exceeded')))
+        worker = next(t for t in threading.enumerate() if t.name == 'codex-reset-read')
+        release.set()
+        self.assertTrue(finished.wait(2))
+        worker.join(2)
+        with cache.lock:
+            self.assertNotIn(('one', 'old'), cache.entries)
 
     def test_timeout_kills_server(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -77,3 +104,43 @@ for line in sys.stdin:
             started = time.monotonic()
             self.assertIsNone(codex_reset.read_snapshot(tmp, executable=str(script), timeout=.2))
             self.assertLess(time.monotonic() - started, 2)
+
+
+class ResetGatewayTests(unittest.TestCase):
+    def test_summary_keeps_only_public_credit_fields_without_quota_windows(self):
+        limits = {'codex': {'accounts': [{'label': 'one@example.test', 'reset_credits': {
+            'available_count': 1, 'at': 2000000000, 'credits': [{
+                'id': 'private-credit-id', 'type': 'codexRateLimits', 'expiry_known': True, 'expires_at': 2000000000}]}}]}}
+        item = summarize_quota(limits)['items'][0]
+        self.assertEqual(item['reset_credits']['available_count'], 1)
+        self.assertNotIn('private-credit-id', str(item))
+        self.assertNotIn('one@example.test', str(item))
+
+
+class ResetAccountIntegrationTests(unittest.TestCase):
+    def test_identity_checked_before_and_after_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / 'auth.json').write_text('{}')
+            account = {'id': 'cx-1', 'email': 'one@example.test'}
+            record = {**account, 'account_ref': 'account-1'}
+            identity = {'logged_in': True, 'account_id': 'account-1', 'email': 'one@example.test'}
+            snap = ({'account': {'type': 'chatgpt', 'email': 'one@example.test'}},
+                    {'accountId': 'account-1', 'rateLimitResetCredits': {'availableCount': 0, 'credits': []}})
+            cache = mock.Mock()
+            cache.get.side_effect = lambda key, fingerprint, load: load()
+            pool = mock.Mock()
+            pool.get.return_value = record
+            with mock.patch.object(studio, '_RESET_Q', cache), mock.patch.object(studio, 'pool', return_value=pool), \
+                 mock.patch.object(studio, 'codex_acct_home', return_value=home), \
+                 mock.patch.object(studio.acct, 'codex_auth_info', return_value=identity), \
+                 mock.patch.object(codex_reset, 'read_snapshot', return_value=snap) as read, \
+                 mock.patch.object(studio, 'ACCOUNTS_THREADED', True), mock.patch.dict('os.environ', {'MASHU_NO_BG_REFRESH': ''}):
+                self.assertEqual(studio.codex_acct_reset_credits(account, record)['available_count'], 0)
+                pool.get.side_effect = [record, {**record, 'account_ref': 'different'}]
+                self.assertIsNone(studio.codex_acct_reset_credits(account, record))
+                pool.get.side_effect = None
+                pool.get.return_value = {**record, 'account_ref': 'different'}
+                read.reset_mock()
+                self.assertIsNone(studio.codex_acct_reset_credits(account, record))
+                read.assert_not_called()

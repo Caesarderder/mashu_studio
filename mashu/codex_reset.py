@@ -4,6 +4,7 @@ import math
 import os
 import selectors
 import subprocess
+import threading
 import time
 
 
@@ -89,8 +90,42 @@ def public_snapshot(account, limits, expected_account_id, expected_email):
         if not isinstance(c, dict) or c.get('status') != 'available':
             continue
         expires = c.get('expiresAt')
-        if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float)) or not math.isfinite(expires)):
+        if expires is not None and (isinstance(expires, bool) or not isinstance(expires, (int, float)) or not 0 <= expires <= 8640000000000 or not math.isfinite(expires)):
             continue
         credits.append({'type': c.get('resetType') if c.get('resetType') == 'codexRateLimits' else 'unknown',
                         'expires_at': expires, 'expiry_known': 'expiresAt' in c})
     return {'available_count': count, 'credits': credits, 'at': time.time()}
+
+
+class SnapshotCache:
+    """Bounded nonblocking reads; callers include login fingerprint in the key."""
+    def __init__(self, ttl=60, workers=2):
+        self.ttl, self.workers = ttl, workers
+        self.lock = threading.Lock()
+        self.entries, self.pending, self.current = {}, set(), {}
+
+    def get(self, account_key, fingerprint, load):
+        key = (account_key, fingerprint)
+        with self.lock:
+            self.current[account_key] = fingerprint
+            for old in list(self.entries):
+                if old[0] == account_key and old != key:
+                    del self.entries[old]
+            entry = self.entries.get(key)
+            if (entry is None or time.monotonic() - entry[0] >= self.ttl) and key not in self.pending and len(self.pending) < self.workers:
+                self.pending.add(key)
+                try:
+                    threading.Thread(target=self._refresh, args=(key, load), daemon=True, name='codex-reset-read').start()
+                except RuntimeError:
+                    self.pending.discard(key)
+            return entry[1] if entry else None
+
+    def _refresh(self, key, load):
+        try:
+            value = load()
+        except Exception:
+            value = None
+        with self.lock:
+            if self.current.get(key[0]) == key[1]:
+                self.entries[key] = (time.monotonic(), value)
+            self.pending.discard(key)

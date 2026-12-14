@@ -1933,6 +1933,19 @@ function sideFootHtml() {
       <span class="qf-st" title="同时在岗的子脑${reads ? `；${reads.slice(3)}` : ''}">子脑 <b>${desks.used}/${desks.max}</b></span>
     </div>`;
 }
+function resetCreditsHtml(c) {
+  if (!c) return '<div class="hint">重置券：暂不可用或正在查询</div>';
+  const credits = Array.isArray(c.credits) ? c.credits : [];
+  const fmt = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'medium', timeStyle: 'short'});
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const rows = credits.map(x => {
+    const expiry = !x.expiry_known ? '期限未知' : x.expires_at == null ? '无到期时间' : `${fmt.format(new Date(x.expires_at * 1000))} ${zone}`;
+    const soon = x.expires_at > Date.now() / 1000 && x.expires_at - Date.now() / 1000 <= 72 * 3600;
+    return `<div class="hint">${x.type === 'codexRateLimits' ? 'Codex 额度重置券' : '未知类型'} · ${esc(expiry)}${soon ? ' · 即将到期' : ''}</div>`;
+  }).join('');
+  return `<div class="hint">重置券：${esc(String(c.available_count))} 次 · 更新于 ${esc(fmt.format(new Date(c.at * 1000)))} ${esc(zone)}</div>${rows}${c.credits === null ? '<div class="hint">券详情暂不可用</div>' : ''}`;
+}
+
 function quotaPopHtml(prov) {
   const L = state.limits || {}, V = state.vendors || {};
   const rst = (w) => (w && w.resets_at ? resetText(w.resets_at) : '');
@@ -1961,7 +1974,7 @@ function quotaPopHtml(prov) {
         return head + quotaBars([
           ['5 小时', q.five_hour ? q.five_hour.used_percentage : null, q.five_hour ? rst(q.five_hour) : '等会话报上来'],
           ['本周', q.seven_day ? q.seven_day.used_percentage : null, q.seven_day ? rst(q.seven_day) : '等会话报上来'],
-        ]);
+        ]) + resetCreditsHtml(a.reset_credits);
       }).join('');
     } else {
       const c = L.codex || {};

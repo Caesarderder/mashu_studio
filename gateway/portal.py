@@ -1352,6 +1352,7 @@ function cliQuotas(d, cli, now, keepExpired = false) {
   const items = Array.isArray(d.quota?.items) ? d.quota.items : [];
   return items.filter(it => it.cli === cli).map(it => ({
     label: it.label,
+    resetCredits: it.reset_credits,
     windows: [['5h', it.h5], ['周', it.wk]].flatMap(([label, w]) => {
       if (!w || !Number.isFinite(w.used) || (!keepExpired && w.resets_at && w.resets_at <= now)) return [];
       return [{ label, used: w.used, resetsAt: w.resets_at }];
@@ -1394,15 +1395,28 @@ function quotaHtml(d, per, now) {
   const old = stale ? (seen ? `最后数据 · ${ago(seen)}` : '暂时取不到额度')
     : (seen && now - seen > 900 ? `${ago(seen)}更新` : '');
   const cards = FOOT_CLIS.map(([cli, label]) => {
-    const items = cliQuotas(d, cli, now, stale).filter(it => it.windows.length);
+    const items = cliQuotas(d, cli, now, stale).filter(it => it.windows.length || it.resetCredits);
     if (!items.length) return `<div class="gq-c"><div class="gq-n">${label}</div><div class="gq-e">暂无额度</div></div>`;
-    return items.map(it => `<div class="gq-c"><div class="gq-n">${esc(it.label)}</div>${it.windows.map(w => quotaRow(w, now)).join('')}</div>`).join('');
+    return items.map(it => `<div class="gq-c"><div class="gq-n">${esc(it.label)}</div>${it.windows.map(w => quotaRow(w, now)).join('')}${gatewayResetCredits(it.resetCredits, now)}</div>`).join('');
   }).join('');
   const running = per.length ? `<table class="gq-devs"><thead><tr><th scope="col">在跑设备</th>
     <th scope="col">Claude</th><th scope="col">Codex</th></tr></thead><tbody>${per.map(x =>
     `<tr><th scope="row">${esc(devName(x))}</th><td>${cliCount(x, 'claude')}</td><td>${cliCount(x, 'codex')}</td></tr>`).join('')}</tbody></table>`
     : '<div class="gq-devs gq-e">没有在线的自有设备</div>';
   return (old ? `<div class="gq-old">${esc(old)}</div>` : '') + cards + running;
+}
+
+function gatewayResetCredits(c, now) {
+  if (!c) return '';
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const fmt = new Intl.DateTimeFormat('zh-CN', {dateStyle: 'medium', timeStyle: 'short'});
+  const when = ts => `${fmt.format(new Date(ts * 1000))} ${zone}`;
+  const rows = (Array.isArray(c.credits) ? c.credits : []).map(x => {
+    const expiry = !x.expiry_known ? '期限未知' : x.expires_at == null ? '无到期时间' : when(x.expires_at);
+    const soon = x.expires_at > now && x.expires_at - now <= 72 * 3600;
+    return `<div class="gq-e">${x.type === 'codexRateLimits' ? 'Codex 额度重置券' : '未知类型'} · ${esc(expiry)}${soon ? ' · 即将到期' : ''}</div>`;
+  }).join('');
+  return `<div class="gq-e">重置券：${esc(String(c.available_count))} 次${c.at ? ` · 更新于 ${esc(when(c.at))}` : ''}</div>${rows}${c.credits === null ? '<div class="gq-e">券详情暂不可用</div>' : ''}`;
 }
 
 function scheduleFoot() {
