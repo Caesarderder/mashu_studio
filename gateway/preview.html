@@ -25,23 +25,28 @@ body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px 
   };
   let deadline = Infinity, wallDeadline = Infinity;
   const remaining = () => Math.min(deadline - performance.now(), wallDeadline - Date.now());
+  function report(status, message) {
+    if (parent !== self) parent.postMessage({type:'mashu:previewResult', status, message}, location.origin);
+  }
   function suspend() {
     if (ended) return;
     clearTimeout(nextHeartbeat);
     current?.abort();
     current = null;
     document.body.textContent = '正在确认试玩权限…';
+    report('suspended');
   }
-  function end(message) {
+  function end(message, status = 'load_failed') {
     if (ended) return;
     suspend();
     ended = true;
     clearTimeout(expiryTimer);
     document.body.textContent = message;
+    report(status, message);
   }
   function resume() {
     if (ended || current || document.hidden || paneHidden) return;
-    if (remaining() <= 0) return end(expired);
+    if (remaining() <= 0) return end(expired, 'expired');
     current = new AbortController();
     heartbeat(current, true);
   }
@@ -59,7 +64,8 @@ body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px 
       cache:'no-store', redirect:'error', signal:stop.signal, priority:data.op === 'status' ? 'high' : 'auto'});
     if (stop.signal.aborted) throw Error('closed');
     if (!r.ok && !r.headers.has('X-Preview-Resource')) {
-      end(({401:'请重新登录', 403:'没有试玩权限', 502:'试玩服务已停止', 503:'设备离线'})[r.status] || '试玩链接已失效');
+      end(({401:'请重新登录', 403:'没有试玩权限', 502:'试玩服务已停止', 503:'设备离线'})[r.status] || '试玩链接已失效',
+        [401,403].includes(r.status) ? 'unauthorized' : r.status === 410 ? 'expired' : 'load_failed');
       throw Error('closed');
     }
     return r;
@@ -74,13 +80,13 @@ body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px 
       const {entry, remaining_ms: ttl} = await response.json();
       if (stop.signal.aborted || document.hidden || paneHidden) return;
       if (performance.now() - start >= timeoutMs || Date.now() - wall >= timeoutMs) return end(timeout);
-      if (!entry || !Number.isSafeInteger(ttl) || ttl <= 0) return end(expired);
+      if (!entry || !Number.isSafeInteger(ttl) || ttl <= 0) return end(expired, 'expired');
       // 从发起请求时扣减往返时间。两种时钟均只允许收紧截止时间，独立于下次心跳。
       deadline = Math.min(deadline, start + ttl);
       wallDeadline = Math.min(wallDeadline, wall + ttl);
-      if (remaining() <= 0) return end(expired);
+      if (remaining() <= 0) return end(expired, 'expired');
       clearTimeout(expiryTimer);
-      expiryTimer = setTimeout(() => end(expired), remaining());
+      expiryTimer = setTimeout(() => end(expired, 'expired'), remaining());
       if (initial) mount(stop, entry);
       nextHeartbeat = setTimeout(() => heartbeat(stop), heartbeatMs);
     } catch (_) {
@@ -99,6 +105,8 @@ body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px 
     const channel = new MessageChannel();
     channel.port1.onmessage = ({data}) => {
       if (!data || stop.signal.aborted) return;
+      if (data.ready === true) return report('displayed', '试玩页面已显示');
+      if (data.ready === false) return report('load_failed', '试玩页面加载失败');
       // 沙箱只能存自己的一个小字符串。主站不解析存档，也不接收它指定的存储键。
       if (typeof data.save === 'string') {
         if (data.save.length <= 262144) {

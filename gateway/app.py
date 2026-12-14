@@ -6,6 +6,7 @@
 浏览器拿不到设备密钥；主站会话 cookie 只在主站域名，设备子域名的 cookie 由一次性跳转票据换取，按子域名隔离。
 """
 import asyncio
+import hashlib
 import json
 import sqlite3
 import posixpath
@@ -2010,6 +2011,9 @@ class Gateway:
                                                      '设备恢复联网后会自动连上，稍后刷新即可。', self.cfg.main_origin),
                                  503, headers=portal.framed_headers(self.cfg.main_origin))
         headers = self._forward_headers(req, dev)
+        if paths & {'/api/send', '/api/answer', '/api/workbench'}:
+            session_scope = f'{u["id"]}:{dev["id"]}:{s["id_hash"]}'
+            headers.append(('X-Mashu-Workbench-Session', hashlib.sha256(session_scope.encode()).hexdigest()))
         try:
             status, rh, body = await tunnel.request(req.method, req.target, headers, req.body)
         except TunnelError as exc:
@@ -2054,7 +2058,7 @@ class Gateway:
     def _forward_headers(self, req, dev=None):
         # x-mashu-gateway / x-mashu-device-name 只由网关设置：客户端自带的一律剥掉，防伪造
         drop = mux.HOP_BY_HOP | {'host', 'cookie', 'content-length', 'authorization',
-                                 'x-mashu-gateway', 'x-mashu-device-name'}
+                                 'x-mashu-gateway', 'x-mashu-device-name', 'x-mashu-workbench-session'}
         out = [(k, v) for k, v in req.headers if k.lower() not in drop]
         # 网关自己的 cookie（主站会话、任何设备的会话）一律不转给设备
         rest = [f'{k}={v}' for k, v in req.cookies().items() if not self.is_gateway_cookie(k)]

@@ -287,7 +287,7 @@ function gwHeadNotify(force) {
   const views = [...new Set([...layout.main, ...layout.right, ...layout.bottom])].filter((v) => VIEW_META[v])
     .map((v) => ({ v, label: VIEW_META[v].label, on: isViewVisible(v),
       n: v === 'chat' ? (state.inbox || []).length : v === 'selfiter' ? Number(state.self_iterate_pending || 0) : 0 }));
-  const head = { views, previewTabs: true, rel: releaseSummary(), tmux: `tmux attach -t ${state.tmux || 'mashu-studio'}`, split: !!(layout.right.length || layout.bottom.length) };
+  const head = { views, previewTabs: true, workbench: true, rel: releaseSummary(), tmux: `tmux attach -t ${state.tmux || 'mashu-studio'}`, split: !!(layout.right.length || layout.bottom.length) };
   const key = JSON.stringify(head);
   if (!force && key === gwHeadSent) return;
   gwHeadSent = key;
@@ -298,6 +298,8 @@ function gwCmd(ev) {
   if (!GW_EMBED || ev.origin !== GW_EMBED || ev.source !== window.parent || !m || m.type !== 'mashu:cmd') return;
   if (m.cmd === 'view' && typeof m.v === 'string' && Object.hasOwn(VIEW_META, m.v)) return setView(m.v);
   if (m.cmd === 'previewOpen' && Number.isSafeInteger(m.v) && m.v > 0) return openPreviewTab(m.v);
+  if (m.cmd === 'workbenchReady') { workbenchGateway = m.v === true; return; }
+  if (m.cmd === 'workbenchResult' && workbenchPreview?.id === m.v?.id) return workbenchPreview.resolve(m.v);
   if (m.cmd === 'previewClose' && previewTab && previewTab.seq === m.v) return removePreviewTab();
   if (m.cmd === 'previewExpand' && previewTab && previewTab.seq === m.v) return undockView('preview', true);
   if (m.cmd === 'channel' && typeof m.v?.ch === 'string' && m.v.ch && m.v.ch.length <= 400 &&
@@ -661,7 +663,7 @@ function seqOf(ch) {
 function seqLabel(f, s) { return `${f.title} #${s.num ?? s.key}`; }
 function pct(x) { return x == null ? '未知' : `${Math.round(x * 100)}%`; }
 function num(n) { return n == null ? '—' : Number(n).toLocaleString(); }
-const KIND = { ask: '请示', confirm: '申请进入下一阶段', gate: '申请审批', tell: '通报', report: '汇报', 'stage-done': '阶段完成', 'sequence-done': '功能完成' };
+const KIND = { ask: '请示', confirm: '申请进入下一阶段', gate: '申请审批', tell: '通报', report: '汇报', 'stage-done': '阶段完成', 'sequence-done': '功能完成', 'bot-action': 'bot 管理' };
 const MSG_TYPE = { ask: '请示', approve: '审批', fyi: '通报', done: '完成', blocked: '阻塞', handoff: '交接' };
 const NOTIFY = ['tell', 'report', 'stage-done', 'sequence-done'];
 const LEVEL = { producer: '子脑', assistant: '主脑', executive: '用户', crew: '执行者', 'self-iterate': '自迭代', external: '外部' };
@@ -2860,6 +2862,10 @@ function closedLine(r) {
     return `<div class="done-line muted">${icon('check', 13)}${by ? esc(by) : ''}已结案 · ${clock(r.closed_at)}${r.answer ? `：${esc(r.answer)}` : ''}</div>`;
   }
   if (NOTIFY.includes(r.kind)) return `<div class="done-line muted">${icon('check', 13)}已送达主对话</div>`;
+  if (r.kind === 'bot-action' && r.meta?.bot_action_message) {
+    const status = r.meta.bot_action_status === 'executed' ? 'ok' : 'bad';
+    return `<div class="done-line ${status}">${icon(status === 'ok' ? 'check' : 'x', 13)}${esc(r.meta.bot_action_message)} · ${clock(r.closed_at)}</div>`;
+  }
   const by = LEVEL[r.answered_by] || r.answered_by;
   const ok = (r.options || [])[0] === r.answer;
   if (r.gate) {
@@ -3023,6 +3029,10 @@ async function muteReport(rid) {
 function cardActions(r) {
   const opts = r.options || [];
   const m = r.meta || {};
+  if (r.kind === 'bot-action' && opts.length === 2) {
+    return `<div class="acts"><button class="btn primary" data-answer="${r.id}" data-text="${esc(opts[0])}">${esc(opts[0])}</button>
+      <button class="btn" data-answer="${r.id}" data-text="${esc(opts[1])}">${esc(opts[1])}</button></div>`;
+  }
   if (m.external && m.web_only) {   // 外部卡片要在外部网页完成（例如带 2FA 的发布批准）：只给链接
     return `<div class="acts">${m.url ? `<a class="btn primary" href="${esc(m.url)}" target="_blank" rel="noopener">${icon('arrow-r', 14)}去${esc(m.source || '外部')}网页处理</a>` : ''}
       ${muteBtn(r)}<span class="hint-inline">这件只能在${esc(m.source || '外部')}网页完成，麻薯不代答</span></div>`;
@@ -6675,6 +6685,100 @@ function pitchModal(fid, botId) {
 }
 
 // ---------- 动作 ----------
+const workbenchPage = Array.from(crypto.getRandomValues(new Uint8Array(16)), x => x.toString(16).padStart(2, '0')).join('');
+let workbenchSource, workbenchChannel, workbenchUntil, workbenchTimer, workbenchPreview;
+let workbenchGateway = false;
+let workbenchInView = !GW_EMBED;
+if (GW_EMBED) new IntersectionObserver(([entry]) => { workbenchInView = entry.isIntersecting; }).observe(document.documentElement);
+function workbenchVisible() {
+  return !document.hidden && workbenchInView && document.documentElement.clientWidth > 0 && current === workbenchChannel;
+}
+async function workbenchAction(action, deadline) {
+  const valid = () => workbenchVisible() && performance.now() < deadline;
+  const result = (status, message) => ({status, message});
+  if (!valid()) return result('stale_page', '来源页已离开或动作已过期');
+  if ($('#modal:not([hidden]), #palette:not([hidden]), body.is-tab-dragging')) {
+    return result('needs_confirmation', '请先处理此页打开的对话框或拖动操作');
+  }
+  if (action.action === 'channel') {
+    const ch = action.args.channel;
+    const f = filmOf(chFilmOf(ch));
+    if (ch !== 'assistant' && (!f || (ch.includes('/') ? !seqOf(ch) : !botOfCh(f, ch)))) {
+      return result('unavailable', '来源页看不到目标会话');
+    }
+    go(ch);
+    workbenchChannel = ch;
+    return result('displayed', '已切换会话');
+  }
+  if (action.action === 'split') {
+    const {view: tab, slot} = action.args;
+    if (!CORE_VIEWS.includes(tab) || MOBILE_MQ.matches) return result('unavailable', '此页或窗口尺寸无法分屏');
+    if (layout[slot + 'Active'] === 'notes' && tab !== 'notes' && notesState.dirty) {
+      if (!window.confirm('此分屏中的笔记有未保存的修改。要切换页签吗？')) {
+        return result('needs_confirmation', '保留了正在编辑的笔记');
+      }
+    }
+    if (!valid()) return result('stale_page', '来源页已离开或动作已过期');
+    dockViewTo(tab, slot);
+    return slotOfView(tab) === slot && isViewVisible(tab) ? result('displayed', '已显示分屏') :
+      result('unavailable', '当前布局无法移动这个页签');
+  }
+  if (action.action === 'preview' && GW_EMBED && workbenchGateway) {
+    if (notesState.dirty && isViewVisible('notes') && !window.confirm('有未保存的笔记修改。要打开试玩吗？')) {
+      return result('needs_confirmation', '保留了正在编辑的笔记');
+    }
+    if (!valid()) return result('stale_page', '来源页已离开或动作已过期');
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        workbenchPreview = null;
+        resolve(result('load_failed', '试玩加载超时'));
+      }, 12000);
+      workbenchPreview = {id: action.id, resolve: value => {
+        clearTimeout(timer);
+        workbenchPreview = null;
+        resolve(value);
+      }};
+      window.parent.postMessage({type:'mashu:workbenchPreview', action:action.id, preview:action.args.preview,
+        deadline: Date.now() + Math.max(0, deadline - performance.now())}, GW_EMBED);
+    });
+  }
+  return result('unavailable', '当前工作台不支持此操作');
+}
+async function pollWorkbench() {
+  const source = workbenchSource;
+  const started = performance.now();
+  try {
+    const tabs = CORE_VIEWS.map(view => ({view, slot: slotOfView(view), visible: isViewVisible(view)}));
+    const r = await api('/api/workbench', {op:'poll', page:workbenchPage, source, visible:workbenchVisible(),
+      preview:workbenchGateway && !!GW_EMBED, tabs}, 3500);
+    if (source !== workbenchSource) return;
+    if (r.status === 'source_changed') { workbenchUntil = 0; return; }
+    const action = r.action;
+    if (action) {
+      let outcome;
+      try { outcome = await workbenchAction(action, started + action.remaining_ms); }
+      catch (e) { outcome = {status:'load_failed', message:e.message}; }
+      await api('/api/workbench', {op:'ack', page:workbenchPage, source, id:action.id,
+        result:outcome.status, message:outcome.message}, 3500);
+    }
+  } catch (_) {
+    // 页面失联时动作按有效期结束。恢复连接后只接收仍有效的动作。
+  } finally {
+    if (source === workbenchSource && Date.now() < workbenchUntil) workbenchTimer = setTimeout(pollWorkbench, 2500);
+  }
+}
+async function sendWorkbenchMessage(text) {
+  const ch = current;
+  const response = await api('/api/send', {channel:ch, text, workbench_page:workbenchPage});
+  if (response.workbench) {
+    clearTimeout(workbenchTimer);
+    workbenchSource = response.id;
+    workbenchChannel = ch;
+    workbenchUntil = Date.now() + 600000;
+    pollWorkbench();
+  }
+}
+
 async function send() {
   const box = $('#input');
   const text = box.value.trim();
@@ -6689,10 +6793,10 @@ async function send() {
   const sent = attach;
   attach = []; renderTray();
   box.value = ''; autosize(); setDraft(''); closeSlash();
-  try { await api('/api/send', { channel: current, text: full }); await refresh(); } catch (e) { box.value = text; attach = sent; renderTray(); toast(e.message); }
+  try { await sendWorkbenchMessage(full); await refresh(); } catch (e) { box.value = text; attach = sent; renderTray(); toast(e.message); }
 }
 async function sendText(text) {
-  try { await api('/api/send', { channel: current, text }); await refresh(); } catch (e) { toast(e.message); }
+  try { await sendWorkbenchMessage(text); await refresh(); } catch (e) { toast(e.message); }
 }
 async function answer(rid, text, el = null) {
   if (!text) return toast('先写点什么');
@@ -6713,14 +6817,15 @@ async function answer(rid, text, el = null) {
     const isKickYes = rr && rr.gate === 'kickoff' && (rr.options || [])[0] === text;
     const exec = isKickYes ? kickExecOf(rid) : null;
     const note = isKickYes ? kickNoteOf(rid, card) : '';
-    await api('/api/answer', { report_id: Number(rid), text, ...(exec ? { exec } : {}), ...(note ? { note } : {}) });
+    const result = await api('/api/answer', { report_id: Number(rid), text, ...(exec ? { exec } : {}), ...(note ? { note } : {}) });
     delete kickNoteSel[rid];
     delete kickSel[rid];
     expanded.delete(Number(rid));
     await refresh();
     if (view === 'mail') await loadMail();
     const left = (state.inbox || []).length;
-    toast(`#${rid} 已${(reports[rid]?.options || [])[0] === text && reports[rid]?.gate ? '审批' : '回复'}${left ? `，还有 ${left} 件待处理` : '，待办清空'}`);
+    toast(result.action_message ? `#${rid} ${result.action_message}` :
+      `#${rid} 已${(reports[rid]?.options || [])[0] === text && reports[rid]?.gate ? '审批' : '回复'}${left ? `，还有 ${left} 件待处理` : '，待办清空'}`);
   } catch (e) {
     card?.classList.remove('busy');
     card?.querySelectorAll('button,input').forEach((x) => { x.disabled = false; });

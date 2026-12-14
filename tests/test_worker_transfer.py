@@ -152,7 +152,87 @@ class TransferPermissionTest(TransferBase):
             self.assertEqual(cm.exception.code, 'permission_denied')
         with mock.patch.object(studio, 'caller', return_value=self.qa_cam), mock.patch('builtins.print'):
             studio.cmd_worker(args())
+        self.assertEqual(studio.seq_bot(self.conn, 'demo', self.key), 'qa')
+        rid = studio.one(self.conn, 'SELECT id FROM reports WHERE kind="bot-action"')['id']
+        with self.assertRaises(studio.MashuError):
+            studio.answer_report(self.conn, rid, self.qa_cam, studio.BOT_ACTION_OPTIONS[0])
+        self.conn.execute('UPDATE reports SET created_at=? WHERE id=?', (time.time() - studio.BOT_ACTION_TTL - 1, rid))
+        self.conn.commit()
+        expired = studio.answer_report(self.conn, rid, None, studio.BOT_ACTION_OPTIONS[0], trusted_bot_action=True)
+        self.assertEqual(studio.report_meta(expired)['bot_action_status'], 'failed')
+        self.assertEqual(studio.seq_bot(self.conn, 'demo', self.key), 'qa')
+        with mock.patch.object(studio, 'caller', return_value=self.qa_cam), mock.patch('builtins.print'):
+            studio.cmd_worker(args())
+        rid = studio.one(self.conn, 'SELECT MAX(id) id FROM reports WHERE kind="bot-action"')['id']
+        res = studio.answer_report(self.conn, rid, None, studio.BOT_ACTION_OPTIONS[0], trusted_bot_action=True)
+        self.assertEqual(studio.report_meta(res)['bot_action_status'], 'executed')
         self.assertEqual(studio.seq_bot(self.conn, 'demo', self.key), 'pm')
+        studio.answer_report(self.conn, rid, None, studio.BOT_ACTION_OPTIONS[0], trusted_bot_action=True)
+        self.assertEqual(len(studio.transfers_of(self.conn, 'demo', self.key)), 1)
+
+
+class WorkbenchRoutingTest(TransferBase):
+    def test_managed_identity_matches_process_tree(self):
+        with mock.patch.object(studio, 'env_camera', return_value=self.qa_cam), \
+                mock.patch.object(studio, 'tmux', return_value='41'), mock.patch.object(studio.os, 'getpid', return_value=43):
+            with mock.patch.object(studio, '_proc_children', return_value={41:[42], 42:[43]}):
+                self.assertEqual(studio.caller(self.conn, verify=True)['id'], self.qa_cam['id'])
+            with mock.patch.object(studio, '_proc_children', return_value={41:[42], 50:[43]}):
+                with self.assertRaises(studio.MashuError) as cm:
+                    studio.caller(self.conn, verify=True)
+                self.assertEqual(cm.exception.code, 'permission_denied')
+
+    def test_source_page_and_account_own_delivery_and_receipt(self):
+        import contextlib
+        import io
+        import json
+        from server import Handler
+
+        handler = Handler.__new__(Handler)
+        handler.headers = {}
+        channel = 'demo@qa'
+        auth = ['gateway:' + 'a' * 64, 'gateway:' + 'b' * 64]
+        pages = ['a' * 32, 'b' * 32]
+
+        def browser(index, path, data):
+            with mock.patch.object(handler, 'workbench_principal', return_value=auth[index]):
+                return handler.route(self.conn, path, data)
+
+        def send(index):
+            return browser(index, '/api/send', dict(channel=channel, text='请切到任务', workbench_page=pages[index]))['id']
+
+        def poll(index, source, visible=True):
+            return browser(index, '/api/workbench', dict(op='poll', page=pages[index], source=source, visible=visible,
+                           preview=True, tabs=[dict(view='chat', slot='main', visible=True)]))
+
+        def cli(*argv, cam=None):
+            out = io.StringIO()
+            with mock.patch.object(studio, 'caller', return_value=cam or self.qa_cam), contextlib.redirect_stdout(out):
+                studio.main(['workbench', *argv, '--json'])
+            return json.loads(out.getvalue())
+
+        a, b = send(0), send(1)
+        poll(0, a)
+        poll(1, b)
+        with self.assertRaises(studio.CliExit):
+            cli('channel', 'demo/1', '--source', str(a), cam=self.pm_cam)
+        action = cli('channel', f'demo/{self.key}', '--source', str(a))
+        self.assertIsNone(poll(1, b)['action'])
+        self.assertEqual(browser(1, '/api/workbench', dict(op='poll', page=pages[0], source=a))['status'], 'source_changed')
+        self.assertEqual(poll(0, a)['action']['id'], action['id'])
+        self.assertIsNone(poll(0, a)['action'])
+        self.assertEqual(cli('status', str(action['id']))['status'], 'delivered')
+        browser(0, '/api/workbench', dict(op='ack', page=pages[0], source=a, id=action['id'], result='displayed'))
+        self.assertEqual(cli('status', str(action['id']))['status'], 'displayed')
+
+        stale = cli('preview', 'c' * 32, '--source', str(a))
+        self.conn.execute('UPDATE workbench_actions SET expires=? WHERE id=?', (time.time()-1, stale['id']))
+        self.conn.commit()
+        self.assertIsNone(poll(0, a)['action'])
+        self.assertEqual(cli('status', str(stale['id']))['status'], 'expired')
+        poll(0, a, visible=False)
+        with self.assertRaises(studio.CliExit):
+            cli('split', 'chat', '--slot', 'bottom', '--source', str(a))
 
 
 class TransferReviewFixTest(TransferBase):

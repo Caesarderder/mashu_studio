@@ -273,21 +273,94 @@ class AddressTest(BotBase):
 
 
 class PermissionAndDeleteTest(BotBase):
-    def test_agent_cannot_add_but_can_propose(self):
+    def test_bot_cli_can_add_edit_and_read_but_cannot_create_default_or_manage_other_projects(self):
         prod = self._make_producer()
-        with mock.patch.object(studio, 'caller', return_value=prod):
-            for act in ('add', 'rename', 'edit', 'remove', 'set-default', 'migrate'):
+        with mock.patch.object(studio, 'caller', return_value=prod), mock.patch('builtins.print'):
+            for act in ('add', 'migrate'):
                 with self.assertRaises(studio.MashuError) as cm:
-                    studio.cmd_bot(self._args(action=act, name='x'))
+                    studio.cmd_bot(self._args(action=act, name='x', default=True))
                 self.assertEqual(cm.exception.code, 'permission_denied', act)
-            self.assertEqual([b['id'] for b in studio.bots_of(self.conn, 'demo')], ['main'])
-            with mock.patch('builtins.print'):
-                studio.cmd_bot(self._args(action='propose', name='网站 bot', scope='官网', purpose='维护官网', why='活变多了'))
-        r = studio.one(self.conn, 'SELECT * FROM reports WHERE summary LIKE "提议新建 bot%"')
-        self.assertEqual(r['holder'], 'executive')
-        self.assertTrue(studio.report_meta(r).get('human'))
-        self.assertEqual(studio.report_meta(r)['bot_proposal']['name'], '网站 bot')
-        self.assertEqual([b['id'] for b in studio.bots_of(self.conn, 'demo')], ['main'])        # 提议不会自动建
+            studio.cmd_bot(self._args(action='add', name='web'))
+            studio.cmd_bot(self._args(action='rename', name='web', new_name='网站 bot'))
+            studio.cmd_bot(self._args(action='edit', name='web', scope='官网', purpose='维护官网'))
+            studio.cmd_bot(self._args(action='show', name='web'))
+            with self.assertRaises(studio.MashuError):
+                studio.cmd_bot(self._args(action='list', film='missing'))
+        with mock.patch.object(studio, 'caller', return_value=dict(prod, film_id='another')):
+            with self.assertRaises(studio.MashuError) as cm:
+                studio.cmd_bot(self._args(action='edit', name='web', scope='其他'))
+            self.assertEqual(cm.exception.code, 'permission_denied')
+        bots = studio.bots_api(self.conn, dict(action='list', film='demo'))['bots']
+        self.assertEqual([(b['id'], b['is_default']) for b in bots], [('main', True), ('web', False)])
+        self.assertEqual((bots[1]['name'], bots[1]['scope_text'], bots[1]['purpose']), ('网站 bot', '官网', '维护官网'))
+
+    def test_delete_and_replace_default_are_one_approved_mutation(self):
+        from server import Handler
+
+        prod = self._make_producer()
+        studio.bot_add(self.conn, 'demo', 'web')
+        f, key, _ = studio.pitch(self.conn, 'demo', 'task', '需求', title='任务')
+        with mock.patch.object(studio, 'caller', return_value=prod), mock.patch('builtins.print'):
+            args = self._args(action='remove', name='main', new_default='web')
+            studio.cmd_bot(args)
+            studio.cmd_bot(args)
+        pending = studio.rows(self.conn, 'SELECT * FROM reports WHERE kind="bot-action" AND status="open"')
+        self.assertEqual(len(pending), 1)
+        rid = pending[0]['id']
+        self.assertEqual(studio.default_bot_id(self.conn, 'demo'), 'main')
+        handler = Handler.__new__(Handler)
+        handler.headers = {'Sec-Fetch-Site': 'same-origin', 'Origin': f'http://localhost:{handler.port}'}
+        data = dict(report_id=rid, text=studio.BOT_ACTION_OPTIONS[0])
+        with mock.patch.object(handler, 'peer_pid', return_value=None):
+            with self.assertRaises(studio.MashuError):
+                handler.route(self.conn, '/api/answer', data)
+            with self.assertRaises(studio.MashuError):
+                handler.route(self.conn, '/api/bots', dict(action='set-default', film='demo', bot='web'))
+            with self.assertRaises(studio.MashuError):
+                handler.route(self.conn, '/api/worker-transfer', dict(film='demo', seq=key, to='web'))
+        with mock.patch.object(handler, 'peer_pid', return_value=4321), mock.patch.object(studio, 'agent_depth', return_value=0):
+            made = handler.route(self.conn, '/api/bots', dict(action='add', film='demo', name='support'))
+        self.assertEqual(made['bot']['id'], 'support')
+        # 新建 bot 会让既有卡片的工作区版本失效，重新按当前范围申请。
+        with mock.patch.object(studio, 'caller', return_value=prod), mock.patch('builtins.print'):
+            studio.cmd_bot(args)
+        data['report_id'] = studio.one(self.conn, 'SELECT MAX(id) id FROM reports WHERE kind="bot-action"')['id']
+        handler.headers['X-Mashu-Gateway'] = '1'
+        handler.headers['X-Mashu-Workbench-Session'] = 'f' * 64
+        with mock.patch.object(handler, 'peer_pid', return_value=4321), mock.patch.object(studio, 'agent_depth', return_value=0):
+            with mock.patch('selfiter_sources.connector_status', return_value={'pid': 999}):
+                with self.assertRaises(studio.MashuError):
+                    handler.route(self.conn, '/api/answer', data)
+            with mock.patch('selfiter_sources.connector_status', return_value={'pid': 4321}), mock.patch.object(studio, 'alive_panes', return_value=set()):
+                done = handler.route(self.conn, '/api/answer', data)
+                replay = handler.route(self.conn, '/api/answer', data)
+        self.assertEqual((done['action_status'], replay), ('executed', done))
+        self.assertEqual(studio.default_bot_id(self.conn, 'demo'), 'web')
+        self.assertEqual(studio.seq_bot(self.conn, 'demo', key), 'web')
+        self.assertEqual(studio.camera(self.conn, prod['id'])['state'], 'ended')
+        self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM audit WHERE action="bot-remove"')['n'], 1)
+
+    def test_default_approval_rechecks_state_and_rejection_preserves_default(self):
+        prod = self._make_producer()
+        studio.bot_add(self.conn, 'demo', 'web')
+        args = self._args(action='set-default', name='web')
+
+        def request():
+            with mock.patch.object(studio, 'caller', return_value=prod), mock.patch('builtins.print'):
+                studio.cmd_bot(args)
+            return studio.one(self.conn, 'SELECT MAX(id) id FROM reports WHERE kind="bot-action"')['id']
+
+        def respond(rid, option):
+            r = studio.answer_report(self.conn, rid, None, studio.BOT_ACTION_OPTIONS[option], trusted_bot_action=True)
+            return studio.report_meta(r)['bot_action_status']
+
+        self.assertEqual(respond(request(), 1), 'rejected')
+        rid = request()
+        studio.bot_edit(self.conn, 'demo', 'web', name='新名字')
+        self.assertEqual(respond(rid, 0), 'failed')
+        self.assertEqual(studio.default_bot_id(self.conn, 'demo'), 'main')
+        self.assertEqual(respond(request(), 0), 'executed')
+        self.assertEqual(studio.default_bot_id(self.conn, 'demo'), 'web')
 
     def test_user_in_terminal_can_manage(self):
         with mock.patch.object(studio, 'caller', return_value=None), mock.patch.object(studio, 'agent_depth', return_value=0), \
