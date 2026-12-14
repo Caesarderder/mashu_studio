@@ -525,9 +525,11 @@ class Gateway:
         return s, u
 
     def user_view(self, u):
-        return {'id': u['id'], 'username': u['username'], 'role': self.store.effective_role(u), 'totp_enabled': bool(u['totp_enabled']),
+        role = self.store.effective_role(u)
+        return {'id': u['id'], 'username': u['username'], 'role': role, 'totp_enabled': bool(u['totp_enabled']),
                 'disabled': bool(u['disabled']), 'note': u['note'] or '', 'created': u['created'],
-                'guest_link_id': u['guest_link_id'], 'totp_required': self.totp_needed(u) or self.store.is_superadmin(u)}
+                'guest_link_id': u['guest_link_id'],
+                'totp_required': self.totp_needed(u) or (bool(u['totp_enabled']) and role == 'superadmin')}
 
     def device_view(self, d, perm=None):
         t = self.hub.get(d['id'])
@@ -781,6 +783,17 @@ class Gateway:
 
     async def api_totp_setup(self, req):
         s, u = self.require(req, allow_restricted=True)
+        if self.store.is_superadmin(u):
+            return await self.admin_actions.dispatch(self.api_admin_totp_setup, req, ())
+        return self._begin_totp(u)
+
+    def api_admin_totp_setup(self, req):
+        _, u = self.require(req, allow_restricted=True)
+        if not self.store.is_superadmin(u):
+            raise HTTPError(403, '仅限超级管理员')
+        return self._begin_totp(u)
+
+    def _begin_totp(self, u):
         if u['role'] == 'guest':
             return json_response({'error': '访客不需要二次验证'}, 400)
         if u['totp_enabled']:

@@ -254,7 +254,8 @@ function totpBlock(id) {
   return `<div id="${id}"><button class="pri" data-act="totp-setup">生成二次验证密钥</button></div>`;
 }
 async function totpSetup(box, done) {
-  const r = await api('/auth/totp/setup', {});
+  const r = await adminApi('/auth/totp/setup', {});
+  if (!r) return;
   const grouped = r.secret.replace(/(.{4})/g, '$1 ').trim();
   box.innerHTML = `<p class="mute">在验证器 App（Google Authenticator、1Password、微软验证器等）里选「手动输入密钥」，填下面这串：</p>
   <div class="secret mono">${esc(grouped)}</div><details><summary class="mute">otpauth 链接</summary>

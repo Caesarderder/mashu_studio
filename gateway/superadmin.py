@@ -21,14 +21,15 @@ DEVICE_ROUTES = {
     'api_share_set': 'share_set', 'api_share_delete': 'share_delete',
 }
 LINK_ROUTES = {'api_link_create': 'guest_link_create', 'api_link_revoke': 'guest_link_revoke'}
-ACTIONS = {**USER_ROUTES, **DEVICE_ROUTES, **LINK_ROUTES, 'api_admin_password': 'password_change'}
+ACTIONS = {**USER_ROUTES, **DEVICE_ROUTES, **LINK_ROUTES, 'api_admin_password': 'password_change',
+           'api_admin_totp_setup': 'totp_setup'}
 SUPER_ONLY = {'api_device_transfer', 'api_device_unlink'}
 LABELS = {
     'user_create': '创建账号', 'user_update': '修改账号', 'user_delete': '删除账号', 'user_kick': '撤销全部会话',
     'device_create': '添加设备', 'device_update': '修改设备', 'device_code': '生成新的绑定命令',
     'device_delete': '删除设备', 'device_transfer': '转移主人', 'device_unlink': '解绑连接器',
     'share_set': '设置分享', 'share_delete': '撤销分享', 'guest_link_create': '创建访客链接',
-    'guest_link_revoke': '撤销访客链接', 'password_change': '修改自己的密码',
+    'guest_link_revoke': '撤销访客链接', 'password_change': '修改自己的密码', 'totp_setup': '设置本人二次验证',
 }
 ROLE_NAMES = {'admin': '管理员', 'member': '开发者', 'guest': '访客', 'superadmin': '超级管理员'}
 PERM_NAMES = {'read': '只读', 'control': '可控制'}
@@ -64,7 +65,7 @@ class AdminActions:
             info['账号'] = str(data.get('username') or '')[:64]
             info['角色'] = ROLE_NAMES.get(str(data.get('role') or 'member'), '无效角色')
             info['凭据'] = '设置初始密码'
-        elif fn in USER_ROUTES or fn == 'api_admin_password':
+        elif fn in USER_ROUTES or fn in ('api_admin_password', 'api_admin_totp_setup'):
             target = self.db.user(int(args[0])) if args else me
         elif fn in DEVICE_ROUTES and args:
             device = self.db.device(int(args[0]))
@@ -96,6 +97,8 @@ class AdminActions:
                 info['影响'] = '撤销登录、设备会话及待使用的进入票据'
             elif fn == 'api_admin_password':
                 info['影响'] = '更新密码并撤销其他登录及所有已打开的设备会话'
+            elif fn == 'api_admin_totp_setup':
+                info['影响'] = '生成二次验证密钥，输入验证器验证码后开启'
         if device:
             did = device['id']
             owner = self.db.user(device['owner_id'])
@@ -172,11 +175,11 @@ class AdminActions:
             sec.verify_password, password, me['pw_hash'])
         return pending, 'ok' if ok else 'invalid_credentials'
 
-    def _verify_current(self, req, session, me, data, result):
+    def _verify_current(self, req, session, me, data, result, *, allow_restricted=False):
         current, user = self.g.main_session(req)
         if (not current or current['id_hash'] != session['id_hash'] or not user
                 or user['pw_hash'] != me['pw_hash'] or user['totp_secret'] != me['totp_secret']
-                or user['totp_enabled'] != me['totp_enabled'] or self.g.must_totp(user)):
+                or user['totp_enabled'] != me['totp_enabled'] or (self.g.must_totp(user) and not allow_restricted)):
             return 'session_changed'
         if result == 'ok' and user['totp_enabled']:
             code = data.get('totp')
@@ -221,7 +224,7 @@ class AdminActions:
     async def dispatch(self, fn, req, args):
         name = fn.__name__
         action = ACTIONS[name]
-        session, me = self.g.require(req)
+        session, me = self.g.require(req, allow_restricted=name == 'api_admin_totp_setup')
         req.gateway_device_drops = set()
         if name in USER_ROUTES and me['role'] != 'admin':
             return self._reject(req, me, action, 'admin_required', '只有管理员可以操作', 403,
@@ -292,7 +295,7 @@ class AdminActions:
                 if pending:
                     self.db.forget_failures(pending)
                 return json_response({'error': '对象或参数已变更，请重新核对', 'code': 'confirmation_conflict'}, 409, NO_STORE)
-            result = self._verify_current(req, session, me, data, result)
+            result = self._verify_current(req, session, me, data, result, allow_restricted=action == 'totp_setup')
             if result != 'ok' or not self.db.is_superadmin(self.db.user(me['id'])):
                 code = result if result != 'ok' else 'session_changed'
                 return self._reject(req, me, action, code, '身份验证失败或尝试次数过多，请重新确认', 403, detail)

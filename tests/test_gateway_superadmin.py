@@ -316,3 +316,18 @@ class SuperadminTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('fake-initial', audit)
         self.assertNotIn('fake-changed', audit)
         self.assertNotIn('fake-own-password', audit)
+
+    async def test_bound_account_needs_password_before_enrolling_totp(self):
+        self.db.revoke_superadmin(self.identity)
+        proof = await self.main('/api/superadmin/deployment-proof', self.ordinary, 'POST', {'password': PASSWORD})
+        identity = self.data(proof)['identity']
+        self.db.bind_superadmin(identity, self.data(proof)['proof'], self.g.idle)
+        self.super = self.session('ordinary')
+        route = '/auth/totp/setup'
+        self.assertEqual((await self.main(route, self.super, 'POST', {})).status, 428)
+        allowed = await self.manage(route, {})
+        enabled = await self.main('/auth/totp/confirm', self.super, 'POST',
+                                  {'code': sec.totp(allowed['secret'], at=self.now)})
+        self.assertEqual(enabled.status, 200)
+        self.assertTrue(self.db.user(self.users['ordinary'])['totp_enabled'])
+        self.assertNotIn(allowed['secret'], json.dumps(self.db.audit_log()))
