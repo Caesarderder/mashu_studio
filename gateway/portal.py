@@ -1485,7 +1485,8 @@ function cleanHead(h) {
   const rel = {cls: REL_CLS.includes(r.cls) ? r.cls : '', text: clip(r.text, 30), busy: r.busy === true, btnText: clip(r.btnText, 20) || '重启服务',
     btnTitle: clip(r.btnTitle, 400), lines: (Array.isArray(r.lines) ? r.lines : []).slice(0, 10)
       .filter(l => Array.isArray(l) && typeof l[0] === 'string' && typeof l[1] === 'string').map(l => [l[0].slice(0, 12), l[1].slice(0, 240)])};
-  return {views, rel, ...(h.previewTabs === true ? {previewTabs:true} : {}), tmux: /^tmux attach -t [\w.:-]{1,60}$/.test(h.tmux || '') ? h.tmux : '', split: h.split === true};
+  return {views, rel, ...(h.previewTabs === true ? {previewTabs:true} : {}), ...(h.workbench === true ? {workbench:true} : {}),
+    tmux: /^tmux attach -t [\w.:-]{1,60}$/.test(h.tmux || '') ? h.tmux : '', split: h.split === true};
 }
 // 只认某台已打开设备自己的 iframe、且 origin 是那台设备的地址；返回 {dev, head} 或 null
 function headFromMessage(ev) {
@@ -1497,10 +1498,10 @@ function headFromMessage(ev) {
   const head = cleanHead(m.head);
   return head ? {dev: name, head} : null;
 }
-function frameCmd(cmd, v) {
+function frameCmd(cmd, v, focus = true) {
   const f = SEL && FRAMES[SEL.dev], d = SEL && DEVS.find(x => x.name === SEL.dev);
   if (!f || !d || !f.contentWindow) return toast('设备页还没打开');
-  try { f.contentWindow.postMessage({type: 'mashu:cmd', cmd, v}, originOf(d.url)); f.focus(); } catch (e) { toast('设备页没响应，点 ↻ 重新进入'); }
+  try { f.contentWindow.postMessage({type: 'mashu:cmd', cmd, v}, originOf(d.url)); if (focus) f.focus(); } catch (e) { toast('设备页没响应，点 ↻ 重新进入'); }
 }
 function curHead() { return (SEL && HEAD[SEL.dev]) || null; }
 // 面包屑：设备 › 项目（bot）› 会话；末级是当前位置不可点，上级点了回到那一层
@@ -1618,22 +1619,47 @@ function navFromMessage(ev) {
 }
 // 设备页负责原生工作台布局。主站只把自己的播放器放进对应网格，不跨源移动 iframe。
 let preview = null, previewSeq = 0;
+function previewOutcome(tab, status, message) {
+  tab.loadState = {status, message};
+  const done = tab.workbenchDone;
+  delete tab.workbenchDone;
+  done?.(status, message);
+}
 function closePreview() {
   if (!preview) return;
   const {seq, play} = preview;
+  previewOutcome(preview, 'stale_page', '试玩页已关闭');
   preview = null;
   play.remove();
   $('#stage').style.removeProperty('grid-template');
   frameCmd('previewClose', seq);
 }
-function openPreview(dev, id) {
-  if (preview?.dev === dev && preview.id === id) return frameCmd('previewOpen', preview.seq);
-  preview?.play.remove();
+function openPreview(dev, id, workbenchDone, grant) {
+  if (preview?.dev === dev && preview.id === id) {
+    frameCmd('previewOpen', preview.seq, !workbenchDone);
+    if (workbenchDone) {
+      preview.workbenchDone = workbenchDone;
+      if (preview.loadState?.status === 'displayed') {
+        if (!preview.play.hidden && preview.play.style.visibility !== 'hidden') {
+          previewOutcome(preview, 'displayed', '已聚焦同一试玩页签');
+        } else {
+          preview.focusExisting = true;
+        }
+      } else if (preview.attempt && preview.loadState) {
+        playPreview(preview, false, grant);
+      }
+    }
+    return;
+  }
+  if (preview) {
+    previewOutcome(preview, 'stale_page', '试玩页已被替换');
+    preview.play.remove();
+  }
   const play = document.createElement('section');
   play.id = 'play';
   play.hidden = true;
   play.innerHTML = '<div class="tools"><strong>本机试玩</strong><button class="sm refresh">刷新</button><button class="sm zoom">放大</button><button class="sm pop">新窗口 ↗</button><button class="sm back" aria-label="关闭试玩" title="关闭试玩">✕</button></div><div role="status">正在连接…</div>';
-  const tab = preview = {dev, id, play, seq: ++previewSeq, attempt: 0};
+  const tab = preview = {dev, id, play, seq: ++previewSeq, attempt: 0, workbenchDone, grant};
   $('.back', play).onclick = closePreview;
   $('.refresh', play).onclick = () => playPreview(tab);
   $('.pop', play).onclick = () => playPreview(tab, true);
@@ -1647,7 +1673,7 @@ function openPreview(dev, id) {
   };
   play.onfullscreenchange = () => { zoom.textContent = document.fullscreenElement === play ? '还原' : '放大'; };
   $('#stage').append(play);
-  frameCmd('previewOpen', tab.seq);
+  frameCmd('previewOpen', tab.seq, !workbenchDone);
 }
 function placePreview(m) {
   const tab = preview;
@@ -1664,12 +1690,21 @@ function placePreview(m) {
   play.hidden = m.box === null;
   const frame = $('iframe', play);
   if (frame && frame.hidden !== play.hidden) {
+    if (play.hidden && tab.loadState?.status === 'displayed') tab.loadState = null;
     frame.hidden = play.hidden;
     frame.contentWindow.setPaneHidden?.(play.hidden);
   }
-  if (!play.hidden && !tab.attempt) playPreview(tab);
+  if (!play.hidden && !m.blocked && tab.focusExisting) {
+    tab.focusExisting = false;
+    previewOutcome(tab, 'displayed', '已聚焦同一试玩页签');
+  }
+  if (!play.hidden && !m.blocked && !tab.attempt) {
+    const grant = tab.grant;
+    delete tab.grant;
+    playPreview(tab, false, grant);
+  }
 }
-async function playPreview(tab, separate = false) {
+async function playPreview(tab, separate = false, grant) {
   const {dev, id, play} = tab;
   const w = separate ? window.open('', '_blank') : null;
   if (separate && !w) return toast('请允许打开新窗口');
@@ -1677,13 +1712,14 @@ async function playPreview(tab, separate = false) {
   const status = $('[role=status]', play);
   if (!w) {
     tab.attempt++;
+    tab.loadState = null;
     $('iframe', play)?.remove();
     status.textContent = '正在连接…';
     status.hidden = false;
   }
   const attempt = tab.attempt;
   try {
-    const r = await api('/api/devices/' + encodeURIComponent(dev) + '/preview',
+    const r = grant || await api('/api/devices/' + encodeURIComponent(dev) + '/preview',
       {id, mode: separate ? 'document' : 'iframe'});
     if (preview !== tab || tab.attempt !== attempt) { w?.close(); return; }
     let doc;
@@ -1707,22 +1743,68 @@ async function playPreview(tab, separate = false) {
     w?.close();
     if (preview !== tab || tab.attempt !== attempt) return;
     if (w) toast(err.message);
-    else { status.hidden = false; status.textContent = err.message; }
+    else {
+      status.hidden = false; status.textContent = err.message;
+      previewOutcome(tab, [401,403].includes(err.status) ? 'unauthorized' : err.status === 410 ? 'expired' : 'load_failed', err.message);
+    }
   }
+}
+async function workbenchPreview(ev, m, d, f) {
+  if (!HEAD[d.name]?.workbench || !Number.isSafeInteger(m.action) || m.action < 1 ||
+      typeof m.preview !== 'string' || !/^[a-f0-9]{32}$/.test(m.preview) ||
+      !Number.isFinite(m.deadline) || m.deadline > Date.now()+15000) return;
+  const done = (status, message) => ev.source.postMessage({type:'mashu:cmd', cmd:'workbenchResult',
+    v:{id:m.action, status, message}}, ev.origin);
+  const channel = SEL?.ch;
+  const samePage = () => !document.hidden && SEL?.dev === d.name && FRAMES[d.name] === f && !f.hidden &&
+    SEL?.ch === channel && DEVS.some(device => device.name === d.name && device.status !== 'offline') && Date.now() < m.deadline;
+  if (!samePage()) return done('stale_page', '来源页已切换或动作已过期');
+  const previous = preview;
+  if (previous?.dev === d.name && previous.id === m.preview && !previous.loadState) {
+    previous.workbenchDone = done;
+    frameCmd('previewOpen', previous.seq, false);
+    return;
+  }
+  let grant;
+  try {
+    grant = await api('/api/devices/' + encodeURIComponent(d.name) + '/preview', {id:m.preview, mode:'iframe'});
+  } catch (err) {
+    return done([401,403].includes(err.status) ? 'unauthorized' : err.status === 410 ? 'expired' : 'load_failed', err.message);
+  }
+  if (!samePage() || previous !== preview) return done('stale_page', '来源页已切换或动作已过期');
+  if (previous && previous.id !== m.preview && !window.confirm('已有打开的试玩，替换可能丢失未保存的进度。要打开新试玩吗？')) {
+    return done('needs_confirmation', '保留了当前试玩');
+  }
+  if (!samePage()) return done('stale_page', '来源页已切换或动作已过期');
+  openPreview(d.name, m.preview, done, grant);
 }
 function onFrameMessage(ev) {
   const m = ev.data;
-  if (m?.type === 'mashu:preview' || m?.type === 'mashu:previewPane') {
+  if (m?.type === 'mashu:previewResult') {
+    const tab = preview;
+    const frame = tab && $('iframe', tab.play);
+    if (frame?.contentWindow !== ev.source || ev.origin !== location.origin || !tab) return;
+    if (m.status === 'suspended') tab.loadState = null;
+    if (m.status === 'displayed' && !tab.play.hidden) previewOutcome(tab, 'displayed', '试玩页面已显示');
+    if (['unauthorized','expired','load_failed'].includes(m.status)) previewOutcome(tab, m.status, m.message);
+    return;
+  }
+  if (m?.type === 'mashu:preview' || m?.type === 'mashu:previewPane' || m?.type === 'mashu:workbenchPreview') {
     const d = SEL && DEVS.find(x => x.name === SEL.dev);
     const f = d && FRAMES[d.name];
     if (!f || f.hidden || d.status === 'offline' || f.contentWindow !== ev.source || originOf(d.url) !== ev.origin) return;
+    if (m.type === 'mashu:workbenchPreview') return workbenchPreview(ev, m, d, f);
     if (m.type === 'mashu:previewPane') return placePreview(m);
     if (m.device !== d.name || typeof m.id !== 'string' || !/^[a-f0-9]{32}$/.test(m.id)) return;
     if (!HEAD[d.name]?.previewTabs) return toast('请更新设备端工作台后重新进入');
     return openPreview(d.name, m.id);
   }
   const hd = headFromMessage(ev);
-  if (hd) { HEAD[hd.dev] = hd.head; return renderTop(); }
+  if (hd) {
+    HEAD[hd.dev] = hd.head;
+    if (hd.head.workbench && hd.dev === SEL?.dev) frameCmd('workbenchReady', true, false);
+    return renderTop();
+  }
   const ch = navFromMessage(ev);
   if (!ch) return;
   const prev = SEL, d = DEVS.find(x => x.name === SEL.dev);

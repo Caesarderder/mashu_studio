@@ -1,5 +1,7 @@
 """可选的隔离浏览器验收。MASHU_PREVIEW_BROWSER=1，需要 openssl、node、playwright 和 Chrome。"""
 import asyncio
+import contextlib
+import io
 import json
 import os
 import ssl
@@ -99,6 +101,124 @@ class BrowserTest(Fixture):
                     other=self.login(friend['id']).jar[self.main]['__Host-mg_s'], one=one, two=two, short=short)
         subprocess.run(['node', '-e', CHECK + LIFECYCLE], input=json.dumps(data), text=True, timeout=90, check=True)
         self.assertEqual(messages[-1]['sender'], 'executive')
+
+    def test_agent_actions_target_only_the_source_workbench(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mashu'))
+        import studio
+        from unittest import mock
+
+        self.workbench([])
+        original = self.device.handle
+        preview_id = self.register()
+        unavailable_id = self.register()
+        self.connectors['alpha'].previews.change('revoke', pid=unavailable_id)
+        broken_id = self.connectors['alpha'].previews.change('register', name='故障页', project='demo', session='1',
+                                                            port=self.upstream.port, entry='/broken')
+
+        async def static(req):
+            if req.path == '/broken':
+                return Response(404, 'missing')
+            return html_response('<h1>工作台试玩示例</h1><p>这是隔离的验收页面。</p>')
+
+        self.local.handle = static
+        actions = {
+            '打开示例': ('preview', preview_id),
+            '再次打开示例': ('preview', preview_id),
+            '试玩移到底部': ('split', 'preview', '--slot', 'bottom'),
+            '切换到试玩项目': ('channel', 'demo'),
+            '打开过期试玩': ('preview', unavailable_id),
+            '打开加载失败试玩': ('preview', broken_id),
+        }
+        commands = {}
+        home = Path(self.tmp.name) / 'agent-device'
+        home.mkdir()
+        project = Path(self.tmp.name) / 'agent-project'
+        project.mkdir()
+        with mock.patch.object(studio, 'HOME', home), mock.patch.dict(studio.CONFIG_OVERRIDES, {'notify': False}):
+            with contextlib.closing(studio.db()) as conn:
+                studio.greenlight(conn, str(project), 'demo', '试玩项目')
+                cid = conn.execute('INSERT INTO cameras(role,name,state) VALUES("assistant","麻薯","idle")').lastrowid
+                conn.commit()
+                cam = studio.camera(conn, cid)
+
+            async def handle(req):
+                if req.path not in ('/api/send', '/api/workbench'):
+                    return await original(req)
+                principal = req.h.get('x-mashu-workbench-session')
+                if not principal:
+                    return json_response({'error':'missing gateway session'}, 403)
+                body = req.json()
+                with contextlib.closing(studio.db()) as conn:
+                    if req.path == '/api/send':
+                        await original(req)
+                        target = 'assistant' if body['channel'] == 'assistant' else 'producer:demo'
+                        mid = studio.post(conn, 'executive', body['channel'], 'chat', body['text'], target=target,
+                                          workbench=(body['workbench_page'], principal))
+                        if body['text'] in actions:
+                            commands[mid] = actions[body['text']]
+                        return json_response({'id':mid, 'workbench':True})
+                    reply = studio.workbench_page_api(conn, principal, body)
+                    command = commands.get(body['source'])
+                    if reply['status'] == 'online' and command and (body['preview'] or command[0] != 'preview'):
+                        with mock.patch.object(studio, 'caller', return_value=dict(cam, role='producer', film_id='demo', bot='main')
+                                               if command[1] in (unavailable_id, broken_id) else cam), contextlib.redirect_stdout(io.StringIO()):
+                            studio.main(['workbench', *command, '--source', str(body['source']), '--json'])
+                        del commands[body['source']]
+                    return json_response(reply)
+
+            self.device.handle = handle
+            data = dict(origin=self.env.cfg.main_origin, session=self.administrator.jar[self.main]['__Host-mg_s'])
+            subprocess.run(['node', '-e', AGENT_WORKBENCH], input=json.dumps(data), text=True, timeout=65, check=True)
+
+
+AGENT_WORKBENCH = r"""
+const {webkit}=require('playwright'), assert=require('node:assert/strict');
+const {origin,session}=JSON.parse(require('fs').readFileSync(0,'utf8'));
+(async () => {
+  const browser=await webkit.launch({executablePath:process.env.MASHU_TEST_WEBKIT || undefined});
+  try {
+    const context=await browser.newContext({ignoreHTTPSErrors:true, viewport:{width:1380,height:900}});
+    await context.addCookies([{url:origin,name:'__Host-mg_s',value:session,secure:true,httpOnly:true,sameSite:'Strict'}]);
+    const a=await context.newPage(), b=await context.newPage();
+    for (const p of [a,b]) {
+      p.setDefaultTimeout(10000);
+      await p.goto(origin+'/app');
+      await p.waitForFunction(()=>HEAD.alpha?.workbench);
+    }
+    const device=p=>p.frameLocator('#stage > iframe');
+    async function send(p,text) {
+      await p.bringToFront();
+      await device(p).locator('#input').fill(text);
+      await device(p).locator('#sendBtn').click();
+    }
+    async function operate(text,status='displayed') {
+      const ack=a.waitForRequest(r=>r.url().endsWith('/api/workbench') && r.postDataJSON()?.op==='ack');
+      await send(a,text);
+      const actual=(await ack).postDataJSON();
+      assert.equal(actual.result,status,JSON.stringify(actual));
+    }
+    await send(b,'第二个工作台保持原样');
+    await operate('打开示例');
+    const sample=a.frameLocator('#play iframe').frameLocator('iframe').getByRole('heading',{name:'工作台试玩示例'});
+    await sample.waitFor();
+    const first=await a.evaluate(()=>preview.seq);
+    assert.equal(await b.locator('#play').count(),0);
+    await operate('再次打开示例');
+    assert.equal(await a.evaluate(()=>preview.seq),first);
+    await operate('试玩移到底部');
+    await device(a).locator('#dockBottom [data-dock-tab=preview]').waitFor();
+    await operate('切换到试玩项目');
+    await a.waitForFunction(()=>SEL.ch==='demo');
+    assert.equal(await b.evaluate(()=>SEL.ch),'assistant');
+    assert.equal(await b.locator('#play').count(),0);
+    if (process.env.MASHU_75_SCREENSHOT) await a.screenshot({path:process.env.MASHU_75_SCREENSHOT});
+    await operate('打开过期试玩','expired');
+    a.once('dialog',dialog=>dialog.accept());
+    await operate('打开加载失败试玩','load_failed');
+    console.log('PASS 来源页展示、同页聚焦、底部分屏、切会话、另一页保持原样、过期与加载失败回执');
+  } finally { await browser.close(); }
+})().catch(e=>{console.error(e.stack);process.exitCode=1});
+"""
 
 
 CHECK = r"""

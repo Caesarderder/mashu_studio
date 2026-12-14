@@ -38,8 +38,9 @@ related:
 | `mashu send <对象> "…"\|- [--type ask\|approve\|fyi\|done\|blocked\|handoff] [--options "A\|B" --recommend A --why "…"] [--gate …] [--re <id>] [--supersedes <id>] [--key <去重键>] [--release-sha <sha>]` | 按地址发消息：`user`、`boss`、`lead`、`up`、`#N`、`<项目>`、`<项目>#N`、`@crew`、`bot:<名>` / `bot:<项目>/<名>`（#58，同项目的 bot：子脑之间互发；执行者只能发给自己所属的 bot，等同 `up`）。`--supersedes` 和同功能新建同类卡会自动把旧卡标为「已被 #N 取代」并结案；`--key` 重试去重；`--release-sha` 为子脑发给主脑的麻薯发布请求登记目标提交（该提交上线后自动结案）；权限由调度器按层级校验 |
 | `mashu reply <id> [--choice A] ["补充"\|-] [--note "备注"\|-]` | 回答 / 批复上报；用选项编号（`A`/`B`/`1`/`2`）精准匹配选项，可另附补充说明。`--note` 只给开工卡用：批准时随开工提示交给执行者（≤500 字，空备注照常批准） |
 | `mashu send dev:<设备>/<boss\|项目>[#N] "…" [--type ask\|fyi\|handoff\|done\|blocked]` | 跨设备 / 跨账号发消息（#50，经麻薯网关邮箱）：`boss` = 那台设备的主脑，`<项目>` = 那台设备上这个项目的子脑（bot），`<项目>#N` = 那里的执行者。能发的设备 = 自己的 + 别人分享来的（只读分享只能发 `ask`）；`approve` 不能跨设备。发出后先进本机发件箱，connector 交给网关；对方离线时网关排队，24 小时没取走会回你「已过期，对方没收到」。`dev:<设备>/<项目>/<bot>`（#58）发给那台设备上这个工作区里某个 bot（写 bot id 或 ascii 名字；设备上没有这个 bot 时落给默认 bot 并注明） |
-| `mashu bot list\|show\|propose …` | 工作区 bot（#58）：`list [--film F]` 列出本项目的 bot（默认 bot、地址、功能数、会话状态）；`show <名>`；`propose <名> --scope "负责范围" --dirs a,b --purpose "一句话用途" --why "…"` 给用户发一张提议卡（agent 只能提议，用户批准也不会自动建，要用户自己在网页「+ 添加 bot」或终端新建）。新建、改名、改范围、设默认、删除（`add\|rename\|edit\|set-default\|remove`，`migrate [--dry-run]` 给每个项目补默认 bot）**只有用户本人在终端或网页上能用**，受管会话里一律 `permission_denied`。删除：项目至少留一个 bot；删默认 bot 要同时 `--new-default <名>`；它名下的功能和待处理上报转给 `--to <名>`（缺省转给默认 bot），会话收工、人格记忆文件保留 |
-| `mashu worker transfer #N --to bot:<名> "交接说明" [--film F]` | worker 转交（#64）：同一个 worker、同一个会话接着干，从现在的 bot 转给**同项目**的另一个 bot。用户本人（终端 / 网页）、主脑、**worker 现在所属的 bot** 能转；worker 自己转、别的 bot 转不属于自己的 worker、转给不存在 / 已删除 / 别的项目（含 `dev:`）的 bot、转给自己现在的 bot 都被拒（写清原因）。效果：`sequences.bot` 改成新 bot；这个 worker 名下未结的上报（请示、开工卡）和还没投递的上报消息一起转给新 bot；写 `worker_transfers` 流转记录；新 bot 收到「[承接]」消息（编号、标题、当前阶段、最近进展、交接说明，会话没起来就拉起）；原 bot 会话在线才收到通报（它自己转的、或已休息的只在对话里留一行，不为通报拉起会话）；worker 在跑就插话「你现在归 X 管，之后 send up 发给它」，不在跑只留一行，下次启动系统提示里有「你现在归 bot「X」管」。不打断 worker、不改阶段，接下来的安排由新 bot 用 `mashu send #N` 做 |
+| `mashu bot list\|show\|add\|rename\|edit\|set-default\|remove … [--film F]` | 主脑可管理工作区的 bot，bot 可管理所属工作区。新建普通 bot 和编辑直接执行。删除和换默认由用户在工作台点一次「批准执行」后自动完成。删除至少留一个 bot，删除默认 bot 须指定 `--new-default <名>`，可用 `--to <名>` 指定接手方 |
+| `mashu worker transfer #N --to bot:<名> "交接说明" [--film F]` | 用户本人可直接移交。主脑和当前所属 bot 可发起，用户批准后自动移交给同工作区的另一个 bot。沿用原会话和进度，未结上报随任务移交。worker 可用 `mashu send up` 提议 |
+| `mashu workbench capabilities\|tabs\|channel\|preview\|split\|status` | 查询网页能力或操作来源工作台。用 `status <动作编号>` 查看送达、显示和失败回执 |
 | `mashu devices [--json] [--cached]` | 列出能发的设备（本机 / 我的 / 分享来的 + 权限）、在线状态、排队条数和每台设备的 `dev:` 地址 |
 | `mashu reply x<编号> "…"` | 回一条跨设备消息：自动沿原路发回发件会话，不用写设备名；执行者也能用。落成上报卡的跨设备消息直接 `mashu reply <卡号>` 也会回信 |
 | `mashu forward <id> <user\|up\|boss> "一句意见" [--recommend A --why "…"] [--confirm]` | 转交上报（原 `pass`）；审批卡转交用户需确认信封 `--confirm` |
@@ -133,7 +134,7 @@ main 冻结开关（#60 D）：`mashu worktree freeze on --reason "…" [--allow
 - 一个 bot 一个会话：`main` 沿用老频道 `<项目>`、老目标 `producer:<项目>`、人格记忆目录 `docs/brain/`（没有知识地图是 `.mashu/brain/`）、交接 `docs/handoff.md`；其他 bot 用频道 `<项目>@<id>`、目标 `producer:<项目>@<id>`、人格记忆 `brain/bots/<id>/`、交接 `<资料目录>/bots/<id>/handoff.md`。项目只有一个 bot 时，提示词、频道、命令输出都和以前一样；有多个 bot 时，每个 bot 的系统提示多一段「你是 bot「X」，负责…，范围外的事交给对应的 bot」和 bot 名册。
 - 归属：bot 开的功能（`new-feature`，可 `--bot <名>` 指定）挂在它名下；执行者的 `up` / 完成通报 / 请示 / 开工批复回到所属 bot，不去默认 bot；`mashu inbox` / `reports` 只看自己 bot 的；别的 bot 的上报 `reply` 会被拒（`wrong_bot`）。bot 发的卡出现在它自己的对话里。
 - 只写项目名的地址：发信（`mashu send <项目>`、`schedule --to <项目>`）= 默认 bot；落库的老频道 / 老目标 `<项目>`、`producer:<项目>` = `main`（`main` 被删了才归默认 bot）。要点名 `main` 写 `<项目>@main`：`main` 的每日复盘定时任务就是 `<项目>@main`，换默认 bot 时老的会被自动钉成 `@main`。
-- 防绕过：新建 / 改动 / 删除 bot 的命令除了「受管会话里一律拒绝」，还会查进程链：从 agent 会话里 `env -u MASHU_SESSION …` 也算（`agent_depth()>0` 拒绝）；网页接口 `/api/bots` 按连接查请求方进程，上面有 agent CLI 的改动请求一律拒绝（读不拦；查不到进程时不拦）。
+- 受管身份由会话和进程链判断。普通 bot 用 `add --scope … --dirs … --purpose …` 创建。改名用 `rename <原名> <新名>`，改职责用 `edit <名> --scope … --purpose …`。受管会话先创建普通 bot，再单独申请设为默认。用户可用 `migrate --dry-run` 预览迁移，`propose` 保留建议卡入口。
 - 删 bot 的清理：它的每日复盘定时任务和「已建过复盘」标记一起删；同名重建拿**新 id**（用过的 id 记在 meta `bot-ids:<项目>` 里不再复用），不会接上旧的人格 / 交接 / 对话（旧文件留在磁盘上）；指向已删 bot 的上报（比如跨设备回信）落给默认 bot。
 - 席位：每个 bot 会话占一个「子脑」席位（`producer_desks`，默认 3，不改），空闲到点收工，有消息再拉起；删掉 bot 时它的会话收工、未投递的消息改投给接手的 bot。
 - 网页：左侧项目卡下先列 bot（默认 bot 标「默认」），每个 bot 下面是它的 worker；项目头「+ bot」弹框填名字、负责什么、一句话用途（负责目录不在网页上填，`mashu bot add --dirs` 仍可写，只当提示词里的一句说明）；bot 对话头部「bot 设置」可改名 / 改范围 / 设默认 / 删除（二次确认，要选名下功能转给谁）。接口 `POST /api/bots`（`action=list|add|edit|set-default|remove`）只给网页用户本人。
@@ -144,6 +145,25 @@ main 冻结开关（#60 D）：`mashu worktree freeze on --reason "…" [--allow
 - 网关侧栏（#63）：Bots 段按设备分组（组标题 = 设备名 + bot 数 + 在线状态，可折叠）；组内 bot、设备组都能拖动排序（bot 不能拖进别的设备组；搜索 / 筛选时和手机触屏上不提供拖拽）。顺序按账号存在网关：`GET /api/my/sidebar-order` → `{devices:[设备名…], bots:{设备名:[bot 频道…]}}`，`POST` 同结构整份覆盖（要登录、只读写自己账号的，设备名 ≤64 字、每组 ≤500 项，坏数据 400；表 `sidebar_order`，删账号时一并删）。没排过的按默认（在线在前、待处理在前），新 bot / 新设备排末尾。**#65 隐藏**：每张 bot 卡有「隐藏」小按钮（悬停出现，触屏常显），藏起来的 bot 收进 Bots 段底部默认收起的「已隐藏（N）」栏（N=0 不显示；展开后按设备列出，每张卡有「显示」，不参与拖拽，取消隐藏回到原顺序位置，顺序里没有就在组尾），栏标题带「k 件待处理」；设备组标题数写「可见/总数」。搜索 / 筛选（含「需要我」）时被藏的 bot 照常列出并标「已隐藏」，所以待处理不会漏。存储：同一个接口加字段 `hidden:{设备名:[bot 频道…]}`，**`POST` 改为按字段合并**——请求里带了 `devices` / `bots` / `hidden` 哪个就只覆盖哪个，没带的保持原样（只改排序不清隐藏，只改隐藏不清排序；老客户端整份 POST 排序也不会清掉隐藏）；`GET` 总返回三个字段（#70 起四个）。本机麻薯网页侧栏不做隐藏。**#70 置顶**：同一接口加字段 `pinned:[{dev:设备名, ch:bot 频道}…]`（有序，按 (dev, ch) 去重，最多 50 项，超出或格式不对 400，同样按字段合并）。网关侧栏在麻薯卡和 Bots 段之间画「置顶」段（没有置顶时不画）：任意设备 / 工作区的 bot 和「主脑 · 设备」卡都能钉（悬停出「置顶」，触屏常显），钉住的从 Bots 设备分组里移走（组全被钉走时组标题保留并写「已全部置顶」），卡上名字后带设备名、多 bot 工作区带工作区名；能展开 worker、段内拖拽换序（不和 Bots 段互拖）；设备筛选不影响这一段，状态筛选 / 搜索照常过滤；设备离线时灰卡留最后的名字（存本浏览器 `mg_pin_last`），bot 没了显示「已失效」+「移除」，不自动删。置顶和隐藏互斥：钉住会移出 `hidden`，隐藏会移出 `pinned`，两个字段同一个请求写。取消置顶回到 Bots 里原来的位置。本机麻薯网页侧栏不做置顶。点 bot 卡只打开对话；只有点左边的小三角、或跳到某个 worker 时它所属的 bot 才展开，默认全部收起（展开记在本浏览器 `mg_tree_pj_open`）。麻薯本机网页侧栏本来就只有小三角展开，没动。
 - 网关侧栏轻量化（#73，只改 `gateway/portal.py`，接口和数据不变）：筛选区两行——搜索框 + 设备下拉（`#dsel`，「全部设备」+ 各设备，● 在线 / ○ 离线并写排队消息数），状态筛选一行（放不下就横向滚动并滚到选中项）。bot 不再是带边框的卡片，改成行：第 1 行名字 + 默认 + 状态（点 + 文字 + 待处理数）+ 行尾「⋯」；第 2 行灰字写工作区（和名字不同时）· N worker · 占比；只有待回复、阻塞、出错时才加第 3 行原因（↳），平时的「上次：…」只在悬停提示里。上文 #65 / #70 说的「隐藏 / 显示 / 置顶 / 取消置顶 / 移除」小按钮都收进「⋯」菜单（另加「在新标签打开」），「⋯」在行内占固定宽度、悬停才显出来（触屏常显），不再浮在文字上。设备名只在置顶段跨设备时以灰字跟在名字后（选了某台设备时只给别的设备的行写），Bots 段靠设备组标题。worker 行只在执行中显示占比，原因行规则同 bot。麻薯卡一行半，第二行只在待处理、离线、出错时出现。键盘：焦点不在输入框时 ↑↓ 选行、Enter 打开、→ 展开 worker（再按进第一个 worker）、← 收起（在 worker 上回到它的 bot）。
 - 网关侧栏会话占比与左下角额度（#66）：`/api/overview` 的设备摘要新增只读字段（都在 `summarize_state` 白名单里，设备 `/api/state` 本来就有这些数，没加设备侧计算）：主脑 `assistant.ctx`、每个 bot 的 `bots[].ctx`（旧设备没有 bots 时是项目的 `ctx`）、每个 worker 的 `sessions[].ctx` = 会话**在跑**时的上下文占用 0–100 整数（没在跑 / 没数据时字段不出现；侧栏显示小号百分比，≥60% 黄、≥75% 红）；设备级 `quota` = `{items:[{cli, label, h5:{used, resets_at}, wk:{used, resets_at}}…, {cli:'opencode', cost_today, cost_week}], at}`，只含 CLI 名、账号显示名（含 `@` 的邮箱样标签换成「账号 N」，停用 / 按量的号不列）、5 小时和周的已用百分比、刷新时间（秒级时间戳），不含邮箱、令牌、key、套餐。设备离线 / 取数失败时网关在内存里保留最后一次 `quota`，并带 `quota_seen_at`（秒级时间戳），左下角显示「最后数据 N 分钟前」。左下角只显示当前所选设备（没选时用设备筛选 / 麻薯所在设备）的额度，切设备跟着变；网关重启后离线设备的最后数据清空。本机麻薯网页（也是网关内嵌的那页）：对话头部只留名字 + 状态小圆点（悬停是状态文字），「对话 / 工作流」切换、会话诊断、休息、bot 设置等进右侧 ⌄ 菜单，头部下面新增常驻模型条（预设 / CLI / 模型 / 思考 / 速度等直接改，走原来的 `pref` 接口，右侧是上下文进度条，没在跑显示「—」）。
+
+## 工作台能力清单
+
+| 操作 | 权限 | 入口 |
+| --- | --- | --- |
+| 列出、查看、新建普通 bot，改名和编辑职责、用途 | 主脑和所属工作区 bot 直接执行 | `mashu bot list/show/add/rename/edit` |
+| 查看来源页的页签，切换工作区会话 | 收到该网页请求的会话直接执行 | `mashu workbench tabs --source N`、`mashu workbench channel <频道> --source N` |
+| 打开或聚焦已授权试玩 | 已登录的设备所有者所用的网关工作台。替换已有试玩或遇到未保存笔记时由来源页确认 | `mashu workbench preview <登记编号> --source N` |
+| 把现有页签移到右侧或底部 | 来源页直接执行。可能切走未保存笔记时由来源页确认 | `mashu workbench split <页签> --slot right\|bottom --source N` |
+| 删除 bot、换默认 bot、移交 worker | agent 发起，用户批准一次后自动执行 | `mashu bot remove/set-default`、`mashu worker transfer` |
+| 项目、任务、上报、工作流、会话启停、日程、模型预设用途、笔记 | 沿用各入口权限和现有审批 | `mashu new-feature/feature/inbox/reply/playbook/start/stop/schedule/preset` 和笔记编辑器 |
+| 图板、资料库、用量、简报、审计、会话诊断 | 沿用各入口的只读权限 | 对应工作台页签、对话菜单和 `mashu status/logs/digest` |
+| 网关置顶、隐藏、排序、筛选和本机外观偏好，附件、配置导入导出 | 沿用用户网页或终端入口 | 网关侧栏、工作台设置、聊天附件和 `mashu config` |
+| 网关账号、凭证、两步验证、分享授权及网页编辑 bot 人格记忆 | 用户按现有权限处理 | 网关头像菜单、设备分享、bot 设置 |
+| 开工、验收、合并和发布 | 沿用原审批和发布权限 | 对应审批卡与发布入口 |
+
+- 来源编号随最新的网页指令更新，有效期 10 分钟。动作只发往发出指令的页面，最长等 15 秒送达。页面离开、后台或登录会话变化时，请从原页重新发起。缺来源时 CLI JSON 会返回该会话的近期可选来源。用 `mashu workbench status <编号>` 检查回执。
+- 数据库启动时增量创建 `workbench_pages`、`workbench_actions`。 `POST /api/send` 可接受随机 `workbench_page`； `POST /api/workbench` 校验页面和登录会话后按 `poll` 领取限时动作，按 `ack` 提交回执。网关从已认证的设备会话为这组接口加来源标记。
+- bot 审批用 `reports.kind=bot-action`，有效期 30 分钟。 `POST /api/answer` 从可信工作台处理「批准执行」「拒绝」，返回 `action_status` 与 `action_message`。影响范围变化时执行终止并结案，可重新申请。重复批复返回原执行结果。
 
 ## 网关内试玩本机网页（#74）
 

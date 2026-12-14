@@ -260,6 +260,32 @@ class Handler(BaseHTTPRequestHandler):
         given = self.headers.get('X-Mashu-Token') or ((query or {}).get('token') or [''])[0]
         return self.host_ok() and secrets.compare_digest(given, self.token)
 
+    def user_workbench_peer(self):
+        """用户专属写入口验证浏览器连接或已登记的本机连接器。"""
+        if self.headers.get('Sec-Fetch-Site') != 'same-origin':
+            return False
+        pid = self.peer_pid()
+        if not pid or studio.agent_depth(pid):
+            return False
+        if self.headers.get('X-Mashu-Gateway') == '1':
+            from selfiter_sources import connector_status
+            return pid == (connector_status() or {}).get('pid')
+        return self.headers.get('Origin') in (f'http://127.0.0.1:{self.port}', f'http://localhost:{self.port}')
+
+    def workbench_principal(self, *, verify_peer=False):
+        """页面所属登录会话。用户消息和审批验证本机连接来源。"""
+        if self.headers.get('Sec-Fetch-Site') != 'same-origin' or (verify_peer and not self.user_workbench_peer()):
+            return None
+        if self.headers.get('X-Mashu-Gateway') == '1':
+            scope = self.headers.get('X-Mashu-Workbench-Session') or ''
+            if not re.fullmatch(r'[a-f0-9]{64}', scope):
+                return None
+            return f'gateway:{scope}'
+        origin = self.headers.get('Origin') or ''
+        if origin not in (f'http://127.0.0.1:{self.port}', f'http://localhost:{self.port}'):
+            return None
+        return 'local'
+
     def body(self):
         n = int(self.headers.get('Content-Length') or 0)
         return json.loads(self.rfile.read(n) or b'{}')
@@ -775,6 +801,8 @@ class Handler(BaseHTTPRequestHandler):
             if result is None:
                 return self.send_error(404)
             return self.send_json(result)
+        except studio.MashuError as exc:
+            self.send_json({'ok': False, 'code': exc.code, 'error': exc.message}, 403 if exc.code == 'permission_denied' else 400)
         except ValueError as exc:
             self.send_json({'error': str(exc)}, 400)
         except Exception as exc:  # 返回给页面，避免静默失败
@@ -801,6 +829,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({'error': '埋点写入失败'}, 500)     # 埋点出什么错都不能影响页面，也不往错误日志里灌
 
     def route(self, conn, path, data):
+        if path == '/api/workbench':
+            principal = self.workbench_principal()
+            if not principal:
+                studio.fail('permission_denied', '工作台来源验证失败')
+            return studio.workbench_page_api(conn, principal, data)
         if path == '/api/send':
             text = (data.get('text') or '').strip()
             if not text:
@@ -818,9 +851,18 @@ class Handler(BaseHTTPRequestHandler):
                     if not studio.find_bot(conn, f['id'], bid):
                         raise ValueError(f'项目 {f["id"]} 里没有 bot「{bid}」')
                     target = studio.bot_target(f['id'], bid)
+            page = data.get('workbench_page')
+            workbench = None
+            if isinstance(page, str) and re.fullmatch(r'[a-f0-9]{32}', page):
+                principal = self.workbench_principal(verify_peer=True)
+                if principal:
+                    workbench = (page, principal)
             if channel == 'assistant':
-                return {'id': studio.post(conn, 'executive', channel, 'chat', text, target=target)}
-            return {'id': studio.user_chat(conn, channel, text, target)}
+                mid = studio.post(conn, 'executive', channel, 'chat', text, target=target, workbench=workbench)
+            else:
+                mid = studio.user_chat(conn, channel, text, target, workbench=workbench)
+            return {'id': mid, 'workbench': bool(workbench and studio.one(conn,
+                    'SELECT 1 FROM workbench_pages WHERE id=? AND source=? AND principal=?', page, mid, principal))}
         if path == '/api/schedule':          # #23 定时任务：add / rm / enable / disable / run（网页 = 用户本人）
             return studio.schedule_action(conn, data)
         if path == '/api/self-iterate/overturn':      # #55 自迭代页的「推翻」：把主脑的决定退回待定、改走用户分流（网页 = 用户本人）
@@ -836,9 +878,16 @@ class Handler(BaseHTTPRequestHandler):
             answers = data.get('answers')          # 多问题请示：整套作答 {题号: 选项或其他文字}，一次提交
             if answers is None and not text:
                 raise ValueError('批复内容为空')
-            r = studio.answer_report(conn, int(data['report_id']), None, text,
+            rid = int(data['report_id'])
+            old = studio.report(conn, rid)
+            trusted = old['kind'] == 'bot-action' and bool(self.workbench_principal(verify_peer=True))
+            r = studio.answer_report(conn, rid, None, text,
                                      exec_cfg=data.get('exec') or None,
-                                     note=data.get('note') or None, answers=answers)      # 开工卡备注（12-03）；多题卡作答 answers（#37）
+                                     note=data.get('note') or None, answers=answers, trusted_bot_action=trusted)
+            if r['kind'] == 'bot-action':
+                meta = studio.report_meta(r)
+                return {'ok': True, 'status': r['status'], 'action_status': meta.get('bot_action_status'),
+                        'action_message': meta.get('bot_action_message')}
             return {'ok': True, 'status': r['status']}
         if path == '/api/batch-kickoff':
             return studio.batch_approve_kickoff(conn, data.get('items') or [])
@@ -888,10 +937,14 @@ class Handler(BaseHTTPRequestHandler):
             f, key, cam = studio.pitch(conn, data['film'], data['slug'], data['brief'], data.get('title') or None,
                                           workflow=bool(data.get('workflow')), exec_cfg=ex, bot=data.get('bot') or None)
             return {'key': key, 'crew': cam['name']}
-        if path == '/api/bots':        # #58 工作区 bot：新建 / 改 / 删只给网页上的用户本人
-            return studio.bots_api(conn, data, peer_pid=self.peer_pid())
-        if path == '/api/worker-transfer':      # #64 worker 转给同工作区的另一个 bot（用户本人）
-            return studio.worker_transfer_api(conn, data, peer_pid=self.peer_pid())
+        if path == '/api/bots':
+            if (data.get('action') or 'list').strip() != 'list' and not self.user_workbench_peer():
+                studio.fail('permission_denied', '请在已登录的工作台操作 bot，受管会话请使用 mashu bot')
+            return studio.bots_api(conn, data)
+        if path == '/api/worker-transfer':
+            if not self.user_workbench_peer():
+                studio.fail('permission_denied', '请在已登录的工作台移交任务，受管会话请使用 mashu worker transfer')
+            return studio.worker_transfer_api(conn, data)
         if path == '/api/reveal':      # 聊天里的文件 / 文件夹：在访达里打开（文件选中显示，文件夹直接打开）
             import subprocess
             p = Path(str(data.get('path') or '')).expanduser().resolve()

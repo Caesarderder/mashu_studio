@@ -203,9 +203,11 @@ function runSandbox() {
       }
       document.dispatchEvent(new Event('DOMContentLoaded'));
       window.dispatchEvent(new Event('load'));
+      port.postMessage({ready:true});
     } catch (err) {
       console.error(err);
       document.body.textContent = '试玩加载失败，请确认服务已启动并使用已构建的网页。';
+      port.postMessage({ready:false});
     }
   });
 }
