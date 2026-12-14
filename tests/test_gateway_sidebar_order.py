@@ -24,17 +24,27 @@ class SidebarOrderApiTest(unittest.TestCase):
         st, js, _, _ = self.admin.req(BASE, 'POST', URL, body)
         self.assertEqual(st, 200, js)
         other = self.env.login_admin(self.env.client())          # 换一个浏览器登录同账号
+        worker = {'dev': 'studio', 'ch': 'mashu', 'tier': 'other', 'order': ['mashu/b', 'mashu/a', 'mashu/b']}
+        self.assertEqual(self.admin.req(BASE, 'POST', URL, {'worker_order': worker})[0], 200)
+        running = dict(worker, tier='running', order=['mashu/c', 'mashu/d'])
+        self.assertEqual(other.req(BASE, 'POST', URL, {'worker_order': running})[0], 200)
+        self.assertEqual(other.req(BASE, 'POST', URL, {'worker_order': dict(running, tier='bad')})[0], 400)
         st, js, _, _ = other.req(BASE, 'GET', URL)
-        self.assertEqual(js, {'devices': ['home', 'studio'], 'bots': {'studio': ['idlep', 'mashu'], 'home': []}, 'hidden': {}, 'pinned': []})   # 重复项去掉
+        self.assertEqual(js, {
+            'devices': ['home', 'studio'], 'bots': {'studio': ['idlep', 'mashu'], 'home': []}, 'hidden': {}, 'pinned': [],
+            'workers': {'studio\nmashu\nother': ['mashu/b', 'mashu/a'], 'studio\nmashu\nrunning': ['mashu/c', 'mashu/d']},
+        })
 
     def test_auth_and_isolation(self):
         self.assertEqual(self.env.client().req(BASE, 'GET', URL)[0], 401)
         self.assertEqual(self.env.client().req(BASE, 'POST', URL, {'devices': ['x']})[0], 401)
         self.admin.req(BASE, 'POST', URL, {'devices': ['mine']})
+        worker = {'dev': 'studio', 'ch': 'mashu', 'tier': 'running', 'order': ['mashu/c', 'mashu/d']}
+        self.assertEqual(self.admin.req(BASE, 'POST', URL, {'worker_order': worker})[0], 200)
         g = self.env.client()
         st, js, _, _ = g.req(BASE, 'POST', '/auth/register', {'username': 'viewer', 'password': 'viewer-password-1'})
         self.assertEqual(st, 200, js)
-        self.assertEqual(g.req(BASE, 'GET', URL)[1], {'devices': [], 'bots': {}, 'hidden': {}, 'pinned': []})         # 看不到别人的
+        self.assertEqual(g.req(BASE, 'GET', URL)[1], {'devices': [], 'bots': {}, 'hidden': {}, 'pinned': [], 'workers': {}})
         self.assertEqual(g.req(BASE, 'POST', URL, {'devices': ['theirs']})[0], 200)
         self.assertEqual(self.admin.req(BASE, 'GET', URL)[1]['devices'], ['mine'])         # 也写不到别人的
         self.assertEqual(g.req(BASE, 'POST', URL, {'devices': ['a']}, origin=False)[0], 403)   # 来源校验

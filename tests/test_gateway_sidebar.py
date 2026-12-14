@@ -284,7 +284,7 @@ console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n])
         self.assertIn('<div class="bh-sub"><span class="tag" title="来自 bob">分享来的 · 只读</span>', html)   # 单 bot 工作区：第二行不重复写工作区名
         self.assertIn('<span class="bt">凯撒文档</span>', html)
         card = html[html.index('data-ch="mashu"'):html.index('data-ch="relayp"')]
-        for t in ('多问题选项卡', '侧栏重做', 'class="t-line"', 'class="st-detail', '已完成（1）', '3 worker · 1 在跑'):
+        for t in ('多问题选项卡', '侧栏重做', 'class="t-line"', 'class="st-detail', '其他状态（1）', '3 worker · 1 在跑'):
             self.assertIn(t, card)
         idle = html[html.index('data-ch="idlep"'):]
         self.assertNotIn('bh-sub', idle[:idle.index('</div></div>')])        # #73：没 worker、没占比的 bot 只有一行
