@@ -41,6 +41,13 @@ class CompressedPromptPinsTest(unittest.TestCase):
             self.assertIn('证据最多 3 件', text, name)
         self.assertIn('界面、游戏、动效', _read('crew.md'))
 
+    def test_images_are_read_without_launching_a_desktop_app(self):
+        crew = _read('crew.md')
+        self.assertNotIn('打开本地文件或网页须先执行', crew)
+        self.assertIn('view_image', crew)
+        self.assertIn('静默', crew)
+        self.assertIn('用户明确要求', crew)
+
     def test_direct_keeps_screenshot_gate_merged_into_delivery_rule(self):
         direct = _read('direct.md')
         self.assertIn('按页截图（动效加短录屏 `📎 [名](绝对路径)`）', direct)
