@@ -38,6 +38,36 @@ remote() {
 
 [[ $APPLY == 1 ]] || echo "== 预演模式：只打印步骤，加 --apply 才执行 =="
 
+# 仅给已有发布尝试且源文件与提交一致的实际部署记回执。
+if [[ "$APPLY" == 1 ]]; then
+  release_sha="$(git rev-parse --verify HEAD 2>/dev/null || true)"
+  release_dirty="$(git status --porcelain --untracked-files=all -- gateway deploy 2>/dev/null || echo unknown)"
+  if [[ -n "$release_sha" && -z "$release_dirty" ]]; then
+    release_home="${MASHU_HOME:-$PWD/state}"
+    release_attempt="$(python3 -B -c 'from mashu import release_progress as r; import sys; print(r.deployed_attempt(*sys.argv[1:]) or "")' "$release_home" "$release_sha" || true)"
+    if [[ -n "$release_attempt" ]]; then
+      started=$SECONDS
+      gateway_receipt() {
+        python3 -B -c 'from mashu import release_progress as r; import sys; home, sha, attempt, status, secs, reason = sys.argv[1:]; r.receipt(home, sha, "gateway", status, attempt=attempt, seconds=float(secs), reason=reason)' \
+          "$release_home" "$release_sha" "$release_attempt" "$1" "$((SECONDS-started))" "$2" || true
+      }
+      gateway_done() {
+        rc=$?
+        if [[ "$rc" != 0 ]]; then
+          gateway_receipt failed '网关部署或健康检查失败'
+        elif [[ "$(git rev-parse HEAD)" == "$release_sha" &&
+                -z "$(git status --porcelain --untracked-files=all -- gateway deploy)" ]]; then
+          gateway_receipt completed ''
+        else
+          gateway_receipt unverified '部署期间源工作区有变化'
+        fi
+      }
+      gateway_receipt running ''
+      trap gateway_done EXIT
+    fi
+  fi
+fi
+
 # 1. 依赖：python3（标准库即可）、caddy、ufw
 remote "command -v python3 >/dev/null || (apt-get update && apt-get install -y python3)"
 remote "command -v caddy >/dev/null || (apt-get update && apt-get install -y debian-keyring debian-archive-keyring apt-transport-https curl gnupg \

@@ -64,11 +64,21 @@ related:
 | `mashu context [项目] [--role crew\|producer\|assistant] [--days 7] [--brief] [--no-hooks] [--json]` | 上下文预算（#52，只读）：用各项目各角色最近的会话算出实际系统提示，按来源拆分字数和估算 token（CLI 路径说明、角色模板、主人格、子脑职责、守则、项目人格 soul、记忆索引、管理准则、工作流 / 适配器段、项目规则、法典、当前并行功能），各段拼起来与 `system_prompt()` 逐字一致；附近 N 天 hook 注入（从 Claude 会话记录的 hook_success 附件统计每轮平均 / 最大、启动注入平均）和平台自动加载的 CLAUDE.md / AGENTS.md（另算）。预算在主配置 `context_budget`（默认常驻 ≤8000 token、soul 正文 ≤40 行、记忆「已验证经验」≤80 条、法典 ≤120 行、守则顶格条目 ≤50 条），超标标红并写原因和文件路径；只报告，不自动删改。token 估算：中日韩字符和全角标点 1 字 1 token，其余 4 字符 1 token（偏保守的下限）。每日自迭代报告带「上下文预算」一节；`.mashu/check.sh` 改到提示词 / 记忆 / 法典 / 规则时跑 `python3 mashu/context_budget.py`，超标只警告 |
 | `mashu invariants [--root <目录>] [--json]` | 核对 `.mashu/invariants.json` 登记的不可回退的用户决定（每条 id、来源、说明、file、contains / not_contains / match / not_match）；有违反返回非 0（`code=invariant_violated`）。合并上游后先跑它再发布；发布门禁换版本时按目标提交自动核对（不看检查开关），`tests/test_invariants.py` 让 `check.sh` 也覆盖 |
 | `bin/mashu-dev <命令>` | 开发入口：固定跑工作区代码（设 `MASHU_DEV=1` 绕过 `state/runtime/` 快照）；手测须配合独立临时 `MASHU_HOME` |
+| `bin/mashu-dev test [unittest 参数]` | 无参数执行全量单测。同一干净提交、测试目录、执行模式及环境指纹的重叠调用共享一次运行结果。全量预算 180 秒独立于排队耗时。指定模块仍走测试锁 |
+| `bin/mashu-dev heavy transcode\|thumbnail\|verify <文件...> [--output-dir <目录>] [--urgent]` | 使用 FFmpeg 批量转码、提取缩略图或用 ffprobe 核对媒体流。转码及缩略图需要输出目录，保留已有文件。批处理逐项取得主机槽位，发布期间排队。`bin/mashu-dev heavy status` 查看本机排队及执行任务 |
 | `bin/mashu-dev push [--dry-run] [--install-hook]` | 发布后把**线上版本**推到 origin/main（#60 A / 自迭代 #128），固定执行 `git push origin <线上 sha>:refs/heads/main`，不要手写 `git push origin main`。推前核对：线上 sha（`state/runtime` 快照 HEAD，没有快照用 `runtime.json`）等于本机 `/api/state` 的 `runtime.sha`，且是 origin/main 的快进后代（先 fetch）；任一不满足拒绝并记 `push-guard/warn`。同时装 `.git/hooks/pre-push`（服务启动时也会装）：推到 `refs/heads/main` 的 sha 必须等于线上 sha，推分支不受影响；原有的 pre-push 改名 `pre-push.mashu-chained` 链式调用 |
 
 `mashu release` 发布新版本前会 fetch `origin/main`（10 秒超时）。待发提交缺少远端提交时返回 `code=origin_diverged`，给出缺少的提交数及最多 5 个标题。先 `git merge origin/main` 并跑全量单测，再发布合并后的提交。fetch 失败时在发布输出和审计中告警，继续其余检查。
 
 调度器每 24 小时检查一次本地 `main` 与 `origin/main`。双方都有对方缺少的提交时，向麻薯项目子脑发送 fyi，同一个远端提交只提醒一次。
+
+### 发布进度与检查记录
+
+本机及网关工作台的「版本与发布」按功能显示最近一次尝试。设备阶段以服务健康检查为准，网关阶段以 `deploy/deploy.sh --apply` 的健康检查为准，推送阶段以 `bin/mashu-dev push` 推往 `origin/main` 的结果为准。各阶段记录各自状态与耗时，快照切换完成后仍可显示网关「未验证」或推送失败。无需网关变更的发布显示「不适用」。
+
+`/api/state` 追加 `runtime.release_progress`。发布尝试与阶段历史保存在 `MASHU_HOME/release-progress.json`，重任务调度记录在同目录的 `heavy-tasks.json`。发布及回执入口可逐步产生新记录，旧版运行记录仍由原发布摘要展示。回退代码后新增数据可以保留。
+
+合入检查可在同一环境下调用 `check_result.identity(start, serial)` 和 `check_result.results(testlock.lock_path(), fingerprint)` 读取最近一次全量结果。`rc=0`、`status=passed` 代表测试通过且耗时达标。调用方继续核对提交、环境、时效及自己的其他门禁。旧的 SHA-only 检查记录仍可读取，新发布路径以实时执行或重叠共享的结果为准。
 
 ### 兼容别名（旧通信命令全部保留）
 

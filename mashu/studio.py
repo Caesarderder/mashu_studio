@@ -57,6 +57,8 @@ import schedules as sched  # noqa: E402   定时任务（#23）
 import brain_memory as brainmem  # noqa: E402   子脑的人格与记忆（#23）
 import context_budget as ctxbudget  # noqa: E402   上下文预算：token 估算与文件条数检查（#52）
 import testlock  # noqa: E402   全机测试锁：持有者 / 排队登记（#53、#60 C）
+import heavy_tasks  # noqa: E402
+import release_progress  # noqa: E402
 
 CODE = Path(__file__).resolve().parent.parent
 CONTENT = Path(os.environ.get('MASHU_CONTENT') or (
@@ -16987,15 +16989,20 @@ def record_state_timing(conn, secs, source, features=None, cold=False, trace=Non
         if notify:
             _SLOW_STATE['run'] = 0
         return
+    load1, load5, load15, ncpu = _system_load()
+    pressure = dict(load=[load1, load5, load15], ncpu=ncpu, heavy=heavy_tasks.snapshot(HOME),
+                    tests=testlock.waiting_and_running())
+    for check in pressure['tests']:
+        check.pop('cmd', None)
     if cold:
-        log_event(conn, 'slow-state', level='info', value=round(secs, 2), sha=(runtime_info().get('sha') or '')[:12],
-                  features=features, source=source, cold=True, notify=False, trace=detail)
+        log_event(conn, 'slow-state', level='info', value=round(secs, 2), sha=(read_runtime_meta().get('sha') or '')[:12],
+                  features=features, source=source, cold=True, notify=False, trace=detail, **pressure)
         return
     if notify:
         _SLOW_STATE['run'] += 1
-    sha = runtime_info().get('sha') or ''
+    sha = read_runtime_meta().get('sha') or ''
     log_event(conn, 'slow-state', level='warn', value=round(secs, 2), sha=sha[:12], features=features,
-              source=source, run=_SLOW_STATE['run'] if notify else None, notify=notify, trace=detail)
+              source=source, run=_SLOW_STATE['run'] if notify else None, notify=notify, trace=detail, **pressure)
     if notify and _SLOW_STATE['run'] >= 2:
         _slow_state_notify(conn, f'连续 {_SLOW_STATE["run"]} 次超过 {SLOW_STATE_SECONDS} 秒，最近一次 {secs:.1f}s（{source}）')
 
@@ -17213,6 +17220,7 @@ def status_data(conn, *, background=False):
     _trace_mark('quotas')
     runtime = runtime_info(git_timeout=0.5 if background else 15)
     runtime['pending_release'] = pending_release_safe(conn, runtime)     # #12：侧栏提示「有新代码待主脑发布」
+    runtime['release_progress'] = release_progress.latest(HOME)
     _trace_mark('runtime')
     return dict(
         assistant=asst, assistant_detail=a_det, assistant_detail_since=a_det_since, films=out_films, cameras=cams,
@@ -18221,6 +18229,9 @@ def _kill_group(proc):
             break
         try:
             proc.wait(wait)
+            if sig == signal.SIGTERM:
+                # 父 shell 先退出时仍要清理同组的子进程。
+                continue
             break
         except subprocess.TimeoutExpired:
             continue
@@ -18240,11 +18251,26 @@ def run_check_script(check_sh, cwd, env, timeout_s, queue_max_s=CHECK_QUEUE_MAX_
     proc = subprocess.Popen(['bash', str(check_sh)], cwd=str(cwd), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             text=True, start_new_session=True)
     run_from = None
+    suite_reported = False
+    metrics_path = env.get('MASHU_CHECK_METRICS_FILE')
+    release_progress.mark('queue', 'waiting')
     try:
         while True:
             now = time.time()
             if run_from is None and started_file.exists():
-                run_from = now
+                try:
+                    run_from = float(started_file.read_text())
+                except (OSError, ValueError):
+                    run_from = now
+                release_progress.mark('queue', 'completed', seconds=run_from - t0)
+                release_progress.mark('suite', 'running')
+            if not suite_reported and metrics_path:
+                metrics = testlock.check_result.read(metrics_path)
+                if metrics:
+                    suite_reported = True
+                    _mark_release_suite(metrics)
+                    if metrics.get('status') == 'passed':
+                        release_progress.mark('checks', 'running')
             limit = (run_from + timeout_s) if run_from else (t0 + queue_max_s)
             left = limit - now
             if left <= 0:
@@ -18260,8 +18286,11 @@ def run_check_script(check_sh, cwd, env, timeout_s, queue_max_s=CHECK_QUEUE_MAX_
         if proc.poll() is None:
             _kill_group(proc)
         try:
+            if started_file.exists() and run_from is None:
+                run_from = float(started_file.read_text())
+                release_progress.mark('queue', 'completed', seconds=run_from - t0)
             started_file.unlink()
-        except OSError:
+        except (OSError, ValueError):
             pass
 
 
@@ -18269,23 +18298,28 @@ def _run_release_check(repo, target_sha, cur_sha=None):
     """完整检查（mashu release）：目标提交的 .mashu/check.sh（单测 + 知识地图）+ 状态接口测速。"""
     with _temp_worktree(repo, target_sha) as wt:
         check_sh = wt / '.mashu' / 'check.sh'
-        combined, skipped, reused = '', True, None
-        if check_sh.is_file():
-            skipped = False
-            reused = release_check_reusable(target_sha)
-        if check_sh.is_file() and reused:
-            combined = f'沿用 {reused["age"] // 60} 分钟前同一提交（{target_sha[:7]}）check.sh 全量通过的结果，未重跑单测'
-        elif check_sh.is_file():
+        combined, skipped, metrics = '', not check_sh.is_file(), {}
+        if not skipped:
             env = {k: v for k, v in os.environ.items()
                    if k not in _PROBE_ENV_DROP + ('MASHU_TMUX', 'MASHU_TMUX_SOCKET')}
             env['MASHU_STATE_PROBE'] = 'skip'   # 测速由下面的门禁用真实数据跑，check.sh 里不重复
-            env['MASHU_AGY_HOOKS'] = str(wt.parent / 'agy-hooks.json')
-            env['MASHU_GEMINI_HOME'] = str(wt.parent / 'gemini-cli')
+            metrics_file = wt.parent / 'suite-metrics.json'
+            env['MASHU_CHECK_METRICS_FILE'] = str(metrics_file)
+            env.pop('MASHU_CHECK_REQUESTED_AT', None)
+            request_started = release_progress.REQUESTED_AT.get()
+            if request_started is not None:
+                env['MASHU_CHECK_REQUESTED_AT'] = str(request_started)
             timeout_s = max(60, int(cfg('check_timeout_minutes') * 60))
-            t_check = time.time()
             try:
                 rc, c_out, c_err = run_check_script(check_sh, wt, env, timeout_s, started_file=wt.parent / 'check-started')
             except CheckScriptTimeout as exc:
+                timed = testlock.check_result.read(metrics_file)
+                if timed:
+                    _mark_release_suite(timed)
+                    release_progress.mark('checks', 'failed', seconds=time.time() - timed['reported_at'], reason='检查超时')
+                else:
+                    release_progress.mark('suite' if exc.kind == 'run' else 'queue', 'failed',
+                                          seconds=exc.seconds, reason='检查超时')
                 out = '\n'.join(x for x in (exc.stdout, exc.stderr) if x).strip()
                 what = (f'发布前检查超时（{target_sha[:7]}，拿到测试锁后超过 {timeout_s}s）' if exc.kind == 'run'
                         else f'发布前检查没排上（{target_sha[:7]}，排队等全机测试锁超过 {int(exc.seconds)}s，前面有人在跑全量）')
@@ -18294,6 +18328,13 @@ def _run_release_check(repo, target_sha, cur_sha=None):
                      exit_code=EXIT_RULE, data={'sha': target_sha, 'check_output': tail, 'failures': fails, 'log_path': log, 'returncode': -1})
             proc = types.SimpleNamespace(returncode=rc, stdout=c_out, stderr=c_err)
             combined = '\n'.join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x).strip()
+            metrics = testlock.check_result.read(metrics_file)
+            _mark_release_suite(metrics)
+            if metrics.get('status') == 'passed':
+                release_progress.mark('checks', 'completed' if not rc else 'failed',
+                                      seconds=time.time() - metrics['reported_at'])
+            else:
+                release_progress.mark('checks', 'unverified')
             if proc.returncode != 0:
                 msg, fails, log, tail = release_fail_detail(target_sha, combined or f'退出码 {proc.returncode}',
                                                             f'发布前检查未通过（{target_sha[:7]}）')
@@ -18303,10 +18344,26 @@ def _run_release_check(repo, target_sha, cur_sha=None):
                 fail('check_failed', msg, fix='修复失败项并提交后再运行 mashu release', exit_code=EXIT_RULE,
                      data={'sha': target_sha, 'check_output': tail, 'failures': fails, 'log_path': log,
                            'returncode': proc.returncode, 'flaky': flaky})
-            release_check_remember(target_sha, time.time() - t_check)     # 通过才记；后面测速失败重发时沿用
-        probe = _probe_gate(wt, target_sha, cur_sha=cur_sha)
+        else:
+            release_progress.mark('suite', 'not_applicable')
+        probe = _timed_release_probe(wt, target_sha, cur_sha)
         return dict(checked=not skipped, skipped=skipped, output=combined[-2000:], probe=probe,
-                    status_seconds=probe['seconds'], check_reused=reused)
+                    status_seconds=probe['seconds'], check_reused=None, suite_metrics=metrics)
+
+
+def _timed_release_probe(wt, target_sha, cur_sha):
+    with release_progress.phase('probe'):
+        probe = _probe_gate(wt, target_sha, cur_sha=cur_sha)
+    release_progress.mark('probe', 'completed' if probe['status'] == 'pass' else
+                          'not_applicable' if probe['status'] == 'off' else 'unverified',
+                          seconds=probe.get('seconds'))
+    return probe
+
+
+def _mark_release_suite(metrics):
+    status = {'passed': 'completed', 'over_budget': 'over_budget', 'failed': 'failed'}
+    release_progress.mark('suite', status.get(metrics.get('status'), 'unverified'),
+                          seconds=metrics.get('suite_seconds'))
 
 
 INVARIANTS_FILE = '.mashu/invariants.json'
@@ -18378,23 +18435,24 @@ def release_gate(repo, target_sha, cur_sha, *, full, wait_load=True):
     if n_inv:
         ran.append(f'不可回退约定 {n_inv} 条')
     if wait_load and _release_load_enabled():      # #53 负载高先等，等满了还高就推迟（不记失败）；--dry-run 演练不等
+        release_progress.mark('load', 'waiting')
         w = release_load_wait()
+        release_progress.mark('load', 'completed' if w['ok'] else 'deferred', seconds=w['waited'])
         if not w['ok']:
             _release_defer(target_sha, w, '发布前看负载')
         if w['waited'] >= 1:
             ran.append(f'等负载降下来 {int(w["waited"])}s')
     if full:
         chk = _run_release_check(repo, target_sha, cur_sha=cur_sha)
-        (skipped if chk['skipped'] else ran).append(
-            'check.sh（单测、知识地图）' if not chk.get('check_reused')
-            else f'check.sh（沿用 {chk["check_reused"]["age"] // 60} 分钟前同一提交的通过结果，只重跑了测速）')
+        (skipped if chk['skipped'] else ran).append('check.sh（单测、知识地图）')
         probe = chk['probe']
     else:
+        release_progress.mark('suite', 'not_applicable')
         _assert_compiles(repo, target_sha)
         ran.append('语法')
         skipped.append('单测')
         with _temp_worktree(repo, target_sha) as wt:
-            probe = _probe_gate(wt, target_sha, cur_sha=cur_sha)
+            probe = _timed_release_probe(wt, target_sha, cur_sha)
     if probe['status'] == 'pass':
         ran.append(f'状态接口测速 {probe["seconds"]:.1f}s' + ('（WARN）' if probe.get('warn') else ''))
     else:
@@ -18469,7 +18527,8 @@ def release_identity(conn=None, entry='cli'):
     return dict(entry='cli', session=s, actor=s)
 
 
-CHECK_LOGIC_FILES = ('.mashu/check.sh', '.mashu/invariants.json', 'mashu/release_health.py')
+CHECK_LOGIC_FILES = ('.mashu/check.sh', '.mashu/invariants.json', 'mashu/release_health.py',
+                     'mashu/check_result.py', 'mashu/release_progress.py', 'mashu/testlock.py')
 CHECK_LOGIC_FUNCS = {'release_runtime', 'release_logged', 'restart_auto', 'release_gate', '_release_origin_check',
                      '_run_release_check', '_probe_gate',
                      'state_probe', '_run_probe_once', '_record_state_probe', '_temp_worktree', '_assert_compiles',
@@ -18637,6 +18696,9 @@ def spawn_release_health(new_sha, prev_sha, before):
               switched_at=time.time(),
               home=str(HOME), content=str(CONTENT), runtime_dir=str(runtime_dir()),
               restart_cmd=['bash', '-c', './start.sh restart'], python=sys.executable)
+    current = release_progress.CURRENT.get()
+    if current:
+        hc['release_attempt'] = current[1]
     env = {k: v for k, v in os.environ.items() if k not in ('MASHU_SESSION', 'MASHU_DEV')}
     subprocess.Popen([sys.executable, '-c', _HEALTH_SRC, json.dumps(hc, ensure_ascii=False)], cwd=str(CONTENT), env=env,
                      start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -18728,6 +18790,24 @@ def _repeat_same_guard(conn, meta, sha, *, force, actor):
 PENDING_RELEASE_DAYS = 7      # #12：发布请求卡只看最近 7 天（和 release_request_reports 同一窗口）
 
 
+@lru_cache(maxsize=512)
+def _release_full_ancestry(repo, parent, child):
+    rc, _, _ = _git_output(repo, 'merge-base', '--is-ancestor', parent, child, timeout=0.5)
+    # 瞬时 I/O 故障或对象不存在时让调用方稍后重试。
+    if rc not in (0, 1):
+        raise LookupError(parent)
+    return rc == 0
+
+
+def _release_pending_matches(parent, child):
+    if all(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', sha) for sha in (parent, child)):
+        try:
+            return _release_full_ancestry(CONTENT, parent, child)
+        except LookupError:
+            return False
+    return _sha_matches_target(parent, child, include_ancestors=True)
+
+
 def pending_release_info(conn, *, info=None):
     """网页「重启服务」前的待发布判断（#12）。两样任一样算待发布：
     · main HEAD 比线上 sha 新（有未上线提交）；
@@ -18746,13 +18826,13 @@ def pending_release_info(conn, *, info=None):
         if r.get('holder') != 'assistant' or not (m.get('release_sha') or m.get('release_request')):
             continue                                   # 不是发给主脑的发布请求（系统自排的 release_intent 卡也算）
         rsha = (m.get('release_sha') or '').strip().lower()
-        if not rsha or (live and _sha_matches_target(rsha, live, include_ancestors=True)):
+        if not rsha or (live and _release_pending_matches(rsha, live)):
             continue                                   # 没有目标 sha，或目标已在线上：不算待办
         pend.append((r, rsha))
     if not commits and not pend:
         return None
     if commits:
-        cover = next(((r, s) for r, s in pend if head and _sha_matches_target(s, head, include_ancestors=True)), None)
+        cover = next(((r, s) for r, s in pend if head and _release_pending_matches(s, head)), None)
     else:
         cover = pend[0]
     return dict(commits=commits, head=head, live=live,
@@ -18924,7 +19004,8 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
     HOME.mkdir(parents=True, exist_ok=True)
     lock_path = HOME / '.release.lock'
     with open(lock_path, 'a') as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX)
+        if not dry_run:
+            fcntl.flock(lf, fcntl.LOCK_EX)
         try:
             meta = read_runtime_meta()
             rdir = runtime_dir()
@@ -19004,6 +19085,8 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                                                     reason=reason or '回滚到上一版本',
                                                     last_result=rb_res, last_rollback=rb_res))
                 write_runtime_meta(rec)
+                release_progress.receipt(HOME, cur_sha, 'device', 'rollback',
+                                         attempt=meta.get('release_attempt'), reason='手动回滚到上一版本')
                 audit(conn, actor, 'release-rollback', None, None,
                       _release_detail(ident, cur_sha, target_sha, dict(ran=[], skipped=['全部（回滚）']), reason=reason))
                 if restart:
@@ -19046,6 +19129,7 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                             status_seconds=gate.get('status_seconds'), restarting=False, reason=reason or '')
             prov = release_provenance(repo, cur_sha, target_sha)
             before = _state_counts(conn)
+            release_progress.mark('device', 'running')
             _checkout_runtime(repo, rdir, target_sha)
             prewarm_feature_commits(conn)        # #53 #241：发布切换后预热提交缓存（落盘），新服务起来第一次请求直接命中
             ts = now_iso()
@@ -19060,6 +19144,9 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                                   summary='版本未变，仅重启' if unchanged else '发布成功'))
             rec = _keep_runtime_meta(meta, dict(sha=target_sha, released_at=ts, released_by=actor, prev_sha=new_prev,
                                                 reason=reason or '', last_result=init_res))
+            current = release_progress.CURRENT.get()
+            if current:
+                rec['release_attempt'] = current[1]
             if unchanged:
                 rec['last_same_restart'] = dict(sha=target_sha, at=ts, ts=now_ts)
             write_runtime_meta(rec)
@@ -19069,10 +19156,14 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
             if restart:
                 (restart_fn or schedule_server_restart)()
                 if cur_sha and not unchanged:
+                    if will_check:
+                        release_progress.mark('device', 'verifying')
                     health = bool(health_fn(target_sha, cur_sha, before)) if health_fn else False
                     if will_check and not health:
                         _record_runtime_result(dict(status='ok', kind='release', sha=target_sha, prev_sha=new_prev,
                                                     at=ts, ts=time.time(), summary='发布成功'))
+            if not health:
+                release_progress.mark('device', 'unverified', reason='已切换快照，服务运行版本待核对')
             return dict(mode='release', dry_run=False, sha=target_sha, prev_sha=new_prev,
                         released_at=ts, released_by=actor, check_passed=True,
                         check_skipped=bool(gate.get('check_skipped')), checks_ran=gate['ran'],
@@ -19081,7 +19172,8 @@ def release_runtime(conn, *, sha=None, rollback=False, same=False, dry_run=False
                         health_check=health, unchanged=unchanged,
                         restarting=bool(restart), reason=reason or '')
         finally:
-            fcntl.flock(lf, fcntl.LOCK_UN)
+            if not dry_run:
+                fcntl.flock(lf, fcntl.LOCK_UN)
 
 
 def _sha_matches_target(req_sha, live_sha, *, include_ancestors=False, repo=None):
@@ -19362,7 +19454,7 @@ def release_deferred_tick(conn, now=None):
     sha = dfr['sha']
     live = _live_runtime_sha()
     if (now - float(dfr.get('at') or 0) > RELEASE_DEFERRED_TTL
-            or (live and _sha_matches_target(sha, live)) or quarantined(sha, meta)):
+            or (live and _release_pending_matches(sha, live)) or quarantined(sha, meta)):
         if not _runtime_meta_update({RELEASE_DEFERRED_KEY: None}, block=False):
             return None
         log_event(conn, 'release-deferred-drop', level='info', sha=sha, retried=bool(dfr.get('retried')))
@@ -19399,6 +19491,59 @@ def release_deferred_safe(conn):
 
 
 def release_logged(conn, **kw):
+    """固定目标提交并把发布及后续回执关联到本次尝试。"""
+    requested_at = time.time()
+    if kw.get('same') or kw.get('rollback') or not is_git(CONTENT):
+        return _release_logged(conn, **kw)
+    ref = (kw.get('sha') or 'HEAD').strip()
+    rc, sha, _ = _git_output(CONTENT, 'rev-parse', '--verify', f'{ref}^{{commit}}')
+    if rc:
+        return _release_logged(conn, **kw)
+    scoped_reports = [r for r in release_request_reports(conn, sha, open_only=True)
+                      if _is_release_request_card(r)]
+    features = set()
+    for report in scoped_reports:
+        key = report.get('seq_key')
+        if key:
+            num = seq_num(key)
+            features.add(f'{report["film_id"]}/{f"#{num}" if num is not None else key}')
+    # 在未能核对基线时，保守保留网关「未验证」。
+    live = read_runtime_meta().get('sha') or ''
+    if live and live != sha:
+        rc, subjects, _ = _git_output(CONTENT, 'log', '--format=%s', f'{live}..{sha}')
+        if not rc:
+            features.update(f'mashu/#{n}' for n in re.findall(r'\[mashu#(\d+)\]', subjects))
+    rc, changes, _ = _git_output(CONTENT, 'diff', '--name-only', live, sha, '--', 'gateway', 'deploy') if live else (1, '', '')
+    gateway_required = (True if changes else None if live == sha else False) if rc == 0 else None
+    attempt = None if kw.get('dry_run') else release_progress.begin(HOME, CONTENT, sha, sorted(features), gateway_required)
+    token = release_progress.CURRENT.set((HOME, attempt) if attempt else None)
+    check_token = release_progress.REQUESTED_AT.set(requested_at)
+    start = time.monotonic()
+    try:
+        with contextlib.ExitStack() as locks:
+            if kw.get('check', True) and not kw.get('dry_run'):
+                release_progress.mark('lock', 'waiting')
+                locks.enter_context(heavy_tasks.slot(HOME, 'release', kw.get('entry') or 'cli'))
+                release_progress.mark('lock', 'completed')
+            res = _release_logged(conn, **dict(kw, sha=sha))
+        release_progress.mark('total', 'completed', seconds=time.monotonic() - start)
+        return res
+    except BaseException as exc:
+        code = getattr(exc, 'code', '')
+        status, reason = {
+            'release_deferred': ('deferred', '负载持续过高，等待重试'),
+            'origin_diverged': ('failed', '主线与远端分叉，需要合并后复查'),
+            'check_failed': ('failed', '发布门禁未通过，详见检查记录'),
+        }.get(code, ('cancelled', '发布已中断') if isinstance(exc, KeyboardInterrupt)
+              else ('failed', '发布中断，详见操作记录'))
+        release_progress.mark('total', status, reason=reason, seconds=time.monotonic() - start)
+        raise
+    finally:
+        release_progress.REQUESTED_AT.reset(check_token)
+        release_progress.CURRENT.reset(token)
+
+
+def _release_logged(conn, **kw):
     """release_runtime 的包装：发布失败（检查没过、快照切换失败等）走统一 record_release_failure（#97）记 release-fail/warn；
     有上线后自检时等自检出结论再发结果通知（#91/#96），无自检时直接通知并自动结案目标发布请求卡（#92）。"""
     try:
@@ -19435,7 +19580,11 @@ def release_logged(conn, **kw):
                                         at=now_iso(), ts=time.time(), code=exc.code, reason=why))
             if target:
                 log = f'（完整输出 {d["log_path"]}）' if d.get('log_path') else ''
-                notify_release(conn, target, False, f'发布 {target[:7]} 失败：{why}{log}；线上仍是 {online}。')
+                reports = [r for r in release_request_reports(conn, target, open_only=True)
+                           if _is_release_request_card(r)]
+                for report in reports or [None]:
+                    notify_release(conn, target, False, f'发布 {target[:7]} 失败：{why}{log}；线上仍是 {online}。',
+                                   report_row=report)
         raise
     if not res.get('dry_run'):
         if res.get('mode') == 'release' and not res.get('unchanged') and not res.get('health_check'):

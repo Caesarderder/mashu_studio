@@ -237,6 +237,19 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, data, code=200, *, compress=False):
         self.send_body(json.dumps(data, ensure_ascii=False).encode(), 'application/json; charset=utf-8', code, compress=compress)
 
+    def _send_state(self, conn, data, started, trace):
+        try:
+            body = json.dumps(data, ensure_ascii=False).encode()
+            trace.mark('json')
+            return self.send_body(body, 'application/json; charset=utf-8', compress=True)
+        finally:
+            trace.mark('transport')
+            seconds = time.monotonic() - started
+            if seconds > studio.SLOW_STATE_SECONDS:
+                with contextlib.suppress(Exception):
+                    studio.record_state_timing(conn, seconds, 'api-http',
+                                               features=len(data.get('films') or []), trace=trace)
+
     def host_ok(self):
         host = (self.headers.get('Host') or '').lower()
         return host in (f'127.0.0.1:{self.port}', f'localhost:{self.port}')
@@ -354,11 +367,13 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/api/state':
             # 调度器一拍或别的写操作占着全局锁时最多等 STATE_LOCK_WAIT 秒，等不到就先回上一份状态（标 snapshot），
             # 页面不会因为锁被长时间占用而整页空白；冷启动还没有快照时照常等锁；同时记锁等待时长与持有者（#97）
+            trace = studio._StateTrace()
             t_lock = time.monotonic()
             prev_holder = LOCK_STATE.get('holder')
             timeout = STATE_LOCK_WAIT if LAST_STATE else -1
             got = self.lock.acquire(timeout=timeout) if timeout >= 0 else self.lock.acquire()
             lock_wait = round(time.monotonic() - t_lock, 4)
+            trace.mark('lock')
             if not got:
                 holder_now = LOCK_STATE.get('holder') or prev_holder
                 d = dict(LAST_STATE['data'])
@@ -366,7 +381,8 @@ class Handler(BaseHTTPRequestHandler):
                                    snapshot_age=round(time.time() - LAST_STATE['at'], 1),
                                    lock_wait=lock_wait, lock_holder=holder_now,
                                    first_tick=dict(FIRST_TICK))
-                return self.send_json(d, compress=True)
+                trace.mark('snapshot')
+                return self._send_state(conn, d, t_lock, trace)
             LOCK_STATE['holder'] = 'GET /api/state'
             LOCK_STATE['acquired_at'] = time.time()
             try:
@@ -375,6 +391,7 @@ class Handler(BaseHTTPRequestHandler):
                 LOCK_STATE['holder'] = None
                 LOCK_STATE['acquired_at'] = None
                 self.lock.release()
+            trace.mark('state_data')
             for r in d.get('inbox') or []:
                 r['msg_type'] = studio.infer_msg_type(r)
                 r['msg_type_label'] = studio.MSG_TYPE_LABEL.get(r['msg_type'], r['msg_type'])
@@ -385,9 +402,10 @@ class Handler(BaseHTTPRequestHandler):
                                lock_holder=(prev_holder if lock_wait > 0.005 else None),
                                first_tick=dict(FIRST_TICK))
             add_behaviors(d, conn)
+            trace.mark('presentation')
             LAST_STATE.update(data=d, at=time.time())
             FIRST_STATE_READY.set()
-            return self.send_json(d, compress=True)
+            return self._send_state(conn, d, t_lock, trace)
         if url.path == '/api/messages':
             if 'ch' in q:
                 return self.send_json(channel_messages_page(conn, q['ch'][0], q.get('before', [''])[0], q.get('limit', [''])[0]),

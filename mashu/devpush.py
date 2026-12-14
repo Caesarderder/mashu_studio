@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -224,25 +225,47 @@ def main(argv=None):
         print(f'pre-push 钩子：{ {"installed": "已安装", "present": "已是最新", "chained": "已安装（原钩子改名为 pre-push.mashu-chained 链式调用）", "skip": "没装（不是 git 仓库）"}[hook] }')
         return 0
     sha = live_sha(studio.HOME)
+    import release_progress
+    meta = studio.read_runtime_meta()
+    push_attempt = meta.get('release_attempt') if meta.get('sha') == sha and args.remote == 'origin' and not args.dry_run else None
+    started = time.monotonic()
+
+    def receipt(status, reason=None):
+        release_progress.receipt(studio.HOME, sha, 'push', status, attempt=push_attempt, reason=reason,
+                                 seconds=None if status == 'running' else time.monotonic() - started)
+
+    receipt('running')
     try:
         token = studio.cfgfile.ensure_web_token(studio.HOME / 'studio.json')
     except Exception:
         token = ''
     served = served_sha(int(studio.cfg('port')), token, home=studio.HOME)
-    ok, why, rsha = check(repo, sha, served, remote=args.remote)
+    try:
+        ok, why, rsha = check(repo, sha, served, remote=args.remote)
+    except (OSError, subprocess.TimeoutExpired):
+        receipt('failed', '推送前检查出错或超时')
+        raise
     if not ok:
+        receipt('failed', '推送门禁未通过，核对线上版本与远端主线')
         _log('push-guard', level='warn', sha=sha[:12], served=served[:12], remote=f'{args.remote}/main', why=why[:300])
         print(f'拒绝推送：{why}', file=sys.stderr)
         return 1
     if rsha == sha or args.dry_run:
+        receipt('completed')
         print(why + ('（--dry-run，没推）' if args.dry_run and rsha != sha else ''))
         return 0
-    r = subprocess.run(['git', '-C', str(repo), 'push', args.remote, f'{sha}:refs/heads/main'], text=True)
+    try:
+        r = subprocess.run(['git', '-C', str(repo), 'push', args.remote, f'{sha}:refs/heads/main'], text=True)
+    except OSError:
+        receipt('failed', 'Git 推送无法执行')
+        raise
     if r.returncode != 0:
+        receipt('failed', 'Git 推送失败')
         _log('push-guard', level='warn', sha=sha[:12], remote=f'{args.remote}/main', why='git push 失败')
         print('git push 失败（见上面的输出）', file=sys.stderr)
         return r.returncode
     _log('push-main', sha=sha[:12], remote=f'{args.remote}/main', prev=rsha[:12])
+    receipt('completed')
     print(f'已推送：{why}')
     return 0
 

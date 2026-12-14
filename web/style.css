@@ -3160,6 +3160,10 @@ body[data-chat-display="landscape"] .head-row { padding: 2px 8px; gap: 4px 6px; 
 .rel-pop { position: fixed; z-index: 96; width: min(340px, calc(100vw - 16px)); padding: 12px 14px; background: var(--card); border: 1px solid var(--line-strong);
   border-radius: 12px; box-shadow: var(--shadow); font-size: 12.5px; color: var(--text); }
 .rel-pop .rp-hd { font-weight: 650; margin-bottom: 8px; }
+.rel-pop { max-height: min(75vh, 620px); overflow-y: auto; }
+.rel-pop .rp-attempt { margin-top: 10px; border-top: 1px solid var(--line); padding-top: 8px; }
+.rel-pop .rp-attempt summary { cursor: pointer; overflow-wrap: anywhere; font-weight: 600; }
+.rel-pop .rp-attempt dl { margin-top: 6px; }
 .rel-pop .rp-dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0; }
 .rel-pop dt { color: var(--muted); white-space: nowrap; }
 .rel-pop dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }

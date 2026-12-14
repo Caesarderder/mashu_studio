@@ -10,9 +10,13 @@ DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ "${1:-}" == test ]]; then
   shift
   cd "$DIR/.."
+  export PYTHONDONTWRITEBYTECODE=1
   if [[ $# -eq 0 ]]; then
     export MASHU_NO_BG_REFRESH=1
-    exec python3 "$DIR/../mashu/testlock.py" --suite tests
+    if [[ "${MASHU_TEST_SERIAL:-}" == 1 ]]; then
+      exec python3 -B "$DIR/../mashu/testlock.py" --suite tests --serial
+    fi
+    exec python3 -B "$DIR/../mashu/testlock.py" --suite tests
   fi
   exec python3 "$DIR/../mashu/testlock.py" -- python3 -m unittest "$@"
 fi
@@ -24,6 +28,10 @@ export MASHU_DEV=1
 export MASHU_HOME="${MASHU_HOME:-$ROOT/state}"
 export MASHU_CONTENT="${MASHU_CONTENT:-$ROOT}"
 export MASHU_MEMORY="${MASHU_MEMORY:-$ROOT/docs/memory}"
+if [[ "${1:-}" == heavy ]]; then
+  shift
+  exec python3 "$ROOT/mashu/heavy_tasks.py" "$@"
+fi
 # mashu-dev push [--dry-run]：只把线上版本推到 origin/main（#60 A），顺带装 pre-push 钩子；不要手写 git push origin main。
 if [[ "${1:-}" == push ]]; then
   shift
