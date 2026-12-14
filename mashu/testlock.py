@@ -338,7 +338,11 @@ def default_jobs():
 
 def _suite_env():
     env = {k: v for k, v in os.environ.items() if k not in check_result.SUITE_DROP}
-    return dict(env, MASHU_CHECK_LOCKED='1', MASHU_NO_BG_REFRESH='1', PYTHONDONTWRITEBYTECODE='1')
+    if env.get('PYTHONPYCACHEPREFIX'):
+        env.pop('PYTHONDONTWRITEBYTECODE', None)
+    else:
+        env['PYTHONDONTWRITEBYTECODE'] = '1'
+    return dict(env, MASHU_CHECK_LOCKED='1', MASHU_NO_BG_REFRESH='1')
 
 
 def suite(start='tests', jobs=None, say=_say, budget=SUITE_BUDGET, *, pass_fds=()):
@@ -465,10 +469,11 @@ def run_suite(start='tests', *, serial=False, strict=False):
         try:
             with tempfile.TemporaryDirectory(prefix='mashu-check-gemini.') as temp:
                 defaults = {'MASHU_AGY_HOOKS': f'{temp}/hooks.json',
-                            'MASHU_GEMINI_HOME': f'{temp}/antigravity-cli'}
-                added = [k for k in defaults if not os.environ.get(k)]
-                original = {k: os.environ.get(k) for k in added}
-                os.environ.update({k: defaults[k] for k in added})
+                            'MASHU_GEMINI_HOME': f'{temp}/antigravity-cli',
+                            'PYTHONPYCACHEPREFIX': f'{temp}/bytecode'}
+                original = {k: os.environ.get(k) for k in defaults
+                            if k == 'PYTHONPYCACHEPREFIX' or not os.environ.get(k)}
+                os.environ.update({k: defaults[k] for k in original})
                 try:
                     if serial:
                         env = _suite_env()

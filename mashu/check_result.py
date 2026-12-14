@@ -42,6 +42,21 @@ def write(path, value):
             Path(name).unlink(missing_ok=True)
 
 
+def _changed(repo, porcelain):
+    for entry in porcelain.split(b'\0'):
+        if not entry:
+            continue
+        # 全量子进程使用隔离的字节码缓存前缀，源目录里的 Python 缓存不参与检查。
+        if not entry.startswith(b'!! ') or not entry.endswith(b'__pycache__/'):
+            return True
+        cache = repo / os.fsdecode(entry[3:])
+        if cache.name != '__pycache__' or any(
+            child.suffix != '.pyc' or child.is_symlink() or not child.is_file() for child in cache.iterdir()
+        ):
+            return True
+    return False
+
+
 def identity(start, serial):
     """保守判定。忽略文件也可能参与测试，外部 Python 搜索路径视为环境未知。"""
     import importlib.metadata
@@ -61,7 +76,9 @@ def identity(start, serial):
             return None
         sha, tree = git('rev-parse', 'HEAD', 'HEAD^{tree}').decode().splitlines()
         scope = str(Path(start).resolve(strict=True).relative_to(repo))
-        if git('status', '--porcelain=v1', '--ignored=matching', '--untracked-files=all', '--ignore-submodules=none'):
+        state = git('status', '--porcelain=v1', '-z', '--ignored=matching', '--untracked-files=all',
+                    '--ignore-submodules=none')
+        if _changed(repo, state):
             return None
         if any(path[:1] in b'Sabcdefghijklmnopqrstuvwxyz' for path in git('ls-files', '-v', '-z').split(b'\0') if path):
             return None

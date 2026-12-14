@@ -24,8 +24,9 @@ class TestFullSuiteSharing(unittest.TestCase):
         cls.repo = cls.root / 'checkout'
         cls.repo.mkdir()
         (cls.repo / 'tests').mkdir()
+        (cls.repo / '.gitignore').write_text('__pycache__/\n')
         (cls.repo / 'tests' / 'test_stub.py').write_text('# fixture\n')
-        for args in (['init', '-q'], ['add', 'tests'],
+        for args in (['init', '-q'], ['add', '.gitignore', 'tests'],
                      ['-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'fixture']):
             subprocess.run(['git', '-C', str(cls.repo), *args], check=True, capture_output=True)
 
@@ -98,6 +99,11 @@ sys.exit(testlock.run_suite())
         self.assertNotEqual(parallel, 'None')
         self.assertNotEqual(parallel, fingerprint('serial'))
         self.assertNotEqual(parallel, fingerprint('parallel', TZ='UTC'))
+        cache = self.repo / 'tests' / '__pycache__'
+        cache.mkdir()
+        (cache / 'test_stub.cpython-313.pyc').touch()
+        self.addCleanup((cache / 'test_stub.cpython-313.pyc').unlink)
+        self.assertEqual(fingerprint('parallel'), parallel)
         dirty = self.repo / 'tests' / 'private_fixture.py'
         dirty.touch()
         try:

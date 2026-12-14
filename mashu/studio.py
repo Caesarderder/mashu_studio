@@ -17706,6 +17706,7 @@ def _run_probe_once(code_dir, ph, limit):
     env = {k: v for k, v in os.environ.items() if k not in _PROBE_ENV_DROP}
     env['MASHU_HOME'] = str(ph)
     env['MASHU_NO_BG_REFRESH'] = '1'
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
     cap = max(30, int(limit * 6))
     try:
         proc = subprocess.run([sys.executable, '-c', _STATUS_PROBE], cwd=str(code_dir), env=env,
