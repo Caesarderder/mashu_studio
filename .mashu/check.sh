@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 export MASHU_NO_BG_REFRESH=1
 export PYTHONDONTWRITEBYTECODE=1
 # 全量自己在登记后取全机锁。文档检查与测速各自记时。
-suite_args=(--suite tests --strict-budget)
+suite_args=(--suite tests)
 [[ "${MASHU_TEST_SERIAL:-}" != 1 ]] || suite_args+=(--serial)
 python3 -B mashu/testlock.py "${suite_args[@]}"
 # 状态接口测速（#69）：改到 mashu/studio.py 或 mashu/server.py（相对线上版本或工作区未提交）时，

@@ -110,6 +110,26 @@ class TestCheckSh(unittest.TestCase):
         self.assertIn('Ran 1 tests', r.stdout)
         self.assertGreaterEqual(elapsed, 0.35)
 
+    def test_slow_suite_warns_but_failure_still_blocks_release(self):
+        import json
+        import re
+        # 仅在隔离副本将提示线设为零，真实走发布脚本，无需等待三分钟。
+        runner = self.tmp / 'mashu' / 'testlock.py'
+        runner.write_text(re.sub(r'(?m)^SUITE_BUDGET = [0-9]+', 'SUITE_BUDGET = 0', runner.read_text()))
+        metrics = self.tmp / 'metrics.json'
+        for ok, expected in [(True, 'over_budget'), (False, 'failed')]:
+            with self.subTest(ok=ok):
+                metrics.unlink(missing_ok=True)
+                (self.tmp / 'tests' / 'test_case.py').write_text(
+                    f"import unittest\nclass T(unittest.TestCase):\n    def test_result(self): self.assertTrue({ok})\n")
+                result = subprocess.run(['bash', '.mashu/check.sh'], cwd=self.tmp,
+                                        env=self._env(MASHU_CHECK_METRICS_FILE=str(metrics)),
+                                        capture_output=True, text=True, timeout=30)
+                record = json.loads(metrics.read_text())
+                self.assertEqual(record['status'], expected)
+                self.assertGreater(record['suite_seconds'], 0)
+                self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+
     def test_default_jobs_formula(self):
         """未设 MASHU_TEST_JOBS 时默认并发为 min(4, 核数/2)。"""
         (self.tmp / 'tests' / 'test_one.py').write_text(

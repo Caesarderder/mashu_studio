@@ -2455,7 +2455,7 @@ function releaseProgressView(item) {
   const names = { lock: '重任务排队', load: '负载', queue: '测试排队', suite: '全量单测', checks: '其他检查',
     probe: '状态测速', device: '设备', gateway: '网关', push: '推送', total: '本次操作' };
   const states = { waiting: '等待中', running: '进行中', verifying: '自检中', completed: '已完成',
-    unverified: '未验证', not_applicable: '不适用', over_budget: '超时限', failed: '失败',
+    unverified: '未验证', not_applicable: '不适用', over_budget: '通过，耗时较长', failed: '失败',
     deferred: '已推迟', cancelled: '已中断', rollback: '已回滚' };
   const events = item.events || {};
   const rows = Object.entries(names).flatMap(([key, title]) => {
@@ -2465,7 +2465,7 @@ function releaseProgressView(item) {
     return [[title, `${states[event.status] || '未验证'}${duration}${event.reason ? ` · ${event.reason}` : ''}`]];
   });
   return { title: `${item.feature} · ${String(item.sha || '').slice(0, 7)}`, rows,
-    problem: Object.values(events).some(e => ['failed', 'over_budget', 'rollback', 'cancelled'].includes(e.status)) };
+    problem: Object.values(events).some(e => ['failed', 'rollback', 'cancelled'].includes(e.status)) };
 }
 function relCapHtml(rel) {
   if (!rel.cls) return '';

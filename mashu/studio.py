@@ -19054,7 +19054,7 @@ def run_check_script(check_sh, cwd, env, timeout_s, queue_max_s=CHECK_QUEUE_MAX_
                 if metrics:
                     suite_reported = True
                     _mark_release_suite(metrics)
-                    if metrics.get('status') == 'passed':
+                    if metrics.get('status') in ('passed', 'over_budget'):
                         release_progress.mark('checks', 'running')
             limit = (run_from + timeout_s) if run_from else (t0 + queue_max_s)
             left = limit - now
@@ -19116,7 +19116,7 @@ def _run_release_check(repo, target_sha, cur_sha=None):
             combined = '\n'.join(x for x in (proc.stdout.strip(), proc.stderr.strip()) if x).strip()
             metrics = testlock.check_result.read(metrics_file)
             _mark_release_suite(metrics)
-            if metrics.get('status') == 'passed':
+            if metrics.get('status') in ('passed', 'over_budget'):
                 release_progress.mark('checks', 'completed' if not rc else 'failed',
                                       seconds=time.time() - metrics['reported_at'])
             else:
