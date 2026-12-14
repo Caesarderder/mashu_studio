@@ -108,8 +108,8 @@ for (const k of {json.dumps(list(opened))}) OPEN_PJ.add(k);
     def test_pinned_section_and_moved_out_of_bots(self):
         base = self.render([])
         self.assertNotIn('data-pin-sec', base)                                    # 没有置顶：整段不画
-        self.assertIn('data-bpin="1" data-bdev="studio" data-bch2="relayp"', base)  # Bots 卡上有置顶按钮
-        self.assertIn('data-bpin="1" data-bdev="laptop" data-bch2="assistant"', base)  # 「主脑 · 设备」卡也能钉
+        self.assertIn('data-bmore="pin hide newtab" data-bdev="studio" data-bch2="relayp"', base)  # Bots 行的 ⋯ 里能置顶
+        self.assertIn('data-bmore="pin hide newtab" data-bdev="laptop" data-bch2="assistant"', base)  # 「主脑 · 设备」也能钉
         pins = [{'dev': 'laptop', 'ch': 'caesar'}, {'dev': 'home', 'ch': 'shop@qa'}, {'dev': 'studio', 'ch': 'relayp'},
                 {'dev': 'laptop', 'ch': 'assistant'}]
         html = self.render(pins)
@@ -120,8 +120,7 @@ for (const k of {json.dumps(list(opened))}) OPEN_PJ.add(k);
         sec = html[html.index('data-pin-sec'):html.index('Bots<b>')]
         self.assertEqual(sec.count('data-dkind="pin"'), 4)                        # 置顶段自成一套拖拽
         self.assertEqual(sec.count('draggable="true"'), 4)
-        self.assertNotIn('data-bhide', sec)                                       # 置顶卡只有「取消置顶」
-        self.assertEqual(sec.count('data-bpin="1"'), 4)
+        self.assertEqual(re.findall(r'data-bmore="([^"]+)"', sec), ['unpin newtab'] * 4)   # 置顶行的 ⋯ 只有取消置顶和新标签
         qa = sec[sec.index('data-bch="shop@qa"'):]
         self.assertIn('dev-tag">家中<', qa[:2000])                               # 名字后带设备名
         self.assertIn('class="bd">商城<', qa[:2000])                              # 多 bot 工作区带工作区名
@@ -179,7 +178,7 @@ for (const k of {json.dumps(list(opened))}) OPEN_PJ.add(k);
         self.assertIn('>旧项目<', sec)
         self.assertRegex(sec, r'pin-off.*?data-ch="proj1"')                       # 照样能点开（看离线说明）
         self.assertEqual(sec.count('class="pin-gone"'), 2)                       # bot 没了 / 设备没了：已失效，不自动删
-        self.assertIn('data-bpin="1" data-bdev="gonedev" data-bch2="x"', sec)    # 带「移除」
+        self.assertIn('data-bmore="remove" data-bdev="gonedev" data-bch2="x"', sec)    # ⋯ 里「从置顶移除」
         self.assertEqual(self.sections(html)[0], [('old', 'proj1')])
         self.assertNotIn('data-pin-sec', self.render(pins, filt='need'))         # 筛选时离线 / 失效的不列
         # 麻薯那台（studio）的主脑本来就在最上面，钉了也不重复画
@@ -188,7 +187,8 @@ for (const k of {json.dumps(list(opened))}) OPEN_PJ.add(k);
     def test_pin_hide_mutually_exclusive_and_saved_together(self):
         out = self.run_js([{'dev': 'laptop', 'ch': 'caesar'}], """
 const CALLS = []; api = async (p, b) => { CALLS.push(JSON.parse(JSON.stringify(b))); return {}; }; setTimeout = fn => { fn(); return 0; };
-document.querySelector = () => ({});            // 侧栏重画写到假元素上
+const fake = () => ({querySelector: () => null, classList: {toggle() {}}});
+document.querySelector = fake; document.querySelectorAll = () => [];   // 侧栏重画写到假元素上
 const snap = () => ({pinned: JSON.parse(JSON.stringify(PINNED)), hidden: JSON.parse(JSON.stringify(HIDDEN))});
 const r = [];
 togglePin('studio', 'idlep'); r.push(snap());                  // 钉一个被隐藏的：从隐藏里拿出来

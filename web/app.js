@@ -285,9 +285,9 @@ let gwHeadSent = '';
 function gwHeadNotify(force) {
   if (!GW_EMBED) return;
   const views = [...new Set([...layout.main, ...layout.right, ...layout.bottom])].filter((v) => VIEW_META[v])
-    .map((v) => ({ v, label: VIEW_META[v].label, on: v === layout.mainActive,
+    .map((v) => ({ v, label: VIEW_META[v].label, on: isViewVisible(v),
       n: v === 'chat' ? (state.inbox || []).length : v === 'selfiter' ? Number(state.self_iterate_pending || 0) : 0 }));
-  const head = { views, rel: releaseSummary(), tmux: `tmux attach -t ${state.tmux || 'mashu-studio'}`, split: !!(layout.right.length || layout.bottom.length) };
+  const head = { views, previewTabs: true, rel: releaseSummary(), tmux: `tmux attach -t ${state.tmux || 'mashu-studio'}`, split: !!(layout.right.length || layout.bottom.length) };
   const key = JSON.stringify(head);
   if (!force && key === gwHeadSent) return;
   gwHeadSent = key;
@@ -296,7 +296,12 @@ function gwHeadNotify(force) {
 function gwCmd(ev) {
   const m = ev && ev.data;
   if (!GW_EMBED || ev.origin !== GW_EMBED || ev.source !== window.parent || !m || m.type !== 'mashu:cmd') return;
-  if (m.cmd === 'view' && VIEW_META[m.v]) return setView(m.v);
+  if (m.cmd === 'view' && typeof m.v === 'string' && Object.hasOwn(VIEW_META, m.v)) return setView(m.v);
+  if (m.cmd === 'previewOpen' && Number.isSafeInteger(m.v) && m.v > 0) return openPreviewTab(m.v);
+  if (m.cmd === 'previewClose' && previewTab && previewTab.seq === m.v) return removePreviewTab();
+  if (m.cmd === 'previewExpand' && previewTab && previewTab.seq === m.v) return undockView('preview', true);
+  if (m.cmd === 'channel' && typeof m.v?.ch === 'string' && m.v.ch && m.v.ch.length <= 400 &&
+      (m.v.focus === null || m.v.focus === 'addbot')) return go(m.v.ch, m.v.focus);
   if (m.cmd === 'palette') return openPalette();
   if (m.cmd === 'layout') return openLayoutPop();
   if (m.cmd === 'restart') return restartServer({ same: true });
@@ -460,6 +465,8 @@ function mdLines(p, headingOffset = 0) {
     if (!spec) return m;
     const labelHtml = fmtLabel(label);
     const plain = toPlain(label);
+    const preview = spec.url.match(/^mashu-preview:([a-z0-9-]{1,32})\/([a-f0-9]{32})$/);
+    if (preview) return put(`<button type="button" class="md-preview" data-preview="${preview[2]}" data-device="${preview[1]}"><span>${esc(plain)}</span><b>▶ 打开试玩</b></button>`);
     const loc = parseLocalTarget(spec.url);
     if (loc) return put(fileChip(loc.path, plain, { labelHtml, hash: loc.hash, title: spec.title }));
     if (/^https?:\/\/\S+$/i.test(spec.url)) {
@@ -742,6 +749,7 @@ function markSeen() {
 const CORE_VIEWS = ['chat', 'notes', 'wall', 'accounts', 'selfiter'];
 const AUX_VIEWS = ['board', 'decisions', 'budget', 'library', 'schedules'];
 const VIEW_META = {
+  preview: { ic: 'play', label: '试玩' },
   chat: { ic: 'chat', label: '聊天' },
   notes: { ic: 'notes', label: '笔记' },
   wall: { ic: 'monitor', label: '会话监控' },
@@ -991,10 +999,75 @@ let layout = normalizeLayout(loadJSON('mashu.layout.v1', null));
 if (!load('mashu.layout.v1', '') && CORE_VIEWS.includes(view)) {
   layout = layoutActivate(layout, view);
 }
-function saveLayout() { save('mashu.layout.v1', layout); }
+function saveLayout() {
+  if (GW_EMBED && MOBILE_MQ.matches) return;
+  save('mashu.layout.v1', layout);
+  if (previewTab) {
+    const slot = slotOfView('preview');
+    save('mashu.preview.layout', { slot, index: layout[slot].indexOf('preview') });
+  }
+}
 function visibleViews() { return layoutVisibleViews(layout); }
 function isViewVisible(v) { return visibleViews().has(v); }
 function slotOfView(v) { return layoutSlotOf(layout, v); }
+
+// 只有主站接受聊天入口后才临时注册视图。设备只管理页签和空内容格，不接触播放器文档。
+let previewTab = null;
+function openPreviewTab(seq) {
+  if (document.body.dataset.chatDisplay) toggleChatDisplay(document.body.dataset.chatDisplay);
+  if (!previewTab) {
+    const pref = loadJSON('mashu.preview.layout', {});
+    const fallback = slotOfView('chat') === 'right' ? 'main' : 'right';
+    const slot = MOBILE_MQ.matches ? 'main' : ['main', 'right', 'bottom'].includes(pref.slot) ? pref.slot : fallback;
+    const node = document.createElement('section');
+    node.id = 'view-preview';
+    node.className = 'view';
+    $('#mainViews').append(node);
+    document.documentElement.classList.add('has-preview');
+    CORE_VIEWS.push('preview');
+    const index = pref.slot === slot && Number.isSafeInteger(pref.index) ? Math.max(0, pref.index) : layout[slot].length;
+    layout[slot].splice(index, 0, 'preview');
+    const resize = new ResizeObserver(syncPreviewTab);
+    resize.observe(node);
+    resize.observe($('#wsStage')); // 固定宽度的右栏在窗口变宽时只移动，不改变自身大小
+    const changes = new MutationObserver(syncPreviewTab);
+    changes.observe(document.body, { attributes: true, childList: true });
+    for (const el of [$('#modal'), $('#palette')]) changes.observe(el, { attributes: true, attributeFilter: ['hidden'] });
+    previewTab = { node, resize, changes, previous: { ...layout } };
+  }
+  previewTab.seq = seq;
+  previewTab.last = '';
+  setView('preview');
+}
+function removePreviewTab() {
+  if (!previewTab) return;
+  previewTab.resize.disconnect();
+  previewTab.changes.disconnect();
+  previewTab.node.remove();
+  const slot = slotOfView('preview'), key = slot + 'Active';
+  const previous = previewTab.previous[key];
+  if (layout[key] === 'preview' && layout[slot].includes(previous)) {
+    layout[key] = previous;
+    if (slot !== 'main') layout[slot + 'Collapsed'] = previewTab.previous[slot + 'Collapsed'];
+  }
+  previewTab = null;
+  document.documentElement.classList.remove('has-preview');
+  CORE_VIEWS.splice(CORE_VIEWS.indexOf('preview'), 1);
+  applyLayout();
+}
+function syncPreviewTab() {
+  if (!previewTab) return;
+  const { node, seq } = previewTab;
+  const r = node.getBoundingClientRect();
+  const visible = isViewVisible('preview') && !document.body.dataset.chatDisplay;
+  if (visible && (!r.width || !r.height)) return; // 宽窄切换或展开时等到新容器有尺寸
+  const blocked = !!$('#layoutPop, #modal:not([hidden]), #palette:not([hidden]), body.is-tab-dragging');
+  const box = visible ? [r.x, r.y, r.width, r.height].map(Math.round) : null;
+  const key = JSON.stringify([box, blocked]);
+  if (key === previewTab.last) return;
+  previewTab.last = key;
+  window.parent.postMessage({ type: 'mashu:previewPane', seq, box, blocked }, GW_EMBED);
+}
 
 function pulsePane(slot) {
   const el = slot === 'right' ? $('#dockRight') : (slot === 'bottom' ? $('#dockBottom') : $('#mainViews'));
@@ -1039,7 +1112,14 @@ function clampLayoutForViewport() {
 
 let prevVisibleSet = new Set();
 function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}) {
+  // 窄屏 CSS 隐藏两处停靠栏。暂时按槽位顺序并入主区，不覆盖桌面偏好。
+  if (GW_EMBED && MOBILE_MQ.matches) {
+    layout.main.push(...layout.right, ...layout.bottom);
+    layout.right = [];
+    layout.bottom = [];
+  }
   layout = normalizeLayout(layout);
+  if (previewTab && layout.mainActive !== 'preview') previewTab.previous.mainActive = layout.mainActive;
   saveLayout();
   const prevVis = prevVisibleSet;
   const nextVis = layoutVisibleViews(layout);
@@ -1100,6 +1180,7 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
   if (pulseSlot) pulsePane(pulseSlot);
 
   renderTabs();
+  if (previewTab) $('#tabsBar .active')?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   if (typeof applyProjMode === 'function' && $('#wfDash')) applyProjMode();
 
   // 视图生命周期：进入可见时加载，离开可见时清理
@@ -1119,6 +1200,7 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
     if (typeof syncToBottom === 'function') requestAnimationFrame(syncToBottom);
   }
   if ($('#layoutPop')) $('#layoutPop').innerHTML = layoutPopHtml();
+  syncPreviewTab();
 }
 
 function openAddBotWhenReady(fid, tries = 0) {           // 网关侧栏「+ 添加 bot」深链进来：数据到了就弹添加框
@@ -1175,6 +1257,7 @@ function nextPending(afterId) {
 }
 function setView(v, noHash) {
   if (v === 'mail') v = 'chat';
+  if (previewTab) closeLayoutPop();
   uiTrack('view', v);
   const slot = slotOfView(v);
   layout = layoutActivate(layout, v);
@@ -6911,6 +6994,13 @@ document.addEventListener('error', (ev) => {
 
 document.addEventListener('click', async (ev) => {
   if (ev.target.closest('summary')) return;
+  const preview = ev.target.closest('[data-preview]');
+  if (preview) {
+    if (!GW_EMBED) return toast('请登录网关，从统一界面的设备对话里打开试玩');
+    if (document.body.dataset.chatDisplay) await toggleChatDisplay(document.body.dataset.chatDisplay);
+    window.parent.postMessage({type:'mashu:preview', id:preview.dataset.preview, device:preview.dataset.device}, GW_EMBED);
+    return;
+  }
   const lo = ev.target.closest('[data-lib-owner]');
   if (lo) {
     const box = lo.parentElement;
@@ -7274,7 +7364,9 @@ function toggleDock(slot = 'right') {
 function dockViewTo(v, slot, insertIdx = null) {
   const prevSlot = slotOfView(v);
   const wasEmpty = slot !== 'main' && layout[slot].length === 0;
+  const returnTo = v === 'preview' && layout.mainActive === v && previewTab?.previous.mainActive;
   layout = layoutDock(layout, v, slot, insertIdx);
+  if (slot !== 'main' && layout.main.includes(returnTo)) layout.mainActive = returnTo;
   applyLayout({
     enterSlot: wasEmpty && slot !== 'main' ? slot : null,
     pulseSlot: prevSlot !== slot ? slot : null,
@@ -7628,6 +7720,7 @@ let suppressTabClick = false;
     }
     if (!v) return;
     d = { view: v, fromSlot, sourceEl, x0: ev.clientX, y0: ev.clientY, active: false, hit: null };
+    if (previewTab) sourceEl.setPointerCapture(ev.pointerId);
   });
 
   document.addEventListener('pointermove', (ev) => {
@@ -7694,6 +7787,7 @@ function layoutPopHtml() {
 function closeLayoutPop() { $('#layoutPop')?.remove(); }
 function openLayoutPop() {
   if ($('#layoutPop')) return closeLayoutPop();
+  if (GW_EMBED && MOBILE_MQ.matches) return toast('窄屏使用主区页签，加宽窗口后可分屏');
   const pop = document.createElement('div');
   pop.id = 'layoutPop';
   pop.className = 'layout-pop';
@@ -7801,6 +7895,7 @@ document.addEventListener('click', (ev) => {
   const lpd = ev.target.closest('[data-lp-dock]');
   if (lpd) {
     ev.stopPropagation();
+    if (previewTab) closeLayoutPop();
     const v = lpd.dataset.lpDock, sl = lpd.dataset.lpSlot;
     if (slotOfView(v) === sl) undockView(v, false);
     else dockViewTo(v, sl);
@@ -7946,6 +8041,13 @@ $('#tabsBar')?.addEventListener('scroll', () => moveTabInd());
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeDrawer(); });
 if (MOBILE_MQ.addEventListener) MOBILE_MQ.addEventListener('change', (e) => {
   if (!e.matches) closeDrawer();
+  if (GW_EMBED) {
+    const active = isViewVisible('preview') ? 'preview' : layout.mainActive;
+    if (!e.matches) layout = normalizeLayout(loadJSON('mashu.layout.v1', null));
+    layout = layoutActivate(layout, active);
+    if (e.matches) layout.mainActive = active;
+    applyLayout();
+  }
   renderSide();
 });
 (() => {
@@ -8303,7 +8405,12 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refresh(false);
 });
 const initial = readHash();
-if (initial) { current = initial.channel; focusEl = initial.focus; layout = layoutActivate(layout, initial.view); }
+if (initial) {
+  current = initial.channel;
+  focusEl = initial.focus;
+  layout = layoutActivate(layout, initial.view);
+  if (GW_EMBED && MOBILE_MQ.matches && CORE_VIEWS.includes(initial.view)) layout.mainActive = initial.view;
+}
 if (focusEl === 'addbot') { focusEl = null; setTimeout(() => openAddBotWhenReady(current), 300); }
 let chatCache;
 try { chatCache = JSON.parse(sessionStorage.getItem(CHAT_CACHE_KEY)); } catch { /* 隐私模式或缓存损坏 */ }

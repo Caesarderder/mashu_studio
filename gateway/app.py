@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse, urlsplit
 from . import mux, portal, security as sec
 from .httpd import HTTPError, Response, UPGRADED, html_response, json_response, redirect
 from .store import Store, StoreError
+from .preview import Previews
 from .tunnel import Hub, Tunnel, TunnelError
 from .wsproto import WSClosed, WSConn, accept_key
 
@@ -313,6 +314,7 @@ class Gateway:
         self._mail_task = None
         self.mail_rate = MAIL_RATE
         self._mail_rate = {}
+        self.previews = Previews(self)
         self._routes = self._build_routes()
 
     # ---------- 基础 ----------
@@ -399,6 +401,7 @@ class Gateway:
         if now - self._gc_at > 300:
             self._gc_at = now
             self.store.gc()
+            self.previews.gc()
 
     async def handle(self, req):
         self.gc()
@@ -475,6 +478,10 @@ class Gateway:
         route('GET', r'/api/my/sidebar-order', self.api_sidebar_order)               # #63：侧栏 Bots 的设备顺序 / 组内 bot 顺序；#65：被隐藏的 bot；#70：置顶的 bot（按账号存，POST 按字段合并）
         route('POST', r'/api/my/sidebar-order', self.api_sidebar_order_set)
         route('POST', r'/api/devices/([a-z0-9-]+)/open', self.api_device_open)
+        route('POST', r'/api/devices/([a-z0-9-]+)/preview', self.previews.open)
+        route('POST', r'/__preview/start', self.previews.start)
+        route('GET', r'/__preview/sandbox', self.previews.sandbox)
+        route('POST', r'/__preview/read', self.previews.read)
         route('GET', r'/api/admin/users', self.api_users)
         route('POST', r'/api/admin/users', self.api_user_create)
         route('POST', r'/api/admin/users/(\d+)', self.api_user_update)

@@ -33,6 +33,10 @@ button { font: inherit; color: inherit; cursor: pointer; }
 input, textarea, select { font: inherit; color: var(--text); }
 ::placeholder { color: var(--faint); }
 a { color: var(--accent); }
+.md-preview { display:inline-flex; max-width:100%; align-items:center; gap:12px; padding:8px 10px; border:1px solid var(--line-strong); border-radius:10px; background:var(--card); box-shadow:var(--shadow); }
+.md-preview span { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.md-preview b { flex:none; padding:6px 10px; border-radius:7px; font-size:13px; background:var(--accent); color:white; }
+.md-preview:hover b, .md-preview:focus-visible b { background:var(--accent-hover); }
 code { font-family: var(--mono); font-size: 12.5px; background: var(--card-2); padding: 1px 5px; border-radius: 5px; color: #5e4a3a; }
 pre { background: var(--card-2); border: 1px solid var(--line); padding: 10px 12px; border-radius: 8px; overflow: auto; }
 pre code { background: none; padding: 0; }
@@ -3164,6 +3168,12 @@ body[data-chat-display="landscape"] .head-row { padding: 2px 8px; gap: 4px 6px; 
 .rel-pop .restart-btn { font-size: 12.5px; color: var(--text); }
 
 html.embedded #tabs { display: none !important; }
+/* 试玩期间保留原生拖放目标和布局入口，设备的账号、发布等操作仍由网关承接。 */
+html.embedded.has-preview #tabs { display: flex !important; padding: 4px 8px; }
+html.embedded.has-preview #tabsRight { display: flex !important; }
+html.embedded.has-preview #tabsRight > :not([data-layout-menu]) { display: none !important; }
+html.embedded.has-preview .ws-dock.dock-enter { animation: none; }
+html.embedded.has-preview #view-preview { animation: none; }
 html.embedded .layout-pop { top: 44px; }
 html.embedded body[data-chat-display="landscape"] .chat-display-actions [data-chat-display="landscape"] { display: inline-flex; }
 

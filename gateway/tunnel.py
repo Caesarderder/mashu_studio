@@ -57,6 +57,16 @@ class Tunnel:
                     continue
                 q = self.streams.get(sid)
                 if q is not None:
+                    if q.full():
+                        # 慢浏览器不能挤满整条设备隧道。只丢弃超限的试玩流。
+                        while not q.empty():
+                            q.get_nowait()
+                        q.put_nowait((mux.CANCEL, b'preview backlog'))
+                        await self._cancel(sid)
+                        continue
+                    if kind == mux.CANCEL and q.maxsize:
+                        while not q.empty():
+                            q.get_nowait()
                     q.put_nowait((kind, payload))
         except WSClosed:
             pass
@@ -64,6 +74,9 @@ class Tunnel:
             pinger.cancel()
             await self.ws.close()
             for q in list(self.streams.values()):
+                if q.maxsize:
+                    while not q.empty():
+                        q.get_nowait()
                 q.put_nowait((mux.CANCEL, b'tunnel closed'))
             self.closed.set()
 
@@ -116,16 +129,27 @@ class Tunnel:
 
     async def request(self, method, target, headers, body, header_timeout=120):
         """发出一个请求，返回 (status, headers, 响应体异步迭代器)。"""
+        meta = {'method': method, 'path': target, 'headers': headers}
+        return await self._exchange(mux.REQ, meta, body, header_timeout)
+
+    async def preview(self, pid, revision='', method='lookup', path='/', headers=()):
+        if not getattr(self, 'verified', False) or 'preview1' not in self.caps():
+            raise TunnelError('设备未启用试玩')
+        meta = dict(id=pid, revision=revision, method=method, path=path, headers=headers)
+        return await self._exchange(mux.PREVIEW, meta, b'', 15)
+
+    async def _exchange(self, frame, request, body, header_timeout):
         if self.closed.is_set():
             raise TunnelError('设备离线')
         sid = self._sid()
-        q = asyncio.Queue()
+        q = asyncio.Queue(maxsize=128 if frame == mux.PREVIEW else 0)
         self.streams[sid] = q
         try:
-            await self.ws.send(mux.pack(sid, mux.REQ, {'method': method, 'path': target, 'headers': headers}))
-            for c in mux.chunks(body):
-                await self.ws.send(mux.pack(sid, mux.REQ_BODY, c))
-            await self.ws.send(mux.pack(sid, mux.REQ_END))
+            await self.ws.send(mux.pack(sid, frame, request))
+            if frame == mux.REQ:
+                for c in mux.chunks(body):
+                    await self.ws.send(mux.pack(sid, mux.REQ_BODY, c))
+                await self.ws.send(mux.pack(sid, mux.REQ_END))
             try:
                 kind, payload = await asyncio.wait_for(q.get(), header_timeout)
             except asyncio.TimeoutError:
@@ -135,6 +159,12 @@ class Tunnel:
                 self.streams.pop(sid, None)
                 raise TunnelError((payload or b'').decode('utf-8', 'replace') or '设备取消了请求')
             meta = json.loads(payload)
+            if frame == mux.PREVIEW and request['method'] == 'lookup':
+                self.streams.pop(sid, None)
+                return meta.get('info')
+        except asyncio.CancelledError:
+            await self._cancel(sid)
+            raise
         except WSClosed:
             self.streams.pop(sid, None)
             raise TunnelError('设备连接断开')

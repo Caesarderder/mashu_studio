@@ -152,4 +152,38 @@
 | 2026-12-02 | 预算 | 取消单会话 token 预算（用户 12-02 定）：`budget_guard` 只看功能合计 80%/超额；`_pretool` 不再因会话预算拦工具调用；`pitch`/`set_feature_budget`/`normalize_budget` 不再有 session 字段；`--session-budget` 保留忽略（f6ff0ae） |
 | 2026-11-27 | 子脑 | `hook_camera(conn, fmt)`：prompt / stop / session / notify 这几个 hook 改用它，嵌套子会话（平台和 camprov 不一致，或进程链上有两层以上 agent CLI）不认机位；pretool 安全拦截仍用 `env_camera`（2f15519） |
 
+## 2026-12-13 归档（#36–#72、mashuHome #12–#14，均已完成/上线）
 
+| 功能 | 隔离 | 负责的范围 | 方案 |
+| --- | --- | --- | --- |
+| #55 自迭代闭环（已开工） | worktree | `mashu/selfiter.py` 全归它；`mashu/prompts/self-iterate.md`；`mashu/studio.py` 只改自迭代 CLI 转发、周卡定时、多题卡创建调用；`web/app.js`、`web/style.css` 只改自迭代页；`mashu/selfiter_sources.py` 只建占位；`tests/regressions/**` | `.mashu/plans/selfiter-closed-loop.md` |
+| #56 自迭代覆盖面（已开工） | worktree | `mashu/selfiter_sources.py` 的实现；`web/app.js` 只加埋点模块；`mashu/server.py` 的 `/api/ui-events`；`mashu/studio.py` 只改新表迁移、`brain_review_prompt`、`self-iterate propose` 参数；`gateway/portal.py` 埋点、`gateway/app.py` 只新增统计函数；**不改 `mashu/selfiter.py`** | `.mashu/plans/selfiter-coverage.md` |
+| #36、#37 补合回（12-02/12-03 做完却一直没合进 main） | 各自 worktree | 只把原提交（#36 e6a2b16、e9d17a7；#37 6b5c539）合上最新 main 并解冲突，不加新功能。冲突时 #38、#51、#54 已在 main 上的开工卡、`answer_report`、卡片渲染以 main 为准 | 原方案 |
+| #58 工作区 bot（已开工） | worktree | `mashu/studio.py` 里 `role="producer"` 的调用点（先交清单给子脑看过再改）、新表迁移、地址解析里的 `bot:` 和 `dev:…/<bot>`、`cmd_bot`；`mashu/server.py` bot 接口；`mashu/prompts/producer.md` bot 身份段；`mashu/brain_memory.py`；`web/app.js`、`web/style.css` 侧栏 bot 层级和添加框；`gateway/app.py` 只改 `summarize_state`；`gateway/portal.py` `APP_*` | `.mashu/plans/workspace-bots.md` |
+| #60 调度器四道闸（已开工） | worktree | `bin/mashu-dev` push 子命令与 pre-push hook；`mashu/studio.py` 只改挂久提醒分流、`crew_linger_guard` 等自动收工路径、`land_feature_worktree` 调用点读冻结开关、`cmd_worktree` 加 freeze、`self-iterate link` 的 --commit/--guard 跨项目；`mashu/testlock.py` 只加「谁在排队」查询；新测试文件 `tests/test_harness_guards_1212.py` | `.mashu/plans/harness-guards-1212.md` |
+| #63 网关侧栏按设备分组（已开工） | worktree | `gateway/portal.py` Bots 段渲染、拖拽、点击；`gateway/app.py` 只新增按账号存侧栏顺序的接口；`web/app.js` 只改 bot 点击展开逻辑 | `.mashu/plans/gateway-bots-by-device.md` |
+| #64 worker 转交（已开工） | worktree | `mashu/studio.py` 新增转交函数、CLI、流转记录迁移（复用 `seq_bot`/`producer_route`，不改其行为）；`mashu/server.py` 转交接口；`web/app.js`、`web/style.css` 只改 worker 对话头部和 worker 卡；`tests/test_worker_transfer.py` | `.mashu/plans/worker-transfer.md` |
+| #65 网关 bot 显示与隐藏（已开工） | 主目录 | `gateway/portal.py` Bots 段隐藏按钮与「已隐藏」栏；`gateway/app.py`、`gateway/store.py` 侧栏偏好接口（排序与隐藏互不覆盖）；`tests/test_gateway_sidebar*.py`；`commands.md` 只追加自己的接口行 | `.mashu/plans/gateway-bot-hide.md` |
+| #66 头部精简 + 模型常驻条 + 网关占比与额度（已开工） | worktree | `web/app.js`、`web/style.css` 对话头部与模型常驻条；`gateway/portal.py` 侧栏上下文占比与左下角额度；`gateway/app.py` 只改 `summarize_state` 白名单；`mashu/studio.py` 只在 `status_data` 加只读摘要 | `.mashu/plans/header-model-bar-gateway-usage.md` |
+| #67 预设适用场景 + 子脑按任务选预设（已上线 46e5109） | worktree | `mashu/config_file.py` `normalize_preset`；`mashu/studio.py` 只改 `preset_action`、`cmd_preset`、`new-feature` 参数与输出、开工卡数据、子脑上下文注入；`web/app.js`、`web/style.css` 只改模型池预设编辑与开工卡预设行；`mashu/prompts/producer.md`；`tests/test_preset_usage.py` | `.mashu/plans/preset-usage-guide.md` |
+| mashuHome #12 重启按钮拦截（自迭代 #192+#200，已开工） | worktree | `mashu/studio.py`：新增 `pending_release_info`、`notify_release_requesters`；`release_runtime` 的 same 分支（web 入口）加拦截；发布成功收尾处加一行通知调用（不碰 #53 的重试段）；`/api/state` 的 runtime 字段；`mashu/server.py` `/api/restart-server` 409 分支；`web/app.js`、`web/style.css` 只改 `restartServer` 与侧栏重启按钮提示；`tests/test_restart_pending_guard.py`。不得违反 `.mashu/invariants.json` web-restart-same | `.mashu/plans/restart-pending-guard.md` |
+| mashuHome #13 caesar-docs 漂移修复（自迭代 #194，已开工） | 主目录 | `mashu/skill_sync.py` 新增 `fix()`；`mashu/studio.py` 只改 `cmd_skills` 与 argparse 的 `docs-sync`/`skills sync --fix`；`mashu/selfiter.py` 只改漂移节与 5 天通知；`docs/references/commands.md`；`tests/test_docs_sync_fix.py` | `.mashu/plans/docs-drift-fix.md` |
+| mashuHome #14 执行者进度心跳（自迭代 #197，已开工） | 主目录 | `mashu/studio.py`：新增 `crew_heartbeat_tick`，`_tick` 调用列表只加一行，默认配置加 `crew_heartbeat_minutes`；`mashu/prompts/crew.md` 一句；`tests/test_crew_progress_heartbeat.py`。不改 `idle_nudge_tick`、`progress_reply` | `.mashu/plans/crew-progress-heartbeat.md` |
+| #68 发布前检查 origin 分叉（已上线 db17c06） | worktree | `mashu/studio.py` 只改 `release_runtime` 门禁段、`_tick` 加一行调用与新分叉检查函数；`mashu/devpush.py` 只抽共用不改行为；`tests/test_release_origin_divergence.py`；`docs/references/commands.md` | `.mashu/plans/release-origin-divergence.md` |
+| #69 开工卡预设被换 bug（已上线 9b332fd） | worktree | `web/app.js` 只改开工卡执行配置的渲染、读取和批准（`kickExecHtml`/`presetSelectOpts`/`kickExecOf`/`answer`/批量开工）；`mashu/studio.py` 只改 `check_exec` 与开工卡 `meta.exec` 生成；`tests/test_kickoff_preset_keep.py` | `.mashu/plans/kickoff-preset-swap-bug.md` |
+| #70 网关 bot 置顶（已上线 b0e92ba，网关已部署） | worktree | `gateway/portal.py` 侧栏置顶段、Bots 段剔除已置顶、置顶按钮；`gateway/app.py` 只改 `api_sidebar_order(_set)` 加 `pinned`；`tests/test_gateway_sidebar_pin.py`；`commands.md` 只改 sidebar-order 那行 | `.mashu/plans/gateway-bot-pin.md` |
+| #71 网关头部减重（已上线 49e8049，网关已部署） | worktree | `gateway/portal.py` 顶栏、头像菜单、嵌入通信；`web/app.js`、`web/style.css` 嵌入模式隐藏设备顶栏、发布状态胶囊、对话头模型胶囊与按钮收纳；`tests/test_header_slim.py`；不碰侧栏与左下额度 | `.mashu/plans/gateway-header-slim.md` |
+| #72 网关左下角轮换条（已上线 28c0ecb，网关已部署） | worktree | `gateway/portal.py` 只改左下 foot 区；`gateway/app.py` 只改 `summarize_state` 白名单；`mashu/studio.py` 只在 `status_data` 加 `running_by_cli`；`mashu/platforms.py` 只改 `codex_rate_limits`；`tests/test_gateway_foot_rotator.py` | `.mashu/plans/gateway-foot-rotator.md` |
+
+**当时的交叉点**
+- #71 ↔ #72：`gateway/portal.py` 里 #71 只改顶栏与嵌入通信，#72 只改左下 foot 区；后合回的先 `git merge main`。
+- #65 ↔ #64：#65 只改 `gateway/`，#64 不碰 `gateway/`；`docs/references/commands.md` 各追加自己的行。
+- #63 ↔ #64：`web/app.js` 各改各的函数（#63 bot 展开，#64 worker 头部/卡片）；网关侧栏只归 #63，#64 不改 `gateway/`。
+- #58 ↔ #56：`gateway/portal.py` 里 #56 只加埋点，#58 改 Bots 段渲染；`web/app.js` 里 #56 只加埋点模块，#58 改侧栏。#58 ↔ #57：`studio.py` 启动排队循环里 #57 只改发重叠消息那几行，#58 改按 bot 拉起会话。#58 ↔ #55：互不相干（selfiter.py 归 #55）。地址解析 `resolve_address` 已在 main 上（#50），#58 只加分支。
+- #55 ↔ #56：接口是 `mashu/selfiter_sources.sections(conn, since, since_iso)`。#55 先建返回空列表的占位并在 `collect_material` 调用；#56 写实现，合回时以 #56 的函数体为准。`self-iterate propose` 的参数解析由 #56 加，条目 `scope` 字段由 #55 加，改前互相 `mashu send`。
+
+## 网关侧栏优化（已上线）
+
+| 功能 | 隔离 | 负责的范围 | 方案 |
+| --- | --- | --- | --- |
+| #73 网关侧栏 UI/UX 优化（已完成） | worktree | `gateway/portal.py` 只改侧栏（筛选、麻薯卡、置顶/Bots/工作区行、⋯ 菜单、键盘）；不碰顶栏（#71）与左下轮换条（#72）；`tests/test_gateway_sidebar_polish.py` | `.mashu/plans/gateway-sidebar-polish.md` |

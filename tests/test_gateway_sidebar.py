@@ -281,13 +281,13 @@ console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n])
         self.assertEqual(re.findall(r'data-gdev="([^"]+)"', html), ['studio', 'laptop', 'home', 'old'])
         # 组标题带设备名和 bot 数；bot 卡副标题不再重复设备名；worker 卡挂在 bot 下面（两行卡，与 #47 一致）
         self.assertRegex(html, r'<span class="gh-t">工作室</span><b>3</b>')
-        self.assertIn('<span class="bd"></span><span class="tag" title="来自 bob">分享来的 · 只读</span>', html)
+        self.assertIn('<div class="bh-sub"><span class="tag" title="来自 bob">分享来的 · 只读</span>', html)   # 单 bot 工作区：第二行不重复写工作区名
         self.assertIn('<span class="bt">凯撒文档</span>', html)
         card = html[html.index('data-ch="mashu"'):html.index('data-ch="relayp"')]
         for t in ('多问题选项卡', '侧栏重做', 'class="t-line"', 'class="st-detail', '已完成（1）', '3 worker · 1 在跑'):
             self.assertIn(t, card)
         idle = html[html.index('data-ch="idlep"'):]
-        self.assertIn('没有 worker', idle[:1500])
+        self.assertNotIn('bh-sub', idle[:idle.index('</div></div>')])        # #73：没 worker、没占比的 bot 只有一行
         # 其他设备的主脑归到 Bots 段末尾（标「主脑 · 设备名」），离线设备排在最后
         self.assertLess(html.index('data-ch="idlep"'), html.index('主脑 · 笔记本'))          # 主脑排在自己那组的组尾
         self.assertLess(html.index('主脑 · 笔记本'), html.index('data-ch="game"'))
@@ -297,8 +297,8 @@ console.log(JSON.stringify({{counts: Object.fromEntries(counts().map(([k, _, n])
         self.assertIn('工作区<b>5</b>', html)
         self.assertNotIn('class="ws-row"', html)
         # 设备筛选：全部 + 每台设备，离线的变灰
-        self.assertIn('全部设备', out['dev'])
-        self.assertRegex(out['dev'], r'class="fcap dcap\s+off" data-dfilter="old"')
+        self.assertIn('<option value="" selected>', out['dev'])           # #73：设备筛选是下拉，默认「全部设备」
+        self.assertRegex(out['dev'], r'<option value="old"[^>]*>○ ')          # 离线设备是空心点
         self.assertNotIn('<script', html)
 
     def test_group_order_user_order_and_collapse(self):
@@ -396,7 +396,7 @@ console.log(JSON.stringify(listHtml()));""")
         self.assertEqual(out['counts'], {'all': 2, 'need': 1, 'busy': 0, 'idle': 1, 'done': 0})
         self.assertIn('mashu-top', out['html'])                          # 麻薯置顶不受设备筛选影响
         self.assertIn('工作区<b>1</b>', out['html'])
-        self.assertRegex(out['dev'], r'class="fcap dcap on\s*" data-dfilter="laptop"')
+        self.assertRegex(out['dev'], r'<option value="laptop" selected')
         out = self.render(devf='old', ws_open=True)
         self.assertEqual(self.bots(out['html']), [])
         self.assertIn('离线 · 最后在线', out['html'])
@@ -485,9 +485,10 @@ console.log(JSON.stringify(r));""")
         self.assertEqual(out, [[None, None, 'studio'], ['home', 'laptop', 'home']])
 
     def test_page_skeleton(self):
-        for el in ('id="q"', 'id="dsel"', 'id="fsel"', 'id="devboard"', 'id="board"', 'id="list"'):
+        for el in ('id="q"', 'id="dsel"', 'id="board"', 'id="list"', 'id="botmenu"'):
             self.assertIn(el, portal.APP_PAGE)
-        self.assertIn('搜索 bot、工作区、设备、worker 或 #编号', portal.APP_PAGE)
+        for el in ('id="fsel"', 'id="devboard"'):                             # #73：筛选区只剩一行搜索 + 设备下拉、一行状态
+            self.assertNotIn(el, portal.APP_PAGE)
 
 
 class NavMessageTest(unittest.TestCase):
@@ -602,7 +603,7 @@ class EmbedFlowE2ETest(unittest.TestCase):
     def test_app_page_and_enter_page(self):
         st, _, data, _ = self.env.client().req(BASE, 'GET', '/app')
         html = data.decode()
-        for el in ('id="q"', 'id="board"', 'id="fsel"', 'id="list"', 'id="stage"'):
+        for el in ('id="q"', 'id="board"', 'id="dsel"', 'id="list"', 'id="stage"'):
             self.assertIn(el, html)
         st, js, _, _ = self.admin.req(BASE, 'POST', '/api/devices/studio/open', {})
         path = js['url'].split(f'studio.{BASE}', 1)[1]

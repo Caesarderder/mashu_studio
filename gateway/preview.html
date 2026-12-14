@@ -1,0 +1,155 @@
+<!doctype html><html lang="zh"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>麻薯 · 本机试玩</title>
+<style>
+html,body,iframe{margin:0;width:100%;height:100%;border:0}
+body{display:grid;place-items:center;background:#f6f5f2;color:#58524a;font:15px system-ui;overflow:hidden}
+</style>
+<body><div role="status">正在连接本机试玩…</div>
+<script>
+'use strict';
+// 可信外壳只处理编号、路径和字节。所有上游字符串（包括 HTML、CSS）在沙箱里解析。
+(() => {
+  const session = '__SESSION__';
+  const slot = 'mg_preview___SCOPE__';
+  let save = '[]';
+  try { save = sessionStorage.getItem(slot) || save; } catch (_) {}
+  const expired = '试玩链接已失效', timeout = '连接超时，请从对话重新打开试玩';
+  const heartbeatMs = 3000, timeoutMs = 5000;
+  let current, ended = false, expiryTimer, nextHeartbeat;
+  // CSS 隐藏分屏不会触发 visibilitychange。仅同源主站可直接通知，独立窗口无需此通道。
+  let paneHidden = !!window.frameElement?.hidden;
+  if (window !== window.top) window.setPaneHidden = hidden => {
+    paneHidden = hidden;
+    if (hidden) suspend(); else resume();
+  };
+  let deadline = Infinity, wallDeadline = Infinity;
+  const remaining = () => Math.min(deadline - performance.now(), wallDeadline - Date.now());
+  function suspend() {
+    if (ended) return;
+    clearTimeout(nextHeartbeat);
+    current?.abort();
+    current = null;
+    document.body.textContent = '正在确认试玩权限…';
+  }
+  function end(message) {
+    if (ended) return;
+    suspend();
+    ended = true;
+    clearTimeout(expiryTimer);
+    document.body.textContent = message;
+  }
+  function resume() {
+    if (ended || current || document.hidden || paneHidden) return;
+    if (remaining() <= 0) return end(expired);
+    current = new AbortController();
+    heartbeat(current, true);
+  }
+  // 隐藏就移除执行环境。回到前台先查权限，不让后台过期的画面继续执行。
+  document.addEventListener('visibilitychange', () => document.hidden ? suspend() : resume());
+  document.addEventListener('freeze', suspend);
+  document.addEventListener('resume', resume);
+  window.addEventListener('pagehide', suspend);
+  window.addEventListener('pageshow', resume);
+
+  async function read(stop, data, range) {
+    const headers = {'Content-Type':'application/json', 'X-Preview-Session':session};
+    if (range && /^bytes=\d*-\d*$/.test(range)) headers.Range = range;
+    const r = await fetch('/__preview/read', {method:'POST', headers, body:JSON.stringify(data),
+      cache:'no-store', redirect:'error', signal:stop.signal, priority:data.op === 'status' ? 'high' : 'auto'});
+    if (stop.signal.aborted) throw Error('closed');
+    if (!r.ok && !r.headers.has('X-Preview-Resource')) {
+      end(({401:'请重新登录', 403:'没有试玩权限', 502:'试玩服务已停止', 503:'设备离线'})[r.status] || '试玩链接已失效');
+      throw Error('closed');
+    }
+    return r;
+  }
+  async function heartbeat(stop, initial = false) {
+    if (stop.signal.aborted) return;
+    const start = performance.now(), wall = Date.now();
+    // 定时器覆盖响应头和整个 JSON，超时直接销毁，即使 fetch 永不返回。
+    const timer = setTimeout(() => { if (!stop.signal.aborted) end(timeout); }, timeoutMs);
+    try {
+      const response = await read(stop, {op:'status'});
+      const {entry, remaining_ms: ttl} = await response.json();
+      if (stop.signal.aborted || document.hidden || paneHidden) return;
+      if (performance.now() - start >= timeoutMs || Date.now() - wall >= timeoutMs) return end(timeout);
+      if (!entry || !Number.isSafeInteger(ttl) || ttl <= 0) return end(expired);
+      // 从发起请求时扣减往返时间。两种时钟均只允许收紧截止时间，独立于下次心跳。
+      deadline = Math.min(deadline, start + ttl);
+      wallDeadline = Math.min(wallDeadline, wall + ttl);
+      if (remaining() <= 0) return end(expired);
+      clearTimeout(expiryTimer);
+      expiryTimer = setTimeout(() => end(expired), remaining());
+      if (initial) mount(stop, entry);
+      nextHeartbeat = setTimeout(() => heartbeat(stop), heartbeatMs);
+    } catch (_) {
+      if (!stop.signal.aborted) end('连接已断开');
+    } finally { clearTimeout(timer); }
+  }
+  function mount(stop, entry) {
+    const frame = document.createElement('iframe');
+    frame.title = '隔离试玩';
+    frame.sandbox = 'allow-scripts';
+    frame.allow = 'autoplay; fullscreen';
+    frame.referrerPolicy = 'no-referrer';
+    // HTTP/1.1 下资源与验权共用连接。只给资源排队，给心跳与工作台留出余量。
+    const queue = [], maxDownloads = 4;
+    let active = 0;
+    const channel = new MessageChannel();
+    channel.port1.onmessage = ({data}) => {
+      if (!data || stop.signal.aborted) return;
+      // 沙箱只能存自己的一个小字符串。主站不解析存档，也不接收它指定的存储键。
+      if (typeof data.save === 'string') {
+        if (data.save.length <= 262144) {
+          save = data.save;
+          try { sessionStorage.setItem(slot, data.save); } catch (_) {}
+        }
+        return;
+      }
+      const {id, path, method, range} = data;
+      if (!Number.isSafeInteger(id) || typeof path !== 'string' || path.length > 8192 ||
+          !['GET','HEAD'].includes(method) || typeof range !== 'string') return;
+      if (active + queue.length >= 128) return end('资源并发请求过多');
+      queue.push({id, path, method, range});
+      pump();
+    };
+    function pump() {
+      if (stop.signal.aborted || active >= maxDownloads || !queue.length) return;
+      active++;
+      download(queue.shift()).finally(() => { active--; pump(); });
+    }
+    async function download({id, path, method, range}) {
+      try {
+        const r = await read(stop, {path, method}, range);
+        const meta = {id, status:r.status, type:r.headers.get('X-Preview-Type'), range:r.headers.get('Content-Range')};
+        if (r.body && typeof TransformStream === 'function') {
+          // 响应头到达后连接仍在使用。转交可读端，直到正文传完或取消才归还名额。
+          const pipe = new TransformStream();
+          try {
+            channel.port1.postMessage({...meta, bytes:pipe.readable}, [pipe.readable]);
+            // 传输错误会传播到已交给沙箱的流，不能再为同一请求发第二条响应。
+            await r.body.pipeTo(pipe.writable, {signal:stop.signal}).catch(() => {});
+            return;
+          } catch (err) { if (err.name !== 'DataCloneError') throw err; }
+        }
+        const bytes = await r.arrayBuffer(); // 不支持转移 ReadableStream 的浏览器
+        if (stop.signal.aborted) return;
+        channel.port1.postMessage({...meta, bytes}, [bytes]);
+      } catch (_) {
+        if (!stop.signal.aborted) channel.port1.postMessage({id, status:502});
+      }
+    }
+    stop.signal.onabort = () => { queue.length = 0; channel.port1.close(); };
+    frame.onload = () => {
+      frame.onload = null;
+      if (stop.signal.aborted) return;
+      frame.contentWindow.postMessage({entry, save}, '*', [channel.port2]);
+    };
+    frame.src = '/__preview/sandbox';
+    document.body.replaceChildren(frame);
+  }
+  resume();
+})();
+
+</script></body></html>

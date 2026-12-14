@@ -10,6 +10,7 @@ DEFAULTS = {
     'listen_port': 8780,
     'db_path': '/var/lib/mashu-gateway/gateway.db',
     'cookie_secure': True,                    # 本机测试（http）时设 false
+    'preview_enabled': False,                 # #74 仅端口模式 HTTPS 可显式启用
     'session_idle_hours': 12,                 # 这么久没动静就要重登
     'session_max_days': 7,                    # 最长有效期
     'login_window_minutes': 15,
@@ -78,4 +79,7 @@ def load(path=None, **overrides):
     cfg['base_domain'] = cfg['base_domain'].strip().lower().rstrip('.')
     if cfg.get('route_by') == 'port' and not (cfg.get('public_port') and cfg.get('device_port_base')):
         raise ValueError('route_by=port 需要同时设 public_port 和 device_port_base')
+    if cfg['preview_enabled'] and (cfg['preview_enabled'] is not True or cfg['route_by'] != 'port'
+                                   or cfg['public_scheme'] != 'https' or not cfg['cookie_secure']):
+        raise ValueError('试玩要求 HTTPS 端口模式和安全 Cookie')
     return Config(cfg)

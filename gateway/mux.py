@@ -4,6 +4,7 @@
   REQ       网关→设备  JSON {method, path, headers: [[k, v], ...]}
   REQ_BODY  网关→设备  请求体分块
   REQ_END   网关→设备  请求体结束
+  PREVIEW   网关→设备  独立无请求体帧 {id, revision, method, path, headers}，绝不回退到 REQ
   RES       设备→网关  JSON {status, headers: [[k, v], ...]}
   RES_BODY  设备→网关  响应体分块
   RES_END   设备→网关  响应结束
@@ -17,6 +18,7 @@ import json
 import struct
 
 REQ, REQ_BODY, REQ_END, RES, RES_BODY, RES_END, CANCEL, HELLO, CTRL = range(1, 10)
+PREVIEW = 10
 
 CHUNK = 64 * 1024
 PROTOCOL_VERSION = 1
