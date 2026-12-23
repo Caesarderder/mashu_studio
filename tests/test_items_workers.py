@@ -110,6 +110,20 @@ class ChainTest(WorkersCase):
         self.ok('hub', 'workspace', 'protect', 'demo')
         self.assertEqual(studio.protected_dir(self.repo / 'README.md'), str(self.repo))   # 目录记着
 
+    def test_full_bot_slots_retire_the_longest_idle_one(self):
+        studio.CONFIG_OVERRIDES['item_bot_slots'] = 1
+        other = bots.add(self.conn, '另一个 bot', 'demo')
+        studio.post(self.conn, 'executive', bots.channel(self.bot), 'chat', '在吗', target=bots.target(self.bot))
+        self.tick(2)
+        first = bots.camera(self.conn, self.bot)
+        studio.post(self.conn, 'executive', bots.channel(other), 'chat', '你呢', target=bots.target(other))
+        self.tick(2)
+        self.assertIsNone(studio.one(self.conn, 'SELECT 1 x FROM cameras WHERE role="bot" AND bot=? AND pane IS NOT NULL', other['id']))
+        self.stop_turn(first)                      # 第一个说完闲下来，让出名额
+        self.tick(3)
+        self.assertEqual(studio.camera(self.conn, first['id'])['ended_reason'], 'offduty')
+        self.assertIsNotNone(bots.camera(self.conn, other)['pane'])
+
     def test_archived_project_bot_still_dispatches_and_its_files_still_open(self):
         import server
         item, boss = self.task_with_bot()

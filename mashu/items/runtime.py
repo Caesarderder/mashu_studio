@@ -658,11 +658,15 @@ def launch_queue(conn):
         return
     alive = S.alive_panes()
     for c in S.rows(conn, 'SELECT * FROM cameras WHERE state="queued" AND role=\'bot\' ORDER BY id'):
-        busy = [x for x in S.rows(conn, 'SELECT pane FROM cameras WHERE role=\'bot\' AND state IN ("running","idle")')
+        busy = [x for x in S.rows(conn, 'SELECT * FROM cameras WHERE role=\'bot\' AND state IN ("running","idle")')
                 if x['pane'] in alive]
         if len(busy) >= S.cfg('item_bot_slots'):
-            S.meta_set(conn, f'qreason:{c["id"]}', f'bot 名额已满 {len(busy)}')
-            continue
+            # 名额满了：让闲得最久、手上没事的先下线（下次找它照常起来），别让机主干等半小时
+            spare = [x for x in busy if _idle(x, alive) and not _has_pending(conn, channel(x)) and not S.bg_tasks_of(conn, x)]
+            if not spare:
+                S.meta_set(conn, f'qreason:{c["id"]}', f'bot 名额已满 {len(busy)}')
+                continue
+            S.end_camera(conn, min(spare, key=lambda x: x['last_stop'])['id'], 'offduty', '让出名额')
         S._launch_guard(conn, c)
     for c in S.rows(conn, 'SELECT * FROM cameras WHERE state="queued" AND role="worker" ORDER BY id'):
         w = of_camera(conn, c)
