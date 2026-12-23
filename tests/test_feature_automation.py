@@ -26,13 +26,28 @@ class FeatureAutomationTest(ItemsCase):
                 p.stop()
         return seen
 
-    def test_workbench_bots_silence_the_old_self_iteration(self):
+    def test_workbench_mode_keeps_the_daily_run_but_never_asks_the_owner(self):
+        import selfiter
+        import selfiter_loop
         studio.hub_bots.sync_project_bots(self.conn)
         seen = []
         with mock.patch.object(studio, 'selfiter_call', lambda fn, *a, **k: seen.append(fn)), \
                 mock.patch.object(studio, 'ensure_tmux', lambda: None), mock.patch.object(studio, 'ensure_assistant', lambda c: None):
             studio._tick(self.conn)
-        self.assertNotIn('maybe_run', seen)
+        self.assertIn('maybe_run', seen)                                     # 每日那次照跑
+        selfiter_loop.ensure_tables(self.conn) if hasattr(selfiter_loop, 'ensure_tables') else selfiter.ensure_tables(self.conn)
+        studio.CONFIG_OVERRIDES.update(self_iterate_weekly_enabled=True, self_iterate_weekly_day='mon', self_iterate_weekly_time='00:00')
+        with mock.patch.object(selfiter_loop, '_weekly_job', lambda now: self.fail('不该给机主发周请示卡')):
+            selfiter_loop.loop_tick(self.conn)
+        selfiter._tell_owner(self.conn, '自迭代报告好了：3 条建议')
+        self.assertIsNone(studio.one(self.conn, 'SELECT 1 x FROM messages WHERE text LIKE "%自迭代%"'))
+
+    def test_maintenance_tokens_show_up_in_usage(self):
+        from items import maintain
+        maintain._LAST.usage = dict(input_tokens=10, output_tokens=2, cache_read_input_tokens=3, model='haiku')
+        maintain._count_usage(self.conn)
+        row = studio.one(self.conn, 'SELECT role, model, tokens_in, tokens_out, cache_read FROM usage')
+        self.assertEqual(tuple(row.values()), ('maintain', 'haiku', 10, 2, 3))
 
     def test_workbench_mode_shows_no_self_iteration_badge(self):
         with mock.patch.object(studio, 'selfiter_call', lambda fn, *a, default=None: 7 if fn == 'pending_count' else default), \

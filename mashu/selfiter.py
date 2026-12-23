@@ -1784,6 +1784,14 @@ def pre_run(conn):
             traceback.print_exc()
 
 
+def _tell_owner(conn, text):
+    """直接出现在机主对话里的自迭代通知。工作台模式下不发（建议条数跟着每日简报说），只记日志。"""
+    if studio.hub_bots.active(conn):
+        studio.log_event(conn, 'selfiter-quiet', text=text[:300])
+        return
+    studio.post(conn, 'system', 'assistant', 'notice', text, target='web')
+
+
 def archive_dir(run):
     d = studio.HOME / 'self-iterate' / f'{run["day"]}-{run["id"]}'
     d.mkdir(parents=True, exist_ok=True)
@@ -1800,8 +1808,7 @@ def fail(conn, rid, why, notify=True):
         if r['trigger'] == 'incident':
             studio.post(conn, 'system', 'assistant', 'notice', f'事故小复盘（#{rid}）失败：{why}。这件事请主脑直接看日志处理。', target='web')
             return
-        studio.post(conn, 'system', 'assistant', 'notice',
-                    f'自迭代（{r["day"]}）失败：{why}。今天不再自动重试；要重跑：mashu self-iterate run --force', target='web')
+        _tell_owner(conn, f'自迭代（{r["day"]}）失败：{why}。今天不再自动重试；要重跑：mashu self-iterate run --force')
 
 
 def record_cost(conn, rid, res):
@@ -1912,11 +1919,11 @@ def store_report(conn, rid, rep, incident=None):
         return items
     bad = [e for e in effs if e['verdict'] in ('复发', '未见效')]
     unlinked = [e for e in effs if e['verdict'] == '待挂号']
-    studio.post(conn, 'system', 'assistant', 'notice',
+    _tell_owner(conn,
                 f'自迭代报告（{run["day"]}）好了：{n} 条改进建议（其中 {brain_n} 条归你处理）、{len(items) - n} 条可沉淀项待定'
                 + (f'；自动验效发现 {len(bad)} 条复发 / 未见效（' + '、'.join(f'#{e["id"]}' for e in bad) + '），已并回原条目、回到待定' if bad else '')
                 + (f'；{len(unlinked)} 条采纳了但没挂功能号（' + '、'.join(f'#{e["id"]}' for e in unlinked[:8]) + '），请 mashu self-iterate link 补上' if unlinked else '')
-                + f'。{guide}', target='web')
+                + f'。{guide}')
     return items
 
 

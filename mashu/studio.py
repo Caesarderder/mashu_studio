@@ -12958,8 +12958,7 @@ def _tick(conn, steps=None):
     _run('schedules_tick', schedules_tick, conn)
     _legacy('ensure_brain_schedules', ensure_brain_schedules, conn)
     _run('maybe_digest', maybe_digest, conn)
-    if not hub_bots.active(conn):      # 有工作区 bot 以后旧的自迭代不再自己发请示，待定条数并进每日简报
-        _legacy('selfiter', selfiter_call, 'maybe_run', conn)
+    _legacy('selfiter', selfiter_call, 'maybe_run', conn)      # 有工作区 bot 以后照跑，只是不弹给机主（见 selfiter）
     _run('deliver', deliver, conn)
     _run('apply_prefs', apply_prefs, conn)
     _run('offduty_producers', offduty_producers, conn)

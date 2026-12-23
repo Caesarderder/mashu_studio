@@ -1032,7 +1032,9 @@ def loop_tick(conn):
             traceback.print_exc()
     try:
         now = datetime.datetime.now()
-        if cfg('self_iterate_weekly_enabled') and now >= weekly_slot(now) and studio.meta_get(conn, 'selfiter_weekly_week') != week_key(now):
+        # 工作台模式不给机主发周请示卡：待定条目照留着，每日简报提一句条数
+        if cfg('self_iterate_weekly_enabled') and not studio.hub_bots.active(conn) and now >= weekly_slot(now) \
+                and studio.meta_get(conn, 'selfiter_weekly_week') != week_key(now):
             studio.meta_set(conn, 'selfiter_weekly_week', week_key(now))        # 先占位，后台线程慢慢做（要读规则文件、跑 git）
             t = threading.Thread(target=_weekly_job, args=(now,), name='selfiter-weekly', daemon=False)
             si().THREADS.append(t)

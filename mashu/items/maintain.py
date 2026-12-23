@@ -23,6 +23,7 @@ from . import bots, bus, db as dbm, host, memory, runtime, store
 MAX_OPS = 20
 ACTIVE_HOURS = 24
 _running = threading.Lock()
+_LAST = threading.local()            # 最近一次模型调用的用量明细
 THREADED = True                      # 测试里设 False：同步跑完
 
 SYSTEM = """你在整理一个助手的长期记忆。只提出改动，不做别的。输出必须是一个 JSON 对象，不要任何解释：
@@ -84,7 +85,22 @@ def call_model(prompt):
     usage = data.get('usage') or {}
     tokens = sum(int(usage.get(k) or 0) for k in ('input_tokens', 'output_tokens', 'cache_creation_input_tokens',
                                                   'cache_read_input_tokens'))
+    _LAST.usage = dict(usage, cost=data.get('total_cost_usd'), model=next(iter(data.get('modelUsage') or {}), None))
     return str(data.get('result') or ''), tokens
+
+
+def _count_usage(conn):
+    """整理花掉的量也记进总用量表（和自迭代一样能在用量里看到）。"""
+    u = getattr(_LAST, 'usage', None)
+    if not u:
+        return
+    conn.execute('INSERT INTO usage(day, camera_id, role, film_id, seq_key, model, tokens_in, tokens_out, cache_read, cache_write, cost) '
+                 'VALUES(?,?,?,?,?,?,?,?,?,?,?)',
+                 (host.studio.today(), None, 'maintain', None, None, u.get('model') or host.studio.cfg('maintenance_model'),
+                  int(u.get('input_tokens') or 0), int(u.get('output_tokens') or 0), int(u.get('cache_read_input_tokens') or 0),
+                  int(u.get('cache_creation_input_tokens') or 0), u.get('cost')))
+    conn.commit()
+    _LAST.usage = None
 
 
 def parse_ops(text):
@@ -238,6 +254,7 @@ def tidy(conn, bot):
     run = _record(conn, bot['id'], 'tidy', 'running')
     try:
         text, tokens = call_model(prompt)
+        _count_usage(conn)
         applied, rejected = apply_ops(conn, bot['id'], parse_ops(text), run_id=run)
         status, detail = 'done', dict(applied=applied, rejected=rejected)
         result.update(applied=len(applied), rejected=len(rejected))
