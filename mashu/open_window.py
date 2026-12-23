@@ -21,7 +21,7 @@ from pathlib import Path
 from urllib.parse import quote, unquote, urlsplit
 
 # 这些本机端口是管理入口（麻薯、网关、将来顶替 Task Workbench 的端口），不在窗口里嵌
-MANAGEMENT_PORTS = {8770, 8780, 18794, *range(9443, 9460)}
+MANAGEMENT_PORTS = {8770, 8771, 8780, 18794, *range(9443, 9460)}
 SANDBOX = ('allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox '
            'allow-downloads allow-modals allow-pointer-lock')
 ALLOW = 'autoplay; fullscreen; clipboard-write; gamepad; encrypted-media; picture-in-picture'
