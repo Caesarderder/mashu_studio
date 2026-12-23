@@ -1,6 +1,8 @@
 // 例行与提醒：到点叫醒，处理完按周期排下一次。
 {
   "type": "routine",
+  "mark": "提",
+  "layout": "line",
   "label": "例行与提醒",
   "description": "按时间发生的事。every 留空就只提醒一次。",
   "done_means": "本次处理完",

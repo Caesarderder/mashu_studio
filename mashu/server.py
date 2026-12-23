@@ -34,7 +34,7 @@ import codex_reset  # noqa: E402
 import reset_presence  # noqa: E402
 import reset_remote  # noqa: E402
 import reset_service  # noqa: E402
-from items import api as item_api, bots as item_bots, service as item_service, store as item_store, types as item_types  # noqa: E402
+from items import api as item_api, bots as item_bots, memory as item_memory, service as item_service, store as item_store, types as item_types  # noqa: E402
 
 WEB = studio.CODE / 'web'
 STARTED = time.time()     # 服务启动时间：mashu/*.py 比它新，说明代码改过、要重启才生效
@@ -158,15 +158,20 @@ def bot_memory_api(conn, data, write=False, peer_pid=None):
     b = studio.find_bot(conn, f['id'], ref) if ref else None
     if not b:
         raise ValueError(f'项目 {f["id"]} 里没有 bot {ref or "（没写）"}')
-    root = f['path']
+    moved = item_bots.of_legacy(conn, f['id'], b['id'])       # 迁成工作区 bot 的：以家目录为准，接口格式不变
+    root = item_bots.brain_root(conn, f['id'], b['id']) if moved else f['path']
     p = studio.brainmem.paths(root, b['id'])
-    if not (p['soul'].is_file() and p['memory'].is_file()):
+    if not moved and not (p['soul'].is_file() and p['memory'].is_file()):
         studio.ensure_brain(f, b)        # 新 bot 还没初始化：先按模板生成
     name = str(data.get('file') or '').strip()
     try:
         if write:
+            if moved:
+                item_memory.capture(conn, moved['id'])
             res = studio.brainmem.write_file(root, b['id'], name, data.get('text'), base_version=data.get('base'),
                                              create=bool(data.get('create')))
+            if moved:
+                item_memory.capture(conn, moved['id'], actor='owner', source='owner')
             studio.audit(conn, 'executive', 'bot-memory-edit', f['id'], None, f'用户在网页改了 bot「{b["name"]}」的 {name}')
             return 200, res
         if not name:
@@ -468,8 +473,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/api/notes/asset':
             return self.notes_get_asset(q.get('path', [''])[0])
         conn = studio.db()
-        if url.path in ('/api/home', '/api/items', '/api/workers', '/api/tree', '/api/proposals', '/api/bots') \
-                or url.path.startswith(('/api/items/', '/api/bots/')):
+        if url.path in ('/api/home', '/api/items', '/api/workers', '/api/workspaces', '/api/tree', '/api/proposals', '/api/bots') \
+                or url.path.startswith(('/api/items/', '/api/bots/', '/api/workers/')):
             return self.items_get(conn, url.path, {k: v[0] for k, v in q.items()})
         if url.path == '/api/bot-memory':      # #61 bot 的人格与记忆：读不占全局锁
             code, res = bot_memory_api(conn, {k: v[0] for k, v in q.items()})
@@ -979,9 +984,20 @@ class Handler(BaseHTTPRequestHandler):
             return self.items_write(lambda conn, data, trusted: item_service.add_task(conn, data))
         if url.path == '/api/items/order':
             return self.items_write(lambda conn, data, trusted: item_service.reorder(conn, data))
+        b = re.fullmatch(r'/api/bots/([A-Za-z0-9_-]+)/chats', url.path)
+        if b:
+            return self.items_write(lambda conn, data, trusted: item_service.add_chat(conn, b.group(1), data))
         b = re.fullmatch(r'/api/bots/([A-Za-z0-9_-]+)/profile', url.path)
         if b:
             return self.items_write(lambda conn, data, trusted: item_service.edit_profile(conn, b.group(1), data))
+        if url.path == '/api/proposals':
+            return self.items_write(lambda conn, data, trusted: item_service.decide_proposals(conn, data))
+        b = re.fullmatch(r'/api/bots/([A-Za-z0-9_-]+)/messages', url.path)
+        if b:
+            return self.items_write(lambda conn, data, trusted: item_service.send_message(conn, b.group(1), data))
+        u = re.fullmatch(r'/api/bots/([A-Za-z0-9_-]+)/changes/(\d+)/undo', url.path)
+        if u:
+            return self.items_write(lambda conn, data, trusted: item_service.undo_change(conn, u.group(1), u.group(2), data))
         p = re.fullmatch(r'/api/proposals/(\d+)', url.path)
         if p:
             return self.items_write(lambda conn, data, trusted: item_service.decide_proposal(conn, p.group(1), data))
@@ -1016,16 +1032,25 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/items':
                 return self.send_json(item_api.listing(conn, query), compress=True)
             if path == '/api/workers':
-                return self.send_json(item_api.workers(conn), compress=True)
+                return self.send_json(item_api.workers(conn, query), compress=True)
+            if path.startswith('/api/workers/'):
+                return self.send_json(item_api.worker(conn, path.split('/', 3)[3]), compress=True)
+            if path == '/api/workspaces':
+                return self.send_json(item_api.workspaces(conn), compress=True)
             if path == '/api/tree':
                 return self.send_json(item_api.tree(conn), compress=True)
             if path == '/api/proposals':
                 return self.send_json(item_api.proposal_list(conn))
             if path == '/api/bots':
                 return self.send_json(item_api.bot_list(conn))
-            b = re.fullmatch(r'/api/bots/([A-Za-z0-9_-]+)/profile', path)
-            if b:
+            b = re.fullmatch(r'/api/bots/([A-Za-z0-9_-]+)/(profile|messages|changes)', path)
+            if b and b.group(2) == 'profile':
                 return self.send_json(item_api.bot_profile(conn, b.group(1)), compress=True)
+            if b and b.group(2) == 'changes':
+                return self.send_json(item_api.changes(conn, b.group(1), query.get('cursor')), compress=True)
+            if b:
+                return self.send_json(item_api.messages(conn, b.group(1), before=query.get('before'), chat=query.get('chat', '')),
+                                      compress=True)
             if path.startswith('/api/bots/'):
                 return self.send_error(404)
             m = re.fullmatch(r'/api/items/([A-Za-z0-9_]+)(/events|/assets/(\d+))?', path)
@@ -1099,8 +1124,10 @@ class Handler(BaseHTTPRequestHandler):
             channel = data.get('channel') or 'assistant'
             if channel == 'assistant' or channel.startswith(('bot:', 'worker:')):
                 target = channel
-                if channel.startswith('bot:') and not item_bots.get(conn, channel[4:]):
-                    raise ValueError(f'没有 bot「{channel[4:]}」')
+                if channel.startswith('bot:'):
+                    bot_id, chat = item_bots.split_channel(channel)
+                    if not item_bots.get(conn, bot_id) or not item_bots.has_chat(conn, bot_id, chat):
+                        raise ValueError(f'没有这个聊天：{channel}')
             else:
                 film_id, seq, bot_ref = studio.parse_channel(channel)
                 f = studio.require_film(conn, film_id)
@@ -1838,16 +1865,17 @@ def main():
     Handler.token, Handler.port = load_token(), port
     studio.hooks_settings()
     studio.ensure_memory()
-    try:
-        studio.ensure_commit_trailer_hook()   # 麻薯会话里的提交自动带会话 trailer（#68）
-    except Exception:
-        pass
-    try:
-        import devpush
-        if studio.is_git(studio.CONTENT):
-            devpush.install_hook(studio.CONTENT)  # 推到 main 的只能是线上版本（#60 A / 自迭代 #128）
-    except Exception:
-        pass
+    if studio.is_official_install():      # git 钩子和主仓库共用：开发工作区和隔离服务不装
+        try:
+            studio.ensure_commit_trailer_hook()   # 麻薯会话里的提交自动带会话 trailer（#68）
+        except Exception:
+            pass
+        try:
+            import devpush
+            if studio.is_git(studio.CONTENT):
+                devpush.install_hook(studio.CONTENT)  # 推到 main 的只能是线上版本（#60 A / 自迭代 #128）
+        except Exception:
+            pass
     conn = studio.db()
     studio.ensure_agy_hooks(conn)
     for f in studio.films(conn):

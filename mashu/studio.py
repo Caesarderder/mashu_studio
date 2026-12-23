@@ -2329,8 +2329,18 @@ def brain_schedule_id(f, bot_id=None):
     return sid
 
 
+def brain_review_root(f, bot_id=None):
+    """复盘改哪儿的文件：迁成工作区 bot 的是它的家目录。"""
+    conn = sqlite3.connect(HOME / 'studio.db', timeout=15)
+    conn.row_factory = sqlite3.Row
+    try:
+        return hub_bots.brain_root(conn, f['id'], bot_id or MAIN_BOT) or f['path']
+    finally:
+        conn.close()
+
+
 def brain_review_prompt(f, bot_id=None):
-    p = brainmem.paths(f['path'], bot_id)
+    p = brainmem.paths(brain_review_root(f, bot_id), bot_id)
     return (f'【每日记忆复盘】按 {KMAP / "workflows" / "brain-memory.md"} 复盘这个项目过去 24 小时：从用户的话、批复、交接、'
             f'执行者的上报里提炼用户的偏好、定下的决定、踩过的坑，用 caesar-docs 的做法更新你的人格 {p["soul"]} 和记忆 {p["memory"]}'
             f'（每条带日期和来源，索引最多 {brainmem.INDEX_CAP} 条，细节放 memory/<主题>.md，旧的移到 archive.md）。'
@@ -5247,6 +5257,15 @@ def _is_temp_path(p):
     return any(rp == r or rp.startswith(r + os.sep) for r in roots if r)
 
 
+def is_official_install():
+    """这份代码是不是机主正式装的那一份：不是 git 的附属工作区，数据目录也没被指到别处。
+    只有正式安装才能写全局配置和与其它工作区共用的 git 钩子。"""
+    try:
+        return not (CONTENT / '.git').is_file() and HOME.resolve() == (CONTENT / 'state').resolve()
+    except OSError:
+        return False
+
+
 def agy_hooks():
     """Gemini（agy）会话的 hooks：agy 不认 --settings 里的 hooks，只读全局 ~/.gemini/config/hooks.json。
     在里面放一个名为 mashu 的 hook（只改这一项，用户自己的 hook 不动）；命令开头判断 $MASHU_SESSION，
@@ -5257,8 +5276,9 @@ def agy_hooks():
     except OSError:
         touching_real = str(AGY_HOOKS) == str(real_hooks)
     bin_mashu = BIN / 'mashu'
-    if touching_real and (os.environ.get('MASHU_TEST_LOG') or _is_temp_path(bin_mashu) or not bin_mashu.is_file()):
-        return None             # 保护用户全局 hooks.json：临时 worktree / 单测 / 无效路径绝不覆写
+    if touching_real and (os.environ.get('MASHU_TEST_LOG') or _is_temp_path(bin_mashu) or not bin_mashu.is_file()
+                          or not is_official_install()):
+        return None             # 保护用户全局 hooks.json：worktree / 隔离数据目录 / 单测 / 无效路径绝不覆写
     exe = shlex.quote(str(bin_mashu))
     def h(name, t, fallback=None):
         if fallback:
@@ -5796,6 +5816,8 @@ def launch(conn, cid, pane=None, no_prompt=False):
     else:
         pane = tmux('new-window', '-d', '-t', f'{session_name()}:', '-n', wname, *args, '-P', '-F', '#{pane_id}', '--', *cmd)
         win = find_window(wname)
+    if c['role'] in hub.ROLES:       # 记下开在哪一次 tmux 服务里：重启过就接回原会话
+        meta_set(conn, f'tmuxboot:{cid}', hub.boot_id(conn))
     tmux('set-option', '-p', '-t', pane, '@mashu_title', title, check=False)
     tmux('set-option', '-p', '-t', pane, '@mashu_seq', c['seq_key'] or '', check=False)
     tmux('set-option', '-p', '-t', pane, '@mashu_film', c['film_id'] or '', check=False)
@@ -14501,7 +14523,8 @@ def code_mode_of(conn, sid):
 
 def _channel_dummy_cam(channel):
     if channel.startswith('bot:'):
-        return dict(id=0, role='bot', film_id=None, seq_key=None, resume_sid=None, claude_sid=None, bot=channel[4:])
+        bot_id, chat = hub_bots.split_channel(channel)
+        return dict(id=0, role='bot', film_id=None, seq_key=chat or None, resume_sid=None, claude_sid=None, bot=bot_id)
     if channel.startswith('worker:'):
         return dict(id=0, role='worker', film_id=None, seq_key=f'w{channel[7:]}', resume_sid=None, claude_sid=None, bot=None)
     if channel == 'assistant':

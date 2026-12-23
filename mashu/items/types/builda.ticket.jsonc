@@ -1,6 +1,8 @@
 // Builda 工单：完整事实在 wf 工单里，这里只摘机主要看的。
 {
   "type": "builda.ticket",
+  "mark": "工",
+  "layout": "track",
   "label": "Builda 工单",
   "description": "从 wf 工单摘出机主关注点；方案、验收和发布记录以工单为准。",
   "done_means": "工单上线并过了观察期",

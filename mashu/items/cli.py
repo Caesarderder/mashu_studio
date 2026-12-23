@@ -84,6 +84,7 @@ def add_parsers(add):
     p.add_argument('--recommend', help='推荐项（文字或 A/B）')
     p.add_argument('--kind', choices=['decision', 'problem', 'reminder'], default='decision')
     p.add_argument('--gate', help='危险操作审批（prod / irreversible），批准后限时有效')
+    p.add_argument('--why', help='为什么推荐这个（一句话，给机主看）')
     p.add_argument('--headline'); common(p)
 
     p = cmd('answer', '机主回答当前问题'); p.add_argument('text'); p.add_argument('--key')
@@ -135,7 +136,8 @@ def add_parsers(add):
     cmd('tree', '工作区 → bot → worker', ref=False, parent=hs)
     cmd('bots', '所有 bot 的一行摘要', ref=False, parent=hs)
     p = cmd('bot', 'add <名字> / set <bot> / show <bot> / propose <名字> / archive <bot>', ref=False, parent=hs)
-    p.add_argument('op', choices=['add', 'set', 'show', 'propose', 'archive']); p.add_argument('name')
+    p.add_argument('op', choices=['add', 'set', 'show', 'propose', 'archive', 'chat']); p.add_argument('name')
+    p.add_argument('--title', help='chat：新聊天的标题')
     p.add_argument('--workspace'); p.add_argument('--purpose'); p.add_argument('--cli'); p.add_argument('--model')
     p.add_argument('--effort'); p.add_argument('--rename')
     p = cmd('workspace', 'list / add <id> <名字>（不带代码目录的工作区）', ref=False, parent=hs)
@@ -288,7 +290,8 @@ def _show(conn, item, full, with_events):
     lines = [line(d), f'类型：{d["type_label"]}　版本：{d["version"]}', f'怎样算完成：{d["done_means"] or "（没写）"}']
     if d.get('ask'):
         a = d['ask']
-        lines.append(f'等机主：{a["question"]}' + (f'　选项：{" | ".join(a["options"])}（推荐 {a["recommended"]}）' if a['options'] else ''))
+        labels = ' | '.join(o['label'] for o in a['options'])
+        lines.append(f'等机主：{a["question"]}' + (f'　选项：{labels}（推荐 {a["recommended"]}）' if labels else ''))
     if d.get('waiting_for'):
         lines.append(f'在等：{d["waiting_for"]}　唤醒：{json.dumps(d["wake"], ensure_ascii=False)}')
     if full:
@@ -479,7 +482,8 @@ def _act(conn, args, action, actor, c, item):
             asked = runtime.of_item(conn, item['id'], ('asked',))
             reply_to = bus.asking_bot(conn, item['id']) or (f'worker:{asked[-1]["n"]}' if asked else store.MANAGER)
         return store.ask(conn, item['id'], args.question, actor=actor, options=options, recommended=args.recommend or '',
-                         kind=args.kind, reply_to=reply_to, headline=args.headline, version=version, key=key)
+                         kind=args.kind, reply_to=reply_to, headline=args.headline, version=version, key=key,
+                         meta=dict(why=store.clip(args.why, 200)) if args.why else None)
     if action == 'deliver':
         files = [_local_file(f) for f in args.file]
         if actor.startswith('worker:'):
@@ -691,13 +695,16 @@ def _bot(conn, args, actor):
         ws = bots.workspace(conn, args.workspace)
         if not ws:
             store.fail('not_found', f'bot 必须属于一个工作区：没有「{args.workspace or "（没写）"}」')
-        item = proposals._inbox(conn)
+        item = proposals.requests_inbox(conn)
         spec = dict(name=args.name, workspace=ws['id'], purpose=args.purpose or '')
         store.ask(conn, item['id'], store.clip(f'要不要在「{ws["title"]}」建 bot「{args.name}」？{args.purpose or ""}', store.QUESTION_MAX),
                   actor='system', options=['建', '不建'], recommended='建', meta=dict(effect='bot', spec=spec),
                   headline=store.clip('提议建 bot：' + args.name))
         return _out(args, dict(ok=True), '已问机主')
     require_owner(actor)          # 新建和改 bot 只有机主
+    if args.op == 'chat':
+        chat = bots.add_chat(conn, args.name, args.title)
+        return _out(args, chat, f'开了一个新聊天「{chat["title"]}」：{chat["channel"]}')
     if args.op == 'add':
         b = bots.add(conn, args.name, args.workspace, purpose=args.purpose or '', cli=args.cli or '', model=args.model or '',
                      effort=args.effort or '')
@@ -770,7 +777,7 @@ def _soul(conn, args, actor, c):
     if args.op == 'propose':
         if actor == store.OWNER or not args.text:
             store.fail('invalid', 'propose 是给 bot 用的：写清想怎么改（机主自己改用 soul edit）')
-        item = proposals._inbox(conn)
+        item = proposals.requests_inbox(conn)
         store.ask(conn, item['id'], store.clip(f'{bus.name_of(conn, actor)} 想改自己的 Soul：{args.text}', store.QUESTION_MAX),
                   actor='system', options=['同意', '不改'], recommended='同意',
                   meta=dict(effect='soul', bot=actor, text=args.text), headline=store.clip('提议改 Soul'))

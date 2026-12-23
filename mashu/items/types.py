@@ -15,6 +15,7 @@ FIELD_NAME = re.compile(r'^[A-Za-z][A-Za-z0-9_]{0,40}$')
 SCALARS = ('string', 'integer', 'number', 'boolean')
 BLOCK_KINDS = ('text', 'facts', 'checklist', 'gallery', 'link', 'table', 'diagram', 'question')
 HANDLERS = ('patch', 'append', 'check', 'set')
+LAYOUTS = ('media', 'track', 'choice', 'report', 'line')      # 网页首页那一行怎么排
 DEFAULT_TYPE = 'task'
 
 
@@ -109,6 +110,10 @@ def check_definition(d):
         problems.append('type 要是小写字母开头的短标识，例如 game.feature')
     if not str(d.get('label') or '').strip():
         problems.append('缺 label（给人看的类型名）')
+    if len(str(d.get('mark') or '')) > 1:
+        problems.append('mark 只能是一个字')
+    if d.get('layout') not in (None, *LAYOUTS):
+        problems.append(f'layout 只能是 {"/".join(LAYOUTS)}')
     fields = d.get('fields', {})
     if not isinstance(fields, dict):
         return problems + ['fields 要是对象']

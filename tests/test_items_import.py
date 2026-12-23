@@ -93,7 +93,7 @@ class OrcaImportTest(ItemsCase):
         self.assertEqual(found['补接入文档']['bot_id'], team['w_demo']['id'])
         self.assertIn('把 orca 里的步骤改掉', found['补接入文档']['fields']['detail'])      # 事项是历史，内容原样保留
         self.assertEqual(api.home(self.conn)['tasks'], [])
-        self.assertEqual(api.home(self.conn)['needs_you']['items'], [])
+        self.assertEqual(api.home(self.conn)['needs_you'], [])
 
         counts = (len(store.items(self.conn, include_closed=True)), len(bots.listing(self.conn)),
                   studio.one(self.conn, 'SELECT COUNT(*) n FROM item_events')['n'])

@@ -58,9 +58,12 @@ def camera_of(conn, n):
                  f'w{n}')
 
 
-def bot_camera(conn, bot_id):
+def bot_camera(conn, address):
+    """address：<bot id>[~<聊天>]。"""
     S = host.studio
-    return S.one(conn, f'SELECT * FROM cameras WHERE role="bot" AND bot=? AND state IN {S.ACTIVE} ORDER BY id DESC LIMIT 1', bot_id)
+    bot_id, chat = bots.split_channel(address)
+    return S.one(conn, f'SELECT * FROM cameras WHERE role="bot" AND bot=? AND IFNULL(seq_key,"")=? AND state IN {S.ACTIVE} '
+                       'ORDER BY id DESC LIMIT 1', bot_id, chat)
 
 
 def name(conn, role, bot_id, seq_key):
@@ -71,7 +74,9 @@ def name(conn, role, bot_id, seq_key):
 
 
 def channel(c):
-    return f'worker:{num_of(c)}' if c['role'] == WORKER else f'bot:{c["bot"]}'
+    if c['role'] == WORKER:
+        return f'worker:{num_of(c)}'
+    return f'bot:{c["bot"]}' + (f'~{c["seq_key"]}' if c.get('seq_key') else '')
 
 
 def title(conn, c):
@@ -83,7 +88,9 @@ def title(conn, c):
 
 
 def window(c):
-    return f'bot-{c["bot"]}' if c['role'] == BOT else f'worker-{num_of(c)}'
+    if c['role'] == WORKER:
+        return f'worker-{num_of(c)}'
+    return f'bot-{c["bot"]}' + (f'-{c["seq_key"]}' if c.get('seq_key') else '')
 
 
 def work_dir(item_num):
@@ -118,7 +125,7 @@ def extra_dirs(conn, c):
 
 def handoff_path(conn, c):
     if c['role'] == BOT:
-        return bots.home(c['bot']) / 'handoff.md'
+        return bots.home(c['bot']) / (f'handoff-{c["seq_key"]}.md' if c.get('seq_key') else 'handoff.md')
     return Path(host.studio.HOME) / 'workers' / str(num_of(c)) / 'handoff.md'
 
 
@@ -587,14 +594,7 @@ def start_worker(conn, n, text, last_from):
         return True
     if _running(conn, exclude=n) >= S.cfg('item_worker_slots'):
         return False
-    last = S.camera(conn, w['camera_id']) if w['camera_id'] else None
-    resume = None
-    if last and last['claude_sid']:
-        try:
-            if S.has_transcript(w['cwd'], last['claude_sid']):
-                resume = last['claude_sid']
-        except (RuntimeError, OSError):
-            resume = None
+    resume = _resumable(S.camera(conn, w['camera_id']) if w['camera_id'] else None, w['cwd'])
     prompt = text if resume else opening(conn, item, w['brief']) + '\n\n' + text
     cam = S.create_camera(conn, WORKER, None, f'w{n}', prompt, resume_sid=resume, last_from=last_from, bot=w['bot_id'])
     _set(conn, n, 'queued', camera_id=cam['id'], launch_fails=0)
@@ -604,17 +604,35 @@ def start_worker(conn, n, text, last_from):
     return True
 
 
-def start_bot(conn, bot_id, text, last_from):
-    """给没在跑的 bot（独立会话）送话：开会话。项目迁来的 bot 走现有子脑投递，不到这里。"""
+def _resumable(c, cwd):
     S = host.studio
+    if c and c['claude_sid']:
+        try:
+            if S.has_transcript(cwd, c['claude_sid']):
+                return c['claude_sid']
+        except (RuntimeError, OSError):
+            return None
+    return None
+
+
+def start_bot(conn, address, text, last_from):
+    """给没在跑的 bot 聊天送话：接回原会话（接不回就新开）。项目迁来的 bot 主聊天走现有子脑投递，不到这里。"""
+    S = host.studio
+    bot_id, chat = bots.split_channel(address)
     b = bots.get(conn, bot_id)
     if not b:
         bus.send(conn, 'system', store.MANAGER, 'handoff', f'发给已删除的 bot「{bot_id}」的话转给你：{text[:2000]}',
                  key=f'gone:{bot_id}:{int(time.time() // 3600)}')
         return True
-    if S.crash_looping(conn, BOT, bot=bot_id):
+    if not bots.has_chat(conn, bot_id, chat):
+        return True
+    if S.crash_looping(conn, BOT, key=chat or None, bot=bot_id):
         return False
-    S.create_camera(conn, BOT, None, None, f'你是 bot「{b["name"]}」。有话找你：\n\n{text}', last_from=last_from, bot=bot_id)
+    last = S.one(conn, 'SELECT * FROM cameras WHERE role="bot" AND bot=? AND IFNULL(seq_key,"")=? ORDER BY id DESC LIMIT 1',
+                 bot_id, chat)
+    resume = _resumable(last, cwd(conn, last)) if last else None
+    S.create_camera(conn, BOT, None, chat or None, text if resume else f'你是 bot「{b["name"]}」。有话找你：\n\n{text}',
+                    resume_sid=resume, last_from=last_from, bot=bot_id)
     return True
 
 
@@ -671,7 +689,10 @@ def _check_workers(conn, alive):
             _set(conn, w['n'], camera_id=cam['id'])
         idle = _idle(cam, alive)
         if w['state'] in ('queued', 'running'):
-            if not cam:
+            if not cam and _lost_to_restart(conn, w):
+                S.meta_set(conn, f'tmuxboot:{w["camera_id"]}', '')          # 每次重启只接一次
+                start_worker(conn, w['n'], '电脑或会话服务重启过，会话已接回。先看一眼刚才做到哪，从断点接着做。', 'system')
+            elif not cam:
                 last = S.camera(conn, w['camera_id']) if w['camera_id'] else None
                 code = S.launch_exit_code(w['camera_id']) if w['camera_id'] else None
                 why = (last or {}).get('ended_reason') or '会话没了'
@@ -683,11 +704,27 @@ def _check_workers(conn, alive):
             S.end_camera(conn, cam['id'], 'wrap', '这一步做完了')
 
 
+def boot_id(conn):
+    """当前 tmux 服务的启动时间：和会话开起来时记的不一样，说明服务（或电脑）重启过。"""
+    return host.studio.tmux('display-message', '-p', '#{start_time}', check=False)
+
+
+def _lost_to_restart(conn, w):
+    S = host.studio
+    was = S.meta_get(conn, f'tmuxboot:{w["camera_id"]}') if w['camera_id'] else None
+    if not was:
+        return False
+    now = boot_id(conn)
+    if not now or now == was:
+        return False
+    return bool(_resumable(S.camera(conn, w['camera_id']), w['cwd']))
+
+
 def _check_bots(conn, alive):
     S = host.studio
     limit = S.cfg('producer_idle_minutes') * 60
     for c in S.rows(conn, 'SELECT * FROM cameras WHERE role="bot" AND state IN ("running","idle")'):
-        if _idle(c, alive) and time.time() - c['last_stop'] > limit and not _has_pending(conn, f'bot:{c["bot"]}'):
+        if _idle(c, alive) and time.time() - c['last_stop'] > limit and not _has_pending(conn, channel(c)):
             S.end_camera(conn, c['id'], 'offduty', '空闲超时')
 
 
@@ -728,7 +765,7 @@ def _check_waiting(conn):
         if w.get('type') == 'time':
             at = _parse(w.get('at'))
             if at is not None and at <= time.time():
-                if item['type'] == 'routine' and not of_item(conn, item['id'], ('waiting',)):
+                if item['type'] == 'routine' and item['bot_id'] in ('', store.MANAGER) and not of_item(conn, item['id'], ('waiting',)):
                     store.ask(conn, item['id'], f'到时间了：{item["title"]}', actor='system', kind='reminder',
                               options=['知道了', '明天再提醒'], recommended='知道了', meta=dict(effect='reminder'))
                 else:

@@ -69,6 +69,8 @@ CREATE TABLE IF NOT EXISTS memory_changes(
   undoes INTEGER, undone_at REAL, batch TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS memory_changes_bot ON memory_changes(bot_id, id);
 CREATE TABLE IF NOT EXISTS memory_snapshots(bot_id TEXT NOT NULL, file TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY(bot_id, file));
+CREATE TABLE IF NOT EXISTS hub_chats(
+  bot_id TEXT NOT NULL, chat TEXT NOT NULL, title TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(bot_id, chat));
 CREATE TABLE IF NOT EXISTS item_imports(
   source TEXT NOT NULL, key TEXT NOT NULL, target TEXT NOT NULL, ts REAL NOT NULL, PRIMARY KEY(source, key));
 CREATE TABLE IF NOT EXISTS maintain_runs(
@@ -78,7 +80,7 @@ CREATE TABLE IF NOT EXISTS maintain_runs(
 """
 
 TABLES = ('items', 'item_steps', 'item_proposals', 'item_events', 'item_asks', 'item_assets', 'item_receipts',
-          'hub_workspaces', 'hub_bots', 'hub_mail', 'item_workers', 'memory_changes', 'memory_snapshots', 'item_imports', 'maintain_runs')
+          'hub_workspaces', 'hub_bots', 'hub_mail', 'item_workers', 'memory_changes', 'memory_snapshots', 'hub_chats', 'item_imports', 'maintain_runs')
 # 开发期间建过旧结构的数据目录补列（新表由上面的 CREATE 负责）
 ADDED = (('items', 'listed INTEGER NOT NULL DEFAULT 0'), ('items', 'rank REAL NOT NULL DEFAULT 0'),
          ('items', 'held INTEGER NOT NULL DEFAULT 0'), ('items', "helpers TEXT NOT NULL DEFAULT '[]'"),

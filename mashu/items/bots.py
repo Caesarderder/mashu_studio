@@ -363,8 +363,43 @@ def state(conn, bot, alive=None):
 
 def public(conn, bot, alive=None):
     return dict(id=bot['id'], name=bot['name'], purpose=bot['purpose'], channel=channel(bot), workspace=bot['workspace'],
+                chats=chats(conn, bot) if not bot['is_manager'] else [dict(chat='', title='主聊天', channel='assistant')],
                 manager=bot['is_manager'], cli=bot['cli'] or 'claude', model=bot['model'], effort=bot['effort'],
                 state=state(conn, bot, alive))
+
+
+# ---------- 同一个 bot 的多个聊天（记忆共用） ----------
+
+def split_channel(channel):
+    """bot:<id>[~<聊天>] → (bot id, 聊天)；主聊天的聊天部分是空串。"""
+    bot_id, _, chat = str(channel).removeprefix('bot:').partition('~')
+    return bot_id, chat
+
+
+def chats(conn, bot):
+    main = [dict(chat='', title='主聊天', channel=channel(bot))]
+    return main + [dict(chat=r['chat'], title=r['title'], channel=f'bot:{bot["id"]}~{r["chat"]}')
+                   for r in dbm.rows(conn, 'SELECT * FROM hub_chats WHERE bot_id=? ORDER BY created_at, chat', bot['id'])]
+
+
+def add_chat(conn, ref, title):
+    """机主给某个 bot 另开一个聊天；派活、汇报仍走主聊天。"""
+    b = require(conn, ref)
+    if b['is_manager']:
+        store.fail('rule', '麻薯只有一个对话')
+    title = store.clean_line(title, 40, '聊天标题') or '新聊天'
+    with dbm.tx(conn):
+        n = dbm.one(conn, 'SELECT COUNT(*) n FROM hub_chats WHERE bot_id=?', b['id'])['n']
+        if n >= 20:
+            store.fail('rule', '一个 bot 最多 20 个聊天')
+        chat = f't{n + 2}'
+        conn.execute('INSERT INTO hub_chats(bot_id, chat, title, created_at) VALUES(?,?,?,?)',
+                     (b['id'], chat, title, host.studio.now_iso()))
+    return dict(chat=chat, title=title, channel=f'bot:{b["id"]}~{chat}')
+
+
+def has_chat(conn, bot_id, chat):
+    return not chat or bool(dbm.one(conn, 'SELECT 1 x FROM hub_chats WHERE bot_id=? AND chat=?', bot_id, chat))
 
 
 def manager_prompt(conn):

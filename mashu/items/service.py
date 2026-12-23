@@ -4,7 +4,8 @@
 """
 from . import api, bots, bus, db as dbm, host, memory, proposals, runtime, store, sync, types
 
-ACTIONS = ('answer', 'accept', 'return', 'comment', 'focus', 'unfocus', 'set_status', 'call', 'hold', 'resume', 'keep', 'unlist')
+ACTIONS = ('answer', 'accept', 'return', 'comment', 'focus', 'unfocus', 'set_status', 'call', 'hold', 'resume', 'keep', 'unlist',
+           'move')
 
 
 def responsible(conn, item):
@@ -149,7 +150,10 @@ def keep(conn, item, on, *, actor=store.OWNER, version=None, key=None):
 
 
 def add_task(conn, body):
-    """网页上机主新加一个 Task：{title, key, type?, group?, bot?, done_means?, note?}。"""
+    """网页上机主新加一个 Task：{text 或 title, key, type?, group?, bot?, done_means?, note?}。只写一句话时由麻薯补齐。"""
+    if isinstance(body, dict) and body.get('text') and not body.get('title'):
+        text = str(body['text']).strip()
+        body = dict(body, title=store.clip(text.rstrip('。.!！'), store.TITLE_MAX), note=body.get('note') or text)
     if not isinstance(body, dict) or not str(body.get('key') or ''):
         store.fail('invalid', '要带 key（防重复提交）')
     bot = bots.require(conn, body['bot']) if body.get('bot') else None
@@ -159,7 +163,7 @@ def add_task(conn, body):
                         group=str(body.get('group') or ''), bot_id=bot['id'] if bot and not bot['is_manager'] else '',
                         done_means=str(body.get('done_means') or ''), key=f'api:add:{body["key"]}')
     runtime.announce(conn, item, store.OWNER, note)
-    return api.detail(conn, item['id'])
+    return dict(ok=True, item=api.card(conn, store.get(conn, item['id'])))
 
 
 def reorder(conn, body):
@@ -167,6 +171,31 @@ def reorder(conn, body):
         store.fail('invalid', '要带 ids（按想要的顺序）和 key')
     store.reorder(conn, body['ids'], actor=store.OWNER, key=f'api:order:{body["key"]}')
     return dict(ok=True)
+
+
+def decide_proposals(conn, body):
+    """一次处理几条提议：{accept: [id], reject: [id], key}。"""
+    if not isinstance(body, dict) or not str(body.get('key') or ''):
+        store.fail('invalid', '要带 accept / reject 和 key')
+    tasks = []
+    for name in ('accept', 'reject'):
+        for pid in body.get(name) or []:
+            out = decide_proposal(conn, pid, dict(action=name))
+            if out['item']:
+                tasks.append(out['item'])
+    return dict(ok=True, tasks=tasks)
+
+
+def move(conn, item, before, *, key=None):
+    """把这件排到 before 前面；before 为空就是排到最后。只改顺序，不动版本。"""
+    order = [i['id'] for i in api.task_list(conn) if not i['held'] and i['id'] != item['id']]
+    target = store.get(conn, before)['id'] if before else None
+    at = order.index(target) if target in order else len(order)
+    order.insert(at, item['id'])
+    ranks = sorted(store.get(conn, i)['rank'] for i in order)
+    with dbm.tx(conn):
+        for item_id, rank in zip(order, ranks):
+            conn.execute('UPDATE items SET rank=? WHERE id=?', (rank, item_id))
 
 
 def decide_proposal(conn, pid, body):
@@ -181,6 +210,57 @@ def decide_proposal(conn, pid, body):
         answered = store.find(conn, ask['item_id']) if ask else None
         item = proposals.decide(conn, p['id'], name == 'accept', answered_item=answered)
     return dict(ok=True, item=api.Cards(conn).card(item) if name == 'accept' and item else None)
+
+
+def add_chat(conn, bot_id, body):
+    """机主给某个 bot 另开一个聊天：{title, key}。"""
+    if not isinstance(body, dict) or not str(body.get('key') or ''):
+        store.fail('invalid', '要带 key（防重复提交）')
+    request, key = [bot_id, str(body.get('title') or '')], f'api:chat:{body["key"]}'
+    prior = store.receipt(conn, key, request)
+    if prior:
+        return prior
+    out = bots.add_chat(conn, bot_id, body.get('title'))
+    with dbm.tx(conn):
+        store.store_receipt(conn, key, request, out)
+    return out
+
+
+def undo_change(conn, bot_id, change_id, body):
+    if not isinstance(body, dict) or not str(body.get('key') or ''):
+        store.fail('invalid', '要带 key（防重复提交）')
+    edit_profile(conn, bot_id, dict(action='undo', change=int(change_id), key=f'undo:{body["key"]}'))
+    return dict(ok=True, **api.changes(conn, bot_id))
+
+
+def send_message(conn, bot_id, body):
+    """机主对麻薯 / 某个 bot 说一句：{text, key, item_id?, chat?}。回复是异步的，读消息接口拿。"""
+    S = host.studio
+    if not isinstance(body, dict) or not str(body.get('key') or '') or not str(body.get('text') or '').strip():
+        store.fail('invalid', '要带 text 和 key')
+    b = bots.require(conn, bot_id)
+    chat = str(body.get('chat') or '')
+    if chat and (b['is_manager'] or not bots.has_chat(conn, b['id'], chat)):
+        store.fail('not_found', '没有这个聊天')
+    request, key = [b['id'], body['text'], body.get('item_id'), chat], f'api:say:{body["key"]}'
+    prior = store.receipt(conn, key, request)
+    if prior:
+        return prior
+    text = str(body['text']).strip()
+    if body.get('item_id'):
+        item = store.get(conn, body['item_id'])
+        text = f'（关于 Task #{item["num"]}「{item["title"]}」） {text}'
+    channel = f'bot:{b["id"]}~{chat}' if chat else bots.channel(b)
+    target = channel if chat else bots.target(b)
+    if b['legacy_film'] and not chat:
+        mid = S.user_chat(conn, channel, text, target)
+    else:
+        mid = S.post(conn, 'executive', channel, 'chat', text, target=target)
+    row = S.one(conn, 'SELECT ts FROM messages WHERE id=?', mid)
+    out = dict(message=dict(id=mid, who='me', text=str(body['text']).strip(), at=row['ts']))
+    with dbm.tx(conn):
+        store.store_receipt(conn, key, request, out)
+    return out
 
 
 PROFILE_ACTIONS = ('save', 'add', 'replace', 'forget', 'undo')
@@ -199,7 +279,8 @@ def edit_profile(conn, bot_id, body):
         return api.bot_profile(conn, bot_id)
     kw = dict(actor=store.OWNER, source='owner')
     if name == 'save':
-        memory.save(conn, bot_id, str(body.get('file') or ''), body.get('text'), base_text=body.get('base'))
+        memory.save(conn, bot_id, str(body.get('file') or ''), body.get('text'), base_text=body.get('base'),
+                    version=body.get('version'))
     elif name == 'add':
         memory.add(conn, bot_id, body.get('text'), **kw)
     elif name == 'replace':
@@ -227,13 +308,19 @@ def action(conn, ref, body, *, trusted=False):
     item = store.get(conn, ref)
     request = [item['id'], {k: v for k, v in body.items() if k != 'key'}]
     api_key = f'api:{key}'
+
+    def result(**extra):
+        return dict(ok=True, item=api.card(conn, store.get(conn, item['id'])), **extra)
+
     if store.receipt(conn, api_key, request):            # 重复提交：直接回当前状态，不再做一遍
-        return api.detail(conn, item['id'])
+        return result(duplicate=True)
     if version != item['version']:
-        store.fail('version_conflict', f'#{item["num"]} 已经变了，刷新后重试', version=item['version'])
+        store.fail('version_conflict', f'#{item["num"]} 已经变了，刷新后重试', version=item['version'],
+                   item=api.card(conn, item))
     inner = f'act:{key}'
     if name == 'answer':
-        answer(conn, item, body.get('choice') or body.get('text'), ask_id=body.get('ask_id'), key=inner, trusted=trusted)
+        answer(conn, item, body.get('option') or body.get('choice') or body.get('text'), ask_id=body.get('ask_id'), key=inner,
+               trusted=trusted)
     elif name == 'accept':
         accept(conn, item, comment=str(body.get('comment') or ''), version=version, key=inner)
     elif name == 'return':
@@ -246,6 +333,12 @@ def action(conn, ref, body, *, trusted=False):
         hold(conn, item, name == 'hold', version=version, key=inner)
     elif name in ('keep', 'unlist'):
         keep(conn, item, name == 'keep', version=version, key=inner)
+    elif name == 'move':
+        move(conn, item, body.get('before'))
+    elif name == 'set_status' and body.get('status') == 'planned':           # 网页的「先放着」
+        hold(conn, item, True, version=version, key=inner)
+    elif name == 'set_status' and body.get('status') == 'working' and item['held']:
+        hold(conn, item, False, version=version, key=inner)
     elif name == 'set_status':
         set_status(conn, item, body.get('status'), waiting_for=body.get('waiting_for') or '', wake=body.get('wake'),
                    comment=str(body.get('comment') or ''), version=version, key=inner)
@@ -254,4 +347,4 @@ def action(conn, ref, body, *, trusted=False):
                    version=version, key=inner)
     with dbm.tx(conn):
         store.store_receipt(conn, api_key, request, dict(id=item['id']))
-    return api.detail(conn, item['id'])
+    return result()

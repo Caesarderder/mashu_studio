@@ -104,11 +104,13 @@ class ChainTest(WorkersCase):
         self.assertIn(f'Task #{item["num"]}', studio.system_prompt(self.conn, worker))
         self.stop_turn(boss)
         home = api.home(self.conn)
-        self.assertEqual(home['running'], 1)
-        self.assertEqual(home['tasks'][0]['workers'], dict(running=1, total=1))
+        self.assertEqual(home['workers'], dict(running=1))
+        self.assertEqual((home['tasks'][0]['workers'], home['tasks'][0]['workers_running']), (dict(running=1, total=1), 1))
         self.assertEqual(home['tasks'][0]['workspace']['id'], 'demo')
         [row] = api.workers(self.conn)['workers']
-        self.assertEqual((row['bot']['id'], row['item']['num'], row['state']), (self.bot['id'], item['num'], 'running'))
+        self.assertEqual((row['bot']['id'], row['item']['num'], row['state']), (self.bot['id'], item['num'], 'working'))
+        self.assertIn(f'Task #{item["num"]}', api.worker(self.conn, row['id'])['messages'][0]['text'])
+        self.assertEqual(api.detail(self.conn, item['id'])['steps'][0]['state'], 'now')
 
         shot = self.repo / 'shot.txt'
         shot.write_text('ok')
@@ -124,12 +126,12 @@ class ChainTest(WorkersCase):
         self.ok('task', 'deliver', str(item['num']), 'README 末尾多了一段用法', session=boss)
         done = store.get(self.conn, item['id'])
         self.assertEqual(done['status'], 'needs_you')
-        self.assertEqual(api.home(self.conn)['needs_you']['items'][0]['id'], item['id'])
+        self.assertEqual(api.home(self.conn)['needs_you'][0]['id'], item['id'])
         self.assertEqual([s['state'] for s in store.steps(self.conn, item['id'])], ['done'])
 
-        out = service.action(self.conn, item['id'], dict(action='accept', version=done['version'], key='ok-1'))
+        out = service.action(self.conn, item['id'], dict(action='accept', version=done['version'], key='ok-1'))['item']
         self.assertEqual(out['status'], 'done')
-        self.assertEqual(out['workers_summary'], dict(running=0, total=1))
+        self.assertEqual(out['workers'], dict(running=0, total=1))
 
     def test_return_goes_back_to_bot_and_worker_resumes(self):
         item, boss, worker = self.dispatched()
@@ -138,8 +140,8 @@ class ChainTest(WorkersCase):
         self.ok('task', 'deliver', str(item['num']), '请看初版', session=boss)
         self.tick(2)
         live = store.get(self.conn, item['id'])
-        out = service.action(self.conn, item['id'], dict(action='return', version=live['version'], key='r1', comment='少了例子'))
-        self.assertEqual(out['status'], 'working')
+        out = service.action(self.conn, item['id'], dict(action='return', version=live['version'], key='r1', text='少了例子'))
+        self.assertEqual(out['item']['status'], 'working')
         self.tick(2)
         boss = self.cams('bot')[-1]
         self.assertIn('少了例子', (studio.HOME / f'fake-{boss["id"]}.log').read_text())
@@ -175,7 +177,7 @@ class RuleTest(WorkersCase):
         self.assertIn('不在机主的 Task 列表', self.refused('task', 'dispatch', str(hidden['num']), '--brief', 'x', session=boss))
         self.ok('task', 'hold', str(item['num']))
         self.assertIn('先放着', self.refused('task', 'dispatch', str(item['num']), '--brief', 'x', session=boss))
-        self.assertEqual(api.home(self.conn)['tasks'][-1]['held'], True)
+        self.assertEqual([(t['held'], t['status']) for t in api.home(self.conn)['parked']], [(True, 'planned')])
         self.ok('task', 'resume', str(item['num']))
         self.ok('task', 'dispatch', str(item['num']), '--brief', 'x', session=boss)
         other = bots.add(self.conn, '别的 bot', 'company')
@@ -205,8 +207,9 @@ class RuleTest(WorkersCase):
         self.ok('task', 'proposal', 'ask', str(p['id']), session=mashu)
         home = api.home(self.conn)
         self.assertEqual(len(home['tasks']), before)
-        self.assertIn('顺手把 CI 修了', home['needs_you']['items'][0]['ask']['question'])
-        service.decide_proposal(self.conn, p['id'], dict(action='accept'))
+        self.assertEqual([x['title'] for x in home['proposals']], ['顺手把 CI 修了'])
+        self.assertEqual(home['needs_you'], [])                                   # 提议单独一块，不重复
+        service.decide_proposals(self.conn, dict(accept=[str(p['id'])], reject=[], key='p1'))
         titles = [t['title'] for t in api.home(self.conn)['tasks']]
         self.assertIn('顺手把 CI 修了', titles)
         self.assertEqual(proposals.listing(self.conn), [])
@@ -259,7 +262,7 @@ class FailureTest(WorkersCase):
                 self.tick(2)
         live = store.get(self.conn, item['id'])
         self.assertEqual(live['status'], 'needs_you')
-        self.assertEqual(api.home(self.conn)['needs_you']['items'][0]['ask']['options'], ['再试一次', '取消这件事'])
+        self.assertEqual([o['id'] for o in api.home(self.conn)['needs_you'][0]['ask']['options']], ['再试一次', '取消这件事'])
         boss = self.cams('bot')[-1]
         self.refused('task', 'dispatch', str(item['num']), '--brief', '第四次', session=boss)
         service.action(self.conn, item['id'], dict(action='answer', version=live['version'], key='b', choice='再试一次'))
@@ -303,6 +306,42 @@ class FailureTest(WorkersCase):
         self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM hub_mail WHERE type="handoff"')['n'], 1)
 
 
+class OrcaLikeTest(WorkersCase):
+    def test_tmux_restart_reattaches_worker_and_bot_sessions(self):
+        item, boss, worker = self.dispatched()
+        subprocess.run(['tmux', '-L', studio.CONFIG_OVERRIDES['tmux_socket'], 'kill-server'], check=True)
+        time.sleep(1.1)                                  # tmux 启动时间按秒记
+        with mock.patch.object(studio, 'has_transcript', lambda cwd, sid: True):
+            self.tick(5)
+            [again] = self.cams('worker')
+            self.assertEqual((again['seq_key'], again['resume_sid']), (worker['seq_key'], worker['claude_sid']))
+            self.assertEqual([w['state'] for w in runtime.of_item(self.conn, item['id'])], ['running'])
+            studio.post(self.conn, 'executive', f'bot:{self.bot["id"]}', 'chat', '还在吗', target=f'bot:{self.bot["id"]}')
+            self.tick(2)
+            self.assertEqual(self.cams('bot')[-1]['resume_sid'], boss['claude_sid'])
+
+    def test_second_chat_is_a_separate_session_with_shared_memory(self):
+        item, boss = self.task_with_bot()
+        chat = bots.add_chat(self.conn, self.bot['id'], '闲聊')
+        studio.post(self.conn, 'executive', chat['channel'], 'chat', '以后回答短一点', target=chat['channel'])
+        self.tick(2)
+        cams = self.cams('bot')
+        self.assertEqual(sorted(studio.channel_of(c) for c in cams), sorted([f'bot:{self.bot["id"]}', chat['channel']]))
+        second = next(c for c in cams if studio.channel_of(c) == chat['channel'])
+        self.ok('hub', 'soul', 'edit', '--add', '回答短一点', '--quote', '以后回答短一点', session=second)
+        self.assertIn('回答短一点', studio.collaboration_context(self.conn, studio.camera(self.conn, boss['id'])))
+        mine = next(b for b in api.bot_list(self.conn)['bots'] if b['id'] == self.bot['id'])
+        self.assertEqual(mine['chats'][-1]['channel'], chat['channel'])
+
+    def test_routine_with_a_bot_wakes_it(self):
+        self.ok('task', 'add', '--title', '每周看数据', '--type', 'routine', '--field', 'every=week', '--bot', self.bot['id'])
+        item = store.items(self.conn)[0]
+        store.wait(self.conn, item['id'], '到周一', dict(type='time', at='2020-01-01T09:00'), actor='owner')
+        self.tick(3)
+        self.assertEqual(store.get(self.conn, item['id'])['status'], 'working')
+        self.assertTrue(self.cams('bot'))
+
+
 class MigrationTest(ItemsCase):
     def test_project_bots_become_workspace_bots_and_keep_data(self):
         f = studio.film(self.conn, 'demo')
@@ -333,11 +372,12 @@ class MigrationTest(ItemsCase):
         self.cli('task', 'demo')
         self.assertEqual(len(store.items(self.conn, include_closed=True)), len(first))
         home = api.home(self.conn)
-        self.assertEqual(len(home['needs_you']['items']), 5)
-        self.assertGreater(home['needs_you']['more'], 0)
+        self.assertEqual(len(home['needs_you']), 5)
+        self.assertGreater(home['needs_you_more'], 0)
         self.assertEqual(len(home['focus']['items']), 7)
+        self.assertTrue(home['proposals'] and home['parked'])
         self.assertNotIn('（记录）旧版登录页下线', [t['title'] for t in home['tasks']])
-        self.assertTrue(api.tree(self.conn)['workspaces'])
+        self.assertTrue(api.tree(self.conn)['workspaces'] and api.workspaces(self.conn)['workspaces'])
 
 
 if __name__ == '__main__':

@@ -17,6 +17,14 @@ def _inbox(conn):
     return store.create(conn, title='要不要加进 Task 列表', actor='system', source='system', merge_key='proposals', listed=False)
 
 
+def requests_inbox(conn):
+    """建 bot、改 Soul 这类要机主点头的事，和 Task 提议分开放（提议在首页单独成块）。"""
+    row = dbm.one(conn, 'SELECT id FROM items WHERE merge_key="requests" AND status NOT IN ("done","canceled") ORDER BY num DESC LIMIT 1')
+    if row:
+        return store.get(conn, row['id'])
+    return store.create(conn, title='要你点头的事', actor='system', source='system', merge_key='requests', listed=False)
+
+
 def get(conn, pid):
     p = dbm.one(conn, 'SELECT * FROM item_proposals WHERE id=?', int(pid))
     if not p:

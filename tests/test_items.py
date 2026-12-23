@@ -3,6 +3,7 @@ import json
 import sqlite3
 import threading
 import unittest
+from pathlib import Path
 import urllib.error
 import urllib.request
 from http.server import ThreadingHTTPServer
@@ -150,7 +151,7 @@ class TypeTest(ItemsCase):
         d = api.detail(self.conn, it['id'])
         self.assertEqual(d['type_label'], '天气记录')
         self.assertEqual([b['kind'] for b in d['blocks']], ['facts', 'checklist'])
-        self.assertEqual(d['progress'], dict(done=1, total=1))
+        self.assertEqual(d['progress'], dict(done=1, total=1, label='记录'))
         self.assertEqual(d['fields']['city'], '北京')
         self.assertEqual(self.cli('item', 'type-check')[0], 0)
 
@@ -184,10 +185,11 @@ class HomeLimitTest(ItemsCase):
             store.ask(self.conn, it['id'], '第二个问题？', actor='mashu')
             store.focus(self.conn, it['id'], True, actor='owner')
         home = api.home(self.conn)
-        self.assertEqual((len(home['needs_you']['items']), home['needs_you']['more']), (5, 4))
+        self.assertEqual((len(home['needs_you']), home['needs_you_more']), (5, 4))
         self.assertEqual((len(home['focus']['items']), home['focus']['more']), (7, 2))
-        card = home['needs_you']['items'][0]
+        card = home['needs_you'][0]
         self.assertEqual(card['ask']['question'], '第一个问题？')
+        self.assertEqual(card['ask']['merged'], 2)
         self.assertLessEqual(len(card['headline']), 40)
         self.assertEqual(home['manager']['name'], '麻薯')
 
@@ -203,6 +205,19 @@ class HomeLimitTest(ItemsCase):
         self.assertNotIn('很长的细节', out)
         code, out = self.cli('item', 'show', str(it['num']), '--full')
         self.assertIn('很长的细节', out)
+
+
+class GlobalConfigTest(ItemsCase):
+    def test_only_an_official_install_may_write_global_config(self):
+        self.assertFalse(studio.is_official_install())                  # 数据目录指到了别处
+        real = Path.home() / '.gemini' / 'config' / 'hooks.json'
+        before = real.read_bytes() if real.exists() else None
+        with mock.patch.object(studio, 'AGY_HOOKS', real):
+            self.assertIsNone(studio.agy_hooks())
+        self.assertEqual(real.read_bytes() if real.exists() else None, before)
+        studio.HOME = studio.CONTENT / 'state'
+        self.assertEqual(studio.is_official_install(), not (studio.CONTENT / '.git').is_file())
+        studio.HOME = self.base / 'state'
 
 
 class CardSyncTest(ItemsCase):
@@ -221,7 +236,7 @@ class CardSyncTest(ItemsCase):
         r = self.card(options=['发', '不发'])
         [it] = self.items_of()
         self.assertEqual(it['status'], 'needs_you')
-        self.assertEqual(api.home(self.conn)['needs_you']['items'][0]['ask']['options'], ['发', '不发'])
+        self.assertEqual([o['label'] for o in api.home(self.conn)['needs_you'][0]['ask']['options']], ['发', '不发'])
         self.assertEqual(len(self.items_of()), 1)                       # 重复同步不重复建
         studio.answer_report(self.conn, r['id'], None, '发')
         [it] = self.items_of()
@@ -231,12 +246,12 @@ class CardSyncTest(ItemsCase):
     def test_answering_on_item_answers_the_card(self):
         r = self.card(options=['发', '不发'])
         [it] = self.items_of()
-        out = service.action(self.conn, it['id'], dict(action='answer', version=it['version'], key='a1', choice='不发'))
-        self.assertEqual(out['status'], 'done')
+        out = service.action(self.conn, it['id'], dict(action='answer', version=it['version'], key='a1', option='不发'))
+        self.assertEqual(out['item']['status'], 'done')
         r = studio.report(self.conn, r['id'])
         self.assertEqual((r['status'], r['answer']), ('answered', '不发'))
-        again = service.action(self.conn, it['id'], dict(action='answer', version=it['version'], key='a1', choice='不发'))
-        self.assertEqual(again['status'], 'done')                       # 重复提交不报错、不重复批
+        again = service.action(self.conn, it['id'], dict(action='answer', version=it['version'], key='a1', option='不发'))
+        self.assertEqual(again['item']['status'], 'done')               # 重复提交不报错、不重复批
 
     def test_cards_of_one_project_merge_and_queue(self):
         self.card(text='问题甲？')
@@ -250,11 +265,11 @@ class CardSyncTest(ItemsCase):
         [it] = self.items_of()
         first = api.detail(self.conn, it['id'])
         self.assertEqual(first['ask']['question'], '平台？')
-        second = service.action(self.conn, it['id'], dict(action='answer', version=first['version'], key='q1', choice='手机'))
+        second = service.action(self.conn, it['id'], dict(action='answer', version=first['version'], key='q1', choice='手机'))['item']
         self.assertEqual(second['ask']['question'], '语言？')
         self.assertEqual(studio.report(self.conn, r['id'])['status'], 'open')
         done = service.action(self.conn, it['id'], dict(action='answer', version=second['version'], key='q2', choice='中'))
-        self.assertEqual(done['status'], 'done')
+        self.assertEqual(done['item']['status'], 'done')
         answer = studio.report(self.conn, r['id'])['answer']
         self.assertIn('手机', answer)
         self.assertIn('中', answer)
@@ -312,36 +327,42 @@ class HttpTest(ItemsCase):
         store.deliver(self.conn, it['id'], '做好了', actor='mashu', files=[shot, page])
         code, home = self.get('/api/home')
         self.assertEqual(code, 200)
-        self.assertEqual(set(home), {'manager', 'needs_you', 'focus', 'tasks', 'groups', 'running'})
-        card = home['needs_you']['items'][0]
+        self.assertLessEqual({'manager', 'needs_you', 'needs_you_more', 'tasks', 'done_today', 'parked', 'proposals', 'total',
+                              'workers', 'groups', 'focus', 'running'}, set(home))
+        self.assertIn('text', home['manager']['brief'])
+        card = home['needs_you'][0]
         self.assertLessEqual({'id', 'num', 'title', 'type', 'type_label', 'group', 'status', 'headline', 'bot', 'updated_at',
-                              'unseen', 'ask', 'cover'}, set(card))
+                              'unseen', 'ask', 'cover', 'version', 'mark', 'workers_running', 'media_count'}, set(card))
+        self.assertEqual(set(card['cover']), {'src', 'alt', 'w', 'h'})
+        self.assertEqual(card['ask']['kind'], 'accept')
         self.assertTrue(card['unseen'])
         code, detail = self.get(f'/api/items/{it["id"]}')
         self.assertEqual(code, 200)
         self.assertLessEqual({'version', 'done_means', 'fields', 'blocks', 'assets', 'workers', 'events', 'events_cursor'},
                              set(detail))
-        self.assertFalse(self.get('/api/home')[1]['needs_you']['items'][0]['unseen'])
-        _, body, headers = self.call(card['cover'])
+        self.assertFalse(self.get('/api/home')[1]['needs_you'][0]['unseen'])
+        _, body, headers = self.call(card['cover']['src'])
         self.assertEqual((body, headers['Content-Type']), (b'\x89PNG fake', 'image/png'))
         html = next(a for a in detail['assets'] if a['name'] == 'page.html')
         self.assertNotIn('text/html', self.call(html['url'])[2]['Content-Type'])
         code, listing = self.get('/api/items?status=needs_you')
         self.assertEqual([i['id'] for i in listing['items']], [it['id']])
+        self.assertEqual(listing['facets']['status'], {'needs_you': 1})
         self.assertIsNone(listing['next_cursor'])
         self.assertEqual(self.get('/api/items/it_nope')[0], 404)
 
         body = dict(action='accept', version=detail['version'] - 1, key='h1')
         code, err = self.get(f'/api/items/{it["id"]}/action', body=body)
         self.assertEqual((code, err['code'], err['version']), (409, 'version_conflict', detail['version']))
+        self.assertEqual(err['item']['version'], detail['version'])              # 409 带最新内容
         with mock.patch.object(server.Handler, 'peer_pid', lambda self: 4242), \
                 mock.patch.object(studio, 'agent_depth', lambda pid=None: 1):
             self.assertEqual(self.get(f'/api/items/{it["id"]}/action', body=dict(body, version=detail['version']))[0], 403)
         body['version'] = detail['version']
         code, done = self.get(f'/api/items/{it["id"]}/action', body=body)
-        self.assertEqual((code, done['status']), (200, 'done'))
+        self.assertEqual((code, done['ok'], done['item']['status']), (200, True, 'done'))
         code, again = self.get(f'/api/items/{it["id"]}/action', body=body)
-        self.assertEqual((code, again['version']), (200, done['version']))
+        self.assertEqual((code, again['item']['version'], again['duplicate']), (200, done['item']['version'], True))
 
 
 

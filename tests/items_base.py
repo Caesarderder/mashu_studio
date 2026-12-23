@@ -36,6 +36,10 @@ class ItemsCase(unittest.TestCase):
         self.addCleanup(restore)
         studio.HOME = self.base / 'state'
         studio.HOME.mkdir()
+        for name, value in (('AGY_HOOKS', self.base / 'agy' / 'hooks.json'), ('GEMINI_HOME', self.base / 'gemini')):
+            patcher = mock.patch.object(studio, name, value)     # 全局配置指到临时目录
+            patcher.start()
+            self.addCleanup(patcher.stop)
         studio.CONFIG_OVERRIDES.clear()
         studio.CONFIG_OVERRIDES.update(notify=False, self_iterate_weekly_enabled=False)
         env = mock.patch.dict(os.environ)

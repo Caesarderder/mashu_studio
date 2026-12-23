@@ -1,6 +1,8 @@
 // 游戏功能：以玩家体验和试玩为中心。
 {
   "type": "game.feature",
+  "mark": "功",
+  "layout": "track",
   "label": "游戏功能",
   "description": "按玩法目标、试玩和画面组织。",
   "done_means": "能试玩到这个改动，机主试玩通过",

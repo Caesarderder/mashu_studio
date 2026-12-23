@@ -1,6 +1,8 @@
 // 成品验收：东西已经做出来了，等机主看。
 {
   "type": "acceptance",
+  "mark": "验",
+  "layout": "media",
   "label": "成品验收",
   "description": "一件可以看、可以试的成品。",
   "done_means": "机主验收通过",

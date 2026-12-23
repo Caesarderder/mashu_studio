@@ -10,6 +10,7 @@
 import contextlib
 import difflib
 import fcntl
+import hashlib
 import json
 import re
 import time
@@ -490,6 +491,10 @@ def after_turn(conn, c, bot_id):
     return out
 
 
+def version_of(text):
+    return hashlib.sha256((text or '').encode()).hexdigest()[:16]
+
+
 def view(conn, bot_id, *, history_limit=30):
     ensure(conn, bot_id)
     capture(conn, bot_id)
@@ -500,7 +505,7 @@ def view(conn, bot_id, *, history_limit=30):
                               undone=bool(r['undone_at'])) for r in history(conn, bot_id, history_limit)])
 
 
-def save(conn, bot_id, name, text, *, base_text, actor=store.OWNER):
+def save(conn, bot_id, name, text, *, base_text=None, version=None, actor=store.OWNER):
     """机主在网页上整份保存：打开之后别人改过就拒绝，不静默覆盖。"""
     ensure(conn, bot_id)
     allowed = set(tracked(bot_id))
@@ -510,8 +515,11 @@ def save(conn, bot_id, name, text, *, base_text, actor=store.OWNER):
     if why:
         store.fail('rule', f'含{why}，没有保存')
 
+    if base_text is None and not version:
+        store.fail('invalid', '保存要带打开时的 version（或原文 base），免得盖掉别人的改动')
+
     def transform(current):
-        if base_text is not None and current != base_text:
+        if (base_text is not None and current != base_text) or (version and version_of(current) != version):
             store.fail('version_conflict', '文件已经被改过，刷新后再改')
         return (text or '').replace('\r\n', '\n')
 
