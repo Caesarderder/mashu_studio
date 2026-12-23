@@ -309,6 +309,25 @@ class FailureTest(WorkersCase):
         self.assertEqual(studio.one(self.conn, 'SELECT COUNT(*) n FROM hub_mail WHERE type="handoff"')['n'], 1)
 
 
+class CodexTest(WorkersCase):
+    """bot 选 codex：bot 和它派的 worker 都用 codex 开（假 codex，不开真实会话）。"""
+
+    def test_codex_bot_and_worker(self):
+        codex = self.base / 'fake-codex'
+        codex.write_text('#!/usr/bin/env bash\nif [ "$1" = --version ]; then echo "codex-cli 0.172.0"; exit 0; fi\n'
+                         'printf "%s\\n" "HOME=$CODEX_HOME" "$@" >> "$MASHU_HOME/codex-$MASHU_SESSION.log"\ncat > /dev/null\n')
+        codex.chmod(0o755)
+        studio.CONFIG_OVERRIDES['codex'] = str(codex)
+        bots.edit(self.conn, self.bot['id'], cli='codex', model='gpt-6.2-sol', effort='high')
+        item, boss, worker = self.dispatched()
+        for cam, marker in ((boss, '你是工作区 bot'), (worker, '你是 worker')):
+            self.assertEqual(studio.cam_provider(self.conn, cam), 'codex')
+            log = (studio.HOME / f'codex-{cam["id"]}.log').read_text()
+            self.assertIn('codex-home', log)
+            self.assertIn('gpt-6.2-sol', log)
+            self.assertIn(marker, log)
+
+
 class OrcaLikeTest(WorkersCase):
     def test_tmux_restart_reattaches_worker_and_bot_sessions(self):
         item, boss, worker = self.dispatched()

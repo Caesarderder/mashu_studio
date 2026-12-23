@@ -257,9 +257,11 @@ def dispatch(conn, ref, brief, *, actor, cli='', model='', effort='', cwd_dir=''
         store.fail('invalid', f'工作目录不存在：{d}')
     if step is not None and not dbm.one(conn, 'SELECT 1 x FROM item_steps WHERE id=? AND item_id=?', int(step), item['id']):
         store.fail('not_found', f'Task #{item["num"]} 没有步骤 {step}')
+    # 派工参数 > 工作台的 worker 默认（只对 claude，模型名不通用）> 同一种 CLI 下沿用 bot 的设置
     cli = cli or bot['cli']
-    model = model or S.cfg('item_worker_model') or ''
-    effort = effort or S.cfg('item_worker_effort') or ''
+    same = (cli or 'claude') == (bot['cli'] or 'claude')
+    model = model or (S.cfg('item_worker_model') if (cli or 'claude') == 'claude' else '') or (bot['model'] if same else '') or ''
+    effort = effort or S.cfg('item_worker_effort') or (bot['effort'] if same else '') or ''
     with dbm.tx(conn):
         n = conn.execute('INSERT INTO item_workers(item_id, bot_id, brief, cwd, cli, model, effort, state, created_at) '
                          'VALUES(?,?,?,?,?,?,?,"queued",?)',
