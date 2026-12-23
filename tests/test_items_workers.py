@@ -36,7 +36,8 @@ class WorkersCase(ItemsCase):
         fake = self.base / 'fake-claude'
         fake.write_text(FAKE)
         fake.chmod(0o755)
-        studio.CONFIG_OVERRIDES.update(claude=str(fake), item_idle_grace_seconds=0, item_stall_minutes=10_000)
+        studio.CONFIG_OVERRIDES.update(claude=str(fake), item_idle_grace_seconds=0, item_stall_minutes=10_000,
+                                       self_iterate_enabled=False)     # 旧的每日自迭代会起后台线程
         for attr, value in (('time', _FastTime()), ('WARMUP_SECONDS', 0), ('MEMORY', self.base / 'memory'),
                             ('MEMORY_INDEX', self.base / 'memory' / 'index.md')):
             patcher = mock.patch.object(studio, attr, value)
@@ -129,6 +130,8 @@ class ChainTest(WorkersCase):
         self.assertEqual(api.home(self.conn)['needs_you'][0]['id'], item['id'])
         self.assertEqual([s['state'] for s in store.steps(self.conn, item['id'])], ['done'])
 
+        self.assertNotIn('工作台邮件', json.dumps(api.messages(self.conn, 'mashu'), ensure_ascii=False))   # 内部邮件不进机主对话
+        self.assertTrue(studio.one(self.conn, 'SELECT 1 x FROM messages WHERE channel="mail:mashu" AND target="assistant"'))
         out = service.action(self.conn, item['id'], dict(action='accept', version=done['version'], key='ok-1'))['item']
         self.assertEqual(out['status'], 'done')
         self.assertEqual(out['workers'], dict(running=0, total=1))

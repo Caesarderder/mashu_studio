@@ -199,7 +199,8 @@ def add(conn, name, workspace_ref, *, purpose='', cli='', model='', effort='', b
     _check_config(cli, model, effort)
     purpose = store.clean_line(purpose, 300, '职责')
     with dbm.tx(conn):
-        bot_id = _slug(conn, name, bot_id)
+        # 中文名转不出可读的 id：用「工作区-bot」
+        bot_id = _slug(conn, name, bot_id or ('' if name.isascii() else f'{ws["id"]}-bot'))
         conn.execute('INSERT INTO hub_bots(id, name, workspace, purpose, cli, model, effort, source, created_at) '
                      'VALUES(?,?,?,?,?,?,?,?,?)', (bot_id, name, ws['id'], purpose, cli, model, effort, source, host.studio.now_iso()))
     b = get(conn, bot_id)
@@ -344,7 +345,7 @@ def camera(conn, bot):
         return S.active_assistant(conn)
     if bot['legacy_film']:
         return S.active_producer(conn, bot['legacy_film'], bot['legacy_bot'])
-    return S.one(conn, f'SELECT * FROM cameras WHERE role="bot" AND bot=? AND state IN {S.ACTIVE} ORDER BY id DESC LIMIT 1',
+    return S.one(conn, f'SELECT * FROM cameras WHERE role=\'bot\' AND bot=? AND state IN {S.ACTIVE} ORDER BY id DESC LIMIT 1',
                  bot['id'])
 
 
@@ -402,12 +403,15 @@ def has_chat(conn, bot_id, chat):
     return not chat or bool(dbm.one(conn, 'SELECT 1 x FROM hub_chats WHERE bot_id=? AND chat=?', bot_id, chat))
 
 
-def manager_prompt(conn):
-    """接在麻薯系统提示后面的那一段。"""
-    S = host.studio
-    bot = manager(conn)
+def active(conn):
+    """工作台启用了没有：除了麻薯还有别的 bot（升级时项目里的 bot 会登记进来）。"""
+    return dbm.has_table(conn, 'hub_bots') and bool(dbm.one(conn, 'SELECT 1 x FROM hub_bots WHERE is_manager=0 AND archived=0'))
+
+
+def manager_extra(conn):
+    """跟在总管提示词后面的：Soul、记忆、现有的 bot。"""
+    from . import memory
     team = '\n'.join(f'- `{b["id"]}` {b["name"]}（{b["workspace"]}）：{(b["purpose"] or "（职责没写）")[:60]}'
                      for b in listing(conn) if not b['is_manager'])
-    from . import memory
-    return ((S.PROMPTS / 'manager.md').read_text() + '\n' + memory.profile(conn, bot) + '\n\n## 现有的 bot\n'
+    return (memory.profile(conn, manager(conn)) + '\n\n## 现有的 bot\n'
             + (team or '（还没有：请机主建，或用 mashu hub bot propose 提议）'))

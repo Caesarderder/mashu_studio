@@ -62,7 +62,7 @@ def bot_camera(conn, address):
     """address：<bot id>[~<聊天>]。"""
     S = host.studio
     bot_id, chat = bots.split_channel(address)
-    return S.one(conn, f'SELECT * FROM cameras WHERE role="bot" AND bot=? AND IFNULL(seq_key,"")=? AND state IN {S.ACTIVE} '
+    return S.one(conn, f'SELECT * FROM cameras WHERE role=\'bot\' AND bot=? AND IFNULL(seq_key,"")=? AND state IN {S.ACTIVE} '
                        'ORDER BY id DESC LIMIT 1', bot_id, chat)
 
 
@@ -268,8 +268,11 @@ def dispatch(conn, ref, brief, *, actor, cli='', model='', effort='', cwd_dir=''
     cam = S.create_camera(conn, WORKER, None, f'w{n}', opening(conn, item, brief), last_from=bot_id, bot=bot_id)
     conn.execute('UPDATE item_workers SET camera_id=? WHERE n=?', (cam['id'], n))
     conn.commit()
+    if step is None:                 # 没指定步骤：接第一条没人做的；一条步骤都没有就记一步
+        todo = [x for x in store.steps(conn, item['id']) if x['state'] == 'todo' and not x['who']]
+        step = todo[0]['id'] if todo else None
     if step is None:
-        store.add_step(conn, item['id'], store.clip(brief.splitlines()[0], 100), actor=bot_id, who=f'worker:{n}', state='doing')
+        store.add_step(conn, item['id'], item['title'], actor=bot_id, who=f'worker:{n}', state='doing')
     else:
         store.set_step(conn, item['id'], step, actor=bot_id, who=f'worker:{n}', state='doing')
     item = store.mutate(conn, item['id'], actor, 'dispatch',
@@ -427,8 +430,8 @@ def end_sessions(conn, item_id, reason='Task 已结束'):
 
 def item_closed(conn, item):
     end_sessions(conn, item['id'])
-    if item['status'] == 'done':
-        conn.execute('UPDATE item_steps SET state="done", updated_at=? WHERE item_id=? AND state="doing"', (dbm.now(), item['id']))
+    if item['status'] == 'done':          # 整件验收通过了：步骤也算完
+        conn.execute('UPDATE item_steps SET state="done", updated_at=? WHERE item_id=? AND state!="done"', (dbm.now(), item['id']))
         conn.commit()
     _next_occurrence(conn, item)
 
@@ -628,7 +631,7 @@ def start_bot(conn, address, text, last_from):
         return True
     if S.crash_looping(conn, BOT, key=chat or None, bot=bot_id):
         return False
-    last = S.one(conn, 'SELECT * FROM cameras WHERE role="bot" AND bot=? AND IFNULL(seq_key,"")=? ORDER BY id DESC LIMIT 1',
+    last = S.one(conn, 'SELECT * FROM cameras WHERE role=\'bot\' AND bot=? AND IFNULL(seq_key,"")=? ORDER BY id DESC LIMIT 1',
                  bot_id, chat)
     resume = _resumable(last, cwd(conn, last)) if last else None
     S.create_camera(conn, BOT, None, chat or None, text if resume else f'你是 bot「{b["name"]}」。有话找你：\n\n{text}',
@@ -642,8 +645,8 @@ def launch_queue(conn):
     if S.disk_launch_paused(conn):
         return
     alive = S.alive_panes()
-    for c in S.rows(conn, 'SELECT * FROM cameras WHERE state="queued" AND role="bot" ORDER BY id'):
-        busy = [x for x in S.rows(conn, 'SELECT pane FROM cameras WHERE role="bot" AND state IN ("running","idle")')
+    for c in S.rows(conn, 'SELECT * FROM cameras WHERE state="queued" AND role=\'bot\' ORDER BY id'):
+        busy = [x for x in S.rows(conn, 'SELECT pane FROM cameras WHERE role=\'bot\' AND state IN ("running","idle")')
                 if x['pane'] in alive]
         if len(busy) >= S.cfg('item_bot_slots'):
             S.meta_set(conn, f'qreason:{c["id"]}', f'bot 名额已满 {len(busy)}')
@@ -723,7 +726,7 @@ def _lost_to_restart(conn, w):
 def _check_bots(conn, alive):
     S = host.studio
     limit = S.cfg('producer_idle_minutes') * 60
-    for c in S.rows(conn, 'SELECT * FROM cameras WHERE role="bot" AND state IN ("running","idle")'):
+    for c in S.rows(conn, 'SELECT * FROM cameras WHERE role=\'bot\' AND state IN ("running","idle")'):
         if _idle(c, alive) and time.time() - c['last_stop'] > limit and not _has_pending(conn, channel(c)):
             S.end_camera(conn, c['id'], 'offduty', '空闲超时')
 

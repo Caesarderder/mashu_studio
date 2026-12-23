@@ -30,7 +30,9 @@ def resolve(conn, address):
             store.fail('not_found', f'没有 {text}')
         return dict(kind='worker', id=f'worker:{w["n"]}', target=f'worker:{w["n"]}', channel=f'worker:{w["n"]}', worker=w)
     b = bots.require(conn, text.removeprefix('bot:'))
-    return dict(kind='manager' if b['is_manager'] else 'bot', id=b['id'], target=bots.target(b), channel=bots.channel(b), bot=b)
+    # 给麻薯的内部邮件不放进机主和麻薯的对话里（照样投给它的会话）
+    return dict(kind='manager' if b['is_manager'] else 'bot', id=b['id'], target=bots.target(b),
+                channel='mail:mashu' if b['is_manager'] else bots.channel(b), bot=b)
 
 
 def name_of(conn, sender):

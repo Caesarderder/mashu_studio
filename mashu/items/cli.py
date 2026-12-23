@@ -673,7 +673,7 @@ def _run_hub(args):
         return _out(args, dict(bots=created, dry_run=args.dry_run), text)
     if action == 'stop':
         require_owner(actor)
-        cams = S.rows(conn, f'SELECT id FROM cameras WHERE role IN ("bot","worker") AND state IN {S.ACTIVE}')
+        cams = S.rows(conn, f'SELECT id FROM cameras WHERE role IN (\'bot\',\'worker\') AND state IN {S.ACTIVE}')
         for c in cams:
             S.end_camera(conn, c['id'], 'stopped', '机主收掉会话')
         conn.execute('UPDATE item_workers SET state="canceled", reason="机主收掉会话", ended_at=? '

@@ -570,7 +570,7 @@ def audit(conn, actor, action, film=None, seq=None, detail='', *, commit=True):
 # 投递目标：'web'（只显示）| 'assistant' | 'producer:<film>' | 'crew:<film>/<seq>'
 
 def split_channel(channel):
-    if channel == 'assistant' or channel.startswith(('bot:', 'worker:')):
+    if channel == 'assistant' or channel.startswith(('bot:', 'worker:', 'mail:')):
         return None, None
     film, _, seq = channel.partition('/')
     return film.partition('@')[0], (seq or None)
@@ -579,7 +579,7 @@ def split_channel(channel):
 def parse_channel(channel):
     """频道 → (项目, 功能 key, bot id)。'<项目>' 和 '<项目>@<bot>' 是 bot 的对话（没写 bot = 默认 bot，bot 为 None）；
     '<项目>/<功能>' 是执行者的；'bot:<id>' / 'worker:<n>' 不属于任何项目。"""
-    if channel == 'assistant' or channel.startswith(('bot:', 'worker:')):
+    if channel == 'assistant' or channel.startswith(('bot:', 'worker:', 'mail:')):
         return None, None, None
     film, _, seq = channel.partition('/')
     film, _, bot = film.partition('@')
@@ -5409,7 +5409,7 @@ def system_prompt(conn, cam):
         if cam['role'] == 'bot':
             hub_memory.remember_profile(conn, cam, hub_memory.profile(conn, hub_bots.require(conn, cam['bot'])))
         return text
-    role_file = {'assistant': 'assistant.md', 'producer': 'producer.md', 'crew': 'crew.md'}[cam['role']]
+    role_file = role_prompt_file(conn, cam['role'])
     text = (PROMPTS / role_file).read_text()
     f = film(conn, cam['film_id']) if cam['film_id'] else None
     vals = dict(name=cam['name'], home=str(HOME), film=cam['film_id'] or '', title=(f or {}).get('title', ''),
@@ -5474,7 +5474,7 @@ def system_prompt(conn, cam):
         conn.execute('INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)', (f'collab:{cam["id"]}:codex', codex))
         conn.commit()
     if cam['role'] == 'assistant':
-        text += '\n\n' + hub_bots.manager_prompt(conn)
+        text += '\n\n' + workbench_manager_text(conn, role_file, vals)
     elif cam['role'] == 'producer':
         mine = hub_bots.of_camera(conn, cam)      # 迁移成工作区 bot 的子脑才接这一段
         if mine:
@@ -5484,6 +5484,24 @@ def system_prompt(conn, cam):
         if mine:
             hub_memory.remember_profile(conn, cam, hub_memory.profile(conn, mine))
     return text
+
+
+def role_prompt_file(conn, role):
+    """工作台启用后麻薯换成总管提示词（旧的主脑提示词允许自己动手改项目，和三层结构冲突）。"""
+    if role == 'assistant' and hub_bots.active(conn):
+        return 'manager.md'
+    return {'assistant': 'assistant.md', 'producer': 'producer.md', 'crew': 'crew.md'}[role]
+
+
+def workbench_manager_text(conn, role_file, vals):
+    """麻薯系统提示最后那段。还没启用工作台时也带上总管说明，让它知道 Task 和提议 bot 的命令。"""
+    extra = hub_bots.manager_extra(conn)
+    if role_file == 'manager.md':
+        return extra
+    text = (PROMPTS / 'manager.md').read_text()
+    for k, v in vals.items():
+        text = text.replace('{{' + k + '}}', v)
+    return text + '\n' + extra
 
 
 def adapter_prompt(conn, f, key):
@@ -5925,6 +5943,10 @@ def ensure_assistant(conn):
         return
     ensure_memory()
     first = not last
+    if hub_bots.active(conn):
+        create_camera(conn, 'assistant', None, None,
+                      f'你是麻薯，刚启动。记忆索引 {MEMORY_INDEX}。看一眼 `mashu task list`；没有机主现在就该知道的事就回复（无）。')
+        return
     create_camera(conn, 'assistant', None, None,
                   f'你是麻薯，刚启动{"（第一次）" if first else "（交接后的新会话）"}。先读你的记忆索引 {MEMORY_INDEX}'
                   f'（按需再读里面指向的文件）、你的手册 {KMAP / "references" / "roles" / "assistant.md"} 和 `mashu status`，'
@@ -18139,7 +18161,7 @@ def status_data(conn, *, background=False):
     _trace_mark('films')
     cams = [cam_view(c, alive) | dict(title=camera_title(conn, c), film_id=c['film_id'], seq_key=c['seq_key'], provider=cam_provider(conn, c),
                                      account=meta_get(conn, f'camacct:{c["id"]}') or '')
-            for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("queued","running","idle") AND role NOT IN ("bot","worker") '
+            for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("queued","running","idle") AND role NOT IN (\'bot\',\'worker\') '
                                 'ORDER BY role="crew", role="producer", id')]
     asst = cam_view_bg(conn, active_assistant(conn), alive)
     a_exec_own = [r for r in all_open_reports if r['holder'] == 'executive' and not r['film_id']]
@@ -22095,7 +22117,7 @@ def context_parts(conn, cam):
         if text:
             parts.append(dict(key=key, label=label, path=str(path), text=text))
 
-    role_file = {'assistant': 'assistant.md', 'producer': 'producer.md', 'crew': 'crew.md'}[cam['role']]
+    role_file = role_prompt_file(conn, cam['role'])
     text = (PROMPTS / role_file).read_text()
     f = film(conn, cam['film_id']) if cam['film_id'] else None
     vals = dict(name=cam['name'], home=str(HOME), film=cam['film_id'] or '', title=(f or {}).get('title', ''),
@@ -22168,7 +22190,7 @@ def context_parts(conn, cam):
         add('codex', '工程法典（codex.md）', '\n\n' + project_codex(f), film_docs(f) / 'codex.md')
         add('roster', '当前并行功能（自动）', '\n\n' + parallel_roster(conn, f))
     if cam['role'] == 'assistant':
-        add('workbench', '工作台总对接人（含记忆与 bot 名单）', '\n\n' + hub_bots.manager_prompt(conn))
+        add('workbench', '工作台总对接人（含记忆与 bot 名单）', '\n\n' + workbench_manager_text(conn, role_file, vals))
     elif cam['role'] == 'producer':
         mine = hub_bots.of_camera(conn, cam)
         if mine:

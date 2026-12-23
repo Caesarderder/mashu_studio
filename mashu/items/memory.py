@@ -441,7 +441,16 @@ def profile_changes(conn, c, bot):
     if before is None:
         return ''
     lines = diff(before, now)
-    return 'Soul / 记忆已更新（按新的做，旧的作废）\n' + '\n'.join(lines)[:1800] if lines else ''
+    if not lines:
+        return ''
+    gone = [l[1:].strip() for l in lines if l[0] == '-']
+    new = [l[1:].strip() for l in lines if l[0] == '+']
+    out = ['Soul / 记忆已更新，从这一轮起按新的做。']
+    if gone:
+        out.append('下面这些已经作废，即使前面的对话或启动提示里还写着，也不要再照做：\n' + '\n'.join(gone))
+    if new:
+        out.append('新增或改成：\n' + '\n'.join(new))
+    return '\n'.join(out)[:1800]
 
 
 def guard_write(conn, c, path, *, bot_id):
