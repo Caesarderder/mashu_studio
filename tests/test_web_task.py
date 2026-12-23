@@ -88,7 +88,7 @@ class TestPreviewServer(unittest.TestCase):
         self.assertNotIn(self.token, self.line)                         # 打印出来给人点的地址里没有令牌
         self.assertEqual(self.call('/api/home', token='x')[0], 403)
         home = self.call('/api/home')[1]
-        self.assertEqual(len(home['needs_you']) + len(home['tasks']), 15)
+        self.assertEqual([len(home['needs_you']), home['needs_you_more'], len(home['tasks'])], [5, 1, 9])      # 列表 15 件，等机主的最多直接给 5 件
         self.assertGreaterEqual(home['total'], 200)
         cards = home['needs_you'] + home['tasks'] + home['parked'] + home['done_today']
         self.assertTrue(all(len(c['headline']) <= 40 and c['version'] and c['bot'] for c in cards))
@@ -99,11 +99,11 @@ class TestPreviewServer(unittest.TestCase):
         for c in cards:
             d = self.call(f'/api/items/{c["num"]}')[1]
             self.assertLessEqual({d['bot']['channel']} | {w['channel'] for s in d['steps'] for w in s['workers']}, channels, c['num'])
-        first, seen, cur = self.call('/api/items?limit=60')[1], 0, ''
+        seen, cur = 0, ''
         while cur is not None:
-            page = self.call(f'/api/items?limit=60&cursor={cur}')[1]
+            page = self.call(f'/api/items?status=needs_you,working,waiting,planned,done,canceled&limit=100&cursor={cur}')[1]
             seen, cur = seen + len(page['items']), page['next_cursor']
-        self.assertEqual(seen, first['total'])
+        self.assertEqual([seen, seen], [home['total'], sum(page['facets']['status'].values())])
         # 同一个键只做一遍；旧版本被拒绝
         it = home['needs_you'][0]
         act = lambda key: self.call(f'/api/items/{it["id"]}/action', dict(action='accept', version=it['version'], key=key))      # noqa: E731

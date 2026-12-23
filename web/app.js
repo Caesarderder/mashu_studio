@@ -5,6 +5,9 @@ const MAIN = 'assistant';
 const $ = (s) => document.querySelector(s);
 const NOTES_EDITOR_SRC = document.currentScript?.dataset.notesEditor;
 const MERMAID_SRC = document.currentScript?.dataset.mermaid;
+const HLS_SRC = document.currentScript?.dataset.hls;
+const PANE = new URLSearchParams(location.search).get('pane') === '1';      // 只有聊天的小窗口：嵌在工作台里，或单独弹出来
+if (PANE) document.documentElement.classList.add('is-pane');
 
 let messages = [];
 let lastId = 0;
@@ -26,7 +29,15 @@ const docsCache = {};
 
 function load(k, d) { try { return localStorage.getItem(k) ?? d; } catch { return d; } }
 function loadJSON(k, d) { try { return JSON.parse(localStorage.getItem(k)) || d; } catch { return d; } }
-function save(k, v) { try { localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v)); } catch { /* 隐私模式 */ } }
+// 几个窗口共用一份存储：小窗口不改主页面的布局和当前会话；草稿和已读按会话合并，不互相盖掉
+const PANE_KEEP = ['mashu.view', 'mashu.channel', 'mashu.layout.v1', 'mashu.wins', 'mashu.collapsed'];
+function save(k, v) {
+  if (PANE && PANE_KEEP.includes(k)) return;
+  if (k === 'mashu.drafts') { const all = loadJSON(k, {}); if (v[current]) all[current] = v[current]; else delete all[current]; v = all; }
+  if (k === 'mashu.seen') { const all = loadJSON(k, {}); for (const ch in v) all[ch] = Math.max(all[ch] || 0, v[ch]); v = all; }
+  store(k, v);
+}
+function store(k, v) { try { localStorage.setItem(k, typeof v === 'string' ? v : JSON.stringify(v)); } catch { /* 隐私模式 */ } }
 
 // ---------- 手机端：左侧会话抽屉（≤760px，#42） ----------
 const MOBILE_MQ = window.matchMedia ? window.matchMedia('(max-width: 760px)') : { matches: false };
@@ -255,7 +266,10 @@ function esc(s) {
 }
 // 聊天里的图片 / 文件：消息里带本机绝对路径（`![说明](/abs/x.png)`、`📎 [名](/abs/x.pdf)`、`[名](file:///abs/x.md#L10-L20)`），经 /api/blob 显示
 const IMG_RX = /\.(png|jpe?g|gif|webp|svg|bmp)$/i;
-function blobUrl(p) { return `/api/blob?token=${encodeURIComponent(TOKEN)}&path=${encodeURIComponent(p)}`; }
+function blobUrl(p) {
+  if (/^\/api\//.test(p)) return `${p}${p.includes('?') ? '&' : '?'}token=${encodeURIComponent(TOKEN)}`;      // 接口给的附件地址，不带令牌
+  return /^https?:/i.test(p) ? p : `/api/blob?token=${encodeURIComponent(TOKEN)}&path=${encodeURIComponent(p)}`;
+}
 // 经远程网关（设备子域名）访问时没有「本机访达」：打开文件 = 在浏览器里打开 / 下载，数据经网关传输（#39）
 const REMOTE = typeof location !== 'undefined' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
 // 经网关远程访问时（首页由服务端按网关头填 meta）：左上角资料卡和标签页标题显示这台设备的麻薯名字；本机仍是「麻薯」
@@ -285,8 +299,8 @@ function gwNavNotify() {
 let gwHeadSent = '';
 function gwHeadNotify(force) {
   if (!GW_EMBED) return;
-  const views = [...new Set([...layout.main, ...layout.right, ...layout.bottom])].filter((v) => VIEW_META[v])
-    .map((v) => ({ v, label: VIEW_META[v].label, on: isViewVisible(v),
+  const views = [...new Set(allSlots(layout).flatMap((x) => slotTabs(layout, x)))].filter((v) => VIEW_META[v] || wins[v])
+    .map((v) => ({ v, label: viewMeta(v).label, on: isViewVisible(v),
       n: v === 'chat' ? (state.inbox || []).length : v === 'selfiter' ? Number(state.self_iterate_pending || 0) : 0 }));
   const head = { views, previewTabs: true, workbench: true, rel: releaseSummary(), tmux: `tmux attach -t ${state.tmux || 'mashu-studio'}`, split: !!(layout.right.length || layout.bottom.length) };
   const key = JSON.stringify(head);
@@ -783,10 +797,41 @@ const LAYOUT_DEFAULTS = {
   lastBottomView: 'wall',
 };
 
+// 布局：顶部标签（main）+ 右侧栏 + 底部栏，再加上能随便切的格子（t1、t2…）。
+// 主区可以往上下左右一直切下去，tree 记着怎么切：'main' / 't1' / { d: 'row'|'col', k: [节点…], s: [占比…] }；带 rect 的格子是浮动窗口，不在 tree 里。
+const isTile = (s) => /^t\d+$/.test(s);
+const isSlot = (l, s) => ['main', 'right', 'bottom'].includes(s) || !!l.tiles?.[s];
+const slotTabs = (l, s) => (isTile(s) ? l.tiles?.[s]?.tabs || [] : l[s] || []);
+const slotActive = (l, s) => (isTile(s) ? l.tiles?.[s]?.active : l[`${s}Active`]);
+function setSlotActive(l, s, v) {
+  if (isTile(s)) l.tiles[s].active = v; else l[`${s}Active`] = v;
+  if (s === 'right') { l.rightCollapsed = false; l.lastRightView = v; }
+  if (s === 'bottom') { l.bottomCollapsed = false; l.lastBottomView = v; }
+}
+const allSlots = (l) => ['main', 'right', 'bottom', ...Object.keys(l.tiles || {})];
+
 function clampNum(val, min, max, fallback) {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
+}
+function cleanRect(r) {
+  return { x: clampNum(r.x, -4000, 8000, 80), y: clampNum(r.y, 0, 8000, 60), w: clampNum(r.w, 260, 4000, 560), h: clampNum(r.h, 160, 4000, 420), z: clampNum(r.z, 0, 100000, 1) };
+}
+// 只留还在的格子，每个只出现一次；同方向的嵌套压平，只剩一个孩子就收掉这一层
+function cleanTree(node, live) {
+  if (typeof node === 'string') return live.delete(node) ? node : null;
+  if (!node || !Array.isArray(node.k)) return null;
+  const d = node.d === 'col' ? 'col' : 'row', k = [], s = [];
+  node.k.forEach((c, i) => {
+    const n = cleanTree(c, live), z = Math.max(0.05, Number(node.s?.[i]) || 1 / node.k.length);
+    if (!n) return;
+    if (typeof n !== 'string' && n.d === d) n.k.forEach((x, j) => { k.push(x); s.push(z * n.s[j]); });
+    else { k.push(n); s.push(z); }
+  });
+  if (k.length < 2) return k[0] || null;
+  const sum = s.reduce((a, b) => a + b, 0);
+  return { d, k, s: s.map((x) => Math.round((x / sum) * 1e4) / 1e4) };
 }
 
 function normalizeLayout(raw) {
@@ -804,13 +849,19 @@ function normalizeLayout(raw) {
   const main = pick(src.main);
   const right = pick(src.right);
   const bottom = pick(src.bottom);
+  const tiles = {};
+  for (const [id, t] of Object.entries(src.tiles || {})) {
+    const tabs = isTile(id) ? pick(t?.tabs) : [];
+    if (tabs.length) tiles[id] = { tabs, active: tabs.includes(t.active) ? t.active : tabs[0], ...(t.rect ? { rect: cleanRect(t.rect) } : {}) };
+  }
   for (const v of CORE_VIEWS) {
     if (!seenSet.has(v)) { seenSet.add(v); v === 'task' ? main.unshift(v) : main.push(v); }   // 旧布局里没有 Task：补在第一个
   }
   if (!main.length) {
     if (right.length) main.push(right.shift());
     else if (bottom.length) main.push(bottom.shift());
-    else main.push('chat');
+    else for (const id of Object.keys(tiles)) if (!main.length) { main.push(tiles[id].tabs.shift()); if (!tiles[id].tabs.length) delete tiles[id]; else tiles[id].active = tiles[id].tabs[0]; }
+    if (!main.length) main.push('chat');
   }
   const rawMainAct = src.mainActive === 'mail' ? 'chat' : src.mainActive;
   const mainActive = (main.includes(rawMainAct) || AUX_VIEWS.includes(rawMainAct)) ? rawMainAct : main[0];
@@ -818,6 +869,9 @@ function normalizeLayout(raw) {
   const bottomActive = bottom.length ? (bottom.includes(src.bottomActive) ? src.bottomActive : bottom[0]) : null;
   const lastRightView = CORE_VIEWS.includes(src.lastRightView) ? src.lastRightView : 'notes';
   const lastBottomView = CORE_VIEWS.includes(src.lastBottomView) ? src.lastBottomView : 'wall';
+  const live = new Set(['main', ...Object.keys(tiles).filter((id) => !tiles[id].rect)]);
+  let tree = cleanTree(src.tree || 'main', live);
+  for (const id of [...live]) tree = tree ? cleanTree({ d: 'row', k: [tree, id], s: [0.6, 0.4] }, new Set([...treeLeaves(tree), id])) : id;     // 树里漏掉的格子补在右边
   return {
     main,
     mainActive,
@@ -833,7 +887,29 @@ function normalizeLayout(raw) {
     sideCollapsed: !!src.sideCollapsed,
     lastRightView,
     lastBottomView,
+    tiles,
+    tree,
   };
+}
+function treeLeaves(n) { return typeof n === 'string' ? [n] : (n?.k || []).flatMap(treeLeaves); }
+// 每一格占主区的哪一块（0–1），以及可以拖的分隔线
+function treeRects(node, box = { x: 0, y: 0, w: 1, h: 1 }, path = [], out = { rects: {}, grips: [] }) {
+  if (typeof node === 'string') { out.rects[node] = box; return out; }
+  let at = 0;
+  node.k.forEach((c, i) => {
+    const z = node.s[i], b = node.d === 'row' ? { x: box.x + box.w * at, y: box.y, w: box.w * z, h: box.h } : { x: box.x, y: box.y + box.h * at, w: box.w, h: box.h * z };
+    if (i) out.grips.push({ path, i, d: node.d, ...(node.d === 'row' ? { x: b.x, y: box.y, len: box.h, span: box.w } : { x: box.x, y: b.y, len: box.w, span: box.h }) });
+    treeRects(c, b, [...path, i], out);
+    at += z;
+  });
+  return out;
+}
+function treeResize(l, path, i, delta) {        // 拖分隔线：前一格加多少，后一格就减多少
+  const next = normalizeLayout(l), n = path.reduce((x, j) => x?.k?.[j], next.tree);
+  if (!n?.s) return next;
+  const a = n.s[i - 1], b = n.s[i], t = Math.max(0.08 - a, Math.min(b - 0.08, delta));
+  n.s[i - 1] = a + t; n.s[i] = b - t;
+  return normalizeLayout(next);
 }
 
 function layoutVisibleViews(l) {
@@ -841,13 +917,14 @@ function layoutVisibleViews(l) {
   if (l.mainActive) set.add(l.mainActive);
   if (l.right.length && !l.rightCollapsed && l.rightActive) set.add(l.rightActive);
   if (l.bottom.length && !l.bottomCollapsed && l.bottomActive) set.add(l.bottomActive);
+  for (const t of Object.values(l.tiles || {})) set.add(t.active);
   return set;
 }
 
 function layoutSlotOf(l, v) {
   if (l.right.includes(v)) return 'right';
   if (l.bottom.includes(v)) return 'bottom';
-  return 'main';
+  return Object.keys(l.tiles || {}).find((id) => l.tiles[id].tabs.includes(v)) || 'main';
 }
 
 function layoutActivate(l, rawView) {
@@ -858,98 +935,98 @@ function layoutActivate(l, rawView) {
     return next;
   }
   if (!CORE_VIEWS.includes(v)) return next;
-  if (next.right.includes(v)) {
-    next.rightActive = v;
-    next.rightCollapsed = false;
-    next.lastRightView = v;
-  } else if (next.bottom.includes(v)) {
-    next.bottomActive = v;
-    next.bottomCollapsed = false;
-    next.lastBottomView = v;
-  } else {
-    next.mainActive = v;
-  }
+  setSlotActive(next, layoutSlotOf(next, v), v);
   return normalizeLayout(next);
 }
 
+// 把 v 从它现在的地方拿出来。主区只剩它一个时，从 want（或别处）换一个标签回主区，主区不会空；没得换就不动
+function takeOut(l, v, want) {
+  const from = layoutSlotOf(l, v), arr = slotTabs(l, from), i = arr.indexOf(v);
+  if (from === 'main' && arr.length <= 1) {
+    const donor = [want, 'right', 'bottom', ...Object.keys(l.tiles)].find((s) => s && s !== 'main' && slotTabs(l, s).length);
+    if (!donor) return false;
+    const back = slotActive(l, donor) || slotTabs(l, donor)[0], list = slotTabs(l, donor), j = list.indexOf(back);
+    list.splice(j, 1);
+    if (list.length) setSlotActive(l, donor, list[Math.min(j, list.length - 1)]);
+    l.main = [back];
+    l.mainActive = back;
+    return true;
+  }
+  arr.splice(i, 1);
+  if (slotActive(l, from) === v) {
+    const near = arr[Math.min(i, arr.length - 1)] || null;
+    if (isTile(from)) l.tiles[from].active = near; else l[`${from}Active`] = near;
+  }
+  return true;
+}
+
 function layoutDock(l, v, targetSlot, insertIdx = null) {
-  if (!CORE_VIEWS.includes(v)) return normalizeLayout(l);
-  if (!['main', 'right', 'bottom'].includes(targetSlot)) return normalizeLayout(l);
   const next = normalizeLayout(l);
-  const fromSlot = layoutSlotOf(next, v);
+  if (!CORE_VIEWS.includes(v) || !isSlot(next, targetSlot)) return next;
+  const dest = () => slotTabs(next, targetSlot);
 
   // 同槽位重排
-  if (fromSlot === targetSlot) {
-    const arr = next[targetSlot];
-    const oldIdx = arr.indexOf(v);
+  if (layoutSlotOf(next, v) === targetSlot) {
+    const arr = dest(), oldIdx = arr.indexOf(v);
     if (insertIdx != null && oldIdx >= 0) {
       arr.splice(oldIdx, 1);
-      const bounded = Math.max(0, Math.min(arr.length, insertIdx > oldIdx ? insertIdx - 1 : insertIdx));
-      arr.splice(bounded, 0, v);
+      arr.splice(Math.max(0, Math.min(arr.length, insertIdx > oldIdx ? insertIdx - 1 : insertIdx)), 0, v);
     }
-    if (targetSlot === 'main') next.mainActive = v;
-    if (targetSlot === 'right') { next.rightActive = v; next.rightCollapsed = false; next.lastRightView = v; }
-    if (targetSlot === 'bottom') { next.bottomActive = v; next.bottomCollapsed = false; next.lastBottomView = v; }
+    setSlotActive(next, targetSlot, v);
     return normalizeLayout(next);
   }
-
-  // 主区只剩最后一个 tab 且要移去停靠栏：自动把目标槽（或另一停靠槽）的当前 tab 换回主区，保证主区不空
-  if (fromSlot === 'main' && next.main.length <= 1) {
-    const donorSlot = next[targetSlot].length ? targetSlot : (targetSlot === 'right' ? 'bottom' : 'right');
-    const donorArr = next[donorSlot];
-    if (!donorArr.length) return next;
-    const swapView = (donorSlot === 'right' ? next.rightActive : next.bottomActive) || donorArr[0];
-    const di = donorArr.indexOf(swapView);
-    if (di >= 0) donorArr.splice(di, 1);
-    next.main = [swapView];
-    next.mainActive = swapView;
-  } else {
-    const fromArr = next[fromSlot];
-    const fi = fromArr.indexOf(v);
-    if (fi >= 0) fromArr.splice(fi, 1);
-    if (fromSlot === 'main' && next.mainActive === v) {
-      next.mainActive = next.main[Math.min(fi, next.main.length - 1)] || next.main[0];
-    } else if (fromSlot === 'right' && next.rightActive === v) {
-      next.rightActive = next.right[Math.min(fi, next.right.length - 1)] || null;
-    } else if (fromSlot === 'bottom' && next.bottomActive === v) {
-      next.bottomActive = next.bottom[Math.min(fi, next.bottom.length - 1)] || null;
-    }
-  }
-
-  const dest = next[targetSlot];
-  if (insertIdx != null && Number.isFinite(insertIdx)) {
-    dest.splice(Math.max(0, Math.min(dest.length, insertIdx)), 0, v);
-  } else {
-    dest.push(v);
-  }
-  if (targetSlot === 'main') {
-    next.mainActive = v;
-  } else if (targetSlot === 'right') {
-    next.rightActive = v;
-    next.rightCollapsed = false;
-    next.lastRightView = v;
-  } else if (targetSlot === 'bottom') {
-    next.bottomActive = v;
-    next.bottomCollapsed = false;
-    next.lastBottomView = v;
-  }
+  if (!takeOut(next, v, targetSlot)) return next;
+  if (insertIdx != null && Number.isFinite(insertIdx)) dest().splice(Math.max(0, Math.min(dest().length, insertIdx)), 0, v);
+  else dest().push(v);
+  setSlotActive(next, targetSlot, v);
   return normalizeLayout(next);
+}
+
+function newTile(l) { let n = 1; while (l.tiles[`t${n}`]) n++; return `t${n}`; }
+// 把 v 放到 ref 这一格的左 / 右 / 上 / 下，切出一个新格子。右侧栏、底部栏也能切：先把它们变成普通格子
+function layoutSplit(l, v, ref, side) {
+  let next = normalizeLayout(l);
+  if (!CORE_VIEWS.includes(v) || !isSlot(next, ref)) return next;
+  if (layoutSlotOf(next, v) === ref && slotTabs(next, ref).length === 1) return next;      // 这一格只有它自己，没得切
+  let at = ref;
+  if (ref === 'right' || ref === 'bottom') {
+    at = newTile(next);
+    next.tiles[at] = { tabs: next[ref], active: next[`${ref}Active`] };
+    next.tree = { d: ref === 'right' ? 'row' : 'col', k: [next.tree, at], s: [0.62, 0.38] };
+    next[ref] = []; next[`${ref}Active`] = null;
+  }
+  if (next.tiles[at]?.rect) return layoutDock(next, v, at);      // 浮动窗口里不再切，直接加进去当标签
+  if (!takeOut(next, v, at)) return normalizeLayout(l);
+  const id = newTile(next), first = side === 'left' || side === 'top', d = side === 'left' || side === 'right' ? 'row' : 'col';
+  next.tiles[id] = { tabs: [v], active: v };
+  const put = (n) => (n === at ? { d, k: first ? [id, at] : [at, id], s: [0.5, 0.5] } : typeof n === 'string' ? n : { ...n, k: n.k.map(put) });
+  next.tree = put(next.tree);
+  return normalizeLayout(next);
+}
+function layoutFloat(l, v, rect) {
+  const next = normalizeLayout(l), from = layoutSlotOf(next, v);
+  if (!CORE_VIEWS.includes(v)) return next;
+  const z = 1 + Math.max(0, ...Object.values(next.tiles).map((t) => t.rect?.z || 0));
+  if (next.tiles[from]?.rect && next.tiles[from].tabs.length === 1) { next.tiles[from].rect = cleanRect({ ...next.tiles[from].rect, ...rect, z }); return next; }
+  if (!takeOut(next, v)) return normalizeLayout(l);
+  next.tiles[newTile(next)] = { tabs: [v], active: v, rect: cleanRect({ ...rect, z }) };
+  return normalizeLayout(next);
+}
+function layoutRemove(l, v) {       // 关窗口：拿走之后调用方再把它从 CORE_VIEWS 去掉
+  const next = normalizeLayout(l);
+  if (!takeOut(next, v)) next.main = next.main.filter((x) => x !== v);
+  return next;
 }
 
 function layoutUndock(l, v, activateInMain = false) {
   if (!CORE_VIEWS.includes(v)) return normalizeLayout(l);
   const next = normalizeLayout(l);
-  const fromSlot = layoutSlotOf(next, v);
-  if (fromSlot === 'main') {
+  if (layoutSlotOf(next, v) === 'main') {
     if (activateInMain) next.mainActive = v;
     return next;
   }
   const prevMainActive = next.mainActive;
-  const fromArr = next[fromSlot];
-  const fi = fromArr.indexOf(v);
-  if (fi >= 0) fromArr.splice(fi, 1);
-  if (fromSlot === 'right' && next.rightActive === v) next.rightActive = next.right[Math.min(fi, next.right.length - 1)] || null;
-  if (fromSlot === 'bottom' && next.bottomActive === v) next.bottomActive = next.bottom[Math.min(fi, next.bottom.length - 1)] || null;
+  takeOut(next, v);
   // 按原始默认顺序附近插回顶部 main，体验最自然
   const defIdx = CORE_VIEWS.indexOf(v);
   let ins = next.main.findIndex((x) => CORE_VIEWS.indexOf(x) > defIdx);
@@ -960,10 +1037,9 @@ function layoutUndock(l, v, activateInMain = false) {
 }
 
 function layoutSwap(l, slot) {
-  if (slot !== 'right' && slot !== 'bottom') return normalizeLayout(l);
   const next = normalizeLayout(l);
-  const arr = next[slot];
-  const dv = slot === 'right' ? next.rightActive : next.bottomActive;
+  if (slot === 'main' || !isSlot(next, slot)) return next;
+  const arr = slotTabs(next, slot), dv = slotActive(next, slot);
   if (!arr.length || !dv) return next;
   const mv = CORE_VIEWS.includes(next.mainActive) ? next.mainActive : next.main[0];
   const mi = next.main.indexOf(mv);
@@ -972,8 +1048,7 @@ function layoutSwap(l, slot) {
   next.main[mi] = dv;
   arr[di] = mv;
   next.mainActive = dv;
-  if (slot === 'right') { next.rightActive = mv; next.rightCollapsed = false; next.lastRightView = mv; }
-  else { next.bottomActive = mv; next.bottomCollapsed = false; next.lastBottomView = mv; }
+  setSlotActive(next, slot, mv);
   return normalizeLayout(next);
 }
 
@@ -1000,16 +1075,19 @@ function layoutReset() {
 }
 // ---------- 工作台可拖拽布局状态机结束 ----------
 
+let wins = PANE ? {} : Object.fromEntries(Object.entries(loadJSON('mashu.wins', {})).filter(([id, w]) => /^w\d+$/.test(id) && ['agent', 'web', 'media'].includes(w?.type)));
+for (const id of Object.keys(wins)) CORE_VIEWS.push(id);
 let layout = normalizeLayout(loadJSON('mashu.layout.v1', null));
-if (!load('mashu.layout.v1', '') && CORE_VIEWS.includes(view)) {
+if (PANE) layout = layoutActivate(layoutReset(), 'chat');
+if (!PANE && !load('mashu.layout.v1', '') && CORE_VIEWS.includes(view)) {
   layout = layoutActivate(layout, view);
 }
 function saveLayout() {
-  if (GW_EMBED && MOBILE_MQ.matches) return;
+  if (MOBILE_MQ.matches) return;
   save('mashu.layout.v1', layout);
   if (previewTab) {
     const slot = slotOfView('preview');
-    save('mashu.preview.layout', { slot, index: layout[slot].indexOf('preview') });
+    save('mashu.preview.layout', { slot, index: slotTabs(layout, slot).indexOf('preview') });
   }
 }
 function visibleViews() { return layoutVisibleViews(layout); }
@@ -1050,8 +1128,9 @@ function removePreviewTab() {
   previewTab.changes.disconnect();
   previewTab.node.remove();
   const slot = slotOfView('preview'), key = slot + 'Active';
+  if (isTile(slot)) layout = layoutRemove(layout, 'preview');
   const previous = previewTab.previous[key];
-  if (layout[key] === 'preview' && layout[slot].includes(previous)) {
+  if (!isTile(slot) && layout[key] === 'preview' && layout[slot].includes(previous)) {
     layout[key] = previous;
     if (slot !== 'main') layout[slot + 'Collapsed'] = previewTab.previous[slot + 'Collapsed'];
   }
@@ -1117,13 +1196,14 @@ function clampLayoutForViewport() {
 
 let prevVisibleSet = new Set();
 function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}) {
+  if (PANE) { view = 'chat'; document.body.dataset.page = view; $('#view-chat').classList.add('show'); return; }
   // 窄屏 CSS 隐藏两处停靠栏。暂时按槽位顺序并入主区，不覆盖桌面偏好。
-  if (GW_EMBED && MOBILE_MQ.matches) {
-    layout.main.push(...layout.right, ...layout.bottom);
-    layout.right = [];
-    layout.bottom = [];
+  if (MOBILE_MQ.matches) {
+    layout.main.push(...layout.right, ...layout.bottom, ...Object.values(layout.tiles || {}).flatMap((t) => t.tabs));
+    Object.assign(layout, { right: [], bottom: [], tiles: {}, tree: 'main' });
   }
   layout = normalizeLayout(layout);
+  for (const id of Object.keys(wins)) winNode(id);
   if (previewTab && layout.mainActive !== 'preview') previewTab.previous.mainActive = layout.mainActive;
   saveLayout();
   const prevVis = prevVisibleSet;
@@ -1170,6 +1250,8 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
   for (const v of layout.main) place(v, mainBox);
   for (const v of AUX_VIEWS) place(v, mainBox);
   place('mail', mainBox);
+  renderTiles();
+  for (const [id, t] of Object.entries(layout.tiles)) for (const v of t.tabs) place(v, $(`.ws-tile[data-tile="${id}"] .dock-body`));
   for (const v of layout.right) place(v, rightBox);
   for (const v of layout.bottom) place(v, bottomBox);
 
@@ -1191,6 +1273,7 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
   // 视图生命周期：进入可见时加载，离开可见时清理
   if (prevVis.has('notes') && !nextVis.has('notes') && typeof leaveNotesView === 'function') leaveNotesView();
   if (nextVis.has('task') && !prevVis.has('task')) { renderTasks(); refreshTasks(); }
+  if (nextVis.has('taskd') && !prevVis.has('taskd')) renderTaskDetail();
   if (nextVis.has('notes') && !prevVis.has('notes') && typeof renderNotes === 'function') renderNotes();
   else if (nextVis.has('notes')) remeasureNotes();
   if (nextVis.has('board') && !prevVis.has('board') && typeof renderBoard === 'function') renderBoard();
@@ -1207,6 +1290,7 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
   }
   if ($('#layoutPop')) $('#layoutPop').innerHTML = layoutPopHtml();
   syncPreviewTab();
+  followWins();
 }
 
 function openAddBotWhenReady(fid, tries = 0) {           // 网关侧栏「+ 添加 bot」深链进来：数据到了就弹添加框
@@ -1214,6 +1298,7 @@ function openAddBotWhenReady(fid, tries = 0) {           // 网关侧栏「+ 添
   if (tries < 20) setTimeout(() => openAddBotWhenReady(fid, tries + 1), 500);
 }
 function go(ch, focus, fromHash) {
+  if (PANE_EMBED && ch !== current && !fromHash) return toParent('pane:open', { ch, focus });      // 小窗口只看自己这一个，别的在主区打开
   if (focus === 'addbot') { focus = null; setTimeout(() => openAddBotWhenReady(ch), 50); }
   if (ch !== current) { $('#input').value = drafts[ch] || ''; autosize(); closeSlash(); }
   if (!focus && !fromHash) { const u = unreadList(ch)[0]; if (u) focus = `m-${u.id}`; }   // 有未读就停在第一条未读
@@ -1246,7 +1331,7 @@ function hashOf() {
   if (['task', 'taskd'].includes(view)) return `#/task/${encodeURIComponent(current)}${taskDetailNum ? '/T' + taskDetailNum : ''}`;
   return `#/${view}/${encodeURIComponent(current)}${focusEl ? '/' + focusEl : ''}`;
 }
-function pushHash() { if (location.hash !== hashOf()) history.pushState(null, '', hashOf()); }
+function pushHash() { if (location.hash !== hashOf()) history[PANE ? 'replaceState' : 'pushState'](null, '', hashOf()); }
 function readHash() {
   const m = location.hash.match(/^#\/(\w+)\/([^/]+)(?:\/(.+))?$/);
   return m ? { view: m[1], channel: decodeURIComponent(m[2]), focus: m[3] || null } : null;
@@ -1294,18 +1379,22 @@ function viewBadgeHtml(v) {
 }
 
 function renderDockHeader(slot) {
-  const head = slot === 'right' ? $('#dockRightHead') : $('#dockBottomHead');
+  const head = $(`.dock-head[data-dock-head="${slot}"]`);
   if (!head) return;
-  const list = layout[slot] || [];
-  const active = slot === 'right' ? layout.rightActive : layout.bottomActive;
+  const list = slotTabs(layout, slot);
+  const active = slotActive(layout, slot);
   const tabsHtml = list.map((v) => {
-    const m = VIEW_META[v] || { ic: 'circle', label: v };
-    return `<button class="dock-tab${v === active ? ' active' : ''}" data-dock-tab="${esc(v)}" data-slot="${slot}" draggable="false" title="${esc(m.label)}（拖动可移回顶部或切换停靠位置）">${icon('grip', 11, 'drag-grip')}${icon(m.ic, 14)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}<span class="dt-x" ${v === 'taskd' ? 'data-task-close title="关闭详情"' : `data-undock="${esc(v)}" title="放回顶部标签栏"`}>×</span></button>`;
+    const m = viewMeta(v);
+    return `<button class="dock-tab${v === active ? ' active' : ''}" data-dock-tab="${esc(v)}" data-slot="${slot}" draggable="false" title="${esc(m.label)}（拖动可以换到任意位置）">${icon('grip', 11, 'drag-grip')}${m.dot ? sdot(m.dot) : icon(m.ic, 14)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}<span class="dt-x" ${wins[v] ? `data-win-close="${esc(v)}" title="关闭窗口"` : v === 'taskd' ? 'data-task-close title="关闭详情"' : `data-undock="${esc(v)}" title="放回顶部标签栏"`}>×</span></button>`;
   }).join('');
   const otherSlot = slot === 'right' ? 'bottom' : 'right';
   const otherLabel = slot === 'right' ? '移到底部' : '移到右侧';
   const otherIc = slot === 'right' ? 'panel-bottom' : 'panel';
-  const actsHtml = `<div class="dock-acts">
+  const tile = isTile(slot), float = !!layout.tiles[slot]?.rect;
+  const add = `<button class="dock-act" data-win-add="${slot}" title="在这里开一个窗口">${icon('plus', 13)}</button>${wins[active] ? `<button class="dock-act" data-win-pop="${esc(active)}" title="弹出成单独的浏览器窗口">${icon('arrow-ur', 13)}</button>` : ''}`;
+  const actsHtml = tile ? `<div class="dock-acts">${add}
+    <button class="dock-act" data-win-float="${slot}" title="${float ? '放回格子里' : '变成浮动窗口'}">${icon(float ? 'layout' : 'columns', 13)}</button>
+    <button class="dock-act" data-undock-focus="${esc(active || '')}" title="放到主区全屏看">${icon('fullscreen', 13)}</button></div>` : `<div class="dock-acts">${add}
     <button class="dock-act" data-dock-swap="${slot}" title="与主区互换位置">${icon('swap', 13)}</button>
     <button class="dock-act" data-dock-move="${esc(active || '')}" data-to-slot="${otherSlot}" title="${otherLabel}">${icon(otherIc, 13)}</button>
     <button class="dock-act" data-undock-focus="${esc(active || '')}" title="回到主区全屏查看">${icon('undock', 13)}</button>
@@ -1340,19 +1429,18 @@ function renderTabs() {
     for (const v of want) {
       const b = bar.querySelector(`button[data-view="${v}"]`);
       if (!b) continue;
-      const m = VIEW_META[v] || { ic: 'circle', label: v };
+      const m = viewMeta(v);
       b.draggable = false;
       b.classList.toggle('active', layout.mainActive === v);
-      b.title = `${m.label}（可拖动排序，或拖到右侧 / 底部作为动态侧边栏）`;
-      const h = `${icon('grip', 11, 'drag-grip')}${icon(m.ic, 16)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}`;
+      b.title = `${m.label}（可拖动排序，或拖到任意位置分屏）`;
+      const h = `${icon('grip', 11, 'drag-grip')}${m.dot ? sdot(m.dot) : icon(m.ic, 16)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}${wins[v] ? `<span class="dt-x" data-win-close="${esc(v)}" title="关闭窗口">×</span>` : ''}`;
       if (b._html !== h) { b.innerHTML = h; b._html = h; }
     }
   }
   $('#mMenuDot').hidden = !(state.inbox || []).length && !taskNeeds();
-  renderDockHeader('right');
-  renderDockHeader('bottom');
+  for (const x of allSlots(layout)) if (x !== 'main') renderDockHeader(x);
   const lb = $('[data-layout-menu]');
-  if (lb) lb.classList.toggle('active', layout.right.length > 0 || layout.bottom.length > 0);
+  if (lb) lb.classList.toggle('active', layout.right.length > 0 || layout.bottom.length > 0 || Object.keys(layout.tiles).length > 0);
   gwHeadNotify();
   requestAnimationFrame(moveTabInd);
 }
@@ -1384,14 +1472,21 @@ let taskRec = { q: '', items: null, next: null, total: 0 }, taskProps = null, ta
 const taskPick = {}, taskWhy = {}, taskFail = {}, taskBusy = new Set(), taskFlight = new Map(), taskKeys = new Map();
 const taskKey = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
 const taskLead = (s) => (/^[《「『“（【]/.test(s || '') ? ' tk-lead' : '');     // 《 开头的标题往回收半个字，和别的行左边对齐
+const taskAgo = (t) => ago(typeof t === 'number' ? t : Date.parse(t) / 1000);
+const taskBotCh = (b) => (!b || b.id === 'mashu' ? MAIN : b.channel || state.films.flatMap(botsOf).find((x) => x.id === b.id || x.name === b.name)?.channel || `bot:${b.id}`);
 const taskAskKind = (it) => it.ask?.kind || (it.ask?.options?.length ? 'choose' : 'accept');
 const taskOwner = (it) => { const w = it.workspace?.title, b = it.bot?.name || ''; return w && w !== b ? `${w} · ${b}` : b; };
-function taskNeeds() { return taskHome ? taskHome.needs_you.length + (taskHome.proposals?.length ? 1 : 0) : 0; }
+let taskAllNeeds = false;
+function taskNeeds() { return taskHome ? taskHome.needs_you.length + (taskHome.needs_you_more || 0) + (taskHome.proposals?.length ? 1 : 0) : 0; }
 function taskById(id) { return [...(taskHome?.needs_you || []), ...(taskHome?.tasks || []), taskDetail].find((x) => x && x.id === id); }
 
 async function refreshTasks(force) {
   if (!force && Date.now() < taskOffUntil) return;
-  try { taskHome = await api('/api/home', undefined, 12000); taskErr = ''; }
+  try {
+    const h = await api('/api/home', undefined, 12000);
+    if (taskAllNeeds && h.needs_you_more) { const all = await api('/api/items?status=needs_you&limit=100', undefined, 12000), have = new Set(h.needs_you.map((x) => x.id)); h.needs_you.push(...all.items.filter((x) => !have.has(x.id))); h.needs_you_more = 0; }
+    taskHome = h; taskErr = '';
+  }
   catch (e) { if (e.status === 404) taskOffUntil = Date.now() + 60000; taskErr = e.status === 404 ? '后台还没有接上 Task。' : e.message; }
   renderTasks(); renderTabs();
 }
@@ -1443,7 +1538,7 @@ function taskPill(it) {
 }
 function taskViewHtml(it) {                 // 这一格按类型变样：成品给小图，工单和功能给走到哪步，发版给进度，提醒什么都不放
   const p = it.progress;
-  if (it.layout === 'media' && it.cover?.path) return `<img class="tk-thumb" loading="lazy" src="${esc(blobUrl(it.cover.path))}" alt="${esc(it.cover.alt || '')}">`;
+  if (it.layout === 'media' && it.cover?.src) return `<img class="tk-thumb" loading="lazy" src="${esc(blobUrl(it.cover.src))}" alt="${esc(it.cover.alt || '')}">`;
   if (p?.steps?.length) return `<span class="tk-stage">${esc(p.steps[Math.min(p.done, p.steps.length - 1)])}</span><span class="segbar">${p.steps.map((s, i) => `<i class="${i < p.done ? 'done' : i === p.done ? 'doing' : ''}" title="${esc(s)}"></i>`).join('')}</span>`;
   if (p?.total) return `<span class="tk-stage">${p.done}/${p.total}</span><span class="vd-bar"><i style="width:${Math.round((p.done / p.total) * 100)}%"></i></span>`;
   return '';
@@ -1477,7 +1572,7 @@ function taskAskHtml(it) {
 }
 function taskNeedHtml(it, open) {
   if (taskSettled?.id === it.id) return `<div class="tk-row settled"><div class="done-line ok" role="status">${icon('check-c', 16)}<b>${esc(taskSettled.text)}</b><span class="tk-t${taskLead(it.title)}">${esc(it.title)}</span></div><button type="button" class="btn small" data-tk-next>下一件</button></div>`;
-  const cover = it.cover?.path;
+  const cover = it.cover?.src;
   return `<div class="tk-row need${open ? ' open' : ''}" data-tk="${esc(it.id)}"><button type="button" class="tk-line" data-tk-open="${esc(it.id)}" aria-expanded="${open}">
       ${taskTag(it)}<span class="tk-t${taskLead(it.title)} new">${esc(it.title)}</span><span class="tk-now"><span>${esc(open ? it.headline : it.ask.question)}</span></span><span class="tk-by" title="${esc(taskOwner(it))}">${esc(it.bot?.name || '')}</span>${taskPill(it)}</button>
     ${open ? `<div class="tk-body${cover ? ' has-pic' : ''}">${cover ? `<div class="tk-cover" data-tk-cover="${it.num}">${imgHtml(cover, it.cover.alt)}${it.media_count > 1 ? `<span class="tag">共 ${it.media_count} 张</span>` : ''}</div>` : ''}
@@ -1510,7 +1605,7 @@ function taskListHtml() {
     : `<div class="tk-box${taskSorting ? ' sorting' : ''}" id="tkSort">${tasks.map((t) => taskRowHtml(t, { grip: true })).join('')}</div>`;
   const working = state.films.flatMap((f) => botsOf(f).map((b) => [b, f.sequences.filter((s) => botOfSeq(f, s) === b.id && ['busy', 'waiting', 'peer', 'queued'].includes(SEQ_ST[s.status])).map((s) => `<button type="button" class="tk-line wk" data-go="${esc(`${f.id}/${s.key}`)}">${sdot(SEQ_ST[s.status])}<span class="tk-t">${esc(s.title)}</span><span class="tk-now"><span>${esc(s.detail || '')}</span></span></button>`)])).filter(([, l]) => l.length);
   const run = working.reduce((x, [, l]) => x + l.length, 0);
-  return `${n || taskSettled ? `<h3>等你处理${n ? ` <span class="badge gold">${n}</span>` : ''}</h3><div class="tk-box hot">${needs.map((it) => taskNeedHtml(it, it.id === cur)).join('')}${props.length ? taskPropsHtml(props, cur === 'props') : ''}</div>`
+  return `${n || taskSettled ? `<h3>等你处理${n ? ` <span class="badge gold">${n}</span>` : ''}</h3><div class="tk-box hot">${needs.map((it) => taskNeedHtml(it, it.id === cur)).join('')}${props.length ? taskPropsHtml(props, cur === 'props') : ''}${h.needs_you_more ? `<div class="tk-row"><button type="button" class="tk-line more" data-tk-needs>还有 ${h.needs_you_more} 件，点开全看</button></div>` : ''}</div>`
       : `<div class="tk-clear">${icon('check-c', 16)}没有等你的事。有要你定的，会排在这里。</div>`}
     <div class="tk-h"><h3>在推进 <span class="fc">${tasks.length}</span></h3>${taskBy !== 'group' && tasks.length > 1 ? `<button type="button" class="btn small tk-sort" data-tk-sorting aria-pressed="${taskSorting}">${taskSorting ? '排好了' : '排序'}</button>` : ''}
       <div class="seg" role="group" aria-label="怎么排">${[['mine', '我的顺序'], ['group', '按范围']].map(([k, t]) => `<button type="button" class="${taskBy === k ? 'active' : ''}" data-tk-by="${k}" aria-pressed="${taskBy === k}">${t}</button>`).join('')}</div></div>${rest}
@@ -1553,10 +1648,10 @@ function openTaskDetail(num, silent) {
 function closeTaskDetail(silent) {
   if (!taskDetailNum) return;
   taskDetailNum = 0; taskDetail = null;
-  const slot = slotOfView('taskd');
+  const full = layout.mainActive === 'taskd';
+  layout = layoutRemove(layout, 'taskd');
   CORE_VIEWS.splice(CORE_VIEWS.indexOf('taskd'), 1);
-  layout[slot] = layout[slot].filter((v) => v !== 'taskd');
-  if (layout.mainActive === 'taskd') layout.mainActive = 'task';
+  if (full) layout.mainActive = 'task';
   $('#view-taskd')?.remove();
   applyLayout({ noHash: true });
   if (!silent) pushHash();
@@ -1581,8 +1676,8 @@ const TASK_BLOCK = {
   diagram: (b) => `<button type="button" class="tk-mm" data-mm="${esc(b.source)}" data-title="${esc(b.title || '')}" title="点开放大">${mmCache[mmKey(b.source)] || '<span class="hint-inline">正在画图…</span>'}</button>`,
   gallery: (b) => {
     const list = b.items, at = Math.min(taskShot, list.length - 1), it = list[at];
-    return it ? `<div data-gallery="${esc(JSON.stringify(list.map((x) => [x.path, x.caption || x.alt || ''])))}"><div class="tk-shot">${imgHtml(it.path, it.alt)}</div><div class="hint-inline">${esc(it.caption || it.alt || '')}</div></div>
-      ${list.length > 1 ? `<div class="img-strip tk-strip">${list.map((x, i) => `<button type="button" class="${i === at ? 'on' : ''}" data-tk-shot="${i}" aria-label="第 ${i + 1} 张：${esc(x.caption || x.alt || '')}"><img loading="lazy" src="${esc(blobUrl(x.path))}" alt=""></button>`).join('')}</div>` : ''}` : '';
+    return it ? `<div data-gallery="${esc(JSON.stringify(list.map((x) => [x.src, x.caption || x.alt || ''])))}"><div class="tk-shot">${imgHtml(it.src, it.alt)}</div><div class="hint-inline">${esc(it.caption || it.alt || '')}</div></div>
+      ${list.length > 1 ? `<div class="img-strip tk-strip">${list.map((x, i) => `<button type="button" class="${i === at ? 'on' : ''}" data-tk-shot="${i}" aria-label="第 ${i + 1} 张：${esc(x.caption || x.alt || '')}"><img loading="lazy" src="${esc(blobUrl(x.src))}" alt=""></button>`).join('')}</div>` : ''}` : '';
   },
 };
 function renderTaskDetail() {
@@ -1592,23 +1687,23 @@ function renderTaskDetail() {
   const d = taskDetail;
   if (!d) return taskPaint(box, `<div class="tkd">${back}<div class="empty">${taskDetailErr ? `${esc(taskDetailErr)}<br><button type="button" class="btn" data-tk-reload>再试一次</button>` : '正在取…'}</div></div>`);
   const step = (s) => `<div class="tk-step ${s.state}">${s.state === 'done' ? icon('check-c', 15) : s.state === 'now' ? (d.status === 'needs_you' ? icon('hand', 15) : icon('loader', 15)) : icon('circle', 15)}<span class="tk-step-t">${esc(s.title)}</span>
-    <span class="tk-step-w">${(s.workers || []).map((w) => `<button type="button" data-go="${esc(w.channel)}" title="打开「${esc(w.name)}」的对话">${w.name === s.title ? '' : `<b>${esc(w.name)}</b>`}<span>${esc(w.note || '')}</span>${icon('chev-r', 12)}</button>`).join('')}</span></div>`;
+    <span class="tk-step-w">${(s.workers || []).map((w) => `<button type="button" data-go="${esc(w.channel || (d.workers || []).find((x) => x.id === w.id)?.channel || taskBotCh(d.bot))}" title="打开「${esc(w.name)}」的对话">${w.name === s.title ? '' : `<b>${esc(w.name)}</b>`}<span>${esc(w.note || '')}</span>${icon('chev-r', 12)}</button>`).join('')}</span></div>`;
   const shelf = ['working', 'waiting', 'planned'].includes(d.status);
   taskPaint(box, `<div class="tkd">${back}
-    <div class="card-main"><div class="ch">${taskTag(d)}${taskPill(d)}<span class="rid">#${d.num}</span><span>${esc(taskOwner(d))}</span><span class="time">${esc(ago(d.updated_at))}</span></div>
+    <div class="card-main"><div class="ch">${taskTag(d)}${taskPill(d)}<span class="rid">#${d.num}</span><span>${esc(taskOwner(d))}</span><span class="time">${esc(taskAgo(d.updated_at))}</span></div>
       <h2 class="${taskLead(d.title).trim()}">${esc(d.title)}</h2><p class="tkd-now">${esc(d.headline)}</p></div>
     ${d.ask ? `<div class="tk-box hot tkd-ask">${taskAskHtml(d)}</div>` : ''}
     ${(d.blocks || []).map((b) => (b.kind === 'question' ? '' : `<section>${b.title ? `<h3>${esc(b.title)}</h3>` : ''}${(TASK_BLOCK[b.kind] || TASK_BLOCK.text)(b)}</section>`)).join('')}
     ${d.done_means ? `<section><h3>怎样算做完</h3><p class="tkd-p">${esc(d.done_means)}</p></section>` : ''}
-    <section><h3>步骤和谁在推进</h3><div class="row tkd-bot" data-go="${esc(d.bot.channel || MAIN)}" title="打开对话">${d.workspace ? letterAv(d.bot.name, 'av sm') : mashuAv('av sm')}<span class="rt"><b>${esc(d.bot.name)}</b> 负责${d.workers_running ? `，${d.workers_running} 个 worker 在跑` : ''}</span><span class="card-go">对话${icon('arrow-r', 13)}</span></div>
+    <section><h3>步骤和谁在推进</h3><div class="row tkd-bot" data-go="${esc(taskBotCh(d.bot))}" title="打开对话">${d.workspace ? letterAv(d.bot.name, 'av sm') : mashuAv('av sm')}<span class="rt"><b>${esc(d.bot.name)}</b> 负责${d.workers_running ? `，${d.workers_running} 个 worker 在跑` : ''}</span><span class="card-go">对话${icon('arrow-r', 13)}</span></div>
       ${(d.steps || []).map(step).join('')}</section>
-    ${(d.events || []).length ? taskFold(`tkd-ev:${d.num}`, `过程 <span class="fold-count">最近 ${d.events.length} 条</span>`, `<ol class="process-events">${d.events.map((e) => `<li><span class="hint-inline">${esc(ago(e.at))} · ${esc(e.who)}</span><div>${esc(e.text)}</div></li>`).join('')}</ol>`) : ''}
+    ${(d.events || []).length ? taskFold(`tkd-ev:${d.num}`, `过程 <span class="fold-count">最近 ${d.events.length} 条</span>`, `<ol class="process-events">${d.events.map((e) => `<li><span class="hint-inline">${esc(taskAgo(e.at))} · ${esc(e.who)}</span><div>${esc(e.text)}</div></li>`).join('')}</ol>`) : ''}
     <div class="acts tkd-foot"><button type="button" class="btn" data-tk-talk="${d.num}">${icon('chat', 14)}跟麻薯说这件</button>${shelf ? `<button type="button" class="btn" data-tk-shelf>${d.status === 'planned' ? '拿回列表' : '先放着'}</button>` : ''}</div></div>`);
   drawDiagrams(box);
 }
 async function taskCover(im) {      // 列表里只有封面，点开时再取这件的全部图
   let list = [];
-  try { list = (await api(`/api/items/${im.closest('[data-tk-cover]').dataset.tkCover}`)).blocks.filter((b) => b.kind === 'gallery').flatMap((b) => b.items).map((x) => [x.path, x.caption || x.alt || '']); } catch { /* 取不到就只看封面 */ }
+  try { list = (await api(`/api/items/${im.closest('[data-tk-cover]').dataset.tkCover}`)).blocks.filter((b) => b.kind === 'gallery').flatMap((b) => b.items).map((x) => [x.src, x.caption || x.alt || '']); } catch { /* 取不到就只看封面 */ }
   lightbox(im.dataset.img, list.some((x) => x[0] === im.dataset.img) ? JSON.stringify(list) : '');
 }
 function taskTalk(num, draft) {
@@ -1672,7 +1767,7 @@ async function taskMove(id, to) {
 }
 async function taskRecords(more) {
   const q = taskRec.q, cur = more ? taskRec.next : '';
-  try { const d = await api(`/api/items?limit=60&q=${encodeURIComponent(q)}${cur ? `&cursor=${encodeURIComponent(cur)}` : ''}`, undefined, 12000); if (q !== taskRec.q) return; taskRec = { q, items: more ? [...taskRec.items, ...d.items] : d.items, next: d.next_cursor, total: d.total ?? d.items.length }; renderTasks(); }
+  try { const d = await api(`/api/items?status=needs_you,working,waiting,planned,done,canceled&limit=60&q=${encodeURIComponent(q)}${cur ? `&cursor=${encodeURIComponent(cur)}` : ''}`, undefined, 12000); if (q !== taskRec.q) return; taskRec = { q, items: more ? [...taskRec.items, ...d.items] : d.items, next: d.next_cursor, total: Object.values(d.facets?.status || {}).reduce((x, y) => x + y, 0) || d.items.length }; renderTasks(); }
   catch (e) { toast(e.message); }
 }
 let taskDrag = null;      // 拖动排序：只在抓手上起作用，鼠标和触屏都能用
@@ -1713,7 +1808,7 @@ document.addEventListener('keydown', (ev) => {
   if (ev.key === 'Escape' && taskDetailNum && $('#modal').hidden && $('#palette').hidden && ev.target.closest?.('#view-task, #view-taskd')) closeTaskDetail();
 });
 document.addEventListener('click', (ev) => {
-  const t = ev.target.closest('[data-task],[data-task-close],[data-tk-open],[data-tk-pick],[data-tk-do],[data-tk-return],[data-tk-unwhy],[data-tk-next],[data-tk-by],[data-tk-sorting],[data-tk-props],[data-tk-talk],[data-tk-shelf],[data-tk-shot],[data-tk-more],[data-tk-retry],[data-tk-reload],[data-mm]');
+  const t = ev.target.closest('[data-task],[data-task-close],[data-tk-open],[data-tk-pick],[data-tk-do],[data-tk-return],[data-tk-unwhy],[data-tk-next],[data-tk-by],[data-tk-sorting],[data-tk-props],[data-tk-talk],[data-tk-shelf],[data-tk-shot],[data-tk-more],[data-tk-retry],[data-tk-reload],[data-tk-needs],[data-mm]');
   if (!t) return;
   const d = t.dataset;
   if (d.task) return openTaskDetail(Number(d.task));
@@ -1732,8 +1827,338 @@ document.addEventListener('click', (ev) => {
   if (d.tkShot) { taskShot = Number(d.tkShot); return renderTaskDetail(); }
   if ('tkMore' in d) return taskRecords(true);
   if ('tkRetry' in d) return refreshTasks(true);
+  if ('tkNeeds' in d) { taskAllNeeds = true; return refreshTasks(true); }
   if ('tkReload' in d) return loadTaskDetail();
   if (d.mm) return lightboxSvg(mmCache[mmKey(d.mm)], d.title);
+});
+
+// ---------- 自由窗口：agent 对话、网页、视频 / 直播流，想开几个开几个 ----------
+// 窗口本身是一个普通视图（w1、w2…），能进标签栏、停靠栏、任意格子或浮动；里面的内嵌页面统一放在 #winLayer，
+// 按位置跟着格子走，不在页面里搬动，所以拖来拖去不会重新加载，游戏和视频不断。
+const WIN_TYPES = { agent: { ic: 'chat', label: 'agent 对话' }, web: { ic: 'arrow-ur', label: '网页' }, media: { ic: 'film', label: '视频 / 直播' } };
+function saveWins() { save('mashu.wins', wins); }
+function chanName(ch) {
+  if (ch === MAIN) return MASHU_NAME || '麻薯';
+  const [f, s] = seqOf(ch);
+  return !f ? ch : s ? s.title : botOfCh(f, ch).name;
+}
+function chanState(ch) {
+  if (ch === MAIN) return needOf(inboxOf(null)) || camState(state.assistant, 'off');
+  const [f, s] = seqOf(ch);
+  return !f ? 'off' : s ? seqStateKey(f, s) : brainStateBot(f, botOfCh(f, ch));
+}
+function viewMeta(v) {
+  const w = wins[v];
+  if (!w) return VIEW_META[v] || { ic: 'circle', label: v };
+  if (w.type === 'agent') return { ic: 'chat', label: chanName(w.ch), dot: chanState(w.ch) };
+  return { ic: WIN_TYPES[w.type]?.ic || 'circle', label: w.title || winShort(w.url) || WIN_TYPES[w.type]?.label };
+}
+function winShort(u) { if (/^[~/]/.test(u || '')) return baseName(u); try { const x = new URL(u, location.href); return x.protocol.startsWith('http') ? x.host + (x.pathname.length > 1 ? x.pathname.replace(/\/$/, '') : '') : baseName(u); } catch { return baseName(u || ''); } }
+// 只认 http(s)；光写端口号就当本机，没写协议的本机地址用 http，其余用 https
+function winUrl(raw) {
+  let u = String(raw || '').trim();
+  if (/^\d{2,5}(\/|$)/.test(u)) u = `127.0.0.1:${u}`;
+  if (u && !/^[a-z][a-z0-9+.-]*:/i.test(u.replace(/^(localhost|[\d.]+):\d/i, ''))) u = `${/^(localhost|127\.|10\.|192\.168\.|\[::1\])/i.test(u) ? 'http' : 'https'}://${u}`;
+  else if (/^(localhost|[\d.]+):\d/i.test(u)) u = `http://${u}`;
+  try { const x = new URL(u); return /^https?:$/.test(x.protocol) ? x.href : ''; } catch { return ''; }
+}
+function winNode(id) {        // 占位：决定窗口在哪一格、多大；真正的内容在 #winLayer
+  if ($(`#view-${id}`)) return;
+  const el = document.createElement('section');
+  el.id = `view-${id}`; el.className = 'view win-slot';
+  $('#mainViews').append(el);
+  winWatch.observe(el);
+}
+function openWin(spec, place) {
+  const same = Object.keys(wins).find((id) => wins[id].type === spec.type && (spec.type === 'agent' ? wins[id].ch === spec.ch : spec.url && wins[id].url === spec.url));
+  if (same) { if (place) placeWin(same, place); else setView(same); pulsePane(slotOfView(same)); return same; }
+  let n = 1; while (wins[`w${n}`] || CORE_VIEWS.includes(`w${n}`)) n++;
+  const id = `w${n}`;
+  wins[id] = spec; saveWins(); CORE_VIEWS.push(id); winNode(id);
+  placeWin(id, place || autoPlace());
+  uiTrack('click', `win-open-${spec.type}`);
+  return id;
+}
+function closeWin(id) {
+  if (!wins[id]) return;
+  layout = layoutRemove(layout, id);
+  CORE_VIEWS.splice(CORE_VIEWS.indexOf(id), 1);
+  delete wins[id]; saveWins();
+  winWatch.unobserve($(`#view-${id}`)); $(`#view-${id}`).remove(); $(`#winLayer [data-win="${id}"]`)?.remove();
+  applyLayout();
+}
+// 没说放哪时自动排：挑最大的一格沿长边对半切，切不动了就叠成标签
+function autoPlace() {
+  if (MOBILE_MQ.matches) return { slot: 'main' };
+  const box = $('#tileStage').getBoundingClientRect(), rects = treeRects(layout.tree).rects;
+  const [ref, r] = Object.entries(rects).map(([k, x]) => [k, { w: x.w * box.width, h: x.h * box.height }]).sort((a, b) => b[1].w * b[1].h - a[1].w * a[1].h)[0];
+  if (r.w >= r.h * 0.9 && r.w >= 640) return { ref, side: 'right' };
+  if (r.h >= 480) return { ref, side: 'bottom' };
+  return { slot: ref };
+}
+function placeWin(v, place) {
+  const before = slotOfView(v);
+  if (place.float) layout = layoutFloat(layout, v, place.float);
+  else if (place.side) layout = layoutSplit(layout, v, place.ref, place.side);
+  else layout = layoutDock(layout, v, place.slot, place.idx ?? null);
+  applyLayout({ pulseSlot: before === slotOfView(v) ? null : slotOfView(v) });
+  setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
+}
+function winBody(id, w) {
+  const el = document.createElement('div');
+  el.className = `win-frame t-${w.type}`; el.dataset.win = id;
+  if (w.type === 'agent') el.innerHTML = `<iframe data-pane title="${esc(chanName(w.ch))}" src="${esc(`${location.pathname}?pane=1#/chat/${encodeURIComponent(w.ch)}`)}"></iframe>`;
+  else el.innerHTML = `<form class="win-bar" data-win-form="${id}"><button type="button" class="icon-btn" data-win-reload="${id}" title="重新加载" aria-label="重新加载">${icon('refresh', 14)}</button>
+      <input name="url" value="${esc(w.url || '')}" placeholder="${w.type === 'web' ? '网址，或本机端口号，例如 5173' : '视频文件路径、网址，或 .m3u8 直播地址'}" aria-label="地址" autocomplete="off" spellcheck="false">
+      <a class="icon-btn" target="_blank" rel="noopener" title="在新标签打开" aria-label="在新标签打开">${icon('undock', 14)}</a></form><div class="win-main"></div>`;
+  return el;
+}
+function winLoad(id) {        // 网页 / 视频的内容；换地址或点重新加载时重建
+  const w = wins[id], el = $(`#winLayer [data-win="${id}"]`), box = el?.querySelector('.win-main');
+  if (!box) return;
+  el._hls?.destroy(); el._hls = null;
+  const src = w.type === 'web' ? w.url : /^(https?:|\/api\/)/.test(w.url || '') ? w.url : w.url ? blobUrl(w.url) : '';
+  const link = el.querySelector('a.icon-btn'); link.hidden = !src; if (src) link.href = src;
+  if (!src) { box.innerHTML = `<div class="win-tip">${icon(WIN_TYPES[w.type].ic, 26)}<b>${w.type === 'web' ? '打开一个网页' : '播放视频或直播流'}</b><span>${w.type === 'web' ? '在上面填网址。本机正在跑的页面只写端口号就行。' : '在上面填本机视频的完整路径，或者网址。支持 mp4、webm、mp3、HLS（.m3u8）和摄像头图片流（MJPEG）。'}</span></div>`; return; }
+  if (w.type === 'web') {
+    const local = /^https?:\/\/(localhost|127\.|\[::1\])/i.test(src);
+    if (REMOTE && local) { box.innerHTML = `<div class="win-tip">${icon('alert', 26)}<b>这是那台电脑本机的页面</b><span>你现在是远程打开的，浏览器连不到 ${esc(winShort(src))}。请在那台电脑上打开，或者用网关的「试玩」。</span></div>`; return; }
+    box.innerHTML = `<iframe title="${esc(winShort(src))}" src="${esc(src)}" allow="autoplay; fullscreen; clipboard-read; clipboard-write; gamepad; encrypted-media; picture-in-picture" referrerpolicy="no-referrer-when-downgrade"></iframe><div class="win-note">一直空白的话，是这个网站不允许嵌入，点右上角在新标签打开。</div>`;
+    const fr = box.querySelector('iframe'), note = box.querySelector('.win-note'); fr.addEventListener('load', () => setTimeout(() => note.classList.add('out'), 4000), { once: true });
+    return;
+  }
+  const kind = /\.m3u8(\?|#|$)/i.test(src) ? 'hls' : /(\.mjpe?g(\?|#|$)|mjpe?g|action=stream|\/video_feed)/i.test(src) ? 'img' : 'video';
+  const fail = (why) => { box.innerHTML = `<div class="win-tip">${icon('alert', 26)}<b>播不出来</b><span>${esc(why)}</span><button type="button" class="btn" data-win-reload="${id}">再试一次</button></div>`; };
+  if (kind === 'img') { box.innerHTML = `<img src="${esc(src)}" alt="直播画面">`; box.firstChild.onerror = () => fail('没连上这个图片流。'); return; }
+  box.innerHTML = '<video controls playsinline></video>';
+  const v = box.firstChild; v.autoplay = true; v.muted = kind === 'hls';
+  v.addEventListener('error', () => { if (!el._hls) fail(v.error?.code === 4 ? '浏览器不认识这个格式，或者找不到文件。路径要写完整。' : '读到一半断了。'); });
+  if (kind !== 'hls' || v.canPlayType('application/vnd.apple.mpegurl')) { v.src = src; return; }
+  loadScript(HLS_SRC).then(() => {
+    if (!v.isConnected) return;
+    const h = el._hls = new window.Hls({ enableWorker: true, lowLatencyMode: true }); h.loadSource(src); h.attachMedia(v);
+    h.on(window.Hls.Events.ERROR, (_, d) => { if (!d.fatal) return; if (d.type === 'mediaError') return h.recoverMediaError(); h.destroy(); el._hls = null; fail('直播流断了，或者地址不对。'); });
+  }).catch(() => fail('播放组件没加载出来。'));
+}
+function loadScript(src) {
+  const all = loadScript.all || (loadScript.all = {});
+  return all[src] ||= new Promise((ok, no) => { const s = document.createElement('script'); s.src = src; s.onload = ok; s.onerror = () => { delete all[src]; no(new Error('没加载出来')); }; document.head.append(s); });
+}
+let winRaf = 0;
+const winWatch = new ResizeObserver(() => syncWins());
+function syncWins() {         // 让内容层贴住各自的占位；看不见的只藏起来，不卸载
+  const layer = $('#winLayer'), base = $('#wsStage').getBoundingClientRect();
+  for (const id of Object.keys(wins)) {
+    let el = layer.querySelector(`[data-win="${id}"]`);
+    const slot = $(`#view-${id}`), r = slot?.getBoundingClientRect(), on = !!r && isViewVisible(id) && r.width > 0 && r.height > 0 && !document.body.dataset.chatDisplay;
+    if (!el) { if (!on) continue; el = winBody(id, wins[id]); layer.append(el); winLoad(id); }      // 第一次看见才加载
+    el.classList.toggle('on', on);
+    if (!on) continue;
+    const z = layout.tiles[slotOfView(id)]?.rect?.z;
+    Object.assign(el.style, { left: `${r.left - base.left}px`, top: `${r.top - base.top}px`, width: `${r.width}px`, height: `${r.height}px`, zIndex: z ? 100 + z * 2 + 1 : 3 });
+  }
+}
+function followWins(ms = 320) {       // 停靠栏展开、收起有过渡动画，跟到它停下
+  const end = performance.now() + ms;
+  cancelAnimationFrame(winRaf);
+  const step = () => { syncWins(); if (performance.now() < end) winRaf = requestAnimationFrame(step); };
+  step();
+}
+function renderTiles() {
+  const stage = $('#tileStage'), { rects, grips } = treeRects(layout.tree), pct = (n) => `${n * 100}%`;
+  const put = (el, r) => Object.assign(el.style, { left: pct(r.x), top: pct(r.y), width: pct(r.w), height: pct(r.h) });
+  put($('#mainViews'), rects.main || { x: 0, y: 0, w: 1, h: 1 });
+  $('#mainViews').classList.toggle('edge-l', (rects.main?.x || 0) > 0); $('#mainViews').classList.toggle('edge-t', (rects.main?.y || 0) > 0);
+  for (const el of [...document.querySelectorAll('.ws-tile')]) if (!layout.tiles[el.dataset.tile]) el.remove();
+  for (const el of [...document.querySelectorAll('.fl-box')]) if (!layout.tiles[el.dataset.for]?.rect) el.remove();
+  for (const [id, t] of Object.entries(layout.tiles)) {
+    let el = $(`.ws-tile[data-tile="${id}"]`);
+    if (!el) {
+      el = document.createElement('section'); el.className = 'ws-tile'; el.dataset.tile = id;
+      el.innerHTML = `<header class="dock-head" data-dock-head="${id}"></header><div class="ws-pane dock-body" data-slot="${id}"></div>`;
+    }
+    const host = t.rect ? $('#wsStage') : stage;
+    if (el.parentElement !== host) host.append(el);
+    el.classList.toggle('float', !!t.rect);
+    if (t.rect) {
+      const s = $('#wsStage'), w = Math.min(t.rect.w, s.clientWidth), h = Math.min(t.rect.h, s.clientHeight);      // 窗口变小时拉回可见范围，不改记住的位置
+      Object.assign(el.style, { left: `${Math.max(48 - w, Math.min(t.rect.x, s.clientWidth - 64))}px`, top: `${Math.max(0, Math.min(t.rect.y, s.clientHeight - 38))}px`, width: `${w}px`, height: `${h}px`, zIndex: 100 + t.rect.z * 2 });
+      let box = $(`.fl-box[data-for="${id}"]`);
+      if (!box) { box = document.createElement('div'); box.className = 'fl-box'; box.dataset.for = id; box.innerHTML = ['n', 's', 'e', 'w', 'ne', 'nw', 'se', 'sw'].map((d) => `<i class="fl-rs" data-rs="${d}"></i>`).join(''); host.append(box); }
+      box.style.cssText = el.style.cssText; box.style.zIndex = 100 + t.rect.z * 2 + 1;
+    } else {
+      el.style.zIndex = '';
+      put(el, rects[id]); el.classList.toggle('edge-l', rects[id].x > 0); el.classList.toggle('edge-t', rects[id].y > 0);
+    }
+    renderDockHeader(id);
+  }
+  stage.querySelectorAll('.tile-grip').forEach((x) => x.remove());
+  for (const g of grips) {
+    const el = document.createElement('div'); el.className = `tile-grip ${g.d}`; el.title = '拖动调整大小，双击平分';
+    Object.assign(el.style, g.d === 'row' ? { left: pct(g.x), top: pct(g.y), height: pct(g.len) } : { left: pct(g.x), top: pct(g.y), width: pct(g.len) });
+    el._g = g; stage.append(el);
+  }
+}
+function moveTiles() {      // 只改大小时的轻量重排：不碰标签和内容
+  const { rects, grips } = treeRects(layout.tree), pct = (n) => `${n * 100}%`, put = (el, r) => Object.assign(el.style, { left: pct(r.x), top: pct(r.y), width: pct(r.w), height: pct(r.h) });
+  put($('#mainViews'), rects.main);
+  for (const id in rects) if (id !== 'main') put($(`.ws-tile[data-tile="${id}"]`), rects[id]);
+  [...document.querySelectorAll('.tile-grip')].forEach((el, i) => { const g = grips[i]; if (g) { el._g = g; Object.assign(el.style, g.d === 'row' ? { left: pct(g.x), top: pct(g.y), height: pct(g.len) } : { left: pct(g.x), top: pct(g.y), width: pct(g.len) }); } });
+  syncWins();
+}
+// 拖分隔线、挪浮动窗口、改浮动窗口大小
+(() => {
+  let g = null;
+  const raise = (id) => { const t = layout.tiles[id]; if (!t?.rect) return; const top = Math.max(...Object.values(layout.tiles).map((x) => x.rect?.z || 0)); if (t.rect.z < top || !top) { t.rect.z = top + 1; applyLayout({ noHash: true }); } };
+  document.addEventListener('pointerdown', (ev) => {
+    if (ev.button || MOBILE_MQ.matches) return;
+    const grip = ev.target.closest?.('.tile-grip'), rs = ev.target.dataset?.rs, fl = rs ? $(`.ws-tile[data-tile="${ev.target.parentElement.dataset.for}"]`) : ev.target.closest?.('.ws-tile.float');
+    if (grip) { const b = $('#tileStage').getBoundingClientRect(); g = { grip: grip._g, from: layout, x: ev.clientX, y: ev.clientY, w: b.width, h: b.height, cls: grip._g.d === 'row' ? 'dragging-col' : 'dragging-row' }; }
+    else if (fl) {
+      const id = fl.dataset.tile; raise(id);
+      if (!rs && (!ev.target.closest('.dock-head') || ev.target.closest('.dock-tab, button'))) return;
+      g = { id, rs: rs || '', x: ev.clientX, y: ev.clientY, r: { ...layout.tiles[id].rect, w: fl.offsetWidth, h: fl.offsetHeight, x: fl.offsetLeft, y: fl.offsetTop }, cls: 'dragging-win' };
+    } else return;
+    ev.preventDefault(); ev.stopImmediatePropagation();
+    document.body.classList.add('dragging-split', g.cls);
+  }, true);
+  document.addEventListener('pointermove', (ev) => {
+    if (!g) return;
+    const dx = ev.clientX - g.x, dy = ev.clientY - g.y;
+    if (g.grip) { layout = treeResize(g.from, g.grip.path, g.grip.i, (g.grip.d === 'row' ? dx / g.w / g.grip.span : dy / g.h / g.grip.span)); return moveTiles(); }
+    const r = { ...g.r }, s = $('#wsStage');
+    if (!g.rs) { r.x = Math.max(48 - r.w, Math.min(s.clientWidth - 64, g.r.x + dx)); r.y = Math.max(0, Math.min(s.clientHeight - 38, g.r.y + dy)); }
+    if (g.rs.includes('e')) r.w = Math.max(260, g.r.w + dx);
+    if (g.rs.includes('s')) r.h = Math.max(160, g.r.h + dy);
+    if (g.rs.includes('w')) { r.w = Math.max(260, g.r.w - dx); r.x = g.r.x + g.r.w - r.w; }
+    if (g.rs.includes('n')) { r.h = Math.max(160, Math.min(g.r.h + g.r.y, g.r.h - dy)); r.y = g.r.y + g.r.h - r.h; }
+    layout.tiles[g.id].rect = cleanRect(r);
+    for (const x of [$(`.ws-tile[data-tile="${g.id}"]`), $(`.fl-box[data-for="${g.id}"]`)]) Object.assign(x.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
+    syncWins();
+  });
+  for (const t of ['pointerup', 'pointercancel']) document.addEventListener(t, () => { if (!g) return; document.body.classList.remove('dragging-split', g.cls); g = null; applyLayout({ noHash: true }); remeasureNotes(); syncToBottom(); });
+  document.addEventListener('dblclick', (ev) => { const gr = ev.target.closest?.('.tile-grip'); if (!gr) return; const n = gr._g.path.reduce((x, j) => x.k[j], layout.tree); n.s = n.s.map(() => 1 / n.s.length); applyLayout({ noHash: true }); });
+  // 点进内嵌页面时，它所在的浮动窗口也要浮到最上面
+  window.addEventListener('blur', () => setTimeout(() => { const id = document.activeElement?.closest?.('.win-frame')?.dataset.win; if (id && wins[id]) raise(slotOfView(id)); }, 0));
+})();
+// ---- 排布方案：几个现成的，加上自己存的 ----
+const PRESETS = [[1, '单窗'], [2, '左右'], [3, '一大两小'], [4, '四宫格']];
+function applyPreset(n) {      // 把主区和已经开着的窗口按方案重排；窗口不够就留到以后
+  const open = Object.keys(wins), spare = open.slice(0, n - 1), l = normalizeLayout({ ...layout, tiles: {}, tree: 'main', right: [], bottom: [], main: [...layout.main, ...layout.right, ...layout.bottom, ...Object.values(layout.tiles).flatMap((t) => t.tabs)] });
+  layout = l;
+  if (n === 2 && spare[0]) layout = layoutSplit(layout, spare[0], 'main', 'right');
+  if (n >= 3) { if (spare[0]) layout = layoutSplit(layout, spare[0], 'main', 'right'); if (spare[1]) layout = layoutSplit(layout, spare[1], slotOfWin(spare[0]), 'bottom'); if (n === 4 && spare[2]) layout = layoutSplit(layout, spare[2], 'main', 'bottom'); }
+  if (n === 1 || wins[layout.mainActive]) layout.mainActive = layout.main.find((v) => !wins[v]) || layout.mainActive;
+  applyLayout(); followWins();
+  if (n > 1 && open.length < n - 1) toast(`再开 ${n - 1 - open.length} 个窗口就能排满。点标签栏右边的 ＋`);
+}
+const slotOfWin = (v) => layoutSlotOf(layout, v);
+function saveMyLayout(name) {
+  const all = loadJSON('mashu.layouts', []).filter((x) => x.name !== name);
+  save('mashu.layouts', [...all, { name, layout, wins }].slice(-12)); toast(`存好了：${name}`);
+}
+function useMyLayout(name) {
+  const it = loadJSON('mashu.layouts', []).find((x) => x.name === name); if (it) putLayout(it);
+}
+function putLayout(it) {
+  for (const id of Object.keys(wins)) if (JSON.stringify(wins[id]) !== JSON.stringify(it.wins[id])) { CORE_VIEWS.splice(CORE_VIEWS.indexOf(id), 1); $(`#view-${id}`)?.remove(); $(`#winLayer [data-win="${id}"]`)?.remove(); }      // 一样的窗口留着，不重新加载
+  wins = structuredClone(it.wins); saveWins();
+  for (const id of Object.keys(wins)) { if (!CORE_VIEWS.includes(id)) CORE_VIEWS.push(id); winNode(id); }
+  layout = normalizeLayout(it.layout); applyLayout(); followWins();
+}
+// ---- 开窗口的小面板 ----
+let winPopSlot = null;
+function winPopHtml(q = '') {
+  const hit = (s) => !q || s.toLowerCase().includes(q.toLowerCase()), row = (ch, name, sub) => `<button type="button" class="lp-row win-pick" data-win-agent="${esc(ch)}"><span class="lp-name">${sdot(chanState(ch))}<span>${esc(name)}</span></span><span class="lp-sub">${esc(sub)}</span></button>`;
+  const rows = [hit('麻薯 主脑') ? row(MAIN, MASHU_NAME || '麻薯', '总管') : ''];
+  for (const f of state.films) for (const b of botsOf(f)) {
+    if (hit(`${f.title} ${b.name}`)) rows.push(row(b.channel, b.name, f.title === b.name ? 'bot' : `${f.title} · bot`));
+    for (const s of f.sequences) if (botOfSeq(f, s) === b.id && s.status !== 'archived' && hit(`${s.title} ${b.name}`) && (q || ['busy', 'waiting', 'peer', 'queued', 'followup'].includes(SEQ_ST[s.status]))) rows.push(row(`${f.id}/${s.key}`, s.title, `${b.name} 的 worker`));
+  }
+  return rows.join('') || '<div class="lp-sub">没有找到</div>';
+}
+function closeWinPop() { $('#winPop')?.remove(); }
+function openWinPop(btn, slot) {
+  if ($('#winPop')) return closeWinPop();
+  closeLayoutPop(); winPopSlot = slot || null;
+  const r = btn.getBoundingClientRect(), pop = document.createElement('div');
+  pop.id = 'winPop'; pop.className = 'layout-pop win-pop';
+  pop.innerHTML = `<div class="lp-hd"><b>开一个窗口</b><span class="lp-sub">也可以把左侧的 bot、worker 直接拖进来</span></div>
+    <form class="win-new" data-win-new="web"><input name="url" placeholder="网页：网址，或本机端口号" autocomplete="off" spellcheck="false"><button class="btn small">打开</button></form>
+    <form class="win-new" data-win-new="media"><input name="url" placeholder="视频 / 直播：文件路径、网址或 .m3u8" autocomplete="off" spellcheck="false"><button class="btn small">播放</button></form>
+    <div class="lp-list"><input class="win-find" placeholder="找 agent…" autocomplete="off" aria-label="找 agent"><div id="winPick">${winPopHtml()}</div></div>`;
+  document.body.append(pop);
+  pop.style.right = 'auto'; pop.style.left = `${Math.max(8, Math.min(r.left, innerWidth - pop.offsetWidth - 8))}px`; pop.style.top = `${Math.min(r.bottom + 6, innerHeight - 120)}px`;
+  pop.querySelector('.win-find').focus();
+}
+const winPlace = () => (winPopSlot && isSlot(layout, winPopSlot) && winPopSlot !== 'main' ? { slot: winPopSlot } : null);
+document.addEventListener('input', (ev) => { if (ev.target.classList?.contains('win-find')) $('#winPick').innerHTML = winPopHtml(ev.target.value.trim()); });
+document.addEventListener('keydown', (ev) => {
+  if (ev.key === 'Escape') closeWinPop();
+  if (ev.target.classList?.contains('win-find') && ev.key === 'Enter' && !ev.isComposing) $('#winPick .win-pick')?.click();
+});
+document.addEventListener('submit', (ev) => {
+  const nw = ev.target.dataset?.winNew, id = ev.target.dataset?.winForm; if (!nw && !id) return;
+  ev.preventDefault();
+  const type = nw || wins[id].type, raw = ev.target.elements.url.value.trim(), url = type === 'web' ? winUrl(raw) : /^[~/]/.test(raw) ? raw : winUrl(raw);
+  if (raw && !url) return toast(type === 'web' ? '这个网址不对，只支持 http 和 https' : '写完整的文件路径，或者 http 网址');
+  if (nw) { closeWinPop(); return void openWin({ type, url }, winPlace()); }
+  wins[id].url = url; saveWins(); ev.target.elements.url.value = url; winLoad(id); applyLayout({ noHash: true });
+});
+document.addEventListener('click', (ev) => {
+  const t = ev.target.closest('[data-win-add],[data-win-agent],[data-win-reload],[data-win-close],[data-win-pop],[data-win-float],[data-preset],[data-lay-save],[data-lay-use],[data-lay-del]');
+  if (!t) { if ($('#winPop') && !ev.target.closest('#winPop')) closeWinPop(); return; }
+  const d = t.dataset; ev.stopPropagation();      // 小面板会重画，别让后面的「点到外面就关」误判
+  if (d.winAdd) { return openWinPop(t, d.winAdd); }
+  if (d.winAgent) { closeWinPop(); return openWin({ type: 'agent', ch: d.winAgent }, winPlace()); }
+  if (d.winReload) return winLoad(d.winReload);
+  if (d.winClose) return closeWin(d.winClose);
+  if (d.winPop) { const w = wins[d.winPop], url = w.type === 'agent' ? `${location.pathname}?pane=1#/chat/${encodeURIComponent(w.ch)}` : $(`#winLayer [data-win="${d.winPop}"] a.icon-btn`)?.href; if (url && window.open(url, '_blank', 'popup,width=560,height=760')) closeWin(d.winPop); return; }
+  if (d.winFloat) { const id = d.winFloat, t2 = layout.tiles[id]; if (t2?.rect) placeWin(t2.active, autoPlace()); else { const s = $('#wsStage').getBoundingClientRect(), n = Object.values(layout.tiles).filter((x) => x.rect).length; placeWin(slotActive(layout, id), { float: { x: s.width / 2 - 280 + n * 28, y: 70 + n * 28, w: Math.min(560, s.width - 40), h: Math.min(460, s.height - 90) } }); } return; }
+  if (d.preset) { closeLayoutPop(); return applyPreset(Number(d.preset)); }
+  if (d.laySave !== undefined) { const n = $('#layName').value.trim(); if (!n) return $('#layName').focus(); saveMyLayout(n); $('#layoutPop').innerHTML = layoutPopHtml(); return; }
+  if (d.layUse) { closeLayoutPop(); return useMyLayout(d.layUse); }
+  if (d.layDel) { save('mashu.layouts', loadJSON('mashu.layouts', []).filter((x) => x.name !== d.layDel)); $('#layoutPop').innerHTML = layoutPopHtml(); }
+}, true);
+
+// ---- agent 窗口：同一个网页的「只有聊天」模式。实时推送、项目状态和已有消息由主页面转给它，不各自再连一份 ----
+const PANE_EMBED = PANE && (() => { try { return window.parent !== window && window.parent.location.origin === location.origin; } catch { return false; } })();
+const paneAsks = new Map(); let paneSeq = 0;
+const toParent = (type, data) => window.parent.postMessage({ type, data }, location.origin);
+function pushPanes(type, data) { for (const f of document.querySelectorAll('.win-frame iframe[data-pane]')) f.contentWindow?.postMessage({ type, data }, location.origin); }
+function askParent(kind) {       // 主页面没答就退回自己去取
+  return new Promise((ok, no) => { const id = ++paneSeq, t = setTimeout(() => { paneAsks.delete(id); no(new Error('主页面没有应答')); }, 4000); paneAsks.set(id, (d) => { clearTimeout(t); ok(d); }); toParent('pane:ask', { id, kind, ch: current }); });
+}
+window.addEventListener('message', (ev) => {
+  const m = ev.data; if (ev.origin !== location.origin || typeof m?.type !== 'string' || !m.type.startsWith('pane:')) return;
+  if (PANE_EMBED && ev.source === window.parent) {
+    if (m.type === 'pane:msg') return onServerMsg(m.data);
+    if (m.type === 'pane:live') return onServerLive(m.data);
+    if (m.type === 'pane:state') return refreshState(true);
+    if (m.type === 'pane:ans') { paneAsks.get(m.data.id)?.(m.data.data); paneAsks.delete(m.data.id); }
+    return;
+  }
+  const fr = [...document.querySelectorAll('.win-frame iframe[data-pane]')].find((f) => f.contentWindow === ev.source); if (!fr) return;
+  const d = m.data || {}, reply = (data) => ev.source.postMessage({ type: 'pane:ans', data: { id: d.id, data } }, location.origin);
+  if (m.type === 'pane:ask' && d.kind === 'state') return stateLoaded ? reply(state) : void refreshState(true)?.then(() => reply(state));
+  if (m.type === 'pane:ask' && d.kind === 'messages') { const go1 = () => reply({ messages: messages.filter((x) => x.channel === d.ch), last_id: lastId, revised_through: messageRevision, full: tailFull }); return messagesSynced ? go1() : void Promise.resolve(refreshMessages(false)).then(go1); }
+  if (m.type === 'pane:open') { ensureViewVisible('chat', true); return go(d.ch, d.focus); }
+  if (m.type === 'pane:lightbox') return lightbox(d.p, d.gallery);
+  if (m.type === 'pane:focus') { const id = fr.closest('.win-frame').dataset.win, t = layout.tiles[slotOfView(id)], top = Math.max(0, ...Object.values(layout.tiles).map((x) => x.rect?.z || 0)); if (t?.rect && t.rect.z < top) { t.rect.z = top + 1; applyLayout({ noHash: true }); } closeWinPop(); closeLayoutPop(); return; }
+  if (m.type === 'pane:key') document.dispatchEvent(new KeyboardEvent('keydown', { ...d, bubbles: true, cancelable: true }));
+});
+if (PANE_EMBED) {
+  document.addEventListener('pointerdown', () => toParent('pane:focus'), true);
+  document.addEventListener('keydown', (ev) => {      // 布局和跳转的快捷键交给主页面；输入框自己的留在这里
+    const k = ev.key.toLowerCase(); if (!((ev.metaKey || ev.ctrlKey) && ['k', 'j', 'b', '\\'].includes(k)) && !(ev.altKey && /^Digit\d$/.test(ev.code))) return;
+    ev.preventDefault(); ev.stopImmediatePropagation(); toParent('pane:key', { key: ev.key, code: ev.code, metaKey: ev.metaKey, ctrlKey: ev.ctrlKey, altKey: ev.altKey });
+  }, true);
+}
+window.addEventListener('storage', (ev) => {       // 别的窗口里读过的消息、写的草稿、换的主题，这里跟着变
+  if (ev.key === 'mashu.seen') { seen = loadJSON('mashu.seen', {}); if (!PANE) { renderSide(); renderTabs(); } }
+  if (ev.key === 'mashu.drafts') { const mine = drafts[current]; drafts = loadJSON('mashu.drafts', {}); if (document.activeElement === $('#input')) { if (mine) drafts[current] = mine; } else { $('#input').value = drafts[current] || ''; autosize(); } }
+  if (ev.key === 'mashu.chat.mode') { const was = chatFull(), all = loadJSON('mashu.chat.mode', {}); chatModes = { ...all, [current]: all[current] || (was ? 'full' : 'brief') }; if (was !== chatFull()) { $('#messages')._html = ''; renderHead(); renderMessages(false); } }
+  if (ev.key === 'mashu.theme') { themePref = load('mashu.theme', 'auto'); applyTheme(); renderTaskDetail(); }
 });
 
 // ---------- 左侧：状态 ----------
@@ -3132,7 +3557,7 @@ function renderProjectBoard(project) {
   if (board._html !== html) { board.innerHTML = html; board._html = html; }
 }
 
-function renderHead() { setModelBar(renderHeadInner() || ''); }
+function renderHead() { const bar = renderHeadInner(); setModelBar(`${bar || ''}${chatModeBtn()}`); }
 function renderHeadInner() {
   renderProjectBoard(isFilmCh(current) ? filmOf(current) : null);
   const real = $('#chatHead');
@@ -3209,6 +3634,68 @@ function renderHeadInner() {
   input.placeholder = '给执行者发消息…';
   return modelBarHtml(ref, 'crew', c);
 }
+
+// ---------- 聊天的简洁 / 详细 ----------
+// 简洁：气泡加一行「思考过程」。详细：回复占满宽度，每一轮的思考和工具按顺序收成一行，点开就看；正在跑的那一轮实时展开，能就地停。
+let chatModes = loadJSON('mashu.chat.mode', {});
+const chatFull = (ch = current) => (chatModes[ch] || chatModes['*']) === 'full';
+function setChatMode(mode) {
+  chatModes = { ...loadJSON('mashu.chat.mode', {}), [current]: mode, '*': mode }; store('mashu.chat.mode', chatModes);
+  $('#messages')._html = ''; $('#messages').innerHTML = ''; renderHead(); renderMessages(true); renderDetail();
+}
+const chatModeBtn = () => `<div class="seg chat-mode" role="group" aria-label="聊天显示">${[['brief', '简洁', '气泡和结论'], ['full', '详细', '完整过程：思考、工具、进展']].map(([k, t, tip]) => `<button type="button" class="${(k === 'full') === chatFull() ? 'active' : ''}" data-chat-mode="${k}" aria-pressed="${(k === 'full') === chatFull()}" title="${tip}">${t}</button>`).join('')}</div>`;
+const procStats = new Map();      // 某一轮用了多久、几次工具；看到哪条才取哪条
+function procSum(ref) {
+  const x = procStats.get(ref); if (!x) return '看过程';
+  if (x.none) return '';
+  return [x.sec ? `处理了 ${x.sec < 60 ? `${Math.round(x.sec)} 秒` : `${Math.floor(x.sec / 60)} 分 ${Math.round(x.sec % 60)} 秒`}` : '', x.tools ? `调用了 ${x.tools} 次工具` : ''].filter(Boolean).join('，') || '看过程';
+}
+const procQueue = []; let procBusy = false;
+const procSeen = new IntersectionObserver((list) => {
+  for (const e of list) if (e.isIntersecting) { procSeen.unobserve(e.target); const ref = e.target.dataset.processRef; if (!procStats.has(ref) && !procQueue.some((x) => x.dataset.processRef === ref)) procQueue.push(e.target); }
+  procPump();
+}, { rootMargin: '200px' });
+async function procPump() {
+  if (procBusy) return; procBusy = true;
+  while (procQueue.length) { const el = procQueue.shift(); if (el.isConnected) await loadChatProcess(el); }
+  procBusy = false;
+}
+function procPaint(ref) { const el = $('#messages').querySelector(`[data-process-ref="${ref}"]`), b = el?.querySelector('.mf-sum'); if (!b) return; const t = procSum(ref); if (b.textContent !== t) b.textContent = t; el.classList.toggle('none', !t); }
+function fullMsgHtml(m, name, role, body, tail) {
+  const ref = m.kind === 'reply' && m.camera_id ? `reply=${m.id}` : '', key = `fproc:${m.id}`, sum = ref ? procSum(ref) : '';
+  const head = `${avOf(m).replace('class="av', 'class="av sm')}<b>${esc(name)}</b>${role ? `<span class="role">${esc(role)}</span>` : ''}`;
+  return `<div class="msg full ${m.sender}"><div class="body">${ref ? `<details class="mf-proc${sum ? '' : ' none'}" data-dkey="${key}" data-process-ref="${ref}" ${detailsOpen(key)}><summary>${head}<span class="mf-sum">${esc(sum)}</span>${icon('chev-r', 13)}</summary><div class="process-content"></div></details>` : `<div class="mf-head">${head}</div>`}
+    <div class="mf-body">${body}</div>${tail}<div class="mf-foot"><span class="ts">${timeText(m.ts)}</span>${copyBtn(m)}<button class="msg-copy" data-quotemsg="${m.id}" title="引用到输入框">${icon('chat', 12)}引用</button></div></div></div>`;
+}
+function liveFullHtml(l) {
+  const m = { sender: l.role, film_id: l.film_id, camera_name: l.name }, name = l.role === 'crew' ? l.name || '执行者' : whoOf(m)[0], key = `flive:${current}`;
+  if (!openDetails.has(`${key}:off`)) openDetails.add(key);      // 正在跑的过程默认展开；手动收起过就尊重
+  const tool = l.tool ? l.tool.split(' · ') : [], doing = l.waiting ? '等待接收' : tool.length ? `${toolName(tool[0])}${tool[1] ? `　${tool.slice(1).join(' · ')}` : ''}` : l.progress_text || '思考中';
+  return `<div class="msg full ${l.role} live" id="liveMsg"><div class="body">${healthBanner(l)}
+    <details class="mf-proc" data-dkey="${key}" ${l.camera_id ? `data-process-ref="camera=${l.camera_id}"` : ''} ${detailsOpen(key)}><summary>${avOf(m).replace('class="av', 'class="av sm')}<b>${esc(name)}</b><span class="mf-sum">过程</span>${icon('chev-r', 13)}</summary>
+      <div class="process-content"></div>${l.camera_id ? '' : liveThinkingHtml(l)}</details>
+    ${l.text ? `<div class="mf-body">${md(l.text)}</div>` : ''}${imgStripHtml(l.images, 'lv-imgs')}${livePendingHtml(l)}
+    <div class="mf-now"><span class="dots"><i></i><i></i><i></i></span><span class="mf-doing" title="${esc(doing)}">${esc(doing)}</span>${l.turn_start ? `<span class="mf-clock" data-since="${l.turn_start}">${fmtDur(Math.max(0, Date.now() / 1000 - l.turn_start))}</span>` : ''}${l.waiting ? '' : `<button type="button" class="btn small" data-mf-stop>${icon('stop', 11)}停止</button><button class="term-link" type="button" data-screen>看终端</button>`}</div></div></div>`;
+}
+setInterval(() => document.querySelectorAll('.mf-clock').forEach((x) => { x.textContent = fmtDur(Math.max(0, Date.now() / 1000 - x.dataset.since)); }), 1000);
+// 右边一列小横线，一条是你说过的一句话：悬停看内容，点一下跳过去
+function renderRail() {
+  const box = $('#messages'), rail = $('#chatRail'), mine = chatFull() ? [...box.querySelectorAll('.msg.me')] : [], on = mine.length > 2 && box.scrollHeight > box.clientHeight * 1.6;
+  rail.hidden = !on; if (!on) { rail.innerHTML = ''; return; }
+  const step = Math.max(1, Math.ceil(mine.length / 40)), pick = mine.filter((_, i) => i % step === 0 || i === mine.length - 1);
+  rail.innerHTML = pick.map((x) => `<button type="button" data-rail="${esc(x.id)}" aria-label="跳到：${esc(firstLine(x.querySelector('.bubble').textContent, 30))}"><i></i><span>${esc(firstLine(x.querySelector('.bubble').textContent, 60))}</span></button>`).join('');
+}
+document.addEventListener('click', (ev) => {
+  const t = ev.target.closest('[data-chat-mode],[data-mf-stop],[data-quotemsg],[data-rail],[data-mf-more],.msg.full .lv-tool'); if (!t) return;
+  const d = t.dataset;
+  if (d.chatMode) { if ((d.chatMode === 'full') !== chatFull()) setChatMode(d.chatMode); return; }
+  if ('mfStop' in d) return $('#stopBtn').click();
+  if (d.rail) { const el = document.getElementById(d.rail); el?.scrollIntoView({ block: 'center' }); return el?.classList.add('flash'); }
+  if (d.mfMore) { expanded.has(d.mfMore) ? expanded.delete(d.mfMore) : expanded.add(d.mfMore); return renderMessages(); }
+  if (d.quotemsg) { const m = messages.find((x) => x.id === Number(d.quotemsg)); if (!m) return; const i = $('#input'); i.value = `${firstLine(m.text, 200).replace(/^/gm, '> ')}\n\n${i.value}`; setDraft(i.value); autosize(); i.focus(); return i.setSelectionRange(i.value.length, i.value.length); }
+  if (!window.getSelection()?.toString()) t.classList.toggle('open');       // 工具那一行：点开看完整内容
+});
+document.addEventListener('toggle', (ev) => { const k = ev.target.dataset?.dkey; if (k?.startsWith('flive:')) ev.target.open ? openDetails.delete(`${k}:off`) : openDetails.add(`${k}:off`); }, true);
 
 // ---------- 消息 ----------
 function whoOf(m) {
@@ -3694,7 +4181,7 @@ function renderMsg(m) {
   if (m.sender === 'executive') {
     const to = m.target === MAIN || m.target.startsWith('producer:') ? '' : `→ 执行者`;
     return `<div class="msg me"><div class="body"><div class="who">${copyBtn(m)}${to ? `<span class="tag">${to}</span>` : ''}<b>我</b><span class="sep">·</span><span class="ts">${timeText(m.ts)}</span></div>
-      <div class="bubble">${md(m.text)}</div>${galleryHtml(m.text)}</div></div>`;
+      <div class="bubble${chatFull() && m.text.length > 700 && !expanded.has(`me${m.id}`) ? ' clip' : ''}">${md(m.text)}</div>${chatFull() && m.text.length > 700 ? `<button class="term-link" type="button" data-mf-more="me${m.id}">${expanded.has(`me${m.id}`) ? '收起' : '展开全文'}</button>` : ''}${galleryHtml(m.text)}</div></div>`;
   }
   const [name, role] = whoOf(m);
   const tag = { memo: '主脑指示', note: '条子', answer: '批复', forward: '转呈主脑' }[m.kind];
@@ -3726,6 +4213,7 @@ function renderMsg(m) {
   const process = m.kind === 'reply' && m.camera_id ? `<details class="chat-fold reply-process" data-dkey="process:${m.id}"
       data-process-ref="reply=${m.id}" ${detailsOpen(`process:${m.id}`)}>
       <summary>${icon('chev-r', 14)}思考过程</summary><div class="process-content" aria-live="polite"></div></details>` : '';
+  if (chatFull()) return fullMsgHtml(m, name, role, mdCardRefs(text, m.sender), `${galleryHtml(text)}${imgStripHtml(imagesOf(m).filter((p) => !text.includes(p)), 'msg-imgs')}${quick}`);
   return `<div class="msg ${m.kind === 'forward' ? 'small' : ''} ${m.sender}">${avOf(m)}<div class="body">
     ${whoLine(name, role, m.ts, `${tag ? `<span class="tag gold">${tag}</span>` : ''}${copyBtn(m)}`)}
     <div class="bubble">${body}${process}</div>${galleryHtml(text)}${imgStripHtml(imagesOf(m).filter((p) => !text.includes(p)), 'msg-imgs')}${quick}</div></div>`;
@@ -3968,6 +4456,8 @@ function renderMessages(stick) {
   }
   renderLive();
   if (stick || nearBottom) box.scrollTop = box.scrollHeight;
+  if (chatFull()) box.querySelectorAll('.mf-proc[data-process-ref^="reply="]').forEach((x) => { if (!procStats.has(x.dataset.processRef)) procSeen.observe(x); });
+  renderRail();
 }
 
 // 这一轮用过的工具：live 只推当前工具，网页自己记下切换过的，画成列表（前一个算做完）
@@ -4051,6 +4541,7 @@ function imgStripHtml(list, cls = '') {
 }
 function liveHtml(l) {
   if (!l) return '';
+  if (chatFull()) return liveFullHtml(l);
   const key = `live:${current}`;
   const m = { sender: l.role, film_id: l.film_id, camera_name: l.name };
   const [name] = l.role === 'crew' ? [`「${l.name || ''}」`] : whoOf(m);
@@ -4148,6 +4639,7 @@ async function loadChatProcess(fold, offset) {
     const data = await api(`/api/chat-process?${ref}&offset=${offset}`, undefined, 10000);
     const stats = data.stats;
     page.status = data.status;
+    if (!liveTurn) { procStats.set(ref, stats ? { sec: stats.duration, tools: stats.tools } : { none: !data.events.length }); procPaint(ref); }
     page.done = !data.retrying;
     page.next = data.next;
     const metrics = stats && !liveTurn ? [
@@ -7575,13 +8067,14 @@ function lightboxSvg(svg, title) {
   $('#modalBox').classList.add('wide'); lbZoom();
 }
 function lightbox(p, gallery) {
+  if (PANE_EMBED) return toParent('pane:lightbox', { p, gallery });      // 小窗口里的图，到主页面放大看
   const list = gallery ? JSON.parse(gallery) : [], at = list.findIndex((x) => x[0] === p), many = at >= 0 && list.length > 1;
   const nav = (d, ic, name) => `<button type="button" class="btn lb-close" data-lb="${(at + d + list.length) % list.length}" aria-label="${name}">${icon(ic, 16)}</button>`;
   openModal(`<div class="lightbox"${many ? ` data-list="${esc(gallery)}"` : ''}><header class="lb-head">${many ? `<b>${at + 1} / ${list.length}　${esc(list[at][1])}</b>${nav(-1, 'chev-l', '上一张')}${nav(1, 'chev-r', '下一张')}` : ''}<button type="button" class="btn lb-close" data-close>${icon('x', 16)}关闭</button></header>
     <div class="lb-stage"><img src="${esc(blobUrl(p))}" alt="${esc(baseName(p))}"></div>
-    <div class="lb-bar"><span class="path">${esc(p)}</span>
-      <button class="btn" data-copy="${esc(p)}">复制路径</button>
-      <button class="btn" data-reveal="${esc(p)}">${REVEAL_LABEL}</button>
+    <div class="lb-bar"><span class="path">${/^\/api\//.test(p) ? '' : esc(p)}</span>
+      ${/^(\/api\/|https?:)/.test(p) ? '' : `<button class="btn" data-copy="${esc(p)}">复制路径</button>
+      <button class="btn" data-reveal="${esc(p)}">${REVEAL_LABEL}</button>`}
       <a class="btn" href="${esc(blobUrl(p))}" target="_blank" rel="noopener">新标签打开</a></div></div>`);
   $('#modalBox').classList.add('wide'); lbZoom();
 }
@@ -8026,9 +8519,11 @@ function swapDockWithMain(slot) {
 }
 
 function resetWorkspaceLayout() {
+  const before = { layout: structuredClone(layout), wins: structuredClone(wins) };
+  for (const id of Object.keys(wins)) closeWin(id);
   layout = layoutReset();
   applyLayout();
-  toast('已恢复默认布局');
+  toast('已恢复默认布局', () => putLayout(before), '撤销');
   setTimeout(() => { moveTabInd(); remeasureNotes(); syncToBottom(); }, 220);
 }
 
@@ -8174,26 +8669,14 @@ wireSplitGrip($('#bottomGrip'), {
   onReset: () => { layout.bottomCollapsed = false; layout.bottomHeight = LAYOUT_DEFAULTS.bottomHeight; },
 });
 
-// 2) 顶部 / 停靠栏 Tab 拖拽引擎（支持排序、拖到右侧/底部作为动态侧边栏、拖回主区或互换）
+// 2) 拖标签和开窗口：排序、并进任意一格、往任意一格的上下左右切、变成浮动窗口；左侧的麻薯 / bot / worker 也能直接拖进来开窗
 let suppressTabClick = false;
 (() => {
   let d = null;
   let ghost = null;
   let insertLine = null;
 
-  function ensureInsertLine() {
-    if (!insertLine) {
-      insertLine = document.createElement('div');
-      insertLine.className = 'tab-insert-line';
-      document.body.appendChild(insertLine);
-    }
-    return insertLine;
-  }
-
-  function hideInsertLine() {
-    if (insertLine) insertLine.style.display = 'none';
-  }
-
+  function hideInsertLine() { if (insertLine) insertLine.style.display = 'none'; }
   function calcBarInsert(container, sel, clientX) {
     const btns = [...container.querySelectorAll(sel)];
     const cRect = container.getBoundingClientRect();
@@ -8201,141 +8684,77 @@ let suppressTabClick = false;
     let lineX = btns.length ? btns[btns.length - 1].getBoundingClientRect().right + 1 : cRect.left + 8;
     for (let i = 0; i < btns.length; i++) {
       const r = btns[i].getBoundingClientRect();
-      if (clientX < r.left + r.width / 2) {
-        idx = i;
-        lineX = r.left - 1;
-        break;
-      }
+      if (clientX < r.left + r.width / 2) { idx = i; lineX = r.left - 1; break; }
     }
-    const line = ensureInsertLine();
-    line.style.display = 'block';
-    line.style.left = `${Math.round(lineX)}px`;
-    line.style.top = `${Math.round(cRect.top + 5)}px`;
-    line.style.height = `${Math.max(20, Math.round(cRect.height - 10))}px`;
+    if (!insertLine) { insertLine = document.createElement('div'); insertLine.className = 'tab-insert-line'; document.body.appendChild(insertLine); }
+    Object.assign(insertLine.style, { display: 'block', left: `${Math.round(lineX)}px`, top: `${Math.round(cRect.top + 5)}px`, height: `${Math.max(20, Math.round(cRect.height - 10))}px` });
     return idx;
   }
 
+  const inside = (r, x, y, p = 0) => x >= r.left - p && x <= r.right + p && y >= r.top - p && y <= r.bottom + p;
+  // 指针现在在哪一格：浮动窗口在最上面，先看它们
+  function panes() {
+    const out = Object.entries(layout.tiles).filter(([, t]) => t.rect).sort((a, b) => b[1].rect.z - a[1].rect.z).map(([id]) => id);
+    if (layout.right.length && !layout.rightCollapsed) out.push('right');
+    if (layout.bottom.length && !layout.bottomCollapsed) out.push('bottom');
+    return [...out, ...treeLeaves(layout.tree)];
+  }
+  const paneEl = (s) => (s === 'main' ? $('#mainViews') : s === 'right' ? $('#dockRight') : s === 'bottom' ? $('#dockBottom') : $(`.ws-tile[data-tile="${s}"]`));
+  const nameOf = (s) => ({ main: '主区', right: '右侧栏', bottom: '底部栏' }[s] || viewMeta(slotActive(layout, s)).label);
+
   function hitTest(ev) {
-    const x = ev.clientX, y = ev.clientY;
-    // 1. 顶部主 Tab 栏（含上下容差，方便拖回顶部重排）
-    const tabsBar = $('#tabsBar');
-    if (tabsBar) {
-      const r = tabsBar.getBoundingClientRect();
-      if (y >= r.top - 12 && y <= r.bottom + 18 && x >= r.left - 16 && x <= ($('#tabs')?.getBoundingClientRect().right || r.right)) {
-        const idx = calcBarInsert(tabsBar, 'button[data-view]', x);
-        return { kind: 'bar', slot: 'main', idx, label: d.fromSlot === 'main' ? '调整标签顺序' : '放回顶部标签栏' };
-      }
-    }
-    // 2. 右侧停靠栏头部
-    const rHead = $('#dockRightHead');
-    if (rHead && !$('#dockRight')?.hidden && !layout.rightCollapsed) {
-      const r = rHead.getBoundingClientRect();
-      if (x >= r.left && x <= r.right && y >= r.top - 6 && y <= r.bottom + 8) {
-        const idx = calcBarInsert(rHead, '.dock-tab', x);
-        return { kind: 'bar', slot: 'right', idx, label: d.fromSlot === 'right' ? '调整右侧顺序' : '加入右侧栏' };
-      }
-    }
-    // 3. 底部停靠栏头部
-    const bHead = $('#dockBottomHead');
-    if (bHead && !$('#dockBottom')?.hidden && !layout.bottomCollapsed) {
-      const r = bHead.getBoundingClientRect();
-      if (x >= r.left && x <= r.right && y >= r.top - 6 && y <= r.bottom + 8) {
-        const idx = calcBarInsert(bHead, '.dock-tab', x);
-        return { kind: 'bar', slot: 'bottom', idx, label: d.fromSlot === 'bottom' ? '调整底栏顺序' : '加入底部栏' };
-      }
-    }
+    const x = ev.clientX, y = ev.clientY, bar = $('#tabsBar').getBoundingClientRect();
+    // 1. 各个标签栏：插到哪个位置
+    if (y >= bar.top - 12 && y <= bar.bottom + 14 && x >= bar.left - 16 && x <= $('#tabs').getBoundingClientRect().right) return { kind: 'bar', slot: 'main', idx: calcBarInsert($('#tabsBar'), 'button[data-view]', x), label: d.from === 'main' ? '调整标签顺序' : '放进顶部标签栏' };
+    const stage = $('#wsStage').getBoundingClientRect();
+    const chip = $('#dropFloat').getBoundingClientRect();
+    if (chip.width && inside(chip, x, y, 6) || ev.altKey && inside(stage, x, y)) { hideInsertLine(); return { kind: 'float', label: '变成浮动窗口', x: x - stage.left, y: y - stage.top }; }
+    const slot = panes().find((s) => { const r = paneEl(s)?.getBoundingClientRect(); return r && r.width && inside(r, x, y); });
+    const head = slot && slot !== 'main' ? paneEl(slot).querySelector('.dock-head') : null, hr = head?.getBoundingClientRect();
+    if (hr && inside(hr, x, y, 2)) return { kind: 'bar', slot, idx: calcBarInsert(head, '.dock-tab', x), label: `加进「${nameOf(slot)}」` };
     hideInsertLine();
-
-    // 4. 工作区舞台热区（右 / 底 / 主区）
-    const stage = $('#wsStage');
-    if (!stage) return null;
-    const sr = stage.getBoundingClientRect();
-    if (x < sr.left - 24 || x > sr.right + 24 || y < sr.top - 10 || y > sr.bottom + 24) return null;
-
-    // 优先命中已展开的停靠区
-    const rd = $('#dockRight');
-    if (rd && !rd.hidden && !layout.rightCollapsed) {
-      const rr = rd.getBoundingClientRect();
-      if (x >= rr.left - 16 && x <= rr.right + 20 && y >= rr.top && y <= rr.bottom) {
-        const lbl = d.fromSlot === 'right' ? '保留在右侧栏' : '停靠到右侧栏';
-        return { kind: 'zone', slot: 'right', label: lbl };
-      }
-    }
-    const bd = $('#dockBottom');
-    if (bd && !bd.hidden && !layout.bottomCollapsed) {
-      const br = bd.getBoundingClientRect();
-      if (x >= br.left && x <= br.right && y >= br.top - 14 && y <= br.bottom + 20) {
-        const lbl = d.fromSlot === 'bottom' ? '保留在底部栏' : '停靠到底部栏';
-        return { kind: 'zone', slot: 'bottom', label: lbl };
-      }
-    }
-
-    const rx = (x - sr.left) / Math.max(1, sr.width);
-    const ry = (y - sr.top) / Math.max(1, sr.height);
-    const rightEdge = sr.right - x;
-    const bottomEdge = sr.bottom - y;
-
-    if (rx >= 0.62 || rightEdge <= Math.min(260, sr.width * 0.42)) {
-      const lbl = layout.right.length && d.fromSlot !== 'right' ? '添加到右侧栏' : (d.fromSlot === 'right' ? '保留在右侧栏' : '停靠到右侧栏');
-      return { kind: 'zone', slot: 'right', label: lbl };
-    }
-    if (ry >= 0.70 || bottomEdge <= Math.min(180, sr.height * 0.34)) {
-      const lbl = layout.bottom.length && d.fromSlot !== 'bottom' ? '添加到底部栏' : (d.fromSlot === 'bottom' ? '保留在底部栏' : '停靠到底部栏');
-      return { kind: 'zone', slot: 'bottom', label: lbl };
-    }
-    const lbl = d.fromSlot === 'main' ? '保持在主区（拖向右侧或底部可分屏）' : '移回主区';
-    return { kind: 'zone', slot: 'main', label: lbl };
+    if (!slot) return null;
+    // 2. 一格里面：靠边切开，中间并进去当标签
+    const r = paneEl(slot).getBoundingClientRect(), fx = (x - r.left) / r.width, fy = (y - r.top) / r.height, alone = d.from === slot && slotTabs(layout, slot).length === 1, float = !!layout.tiles[slot]?.rect;
+    const side = float || alone ? '' : [['left', fx], ['right', 1 - fx], ['top', fy], ['bottom', 1 - fy]].filter(([, v]) => v < 0.27).sort((a, b) => a[1] - b[1])[0]?.[0] || '';
+    if (!side) return d.from === slot ? { kind: 'stay', slot, label: '还放在这里' } : { kind: 'zone', slot, label: slot === 'main' ? '放进主区，当一个标签' : `和「${nameOf(slot)}」放一起` };
+    // 只有主区一格时，往右、往下还是用原来的停靠栏（能用快捷键收起）
+    const dock = slot === 'main' && layout.tree === 'main' && !d.make && { right: 'right', bottom: 'bottom' }[side];
+    if (dock && !layout[dock].length) return { kind: 'zone', slot: dock, at: slot, side, label: side === 'right' ? '停靠到右侧栏' : '停靠到底部栏' };
+    return { kind: 'split', slot, side, label: `在${{ left: '左边', right: '右边', top: '上面', bottom: '下面' }[side]}切出一格` };
   }
 
   function updateOverlay(hit) {
-    const ov = $('#dropOverlay');
-    if (!ov) return;
-    const showOv = !!(hit && hit.kind === 'zone') || !hit;
-    ov.hidden = !showOv;
-    const activeSlot = hit && hit.kind === 'zone' ? hit.slot : null;
-    const defaults = {
-      main: d.fromSlot === 'main' ? '主区' : '移回主区',
-      right: layout.right.length && d.fromSlot !== 'right' ? '添加到右侧栏' : '拖到这里作为右侧栏',
-      bottom: layout.bottom.length && d.fromSlot !== 'bottom' ? '添加到底部栏' : '拖到这里作为底部栏',
-    };
-    ov.querySelectorAll('.drop-zone-box').forEach((box) => {
-      const s = box.dataset.drop;
-      const isAct = s === activeSlot;
-      box.classList.toggle('active', isAct);
-      box.classList.toggle('subtle', !isAct && s !== d.fromSlot);
-      const badge = box.querySelector('.dz-badge');
-      if (badge) {
-        const ic = s === 'right' ? 'panel' : (s === 'bottom' ? 'panel-bottom' : 'layout');
-        badge.innerHTML = `${icon(ic, 16)}<span>${esc(isAct && hit ? hit.label : defaults[s])}</span>`;
-      }
-    });
+    const ov = $('#dropOverlay'), box = $('#dropBox'), base = $('#wsStage').getBoundingClientRect();
+    ov.hidden = false;
+    $('#dropFloat').classList.toggle('on', hit?.kind === 'float');
+    const show = hit && ['zone', 'split', 'stay'].includes(hit.kind);
+    box.classList.toggle('active', !!show && hit.kind !== 'stay'); box.classList.toggle('subtle', !!show && hit.kind === 'stay');
+    if (!show) return;
+    const r = paneEl(hit.at || hit.slot).getBoundingClientRect(), half = { left: [0, 0, 0.5, 1], right: [0.5, 0, 0.5, 1], top: [0, 0, 1, 0.5], bottom: [0, 0.5, 1, 0.5] }[hit.side] || [0, 0, 1, 1];
+    Object.assign(box.style, { left: `${r.left - base.left + r.width * half[0] + 6}px`, top: `${r.top - base.top + r.height * half[1] + 6}px`, width: `${r.width * half[2] - 12}px`, height: `${r.height * half[3] - 12}px` });
+    box.querySelector('.dz-badge').innerHTML = `${icon({ left: 'panel-left', right: 'panel', bottom: 'panel-bottom' }[hit.side] || 'layout', 16)}<span>${esc(hit.label)}</span>`;
   }
 
   function beginDrag(ev) {
     d.active = true;
     document.body.classList.add('is-tab-dragging');
     d.sourceEl?.classList.add('is-drag-source');
-    const m = VIEW_META[d.view] || { ic: 'circle', label: d.view };
+    const m = d.view ? viewMeta(d.view) : { ic: 'chat', label: chanName(d.make.ch) };
     ghost = document.createElement('div');
     ghost.className = 'drag-ghost';
-    ghost.innerHTML = `${icon(m.ic, 15)}<b>${esc(m.label)}</b><span class="dg-hint">拖到右侧或底部分屏</span>`;
+    ghost.innerHTML = `${icon(m.ic, 15)}<b>${esc(m.label)}</b><span class="dg-hint">拖到想放的地方</span>`;
     document.body.appendChild(ghost);
     moveGhost(ev);
-    updateOverlay(hitTest(ev));
+    updateOverlay(null);
   }
-
-  function moveGhost(ev) {
-    if (!ghost) return;
-    ghost.style.transform = `translate3d(${Math.round(ev.clientX + 12)}px, ${Math.round(ev.clientY + 12)}px, 0)`;
-  }
-
+  function moveGhost(ev) { if (ghost) ghost.style.transform = `translate3d(${Math.round(ev.clientX + 12)}px, ${Math.round(ev.clientY + 12)}px, 0)`; }
   function cleanup() {
     document.body.classList.remove('is-tab-dragging');
     d?.sourceEl?.classList.remove('is-drag-source');
     if (ghost) { ghost.remove(); ghost = null; }
     hideInsertLine();
-    const ov = $('#dropOverlay');
-    if (ov) ov.hidden = true;
+    $('#dropOverlay').hidden = true;
     d = null;
   }
 
@@ -8343,22 +8762,18 @@ let suppressTabClick = false;
     if (ev.button !== 0) return;
     if (isMobile()) return;   // 手机上标签不拖拽，横向滑动
     if (isRotatedWorkspace()) return;   // 页面旋转时拖拽坐标仍由竖屏视口提供
-    if (ev.target.closest('.dt-x, .dock-act')) return;
+    if (ev.target.closest('.dt-x, .dock-act, .tab-add')) return;
     const mainTab = ev.target.closest('#tabsBar button[data-view]');
     const dockTab = ev.target.closest('.dock-tab[data-dock-tab]');
     const dockHead = !dockTab && ev.target.closest('.dock-head[data-dock-head]');
-    let v = null, fromSlot = null, sourceEl = null;
-    if (mainTab && CORE_VIEWS.includes(mainTab.dataset.view)) {
-      v = mainTab.dataset.view; fromSlot = 'main'; sourceEl = mainTab;
-    } else if (dockTab && CORE_VIEWS.includes(dockTab.dataset.dockTab)) {
-      v = dockTab.dataset.dockTab; fromSlot = dockTab.dataset.slot; sourceEl = dockTab;
-    } else if (dockHead) {
-      const sl = dockHead.dataset.dockHead;
-      const act = sl === 'right' ? layout.rightActive : layout.bottomActive;
-      if (act && CORE_VIEWS.includes(act)) { v = act; fromSlot = sl; sourceEl = dockHead.querySelector(`.dock-tab[data-dock-tab="${act}"]`) || dockHead; }
-    }
-    if (!v) return;
-    d = { view: v, fromSlot, sourceEl, x0: ev.clientX, y0: ev.clientY, active: false, hit: null };
+    const row = ev.target.closest('#side .main-row[data-go], #side .bot-row[data-go], #side .seq-row[data-go]');
+    let v = null, from = null, sourceEl = null, make = null;
+    if (mainTab && CORE_VIEWS.includes(mainTab.dataset.view)) { v = mainTab.dataset.view; from = 'main'; sourceEl = mainTab; }
+    else if (dockTab && CORE_VIEWS.includes(dockTab.dataset.dockTab)) { v = dockTab.dataset.dockTab; from = dockTab.dataset.slot; sourceEl = dockTab; }
+    else if (dockHead) { from = dockHead.dataset.dockHead; v = slotActive(layout, from); sourceEl = dockHead.querySelector(`.dock-tab[data-dock-tab="${v}"]`) || dockHead; }
+    else if (row && !ev.target.closest('button')) { make = { type: 'agent', ch: row.dataset.go }; sourceEl = row; }
+    if (!make && (!v || !CORE_VIEWS.includes(v))) return;
+    d = { view: v, make, from, sourceEl, x0: ev.clientX, y0: ev.clientY, active: false, hit: null };
     if (previewTab) sourceEl.setPointerCapture(ev.pointerId);
   });
 
@@ -8372,10 +8787,7 @@ let suppressTabClick = false;
     moveGhost(ev);
     const hit = hitTest(ev);
     d.hit = hit;
-    if (ghost) {
-      const hint = ghost.querySelector('.dg-hint');
-      if (hint) hint.textContent = hit ? hit.label : '松手取消';
-    }
+    ghost.querySelector('.dg-hint').textContent = hit ? hit.label : '松手取消';
     updateOverlay(hit);
   });
 
@@ -8387,25 +8799,23 @@ let suppressTabClick = false;
     setTimeout(() => { suppressTabClick = false; }, 0);
     const hit = cur.hit;
     cleanup();
-    if (!hit) return;
-    if (hit.kind === 'bar') {
-      dockViewTo(cur.view, hit.slot, hit.idx);
-    } else if (hit.kind === 'zone') {
-      if (hit.slot === cur.fromSlot) return;
-      dockViewTo(cur.view, hit.slot);
-    }
+    if (!hit || hit.kind === 'stay') return;
+    const place = hit.kind === 'float' ? { float: { x: hit.x - 120, y: Math.max(0, hit.y - 18), w: 560, h: 440 } } : hit.kind === 'split' ? { ref: hit.slot, side: hit.side } : { slot: hit.slot, idx: hit.kind === 'bar' ? hit.idx : null };
+    if (cur.make) return void openWin(cur.make, place);
+    if (place.slot === 'right' || place.slot === 'bottom') return dockViewTo(cur.view, place.slot, place.idx);
+    placeWin(cur.view, place);
   });
-
   document.addEventListener('pointercancel', () => { if (d) cleanup(); });
   document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape' && d?.active) cleanup(); });
+  document.addEventListener('click', (ev) => { if (suppressTabClick && ev.target.closest('#side')) { ev.preventDefault(); ev.stopImmediatePropagation(); } }, true);      // 从侧栏拖出来之后，不再当成点击
 })();
 
 // 3) 右上角布局快捷浮层（一键在右侧 / 底部打开任意标签页，或恢复默认布局）
 function layoutPopHtml() {
   const row = (v) => {
-    const m = VIEW_META[v];
+    const m = viewMeta(v);
     const sl = slotOfView(v);
-    const badge = sl === 'right' ? '<span class="lp-tag on">右侧</span>' : (sl === 'bottom' ? '<span class="lp-tag on">底部</span>' : '<span class="lp-tag">主区</span>');
+    const badge = sl === 'right' ? '<span class="lp-tag on">右侧</span>' : (sl === 'bottom' ? '<span class="lp-tag on">底部</span>' : isTile(sl) ? `<span class="lp-tag on">${layout.tiles[sl].rect ? '浮动' : '格子'}</span>` : '<span class="lp-tag">主区</span>');
     return `<div class="lp-row">
       <span class="lp-name">${icon(m.ic, 14)}<span>${esc(m.label)}</span>${badge}</span>
       <span class="lp-btns">
@@ -8414,13 +8824,16 @@ function layoutPopHtml() {
       </span>
     </div>`;
   };
-  const hasDock = layout.right.length > 0 || layout.bottom.length > 0;
-  return `<div class="lp-hd"><b>工作台布局</b><span class="lp-sub">拖动顶部标签也可直接分屏</span></div>
+  const hasDock = layout.right.length > 0 || layout.bottom.length > 0 || Object.keys(layout.tiles).length > 0;
+  const mine = loadJSON('mashu.layouts', []);
+  return `<div class="lp-hd"><b>工作台布局</b><span class="lp-sub">标签、bot 都能直接拖着摆</span></div>
+    <div class="lp-pre">${PRESETS.map(([n, t]) => `<button class="lp-btn" data-preset="${n}"><i class="lay l${n}"><b></b><b></b><b></b><b></b></i>${t}</button>`).join('')}</div>
+    <div class="lp-mine">${mine.map((x) => `<span class="lp-chip"><button data-lay-use="${esc(x.name)}" title="用这个布局">${esc(x.name)}</button><button data-lay-del="${esc(x.name)}" title="删掉这个布局" aria-label="删掉 ${esc(x.name)}">×</button></span>`).join('')}<input id="layName" maxlength="12" placeholder="给现在的布局起个名"><button class="lp-btn" data-lay-save>存下来</button></div>
     <div class="lp-list">${CORE_VIEWS.map(row).join('')}</div>
     <div class="lp-foot">
       <button class="lp-act" data-side-toggle>${icon('panel-left', 13)}${layout.sideCollapsed ? '展开左侧栏' : '收起左侧栏'}<span class="kbd">⌘B</span></button>
       ${layout.right.length ? `<button class="lp-act" data-dock-swap="right">${icon('swap', 13)}互换主区与右侧</button>` : ''}
-      ${hasDock || layout.sideCollapsed ? `<button class="lp-act" data-layout-reset>${icon('refresh', 13)}恢复默认布局</button>` : ''}
+      ${hasDock || layout.sideCollapsed || Object.keys(wins).length ? `<button class="lp-act" data-layout-reset>${icon('refresh', 13)}恢复默认布局</button>` : ''}
     </div>`;
 }
 function closeLayoutPop() { $('#layoutPop')?.remove(); }
@@ -8684,7 +9097,7 @@ $('#tabsBar')?.addEventListener('scroll', () => moveTabInd());
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeDrawer(); });
 if (MOBILE_MQ.addEventListener) MOBILE_MQ.addEventListener('change', (e) => {
   if (!e.matches) closeDrawer();
-  if (GW_EMBED) {
+  if (!PANE) {
     const active = isViewVisible('preview') ? 'preview' : layout.mainActive;
     if (!e.matches) layout = normalizeLayout(loadJSON('mashu.layout.v1', null));
     layout = layoutActivate(layout, active);
@@ -8805,6 +9218,7 @@ function setFaviconDot(on) {
 function renderAll(stick) {
   if (stateLoaded) markDoneSeen();
   if (messagesSynced) markSeen();   // 缓存仅供先浏览，等消息同步后再记已读
+  if (PANE) { renderHead(); renderPendingBar(); renderMessages(stick); return void (document.title = `${chanName(current)} · Mashu 工作台`); }
   renderSide(); renderHead(); applyProjMode(); renderPendingBar(); renderMessages(stick); renderPanel(); renderTabs();
   const n = state.inbox.length + taskNeeds();
   document.title = (n ? `(${n}) ` : '') + (MASHU_NAME || 'Mashu 工作台');
@@ -8905,7 +9319,7 @@ function refreshState(force) {
   stateRefreshTimer = null;
   lastStateStart = Date.now();
   const slow = setTimeout(() => { if (!stateLoaded) syncStatus('state', '正在同步项目状态…'); }, 2500);
-  stateRequest = api('/api/state', undefined, 12000).then((s) => {
+  stateRequest = (PANE_EMBED ? askParent('state').catch(() => api('/api/state', undefined, 12000)) : api('/api/state', undefined, 12000)).then((s) => {
     const snapshotAge = s.server?.snapshot_age;
     if (snapshotAge != null) {
       stateRefreshPending = true;
@@ -8924,6 +9338,7 @@ function refreshState(force) {
       if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('#vd-roles[open]')) { ap.innerHTML = h; acctPageLast = h; }
     }
     renderAll(false);
+    pushPanes('pane:state');
     refreshTasks();
     if (isViewVisible('board')) renderBoard();
     saveChatCache();
@@ -8948,21 +9363,22 @@ function refreshMessages(force) {
       do {
         after = lastId;
         const paging = after ? `after=${after}` : 'tail=3000';
-        const data = await api(`/api/messages?${paging}&revised_after=${messageRevision}`, undefined, 25000);
+        const own = PANE_EMBED && !after ? await askParent('messages').catch(() => null) : null;
+        const data = own || await api(`/api/messages?${paging}&revised_after=${messageRevision}`, undefined, 25000);
         count = data.messages.length;
         const first = !messagesSynced;
         messagesSynced = true;
         syncStatus('messages', '');
         if (!after || count || data.revised?.length) {
           const stick = first && !messages.length;
-          if (!after) { tailFull = data.messages.length >= TAIL_SIZE; chanPage = {}; }
+          if (!after) { tailFull = own ? own.full : data.messages.length >= TAIL_SIZE; chanPage = {}; }
           messages = after ? messages.concat(data.messages) : data.messages;
           if (data.revised?.length) {
             const changes = new Map(data.revised.map((m) => [m.id, m]));
             messages = messages.map((m) => changes.has(m.id) ? { ...m, ...changes.get(m.id) } : m);
             data.revised.forEach((m) => { if (m.report_id) delete reports[m.report_id]; });
           }
-          lastId = messages[messages.length - 1]?.id || 0;
+          lastId = Math.max(messages[messages.length - 1]?.id || 0, own?.last_id || 0);
           renderAll(stick);
           feedOnNew(data.messages);
           saveChatCache();
@@ -9005,25 +9421,28 @@ function refresh(force = true) { return Promise.all([refreshState(force), refres
 let pollTimer = null;
 let eventStream = null;
 let livePushed = false;
+async function onServerMsg(data) {
+  let mid;
+  try { mid = JSON.parse(data).msg; } catch { return; }
+  // 消息先走增量请求。若碰上一个已发出的旧请求，结束后按消息编号补齐。
+  if (mid > lastId) {
+    const pending = messagesRequest;
+    if (pending) await pending;
+    if (mid > lastId) refreshMessages(false);
+  }
+  refreshState(false);
+}
+function onServerLive(data) {
+  try { live = JSON.parse(data); } catch { return; }
+  livePushed = true;
+  trackLive(); renderLive(); if (!PANE) renderSide(); renderHead();
+}
 function startEvents() {
   if (!window.EventSource) return poll();
+  if (PANE_EMBED) return;          // 小窗口听主页面转来的推送，不占浏览器的连接数
   const es = eventStream = new EventSource(`/api/events?token=${encodeURIComponent(TOKEN)}`);
-  es.onmessage = async (ev) => {
-    let mid;
-    try { mid = JSON.parse(ev.data).msg; } catch { return; }
-    // 消息先走增量请求。若碰上一个已发出的旧请求，结束后按消息编号补齐。
-    if (mid > lastId) {
-      const pending = messagesRequest;
-      if (pending) await pending;
-      if (mid > lastId) refreshMessages(false);
-    }
-    refreshState(false);
-  };
-  es.addEventListener('live', (ev) => {
-    try { live = JSON.parse(ev.data); } catch { return; }
-    livePushed = true;
-    trackLive(); renderLive(); renderSide(); renderHead();
-  });
+  es.onmessage = (ev) => { onServerMsg(ev.data); pushPanes('pane:msg', ev.data); };
+  es.addEventListener('live', (ev) => { onServerLive(ev.data); pushPanes('pane:live', ev.data); });
   // 推送正在重连时也开始轮询。连通后立即补齐状态与消息，再交回推送。
   es.onerror = () => { livePushed = false; poll(); };
   es.onopen = () => {

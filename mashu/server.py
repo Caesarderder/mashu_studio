@@ -651,30 +651,57 @@ class Handler(BaseHTTPRequestHandler):
         p = Path(raw).expanduser().resolve()
         if not p.is_file() or not viewable(conn, p):
             return self.send_error(404)
-        if p.stat().st_size > MAX_UPLOAD:
-            raise ValueError('文件太大')
         ctype = mimetypes.guess_type(p.name)[0] or 'application/octet-stream'
+        media = ctype.startswith(('video/', 'audio/'))
+        st = p.stat()
+        if st.st_size > MAX_UPLOAD and not media:      # 视频和音频分段传，不整个读进内存，大小不限
+            raise ValueError('文件太大')
         if ctype.startswith('text/') or p.suffix in ('.md', '.json', '.log', '.sh', '.py', '.ts', '.js', '.yaml', '.yml'):
             ctype = 'text/plain; charset=utf-8'
-        st = p.stat()
         etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'      # 同路径换了文件也能刷新（交付图常原地替换）
         if self.headers.get('If-None-Match') == etag:
             self.send_response(304)
             self.send_header('ETag', etag)
             self.end_headers()
             return
-        self.send_response(200)
+        # 断点续传：播放器拖进度条靠它，Safari 没有它根本不播。只认单段 bytes=a-b；文件换过就从头给
+        start, end, part = 0, st.st_size - 1, None
+        if self.headers.get('Range') and self.headers.get('If-Range') in (None, etag):
+            part = re.fullmatch(r'bytes=(\d*)-(\d*)', self.headers['Range'].strip())
+        if part and any(part.groups()):
+            lo, hi = part.groups()
+            start = int(lo) if lo else max(0, st.st_size - int(hi))
+            end = min(int(hi), end) if lo and hi else end
+            if start > end:
+                self.send_response(416)
+                self.send_header('Content-Range', f'bytes */{st.st_size}')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header('Content-Range', f'bytes {start}-{end}/{st.st_size}')
+        else:
+            self.send_response(200)
         self.send_header('Content-Type', ctype)
         self.send_header('Cache-Control', 'private, no-cache')
         self.send_header('ETag', etag)
+        self.send_header('Accept-Ranges', 'bytes')
         self.send_header('Content-Disposition', f"inline; filename*=UTF-8''{quote_name(p.name)}")
         self.send_header('X-Content-Type-Options', 'nosniff')
         if ctype in ('text/html', 'image/svg+xml'):
             self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
-        body = p.read_bytes()
-        self.send_header('Content-Length', str(len(body)))
+        left = end - start + 1
+        self.send_header('Content-Length', str(left))
         self.end_headers()
-        self.wfile.write(body)
+        with p.open('rb') as f:
+            f.seek(start)
+            while left > 0:
+                chunk = f.read(min(1 << 18, left))
+                if not chunk:
+                    self.close_connection = True      # 传到一半文件被截短：断开，别让后面的响应错位
+                    return
+                self.wfile.write(chunk)
+                left -= len(chunk)
 
     def upload(self):
         """聊天框粘贴 / 拖进来 / 📎 选的文件：原样存进 state/uploads/<日期>/，返回绝对路径，消息里带路径给 agent 用 Read 看。"""

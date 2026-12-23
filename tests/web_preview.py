@@ -21,7 +21,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURE = ROOT / 'tests' / 'fixtures' / 'task_demo.json'
@@ -70,7 +70,7 @@ class Demo:
 
     def pic(self, x):
         if x and x.get('file'):
-            x['path'] = str(self.uploads / x.pop('file'))
+            x['src'] = f'/api/blob?path={quote(str(self.uploads / x.pop("file")))}'
         return x
 
     def bot_of(self, bid):
@@ -131,7 +131,7 @@ class Demo:
                     counts[i['status']] = counts.get(i['status'], 0) + 1
             groups.append(dict(g, counts=counts))
         return dict(manager=dict(id='mashu', name='麻薯', state='idle', brief=dict(text=self.src['brief'][self.mode], at=self.stamp(50))),
-                    needs_you=[self.card(i) for i in pick('needs_you')], tasks=[self.card(i) for i in pick('working', 'waiting')], parked=[self.card(i) for i in pick('planned')],
+                    needs_you=[self.card(i) for i in pick('needs_you')[:5]], needs_you_more=max(0, len(pick('needs_you')) - 5), tasks=[self.card(i) for i in pick('working', 'waiting')], parked=[self.card(i) for i in pick('planned')],
                     done_today=[self.card(i) for i in pick('done') if i['updated_at'] > self.now - 12 * 3600], proposals=self.proposals, total=len(self.items), groups=groups,
                     workers=dict(running=sum(i['workers_running'] for i in self.items)))
 
@@ -141,12 +141,19 @@ class Demo:
         word = one('q').strip().lower().lstrip('#')
         if word:
             items = [i for i in items if word in f'{i["num"]} {i["title"]} {i["headline"]} {i["type_label"]} {(i["workspace"] or {}).get("title", "")} {i["bot"]["name"]}'.lower()]
-        for key in ('type', 'status'):
-            if one(key):
-                items = [i for i in items if i[key] == one(key)]
+        status, types = {}, {}
+        for i in items:
+            status[i['status']] = status.get(i['status'], 0) + 1
+            types.setdefault(i['type'], dict(type=i['type'], label=i['type_label'], mark=i['mark'], count=0))['count'] += 1
+        facets = dict(status=status, type=list(types.values()))
+        if one('type'):
+            items = [i for i in items if i['type'] == one('type')]
         items.sort(key=lambda i: -i['updated_at'])
-        at, size = int(one('cursor') or 0), int(one('limit') or 60)
-        return dict(items=[self.card(i) for i in items[at:at + size]], next_cursor=str(at + size) if len(items) > at + size else None, total=len(items))
+        if not one('status'):      # 不带状态：每种状态各给前 12 件，不翻页
+            return dict(items=[self.card(i) for st in ORDER for i in [x for x in items if x['status'] == st][:12]], next_cursor=None, facets=facets)
+        items = [i for i in items if i['status'] in one('status').split(',')]
+        at, size = int(one('cursor') or 0), min(100, int(one('limit') or 30))
+        return dict(items=[self.card(i) for i in items[at:at + size]], next_cursor=str(at + size) if len(items) > at + size else None, facets=facets)
 
     def act(self, ref, d):
         it = self.find(ref)
@@ -286,13 +293,29 @@ def seed(studio, demo):
             for n, x in enumerate(mine[:3]):
                 message(studio, conn, 300 - n * 60, 'assistant', ch, 'mail', f'#{x["num"]} {x["title"]}\n\n' + (f'怎样算做完：{x["done_means"]}' if x['done_means'] else '先看怎么做。'))
                 message(studio, conn, 280 - n * 60, 'producer', ch, 'reply', x['headline'] + '。')
-    conn.execute('INSERT OR REPLACE INTO meta(k,v) VALUES("preview","1")')
+    conn.execute('DELETE FROM messages WHERE kind="notice"')      # 登记项目的通知里有临时目录的路径，不给看
     conn.commit()
     return detail
 
 
+PROCESS = [[dict(kind='summary', text='先弄清楚现在是什么样，再决定改哪里。'), dict(kind='tool', name='Read', detail='src/city/occlusion.ts', state='done'), dict(kind='tool', name='Grep', detail='zIndex|layer 在 src/city 下，找到 14 处', state='done'),
+            dict(kind='progress', text='屋檐和人物用了同一层，所以人走到屋后也会盖在屋檐上。'), dict(kind='tool', name='Edit', detail='src/city/occlusion.ts\n把屋檐拆成单独一层，按脚底的纵坐标排前后', state='done'), dict(kind='tool', name='Bash', detail='npm test -- city\n12 项通过，0 项失败，用时 3.8 秒', state='done')],
+           [dict(kind='tool', name='Read', detail='各 bot 今早的汇报，共 6 份', state='done'), dict(kind='summary', text='两件会影响周五，其余的可以晚点。'), dict(kind='tool', name='Bash', detail='mashu task list --status needs_you', state='done')]]
+
+
 def message(studio, conn, ago, who, channel, kind, text):
-    mid = studio.post(conn, who, channel, kind, text, target='assistant' if who == 'executive' else 'web')
+    cam = None
+    if kind == 'reply':      # 配一份过程记录，看「详细」模式用
+        cam = studio.one(conn, 'SELECT id, name FROM cameras WHERE prompt=?', f'preview:{channel}') or dict(id=conn.execute(
+            'INSERT INTO cameras(role, film_id, seq_key, name, state, prompt, updated) VALUES(?,?,?,?,"ended",?,?)',
+            (who, *studio.split_channel(channel), f'{channel} 演示', f'preview:{channel}', time.time())).lastrowid, name='演示')
+    mid = studio.post(conn, who, channel, kind, text, target='assistant' if who == 'executive' else 'web', camera=cam)
+    if cam:
+        steps = PROCESS[1 if channel == 'assistant' else 0]
+        conn.execute('INSERT OR REPLACE INTO reply_process(reply_id, turn_key, source, status, retry_at, stats) VALUES(?,?,"{}","complete",NULL,?)',
+                     (mid, f'preview-{mid}', json.dumps(dict(duration=18 + mid * 7 % 130, turn_out=900, tools=sum(e['kind'] == 'tool' for e in steps), has_summary=True))))
+        for i, e in enumerate(steps):
+            conn.execute('INSERT OR REPLACE INTO reply_process_events(reply_id, position, event) VALUES(?,?,?)', (mid, i, json.dumps(e, ensure_ascii=False)))
     ts = time.strftime('%Y-%m-%dT%H:%M:%S', time.localtime(time.time() - ago * 60))
     conn.execute('UPDATE messages SET ts=?, delivered=1 WHERE id=?', (ts, mid))
     conn.commit()
@@ -332,10 +355,40 @@ def build(mode='normal', port=8796, web=None, base=None):
         state['assistant_detail'] = '看了 6 个 bot 的汇报'
         return state
 
+    live = {}
+    studio.live_replies = lambda conn: {k: {x: y for x, y in v.items() if x != 'steps'} for k, v in live.items()}
+
+    def talk(ch, text):      # 演示里没有真的 agent：照样走一遍「收到 → 思考和工具 → 回复」，不启动任何会话
+        conn = studio.db()
+        role = 'assistant' if ch == 'assistant' else 'crew' if '/' in ch else 'producer'
+        film, _ = studio.split_channel(ch)
+        n = 9000 + len(ch)
+        me = dict(role=role, film_id=film, name='演示', camera_id=n, turn_start=time.time(), waiting=False, steps=[], tool='', progress_text='思考中')
+        live[ch] = me
+        for e in PROCESS[0] + PROCESS[1]:
+            if e['kind'] == 'tool':
+                me['steps'].append(dict(e, state='doing'))
+                me.update(tool=f"{e['name']} · {e['detail'].splitlines()[0]}")
+            else:
+                me['steps'].append(e)
+                me.update(tool='', progress_text=e['text'])
+            time.sleep(1.1)
+            if ch not in live:
+                return
+            if e['kind'] == 'tool':
+                me['steps'][-1] = e
+        live.pop(ch, None)
+        message(studio, conn, 0, role, ch, 'reply', f'收到：「{text[:60]}」。\n\n这是演示回复，没有真的派活。正式用的时候，这里是它真正的回答。')
+
     class Handler(server.Handler):
         def _task(self, method):
             url = urlparse(self.path)
             q = parse_qs(url.query)
+            cam = (q.get('camera') or [''])[0]
+            if url.path == '/api/chat-process' and cam.startswith('90') and self.api_ok(q):
+                me = next((v for v in live.values() if str(v['camera_id']) == cam), None)
+                self.send_json(dict(status='partial' if me else 'waiting', events=list(me['steps']) if me else [], stats=None, next=None, retrying=True))
+                return True
             if not re.match(r'^/api/(home|items|proposals)(/|$)', url.path):
                 return False
             if not self.api_ok(q):
@@ -357,7 +410,23 @@ def build(mode='normal', port=8796, web=None, base=None):
             return super().send_body(body, ctype, *args, **kw)
 
         def do_POST(self):
-            return None if self._task('POST') else super().do_POST()
+            path = urlparse(self.path).path
+            if self._task('POST'):
+                return None
+            if path == '/api/send' and self.api_ok():
+                d = self.body()
+                message(studio, studio.db(), 0, 'executive', d['channel'], 'chat', d.get('text') or '')
+                threading.Thread(target=talk, args=(d['channel'], d.get('text') or ''), daemon=True).start()
+                return self.send_json({'ok': True})
+            if path == '/api/camera' and self.api_ok():
+                d = self.body()
+                if d.get('action') == 'interrupt':
+                    live.pop(d.get('ref') or d.get('channel') or next(iter(live), ''), None)
+                    return self.send_json({'ok': True, 'result': '已停止'})
+                return self.send_json({'error': '这是演示环境，不执行这个操作'}, 400)
+            if path in ('/api/ui-events',) or path.startswith('/api/notes/'):
+                return super().do_POST()
+            return self.send_json({'error': '这是演示环境，不执行这个操作'}, 400)      # 其余写操作可能启动会话或改配置，一律不做
 
         def _send_state(self, conn, d, started, trace):
             return super()._send_state(conn, dress(copy.deepcopy(d)), started, trace)
