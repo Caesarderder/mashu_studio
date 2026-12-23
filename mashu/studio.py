@@ -5241,7 +5241,8 @@ def hooks_settings():
         'Stop': [{'hooks': [hook('hook-stop', 30)]}],
         'PreToolUse': [{'matcher': 'Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*', 'hooks': [hook('hook-pretool', 10)]}],
         'Notification': [{'hooks': [hook('hook-notify', 10)]}],
-    }, 'statusLine': {'type': 'command', 'command': f'{exe} statusline', 'padding': 0}}
+    }, 'statusLine': {'type': 'command', 'command': f'{exe} statusline', 'padding': 0},
+        'showThinkingSummaries': True}      # 记录里带思考摘要，聊天「详细」模式才有得显示
     path = HOME / 'claude-settings.json'
     text = json.dumps(data, ensure_ascii=False, indent=2) + '\n'
     if not path.exists() or path.read_text() != text:

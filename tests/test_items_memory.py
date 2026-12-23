@@ -52,6 +52,17 @@ class MemoryTest(MemoryCase):
         self.ok('hub', 'memory', 'undo', session=cam)
         self.assertIn('中文短句', self.mem())
 
+    def test_undo_and_forget_say_what_is_void_right_away(self):
+        cam = self.say('以后回复开头加「好的」')
+        self.ok('hub', 'memory', 'add', '机主偏好：回复开头加「好的」', session=cam)
+        out = self.ok('hub', 'memory', 'undo', session=cam)
+        self.assertIn(memory.VOID, out)                                                   # 命令输出里当场念出作废的条目
+        self.assertIn('回复开头加「好的」', out.split(memory.VOID)[1])
+        self.ok('hub', 'memory', 'add', '机主偏好：回复结尾写日期', session=cam)
+        out = self.ok('hub', 'memory', 'forget', '结尾写日期', session=cam)
+        self.assertIn('回复结尾写日期', out.split(memory.VOID)[1])
+        self.assertNotIn(memory.VOID, self.ok('hub', 'memory', 'add', '机主偏好：标题用短句', session=cam))
+
     def test_sensitive_and_work_state_are_rejected(self):
         cam = self.say('记一下')
         for bad in ('服务器密码是 hunter2hunter', '令牌 sk-abcdefghijklmnopqrstuvwx', '机主手机 13800138000',

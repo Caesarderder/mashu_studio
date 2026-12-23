@@ -430,6 +430,19 @@ def remember_profile(conn, c, text):
     host.studio.meta_set(conn, f'hubprofile:{c["id"]}', text)
 
 
+VOID = '下面这些已经作废：从这一句回复起就停掉，即使启动提示里还写着、你前面几句一直这么做，也不要再照做。'
+
+
+def voided(conn, bot_id, after_id):
+    """编号 after_id 之后的改动拿掉了哪些条目（归档文件不算）。撤回、忘掉、改写完当场念给模型。"""
+    gone, kept = [], set()
+    for r in dbm.rows(conn, 'SELECT before, after FROM memory_changes WHERE bot_id=? AND id>? AND file!="memory/archive.md" '
+                            'ORDER BY id', bot_id, after_id):
+        for line in diff(r['before'], r['after']):
+            (gone.append(line[1:].strip()) if line[0] == '-' else kept.add(line[1:].strip()))
+    return [g for g in dict.fromkeys(gone) if g not in kept]
+
+
 def profile_changes(conn, c, bot):
     """这个会话上一轮之后 Soul / 记忆有变化（别的会话或机主改的）：下一轮开头带上差异。"""
     S = host.studio
@@ -447,7 +460,7 @@ def profile_changes(conn, c, bot):
     new = [l[1:].strip() for l in lines if l[0] == '+']
     out = ['Soul / 记忆已更新，从这一轮起按新的做。']
     if gone:
-        out.append('下面这些已经作废，即使前面的对话或启动提示里还写着，也不要再照做：\n' + '\n'.join(gone))
+        out.append(VOID + '\n' + '\n'.join(gone))
     if new:
         out.append('新增或改成：\n' + '\n'.join(new))
     return '\n'.join(out)[:1800]

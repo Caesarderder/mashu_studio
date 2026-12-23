@@ -27,9 +27,11 @@ import traceback
 from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import chat_trace  # noqa: E402
 import config_file as cfgfile  # noqa: E402
 import studio  # noqa: E402
 import mail  # noqa: E402
+import open_window  # noqa: E402
 import codex_reset  # noqa: E402
 import reset_presence  # noqa: E402
 import reset_remote  # noqa: E402
@@ -461,7 +463,9 @@ class Handler(BaseHTTPRequestHandler):
                 details['remote_available'] = bool(client and client.available())
             return self.send_json({'details': details})
         if url.path == '/api/events':
-            return self.events()
+            return self.events(q)
+        if url.path in ('/api/trace', '/api/trace/block'):
+            return self.trace_get(url.path, {k: v[0] for k, v in q.items()})
         if url.path == '/api/notes':
             return self.send_json(notes_list(q.get('q', [''])[0]))
         if url.path == '/api/notes/file':
@@ -620,8 +624,39 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({'audit': studio.rows(conn, 'SELECT * FROM audit ORDER BY id DESC LIMIT 200')})
         self.send_error(404)
 
-    def events(self):
-        """SSE：消息或状态有变化就推一条；正在写的回复单独推 live；断线时前端退回轮询。"""
+    def trace_get(self, path, q):
+        """聊天「详细」模式：一页轮次 / 某条回复那一轮 / 游标之后的增量 / 某个区块的全文。"""
+        conn = studio.db()
+        channel = q.get('channel') or 'assistant'
+        if path == '/api/trace/block':
+            data = chat_trace.detail(studio, conn, channel, q.get('turn', ''), q.get('id', ''), q.get('part', 'output'),
+                                     int(q.get('offset') or 0))
+            return self.send_json(data, compress=True) if data is not None else self.send_json({'error': '没有这段内容'}, 404)
+        if q.get('reply'):
+            return self.send_json(chat_trace.by_reply(studio, conn, channel, int(q['reply'])), compress=True)
+        if q.get('after'):
+            return self.send_json(chat_trace.changes(studio, conn, channel, q['after']), compress=True)
+        return self.send_json(chat_trace.page(studio, conn, channel, before=q.get('before', ''),
+                                              limit=int(q.get('limit') or chat_trace.PAGE_TURNS)), compress=True)
+
+    def events(self, q):
+        """SSE：消息或状态有变化就推一条；正在写的回复单独推 live；断线时前端退回轮询。
+        同一条连接还能订阅多个频道的过程（watch=频道|游标，可重复；中途用 POST /api/events/watch 增减）。
+        断线重连时浏览器带回 Last-Event-ID（各频道已推到的游标），从那里接着推。"""
+        watch = chat_trace.open_watch(secrets.token_hex(8))
+        try:
+            resume = None
+            try:
+                resume = json.loads(self.headers.get('Last-Event-ID') or 'null')
+            except ValueError:
+                pass
+            wanted = resume.items() if isinstance(resume, dict) else \
+                [(spec.partition('|')[0], spec.partition('|')[2]) for spec in q.get('watch', [])]
+            for channel, cursor in wanted:
+                watch.add(channel, cursor)
+        except ValueError as exc:
+            chat_trace.close_watch(watch.ident)
+            return self.send_json({'error': str(exc)}, 400)
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
         self.send_header('Cache-Control', 'no-store')
@@ -630,7 +665,9 @@ class Handler(BaseHTTPRequestHandler):
         conn = studio.db()
         last = live_last = None
         beat = time.time()
+        sent = {}                       # 已经发出去的订阅游标，作为事件 id
         try:
+            self.wfile.write(f'event: hello\ndata: {json.dumps({"stream": watch.ident})}\n\n'.encode())
             while True:
                 # 先通知网页读取已入库的消息，再解析正在进行的回复。
                 mid = studio.one(conn, 'SELECT MAX(id) m FROM messages')['m'] or 0
@@ -651,39 +688,102 @@ class Handler(BaseHTTPRequestHandler):
                     live_last = live
                     self.wfile.write(f'event: live\ndata: {live}\n\n'.encode())
                     self.wfile.flush()
+                for name, data in watch.poll(studio, conn):
+                    if name == 'watch':
+                        sent = dict(data['channels'])
+                    else:
+                        sent[data['channel']] = data['cursor']
+                    self.wfile.write(f'id: {json.dumps(sent)}\nevent: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n'.encode())
+                    self.wfile.flush()
                 time.sleep(0.8)
         except (BrokenPipeError, ConnectionResetError, OSError):
             return
+        finally:
+            chat_trace.close_watch(watch.ident)
+
+    def open_window(self):
+        """窗口里打开网页 / 本机文件前的放行检查。只给机主：agent 不能替机主「确认打开」。"""
+        pid = self.peer_pid()
+        if pid and studio.agent_depth(pid):
+            return self.send_json({'error': '这个入口只给机主'}, 403)
+        conn = studio.db()
+        try:
+            return self.send_json(open_window.open_target(self.body(), port=self.port, state_home=studio.HOME,
+                                                          viewable=lambda p: viewable(conn, p)))
+        except ValueError as exc:
+            return self.send_json({'error': str(exc)}, 400)
+
+    def events_watch(self):
+        """开窗口订阅、关窗口退订：{stream, add:[{channel, cursor}], remove:[频道]}。"""
+        data = self.body() or {}
+        watch = chat_trace.get_watch(str(data.get('stream') or ''))
+        if not watch:
+            return self.send_json({'error': '连接已经断开，重连后再订阅'}, 404)
+        try:
+            for channel in data.get('remove') or []:
+                watch.remove(str(channel))
+            for item in data.get('add') or []:
+                watch.add(item.get('channel'), str(item.get('cursor') or ''))
+        except (ValueError, AttributeError, TypeError) as exc:
+            return self.send_json({'error': str(exc)}, 400)
+        return self.send_json({'ok': True, 'watching': sorted(watch.state())})
 
     def blob(self, conn, raw):
         """聊天里的图片 / 文件：只给上传目录、项目目录、麻薯代码目录、临时目录和桌面 / 下载 / 图片里的文件。"""
         p = Path(raw).expanduser().resolve()
         if not p.is_file() or not viewable(conn, p):
             return self.send_error(404)
-        if p.stat().st_size > MAX_UPLOAD:
-            raise ValueError('文件太大')
         ctype = mimetypes.guess_type(p.name)[0] or 'application/octet-stream'
+        media = ctype.startswith(('video/', 'audio/'))
+        st = p.stat()
+        if st.st_size > MAX_UPLOAD and not media:      # 视频和音频分段传，不整个读进内存，大小不限
+            raise ValueError('文件太大')
         if ctype.startswith('text/') or p.suffix in ('.md', '.json', '.log', '.sh', '.py', '.ts', '.js', '.yaml', '.yml'):
             ctype = 'text/plain; charset=utf-8'
-        st = p.stat()
         etag = f'"{st.st_mtime_ns:x}-{st.st_size:x}"'      # 同路径换了文件也能刷新（交付图常原地替换）
         if self.headers.get('If-None-Match') == etag:
             self.send_response(304)
             self.send_header('ETag', etag)
             self.end_headers()
             return
-        self.send_response(200)
+        # 断点续传：播放器拖进度条靠它，Safari 没有它根本不播。只认单段 bytes=a-b；文件换过就从头给
+        start, end, part = 0, st.st_size - 1, None
+        if self.headers.get('Range') and self.headers.get('If-Range') in (None, etag):
+            part = re.fullmatch(r'bytes=(\d*)-(\d*)', self.headers['Range'].strip())
+        if part and any(part.groups()):
+            lo, hi = part.groups()
+            start = int(lo) if lo else max(0, st.st_size - int(hi))
+            end = min(int(hi), end) if lo and hi else end
+            if start > end:
+                self.send_response(416)
+                self.send_header('Content-Range', f'bytes */{st.st_size}')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header('Content-Range', f'bytes {start}-{end}/{st.st_size}')
+        else:
+            self.send_response(200)
         self.send_header('Content-Type', ctype)
         self.send_header('Cache-Control', 'private, no-cache')
         self.send_header('ETag', etag)
+        self.send_header('Accept-Ranges', 'bytes')
         self.send_header('Content-Disposition', f"inline; filename*=UTF-8''{quote_name(p.name)}")
         self.send_header('X-Content-Type-Options', 'nosniff')
         if ctype in ('text/html', 'image/svg+xml'):
             self.send_header('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src data:")
-        body = p.read_bytes()
-        self.send_header('Content-Length', str(len(body)))
+        left = end - start + 1
+        self.send_header('Content-Length', str(left))
         self.end_headers()
-        self.wfile.write(body)
+        with p.open('rb') as f:
+            f.seek(start)
+            while left > 0:
+                chunk = f.read(min(1 << 18, left))
+                if not chunk:
+                    self.close_connection = True      # 传到一半文件被截短：断开，别让后面的响应错位
+                    return
+                self.wfile.write(chunk)
+                left -= len(chunk)
 
     def upload(self):
         """聊天框粘贴 / 拖进来 / 📎 选的文件：原样存进 state/uploads/<日期>/，返回绝对路径，消息里带路径给 agent 用 Read 看。"""
@@ -977,6 +1077,10 @@ class Handler(BaseHTTPRequestHandler):
                 studio.log_event(studio.db(), 'error', level='error', where='POST /api/restart-server',
                                  err=f'{type(exc).__name__}: {exc}', tb=traceback.format_exc()[-1500:])
                 return self.send_json({'ok': False, 'code': 'error', 'error': f'{type(exc).__name__}: {exc}'}, 500)
+        if url.path == '/api/events/watch':
+            return self.events_watch()
+        if url.path == '/api/open':
+            return self.open_window()
         m = re.fullmatch(r'/api/items/([A-Za-z0-9_#]+)/action', url.path)
         if m:
             return self.items_write(lambda conn, data, trusted: item_service.action(conn, m.group(1), data, trusted=trusted))

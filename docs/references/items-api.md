@@ -210,3 +210,49 @@ WorkerRow = { id: "w7" | "c12", kind: "worker" | "crew", name, bot: {id,name} | 
 - `needs_you` 仍最多 5 条并给 `needs_you_more`：「等你处理最多直接显示 5 件」要由服务端保证，页面请显示「还有 N 件」。
 - 发消息接口不同步返回回复和 `task`：回复来自真实会话，要几秒到几分钟；页面轮询读消息和首页。
 - `ask.options[].note`、`why` 只有提问时给了才非空（`mashu task ask --why`）。
+
+## 网页新要求
+
+2026-12-23 加。旧接口（`/api/events`、`/api/chat-process`、`/api/messages`、`/api/blob`）照旧，「简洁」模式不用改。
+
+### 聊天「详细」模式
+
+`GET /api/trace?channel=<频道>`，频道就是现有的 `assistant`、`bot:<id>[~聊天]`、`worker:<n>`、`<项目>`、`<项目>/<功能>`。
+
+| 参数 | 返回 |
+|---|---|
+| （无）、`limit=`、`before=<轮次 id>` | 一页轮次（旧 → 新），`before` 为更早一页的游标（没有是 null），`cursor` 用来接实时 |
+| `reply=<消息号>` | 这条回复对应的那一轮（对不上 `turns` 为空） |
+| `after=<cursor>` | 游标之后的增量（不订阅时轮询用） |
+
+轮次：`{id, channel, camera_id, agent, started_at, ended_at, duration_ms, state, input:{text,truncated,source}, reply_id, files:[{path,action,added,removed}], tools, tokens_out, blocks[]}`。`state` = `running|done|interrupted`。
+
+区块按 `type`：
+- `thinking`（思考摘要）、`text`（过程里说的话）、`input`（忙时插进来的话）：`{id, type, at, text, truncated, size}`。
+- `tool` / `subtask`：`{id, type, at, name, title, input, input_truncated, output, output_truncated, output_size, state, duration_ms, files[]}`；`state` = `running|ok|error|interrupted`；`files[]` 里带 `diff`。`subtask` 另有 `agent`、`steps_available`。
+
+看全部：`GET /api/trace/block?channel=&turn=&id=&part=text|input|output|diff|steps&offset=` → `{text,size,next}`（`steps` 返回 `{blocks,next}`）。
+密钥、令牌一律打码成「已隐藏」。`supported:false` 表示这个会话（gemini / opencode）只有简洁模式。
+思考摘要只有上线后新开的会话才有。正在写的半句话仍走原来的 `live` 事件，这里按区块到达。
+
+### 多窗口实时更新（一条连接）
+
+沿用 `GET /api/events?token=`。第一条事件是 `event: hello`，数据 `{stream}`。
+- 订阅：URL 上 `watch=<频道>|<cursor>`（可重复，cursor 省略 = 从现在开始），或 `POST /api/events/watch {stream, add:[{channel,cursor}], remove:[频道]}`。
+- `event: watch` → `{channels:{频道:游标}}`；`event: trace` → `{channel, turns[], blocks[], cursor, more}`。区块带 `turn`，**按 id 覆盖**（工具结束时同一 id 再发一次）。
+- 关窗口就 `remove`。一条连接最多 24 个频道。
+- 浏览器自动重连会带回 `Last-Event-ID`，服务端从那里接着推。另外请在每次收到 `hello`（首次除外）后，把开着的窗口按各自游标再 `add` 一次：网关可能不转发这个请求头。订阅返回 404 说明连接换了，等下一个 `hello`。
+- 子窗口（`?pane=1`）继续由主页面转发。
+
+### 窗口里打开网页和本机文件
+
+`POST /api/open {target, confirm?}`（只给机主；agent 进程 403）。`target` = 端口号、网址或本机绝对路径。
+
+返回 `{ok, kind, url, sandbox, allow, reachable, embeddable, reason}`，`kind` = `local|external|page|video|hls|image`。
+- 请用返回的 `url`，并给 iframe 设 `sandbox` 和 `allow`（`sandbox` 不含 `allow-top-navigation`）。
+- 本机页面浏览器直连，WebSocket 原样可用。工作台和网关自己的端口拒绝（400）。
+- 外部网址第一次返回 `{ok:false, need_confirm:true, origin}`，机主确认后带 `confirm:true` 再发。
+- 本机文件换成 `http://127.0.0.1:<另一个端口>/<票据>/…`，支持拖进度；服务重启后票据失效，重新调一次。状态目录、密钥和隐藏文件不给；直接放在桌面、下载、/tmp 里的文件只给这一个。
+- `embeddable:false`（页面自己禁止嵌入）时给「在新标签打开」。
+
+远程（网关）访问时本机页面和上面的文件端口都到不了；要支持得改 `gateway/`、`connector/`（把试玩通道扩到 WebSocket 和本机端口），这次没改。

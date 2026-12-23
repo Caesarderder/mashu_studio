@@ -97,6 +97,34 @@ class TidyTest(MaintainCase):
         self.assertEqual(memory.identity_section(soul.read_text()), identity)
         self.assertIn('周五不发版', self.mem())
 
+    def test_revoked_preference_is_not_put_back(self):
+        """真实模型走查里出过的问题：聊天记录里还有当初那句「记一下」，整理把撤回过的偏好又记了回来。"""
+        self.seed('机主偏好：以后跟机主说话，每次回复都以「好的老板」开头。', source='chat')
+        memory.undo(self.conn, self.bot['id'], actor=self.bot['id'], source='chat')
+        studio.post(self.conn, 'executive', f'bot:{self.bot["id"]}~t2', 'chat', '撤回刚才记的那条偏好',
+                    target=f'bot:{self.bot["id"]}~t2')
+        self.ops([{'op': 'add', 'target': 'memory', 'text': '机主偏好：跟机主说话时，每次回复都以「好的老板」开头。'},
+                  {'op': 'add', 'target': 'memory', 'text': '说明文档配一张示意图'}])
+        res = maintain.tidy(self.conn, self.bot)
+        self.assertEqual((res['applied'], res['rejected']), (1, 1))
+        self.assertNotIn('好的老板', self.mem())
+        prompt = (self.base / 'model-prompt').read_text()
+        self.assertIn('撤回刚才记的那条偏好', prompt)          # 别的对话里说的也看得到
+        self.assertIn('绝不能再记回来', prompt)
+        self.assertIn('好的老板」开头', prompt.split('绝不能再记回来')[1].split('## 过去')[0])
+
+    def test_lines_saved_by_undoing_a_run_are_left_alone(self):
+        self.seed('周报用中文写', '周报要用中文')
+        before = self.mem()
+        self.busy()
+        merge = [{'op': 'merge', 'target': 'memory', 'remove': ['周报用中文写', '周报要用中文'], 'text': '周报一律中文'}]
+        self.ops(merge)
+        maintain.undo_run(self.conn, maintain.tidy(self.conn, self.bot)['run'])
+        self.assertEqual(self.mem(), before)
+        res = maintain.tidy(self.conn, self.bot)
+        self.assertEqual((res['applied'], res['rejected']), (0, 1))
+        self.assertEqual(self.mem(), before)
+
     def test_daily_cap_and_master_switch(self):
         self.assertFalse(studio.cfg('maintenance_enabled'))
         self.busy()

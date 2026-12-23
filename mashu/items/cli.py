@@ -744,6 +744,7 @@ def _memory(conn, args, actor, c):
                       S.channel_of(c))
         quote = store.clip((rows_ or {}).get('text') or '', 200)
     kw = dict(actor=actor, source=source, quote=quote)
+    mark = _last_change(conn)
     if args.op == 'list':
         view = memory.view(conn, bot_id, history_limit=10)
         text = '\n\n'.join(f'== {f["path"]} ==\n{f["text"].strip()}' for f in view['files'] if f['name'] != 'soul.md')
@@ -756,16 +757,25 @@ def _memory(conn, args, actor, c):
         if not (args.old and args.new):
             store.fail('invalid', 'replace 要给 --old 和 --new')
         cid = memory.replace(conn, bot_id, args.old, args.new, topic=args.topic, **kw)
-        return _out(args, dict(change=cid), f'改好了（改动 {cid}），旧的那条进了归档')
+        return _out(args, dict(change=cid), f'改好了（改动 {cid}），旧的那条进了归档' + _voided(conn, bot_id, mark))
     if args.op == 'forget':
         cid = memory.forget(conn, bot_id, args.text or args.old, topic=args.topic, **kw)
-        return _out(args, dict(change=cid), f'忘掉了（改动 {cid}），原条目进了归档')
+        return _out(args, dict(change=cid), f'忘掉了（改动 {cid}），原条目进了归档' + _voided(conn, bot_id, mark))
     row = dbm.one(conn, 'SELECT file FROM memory_changes WHERE bot_id=? AND id=?', bot_id, int(args.text)) if args.text else \
         dbm.one(conn, 'SELECT file FROM memory_changes WHERE bot_id=? AND undone_at IS NULL AND undoes IS NULL ORDER BY id DESC', bot_id)
     if row and row['file'] == 'soul.md' and actor != store.OWNER:
         kw['quote'] = memory.owner_said(conn, c, args.quote)
     done = memory.undo(conn, bot_id, args.text, **kw)
-    return _out(args, dict(undone=done), '已撤回改动 ' + '、'.join(map(str, done)))
+    return _out(args, dict(undone=done), '已撤回改动 ' + '、'.join(map(str, done)) + _voided(conn, bot_id, mark))
+
+
+def _last_change(conn):
+    return dbm.one(conn, 'SELECT IFNULL(MAX(id),0) n FROM memory_changes')['n']
+
+
+def _voided(conn, bot_id, after_id):
+    gone = memory.voided(conn, bot_id, after_id)
+    return '\n' + memory.VOID + '\n' + '\n'.join(gone) if gone else ''
 
 
 def _soul(conn, args, actor, c):
@@ -791,8 +801,9 @@ def _soul(conn, args, actor, c):
                             'AND undoes IS NULL ORDER BY id DESC', bot_id)
         if not (args.text or row):
             store.fail('not_found', '没有可以撤回的 Soul 改动')
+        mark = _last_change(conn)
         done = memory.undo(conn, bot_id, args.text or row['id'], actor=actor, source=source, quote=quote)
-        return _out(args, dict(undone=done), '已撤回改动 ' + '、'.join(map(str, done)))
+        return _out(args, dict(undone=done), '已撤回改动 ' + '、'.join(map(str, done)) + _voided(conn, bot_id, mark))
     section = bots.OWNER_SECTION if args.section == '职责' else memory.EXPERIENCE
     cid = memory.edit_soul(conn, bot_id, actor=actor, source=source, quote=quote, old=args.old or '', new=args.new or '',
                            add_text=args.add or '', section=section)
