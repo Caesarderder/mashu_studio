@@ -6,6 +6,7 @@
 浏览器拿不到设备密钥；主站会话 cookie 只在主站域名，设备子域名的 cookie 由一次性跳转票据换取，按子域名隔离。
 """
 import asyncio
+import datetime
 import hashlib
 import json
 import sqlite3
@@ -126,6 +127,9 @@ OVERVIEW_TTL = 5.0             # 每台设备的摘要缓存秒数：同一账�
 OVERVIEW_TIMEOUT = 3.0         # /api/overview 最多等单台设备这么久；没等到不取消，取数在后台继续
 OVERVIEW_FETCH_TIMEOUT = 15.0  # 单台设备取数超时（取令牌 + 取状态合计）：跨境链路偶尔一个请求就要好几秒
 OVERVIEW_STALE = 60.0          # 在线设备偶尔没取到时，这么久以内照用上一次成功的状态，不报错
+TEAM_WAIT = 1.0                # 独立 bot / worker 最多多等这么久
+PAGE_RECHECK = 300             # 隔这么久重读一次设备首页，看是不是换了版本
+QUICK_WAIT = 0.5               # 打开页面的第一次：摘要没好就先告诉页面设备在线，马上能打开
 OVERVIEW_MAX_BYTES = 32 * 1024 * 1024
 # ---- #50 设备邮箱 ----
 MAIL_TYPES = ('ask', 'fyi', 'handoff', 'done', 'blocked', 'reply')   # ask = question；reply 必须对上一条原消息
@@ -144,6 +148,7 @@ MAIL_RATE_WINDOW = 60
 AUTH_TIMEOUT = 10.0               # 登记了公钥的设备：连上后这么久没答对挑战就断开
 CAP_MAIL, CAP_SIG = 'mail1', 'sig1'
 TOKEN_RX = re.compile(rb'window\.MASHU_TOKEN\s*=\s*"([A-Za-z0-9_\-]{8,200})"')
+SHELL_MARK = b'id="gwDock"'      # 新版设备页给网关留的那一行（web/index.html）：有它就能在网关里显示自己的完整侧栏
 # 与麻薯网页左栏（web/app.js 的 SEQ_ST / needOf / camState）同一套状态键，状态点颜色一致
 SEQ_ST = {'stuck': 'stuck', 'apierr': 'apierr', 'terminal': 'terminal', 'sign': 'answer', 'asking': 'relay', 'queued': 'queued',
           'shooting': 'busy', 'waiting': 'waiting', 'peer': 'peer', 'followup': 'followup',
@@ -383,6 +388,68 @@ def summarize_state(st):
             'running_by_cli': running}
 
 
+HUB_CH_RX = re.compile(r'^(bot|worker):[^\s~/]{1,120}$')
+HUB_BOT_ST = {'working': 'busy', 'offline': 'off', 'idle': 'idle'}
+HUB_WORKER_ST = {'working': 'busy', 'waiting': 'waiting', 'failed': 'stuck', 'done': 'done'}
+
+
+def _iso(v):
+    """新版设备的时间是 ISO 字符串，换成秒级时间戳；不对就 None。"""
+    try:
+        return _since(datetime.datetime.fromisoformat(v).timestamp())
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def merge_team(out, spaces, workers, home=None):
+    """新版设备的独立 bot（bot:<id>）和 worker（worker:<n>）并进摘要的 projects，形状和原来的项目一样，另带 hub / channel。
+    只取白名单字段；老版设备没有这组接口，不会走到这里。"""
+    lst = lambda v, n: [x for x in v if isinstance(x, dict)][:n] if isinstance(v, list) else []
+    dic = lambda v: v if isinstance(v, dict) else {}
+    cnt = lambda v: v if type(v) is int and 0 < v < 10000 else 0
+    jobs = {}
+    for w in lst(dic(workers).get('workers'), 400):
+        ch = w.get('channel')
+        if not isinstance(ch, str) or not HUB_CH_RX.match(ch):
+            continue
+        state = HUB_WORKER_ST.get(w.get('state') if isinstance(w.get('state'), str) else '', 'idle')
+        jobs.setdefault(str(dic(w.get('bot')).get('id')), []).append({
+            'key': _s(w.get('id'), 80), 'channel': ch, 'num': None, 'title': _s(w.get('name') or dic(w.get('item')).get('title') or w.get('id')),
+            'state': state, 'pending': 0, 'detail': _s(w.get('note') or dic(w.get('item')).get('title')),
+            'detail_since': _iso(w.get('started_at')), 'blocker_kind': None, 'bot': _s(dic(w.get('bot')).get('id'), 80),
+            **({'cli': w['model']} if w.get('model') in ('claude', 'codex') else {})})
+    by_id = {p['id']: p for p in out['projects']}
+    for sp in lst(dic(spaces).get('workspaces'), 200):
+        for b in lst(sp.get('bots'), 40):
+            ch = b.get('channel') or next((c.get('channel') for c in lst(b.get('chats'), 20)), None)
+            if not isinstance(ch, str) or not HUB_CH_RX.match(ch):
+                continue
+            pid = _s(sp.get('id'), 200)
+            proj = by_id.get(pid)
+            if proj is None:
+                proj = by_id[pid] = {'id': pid, 'title': _s(sp.get('title') or pid), 'state': 'off', 'pending': 0, 'detail': '',
+                                     'detail_since': None, 'sessions': [], 'archived': 0, 'hub': True, 'bots': []}
+                out['projects'].append(proj)
+            mine, need = sorted(jobs.get(str(b.get('id')), []), key=lambda x: ST_RANK.get(x['state'], 9)), cnt(b.get('needs_you'))
+            state = 'answer' if need else HUB_BOT_ST.get(b.get('state') if isinstance(b.get('state'), str) else '', 'idle')
+            proj.setdefault('bots', []).append({'id': _s(b.get('id'), 80), 'name': _s(b.get('name') or b.get('id'), 60), 'is_default': False,
+                                                'channel': ch, 'state': state, 'pending': need, 'detail': f'{need} 件等你处理' if need else '',
+                                                'detail_since': None})
+            proj['sessions'] += mine
+            proj['pending'] += need
+            out['pending'] += need
+            if ST_RANK.get(state, 9) < ST_RANK.get(proj['state'], 9):
+                proj['state'] = state
+            for x in mine:
+                cli = x.pop('cli', None)
+                if cli and x['state'] in ('busy', 'waiting'):
+                    out['running_by_cli'][cli] += 1
+    home = dic(home)
+    if isinstance(home.get('needs_you'), list):          # 和设备页 Task 标签上的数字同一个算法
+        out['needs'] = len(home['needs_you']) + cnt(home.get('needs_you_more')) + (1 if home.get('proposals') else 0)
+    return out
+
+
 def _int(v, what='编号'):
     try:
         return int(v)
@@ -404,6 +471,10 @@ class Gateway:
         self._ov_good = {}         # 设备 id → (monotonic 时刻, 最后一次成功的摘要)
         self._quota_last = {}      # 设备 id → (取到时的墙钟秒, 额度摘要)：设备离线 / 取数失败时左下角显示最后一次数据
         self._dev_tokens = {}      # 设备 id → (隧道, 设备麻薯网页令牌)：只在内存，换隧道即作废，从不返回给页面
+        self._dev_shell = {}       # 设备 id → 隧道：这条隧道上的设备页是新版，能在网关里显示自己的完整侧栏
+        self._page_at = {}         # 设备 id → 上次读它首页的 monotonic 时刻
+        self._team_jobs = {}       # 设备 id → 正在取的那条任务
+        self._team_last = {}       # 设备 id → (隧道, 独立 bot / worker / 待办, 多久以后再问)
         self.mail_ttl = float(cfg.mail_ttl_seconds or MAIL_TTL)
         self.mail_sweep_every = float(cfg.mail_sweep_seconds or 30)
         self._mail_task = None
@@ -899,7 +970,8 @@ class Gateway:
             perm = self.store.device_perm(u, d)
             if perm or self.store.is_superadmin(u):
                 vis.append((d, perm))
-        sums = await asyncio.gather(*(self.device_summary(d) for d, _ in vis))
+        quick = req.query.get('quick') == '1'
+        sums = await asyncio.gather(*((self._quick_summary if quick else self.device_summary)(d) for d, _ in vis))
         current, u = self.require(req)
         if current['id_hash'] != s['id_hash']:
             raise HTTPError(401, '请重新登录')
@@ -1011,6 +1083,12 @@ class Gateway:
         self.store.set_sidebar_order(u['id'], cur)
         return json_response({'ok': True})
 
+    async def _quick_summary(self, d):
+        try:
+            return await asyncio.wait_for(self.device_summary(d), QUICK_WAIT)       # 里面取数的任务不会被取消，下一次直接用
+        except asyncio.TimeoutError:
+            return {'status': 'ok', 'loading': True} if self.hub.online(d['id']) else {'status': 'offline'}
+
     async def device_summary(self, d):
         did = d['id']
         if d.get('disabled'):
@@ -1048,8 +1126,18 @@ class Gateway:
         did = d['id']
         task = asyncio.current_task()
         try:
+            ask = self._team_task(d)                                  # 和状态同时取，不排队
             st = await asyncio.wait_for(self._fetch_state(d), OVERVIEW_FETCH_TIMEOUT)
             out = {'status': 'ok', **summarize_state(st)}
+            t = self.hub.get(did)
+            if t and self._dev_shell.get(did) is t:                  # 新版设备页：能在网关里显示自己的完整侧栏
+                out['shell'] = True
+                ask = ask or self._team_task(d)
+                if ask:
+                    await asyncio.wait({ask}, timeout=TEAM_WAIT)      # 慢就先用上一次的，这次的结果留给下一轮
+                last = self._team_last.get(did)
+                if last and last[0] is t and last[1]:
+                    out = merge_team(out, *last[1])
             if self._ov_inflight.get(did) is task and (out.get('quota') or {}).get('items'):
                 self._quota_last[did] = (self.clock(), out['quota'])
         except asyncio.TimeoutError:
@@ -1095,13 +1183,20 @@ class Gateway:
         for attempt in range(2):
             cached = self._dev_tokens.get(d['id'])
             tok = cached[1] if cached and cached[0] is t else None
-            if not tok:
+            now = time.monotonic()
+            if not tok or now - self._page_at.get(d['id'], 0) > PAGE_RECHECK:      # 设备升级后令牌不变、隧道不断，也要能认出新版页面
+                self._page_at[d['id']] = now
                 status, page = await self._device_get(t, '/', base, timeout=OVERVIEW_FETCH_TIMEOUT)
                 m = TOKEN_RX.search(page) if status == 200 else None
-                if not m:
+                if m:
+                    tok = m.group(1).decode()
+                    self._dev_tokens[d['id']] = (t, tok)
+                    if SHELL_MARK in page:
+                        self._dev_shell[d['id']] = t
+                    else:
+                        self._dev_shell.pop(d['id'], None)
+                elif not tok:
                     raise TunnelError('读不到设备麻薯的页面')
-                tok = m.group(1).decode()
-                self._dev_tokens[d['id']] = (t, tok)
             status, data = await self._device_get(t, '/api/state', base + [('X-Mashu-Token', tok)],
                                                   timeout=OVERVIEW_FETCH_TIMEOUT)
             if status == 403 and attempt == 0:
@@ -1111,6 +1206,32 @@ class Gateway:
                 raise TunnelError(f'设备返回 {status}')
             return json.loads(data)
         raise TunnelError('设备拒绝访问')
+
+    def _team_task(self, d):
+        """独立 bot、worker 和待办数，单独一条任务去取，结果放 _team_last；同一台设备同时只有一条。设备不是新版（或还没取过首页）返回 None。"""
+        did, t = d['id'], self.hub.get(d['id'])
+        if not t or self._dev_shell.get(did) is not t:
+            return None
+        cur = self._team_jobs.get(did)
+        if cur and not cur.done():
+            return cur
+        job = self._team_jobs[did] = asyncio.ensure_future(self._fetch_team(did, t))
+        return job
+
+    async def _fetch_team(self, did, t):
+        """取不到就保留上一次的；设备说没有这组接口（404）歇 5 分钟再问。"""
+        cached, last = self._dev_tokens.get(did), self._team_last.get(did)
+        if not cached or cached[0] is not t or (last and last[0] is t and last[2] > time.monotonic()):
+            return
+        head = [('X-Mashu-Gateway', '1'), ('Accept-Encoding', 'gzip'), ('X-Mashu-Token', cached[1])]
+        try:
+            got = await asyncio.wait_for(asyncio.gather(*(self._device_get(t, '/api/' + x, head, timeout=OVERVIEW_FETCH_TIMEOUT) for x in ('workspaces', 'workers', 'home'))), OVERVIEW_FETCH_TIMEOUT)
+            if any(status == 404 for status, _ in got[:2]):
+                self._team_last[did] = (t, None, time.monotonic() + 300)
+            elif all(status == 200 for status, _ in got[:2]):
+                self._team_last[did] = (t, tuple(json.loads(data) if status == 200 else None for status, data in got), 0)
+        except (TunnelError, ValueError, asyncio.TimeoutError):
+            pass
 
     async def api_reset_candidates(self, req, name):
         _, user = self.require(req)
@@ -1533,7 +1654,8 @@ class Gateway:
             self._ov_good.pop(did, None)
             self._quota_last.pop(did, None)
             self._ov_inflight.pop(did, None)
-            self._dev_tokens.pop(did, None)
+            for cache in (self._dev_tokens, self._dev_shell, self._page_at, self._team_last, self._team_jobs):
+                cache.pop(did, None)
         await asyncio.gather(*(tunnel.close() for tunnel in old), return_exceptions=True)
 
     # --- 分享：主人把自己的设备分享给其他账号 ---

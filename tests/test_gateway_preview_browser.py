@@ -186,6 +186,7 @@ const {origin,session}=JSON.parse(require('fs').readFileSync(0,'utf8'));
       await p.waitForFunction(()=>HEAD.alpha?.workbench);
     }
     const device=p=>p.frameLocator('#stage > iframe');
+    for (const p of [a,b]) await device(p).locator('#tabsBar [data-view=chat]').click();
     async function send(p,text) {
       await p.bringToFront();
       await device(p).locator('#input').fill(text);
@@ -241,7 +242,8 @@ const {origin, session, other, one, two, short} = JSON.parse(require('fs').readF
       }
     });
     await p.goto(origin + '/app');
-    await p.waitForFunction(() => SEL?.dev === 'alpha');
+    await p.waitForFunction(() => SEL?.dev === 'alpha' && document.body.classList.contains('shell'));      // 新版设备页：在网关里就是完整的工作台
+    await p.frameLocator('#stage > iframe').locator('#tabsBar [data-view=chat]').click();
     for (const id of [one,two]) {
       await p.frameLocator('#stage > iframe').locator('[data-preview="'+id+'"]').click();
       const player = p.frameLocator('#play iframe');
@@ -315,7 +317,7 @@ async function checkWorkbench(p, player, img) {
   const state = () => d('body').evaluate(() => layout);
   const card = d('[data-preview="'+one+'"]');
   const l = await state();
-  assert.deepEqual(l.main,['accounts','chat','selfiter']);
+  assert.deepEqual(l.main,['task','accounts','chat','selfiter']);
   assert.deepEqual(l.right,['notes','preview']);
   assert.deepEqual(l.bottom,['wall']);
   assert(l.bottomCollapsed && !l.rightCollapsed);
@@ -325,9 +327,9 @@ async function checkWorkbench(p, player, img) {
   await d('#messages .me').filter({hasText:'分屏发送'}).waitFor();
   await img.evaluate(i => i.dataset.mark='same');
   await card.click();
-  await p.locator('[data-ch="demo"]').first().click();
+  await d('#slate [data-go="demo"]').first().click();
   await d('#messages .md-preview').first().waitFor({state:'hidden'});
-  await p.locator('[data-ch="assistant"] .av').first().click();
+  await d('#assistantItem [data-go="assistant"]').first().click();
   await card.waitFor();
   assert.equal(await img.getAttribute('data-mark'),'same');
   await p.setViewportSize({width:1360,height:720});
@@ -336,8 +338,7 @@ async function checkWorkbench(p, player, img) {
   await p.waitForFunction(()=>document.fullscreenElement?.id==='play');
   await p.locator('#play .zoom').click();
   await p.waitForFunction(()=>!document.fullscreenElement);
-  await p.locator('#acct').click();
-  await p.locator('[data-gcmd=layout]').click();
+  await d('[data-layout-menu]').first().click();
   await d('[data-lp-dock=preview][data-lp-slot=bottom]').click();
   await d('#dockBottom [data-dock-tab=preview]').waitFor();
   assert.deepEqual((await state()).bottom,['wall','preview']);
@@ -354,8 +355,7 @@ async function checkWorkbench(p, player, img) {
   }));
   await d('#dockBottomHead [data-dock-collapse]').click();
   await player.locator('iframe').waitFor({state:'detached'});
-  await p.locator('#acct').click();
-  await p.locator('[data-gview=preview]').click();
+  await p.evaluate(()=>frameCmd('view','preview'));
   await img.waitFor();
   assert.equal(await img.evaluate(()=>localStorage.getItem('progress')),'1');
   await d('[data-undock-focus=preview]').click();
