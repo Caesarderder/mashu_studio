@@ -90,7 +90,7 @@ ACTIVE = ('queued', 'running', 'idle')
 LIVE = ('running', 'idle')
 
 DEFAULTS = dict(
-    protected_dirs=[],            # 这些工程现在由别处在做：不往里派 worker，麻薯起的会话也不能用编辑工具改里面的文件
+    protected_workspaces={},      # {工作区: {dirs, note}}：现在由别处在做，Task 照记照聊但不派工，目录里的文件麻薯不用编辑工具改
     feature_automation=True,      # False = 旧功能线不再自己动：不清理 worktree、不归档、不跑适配器和自迭代、不催办转交、不替人请发布（手动操作照常）
     brain_review_enabled=False,   # #23：默认关闭（验收后再开）；打开后给每个项目建「子脑每日复盘」定时任务（建出默认停用，确认后再启用）
     brain_review_time='03:30',
@@ -16899,7 +16899,7 @@ RAN_CHECK_RX = re.compile(r'\.mashu/check\.sh|caesar[-_]docs\S*\s+validate\b')
 def protected_dir(path):
     """path 落在哪个受保护的工程目录里；不在返回空串。"""
     p = Path(path).expanduser().resolve()
-    for raw in cfg('protected_dirs') or []:
+    for raw in (d for entry in (cfg('protected_workspaces') or {}).values() for d in entry.get('dirs') or []):
         root = Path(str(raw)).expanduser().resolve()
         if p == root or root in p.parents:
             return str(root)
@@ -16914,7 +16914,7 @@ def memory_guard(conn, c, tool, ti):
         return ''
     target = ti.get('file_path') or ti.get('notebook_path') or ''
     if target and protected_dir(target):
-        return f'{protected_dir(target)} 现在由别处在做，麻薯的会话不改里面的文件；要改先跟机主说（settings.protected_dirs）'
+        return f'{protected_dir(target)} {hub_bots.HELD_NOTE}，麻薯的会话不改里面的文件；要改先跟机主说，机主同意后解除保护'
     mine = hub_bots.of_camera(conn, c)
     if not mine and c['role'] != 'worker':
         return ''

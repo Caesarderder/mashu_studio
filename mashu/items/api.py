@@ -90,7 +90,10 @@ class Cards:
 
     def workspace(self, item):
         ws = self.workspaces.get(self.bot(item['bot_id']).get('workspace') or item['project'])
-        return dict(id=ws['id'], title=ws['title']) if ws else None
+        return dict(id=ws['id'], title=bots.shown_title(ws)) if ws else None
+
+    def held_note(self, item):
+        return bots.held(self.bot(item['bot_id']).get('workspace') or item['project'])
 
     def ask(self, item):
         asks = store.open_asks(self.conn, item['id'])
@@ -139,6 +142,8 @@ class Cards:
         ask = self.ask(item)
         if ask:
             out['ask'] = ask
+        elif item['status'] not in store.CLOSED and self.held_note(item):
+            out['headline'] = self.held_note(item)          # 不派工要看得出来，不能看着像卡住
         progress = self.progress(item, definition)
         if progress:
             out['progress'] = progress
@@ -417,7 +422,7 @@ def workspaces(conn):
             members.append(dict(id=b['id'], name=b['name'], state='working' if running or bots.state(conn, b) == 'busy' else 'idle',
                                 workers=dict(running=running, quiet=len(mine) - running), needs_you=waiting.get(b['id'], 0),
                                 chats=bots.chats(conn, b)))
-        out.append(dict(id=ws['id'], title=ws['title'], group=ws['grp'], has_code=bool(ws['film_id']), bots=members))
+        out.append(dict(id=ws['id'], title=bots.shown_title(ws), group=ws['grp'], has_code=bool(ws['film_id']), bots=members))
     return dict(manager=_manager(conn), workspaces=out)
 
 
@@ -438,7 +443,7 @@ def tree(conn):
                         channel=bots.channel(b), counts=counts.get(b['id'], {}),
                         workers=[w for w in live if w['bot'] and w['bot']['id'] == b['id']])
                    for b in team if b['workspace'] == ws['id']]
-        out.append(dict(id=ws['id'], title=ws['title'], group=ws['grp'], has_code=bool(ws['film_id']), bots=members))
+        out.append(dict(id=ws['id'], title=bots.shown_title(ws), group=ws['grp'], has_code=bool(ws['film_id']), bots=members))
     return dict(manager=_manager(conn), workspaces=out)
 
 

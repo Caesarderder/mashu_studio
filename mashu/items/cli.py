@@ -140,9 +140,12 @@ def add_parsers(add):
     p.add_argument('--title', help='chat：新聊天的标题')
     p.add_argument('--workspace'); p.add_argument('--purpose'); p.add_argument('--cli'); p.add_argument('--model')
     p.add_argument('--effort'); p.add_argument('--rename')
-    p = cmd('workspace', 'list / add <id> <名字>（不带代码目录的工作区）', ref=False, parent=hs)
-    p.add_argument('op', choices=['list', 'add']); p.add_argument('id', nargs='?'); p.add_argument('title', nargs='?')
+    p = cmd('workspace', 'list / add <id> <名字>（不带代码目录的工作区）/ release <id>（放开派工）/ protect <id>（暂不派工）',
+            ref=False, parent=hs)
+    p.add_argument('op', choices=['list', 'add', 'release', 'protect']); p.add_argument('id', nargs='?'); p.add_argument('title', nargs='?')
     p.add_argument('--group', default='')
+    p.add_argument('--quote', default='', help='release / protect：麻薯代做时要带机主这一轮的原话')
+    p.add_argument('--dir', action='append', default=[], help='protect：这些目录里的文件也不改、worker 不进（可重复）')
     p = cmd('msg', '麻薯和 bot 之间带话', ref=False, parent=hs)
     p.add_argument('to'); p.add_argument('text'); p.add_argument('--type', choices=bus.TYPES, default='status')
     p.add_argument('--item'); p.add_argument('--key')
@@ -651,9 +654,25 @@ def _run_hub(args):
             require_owner(actor)
             ws = bots.add_workspace(conn, args.id, args.title, group=args.group)
             return _out(args, dict(workspace=ws), f'工作区 {ws["id"]}（{ws["title"]}）已建')
+        if args.op in ('release', 'protect'):
+            if actor != store.OWNER:
+                if actor != store.MANAGER:
+                    store.fail('rule', '放开或暂停派工由机主定：跟麻薯说一声')
+                memory.owner_said(conn, _, args.quote)          # 没有机主原话就拒绝
+            ws = bots.workspace(conn, args.id) if args.id else None
+            if not ws:
+                store.fail('not_found', f'没有工作区「{args.id or "（没写）"}」')
+            done = bots.set_held(ws['id'], args.op == 'protect', dirs=args.dir)
+            text = (f'「{ws["title"]}」已放开，可以派工了' if done else f'「{ws["title"]}」本来就没有限制') if args.op == 'release' \
+                else f'「{ws["title"]}」{bots.held(ws["id"])}'
+            for b in bots.listing(conn):
+                if done and b['workspace'] == ws['id']:
+                    bus.send(conn, 'system', b['id'], 'status', f'机主{"放开了" if args.op == "release" else "暂停了"}本工作区的派工')
+            return _out(args, dict(workspace=ws['id'], held=bool(bots.held(ws['id']))), text)
         found = bots.workspaces(conn)
         return _out(args, dict(workspaces=found), '\n'.join(
-            f'{w["id"]}  {w["title"]}' + ('' if w['film_id'] else '（无代码目录）') for w in found))
+            f'{w["id"]}  {w["title"]}' + ('' if w['film_id'] else '（无代码目录）')
+            + (f'　{bots.held(w["id"])}' if bots.held(w['id']) else '') for w in found))
     if action == 'bot':
         return _bot(conn, args, actor)
     if action == 'maintain':

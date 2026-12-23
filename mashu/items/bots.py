@@ -408,10 +408,54 @@ def active(conn):
     return dbm.has_table(conn, 'hub_bots') and bool(dbm.one(conn, 'SELECT 1 x FROM hub_bots WHERE is_manager=0 AND archived=0'))
 
 
+HELD_NOTE = '现在由 Orca 那边在做，暂不派工'
+
+
+def held(workspace_id):
+    """这个工作区现在是不是由别处在做。是就返回要对机主说的那句话。"""
+    entry = (host.studio.cfg('protected_workspaces') or {}).get(workspace_id or '')
+    if entry is None:
+        return ''
+    return str(entry.get('note') or HELD_NOTE)
+
+
+def shown_title(ws):
+    return ws['title'] + ('（暂不派工）' if held(ws['id']) else '')
+
+
+def set_held(workspace_id, on, *, dirs=None, note=''):
+    """解除 / 设置保护，写进主配置。解除时记下原来的目录，之后再设不用重写。"""
+    S = host.studio
+    path = S.HOME / 'studio.json'
+    data = S.cfgfile.normalize_config(S.cfgfile.read_json(path, {}))
+    settings = data.setdefault('settings', {})
+    held_now, released = dict(settings.get('protected_workspaces') or {}), dict(settings.get('released_workspaces') or {})
+    if on:
+        entry = dict(released.pop(workspace_id, {}), **held_now.get(workspace_id, {}))
+        if dirs:
+            entry['dirs'] = [str(Path(d).expanduser().resolve()) for d in dirs]
+        if note:
+            entry['note'] = note
+        held_now[workspace_id] = entry
+    else:
+        if workspace_id not in held_now:
+            return False
+        released[workspace_id] = held_now.pop(workspace_id)
+    settings['protected_workspaces'], settings['released_workspaces'] = held_now, released
+    S.cfgfile.write_config(path, data)
+    return True
+
+
 def manager_extra(conn):
     """跟在总管提示词后面的：Soul、记忆、现有的 bot。"""
     from . import memory
     team = '\n'.join(f'- `{b["id"]}` {b["name"]}（{b["workspace"]}）：{(b["purpose"] or "（职责没写）")[:60]}'
                      for b in listing(conn) if not b['is_manager'])
-    return (memory.profile(conn, manager(conn)) + '\n\n## 现有的 bot\n'
+    text = (memory.profile(conn, manager(conn)) + '\n\n## 现有的 bot\n'
             + (team or '（还没有：请机主建，或用 mashu hub bot propose 提议）'))
+    closed = [(w, held(w['id'])) for w in workspaces(conn) if held(w['id'])]
+    if closed:
+        text += ('\n\n## 现在不派工的工作区\n' + '\n'.join(f'- {w["title"]}（`{w["id"]}`）：{note}' for w, note in closed)
+                 + '\nTask 照常记、照常聊，但回机主时要明说上面这句，不能记下就没下文。机主亲口说放开某一个时执行 '
+                 + 'mashu hub workspace release <工作区> --quote "机主原话"。')
+    return text

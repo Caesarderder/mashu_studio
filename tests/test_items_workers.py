@@ -89,14 +89,35 @@ class WorkersCase(ItemsCase):
 
 
 class ChainTest(WorkersCase):
-    def test_protected_folder_gets_no_worker_and_no_edits(self):
+    def test_held_workspace_says_so_and_only_the_owner_word_releases_it(self):
         item, boss = self.task_with_bot()
-        studio.CONFIG_OVERRIDES['protected_dirs'] = [str(self.repo)]
+        bots.set_held('demo', True, dirs=[str(self.repo)])
+        card = next(c for c in api.home(self.conn)['tasks'] if c['id'] == item['id'])
+        self.assertEqual(card['headline'], bots.HELD_NOTE)                              # 页面上看得出，不像卡住
+        self.assertTrue(card['workspace']['title'].endswith('（暂不派工）'))
+        self.assertIn(bots.HELD_NOTE, studio.system_prompt(self.conn, boss))
+        self.assertIn('现在不派工的工作区', bots.manager_extra(self.conn))
         code, out = self.cli('task', 'dispatch', str(item['num']), '--brief', '改 README', session=boss)
         self.assertNotEqual(code, 0, out)
-        self.assertIn('现在由别处在做', out)
+        self.assertIn(bots.HELD_NOTE, out)
         self.assertEqual(self.cams('worker'), [])
-        self.assertIn('现在由别处在做', studio.memory_guard(self.conn, boss, 'Edit', dict(file_path=str(self.repo / 'README.md'))))
+        code, out = self.cli('hub', 'workspace', 'release', 'demo', session=boss)        # bot 不能自己放开
+        self.assertNotEqual(code, 0, out)
+        self.assertTrue(bots.held('demo'))
+        self.ok('hub', 'workspace', 'release', 'demo')
+        self.assertEqual((bots.held('demo'), studio.protected_dir(self.repo / 'README.md')), ('', ''))
+        self.ok('task', 'dispatch', str(item['num']), '--brief', '改 README', session=boss)
+        self.ok('hub', 'workspace', 'protect', 'demo')
+        self.assertEqual(studio.protected_dir(self.repo / 'README.md'), str(self.repo))   # 目录记着
+
+    def test_protected_folder_gets_no_worker_and_no_edits(self):
+        item, boss = self.task_with_bot()
+        studio.CONFIG_OVERRIDES['protected_workspaces'] = {'other': dict(dirs=[str(self.repo)])}
+        code, out = self.cli('task', 'dispatch', str(item['num']), '--brief', '改 README', session=boss)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn(bots.HELD_NOTE, out)
+        self.assertEqual(self.cams('worker'), [])
+        self.assertIn(bots.HELD_NOTE, studio.memory_guard(self.conn, boss, 'Edit', dict(file_path=str(self.repo / 'README.md'))))
         self.assertEqual(studio.memory_guard(self.conn, boss, 'Edit', dict(file_path=str(self.base / 'other.md'))), '')
 
     def test_full_chain(self):

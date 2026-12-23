@@ -157,6 +157,9 @@ def bot_prompt(conn, bot):
     for k, v in dict(name=bot['name'], id=bot['id'], workspace=(ws or {}).get('title', bot['workspace']),
                      purpose=bot['purpose'] or '（见你的 Soul）').items():
         text = text.replace('{{' + k + '}}', v)
+    if bots.held(bot['workspace']):
+        text += (f'\n\n## 本工作区{bots.held(bot["workspace"])}\n机主或 Task 找你时照常回答、照常记，但要明说这一句，不能记下就没下文；'
+                 '也不要自己动手改这个工程的文件。机主说放开，交给麻薯执行放开命令。')
     return text + '\n\n' + memory.profile(conn, bot)
 
 
@@ -239,6 +242,11 @@ def dispatch(conn, ref, brief, *, actor, cli='', model='', effort='', cwd_dir=''
     if actor != store.OWNER and actor != item['bot_id'] and actor not in item['helpers']:
         store.fail('rule', f'Task #{item["num"]} 不归你负责，也没让你协作')
     bot = bots.require(conn, bot_id)
+    for place in (bot['workspace'], item['project']):
+        if bots.held(place):
+            ws = bots.workspace(conn, place)
+            store.fail('rule', f'「{ws["title"] if ws else place}」{bots.held(place)}。Task 照常记着、可以聊，把这句话告诉机主；'
+                               f'机主说放开后由麻薯执行 mashu hub workspace release {place} --quote "机主原话"')
     if failures(conn, item['id']) >= BREAKER_LIMIT:
         _trip(conn, item)
         store.fail('rule', f'Task #{item["num"]} 连续 {BREAKER_LIMIT} 次没做成，已停止重派，等机主决定')
@@ -256,7 +264,7 @@ def dispatch(conn, ref, brief, *, actor, cli='', model='', effort='', cwd_dir=''
     if not d.is_dir():
         store.fail('invalid', f'工作目录不存在：{d}')
     if S.protected_dir(d):
-        store.fail('rule', f'{d} 现在由别处在做，不派 worker 进去。告诉机主这件事要在那边做，或让机主放开（settings.protected_dirs）')
+        store.fail('rule', f'{d} {bots.HELD_NOTE}，worker 不进这个目录。把这句话告诉机主；机主说放开后再派')
     if step is not None and not dbm.one(conn, 'SELECT 1 x FROM item_steps WHERE id=? AND item_id=?', int(step), item['id']):
         store.fail('not_found', f'Task #{item["num"]} 没有步骤 {step}')
     # 派工参数 > 工作台的 worker 默认（只对 claude，模型名不通用）> 同一种 CLI 下沿用 bot 的设置
