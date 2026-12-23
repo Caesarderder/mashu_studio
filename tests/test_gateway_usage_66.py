@@ -81,9 +81,9 @@ class OfflineLastQuotaTest(unittest.TestCase):
         gw = gwapp.Gateway.__new__(gwapp.Gateway)
         gw.clock = lambda: 1700000000.0
         gw._quota_last = {}
-        gw._ov_cache, gw._ov_inflight = {}, {}
+        gw._ov_cache, gw._ov_inflight, gw._ov_good, gw._dev_shell, gw._team_last = {}, {}, {}, {}, {}
         online = {'v': True}
-        gw.hub = type('H', (), {'online': lambda self, did: online['v']})()
+        gw.hub = type('H', (), {'online': lambda self, did: online['v'], 'get': lambda self, did: None})()
 
         async def fetch(d):
             if online['v']:

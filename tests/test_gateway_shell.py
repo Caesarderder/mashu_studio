@@ -179,6 +179,8 @@ console.log(JSON.stringify(results));
         self.assertLess(INDEX.index('id="gwDock"'), INDEX.index('id="sideScroll"'))
         self.assertRegex(STYLE_CSS, r'\n\.gw-dock \{ display: none; \}')
         self.assertRegex(STYLE_CSS, r'html\.gw-slot \.gw-dock \{ display: block;')
+        for sel in ('.ws-dock.dock-enter', '#view-preview'):                             # 带着滑入动画报位置，试玩画面会停在错的地方
+            self.assertIn(f'html:is(.embedded, .gw-shell).has-preview {sel} {{ animation: none; }}', STYLE_CSS)
         self.assertNotRegex(STYLE_CSS, r'html\.gw-shell[^{]*#(side|tabs)\b')            # 侧栏和标签都是自己的，不藏
 
 
