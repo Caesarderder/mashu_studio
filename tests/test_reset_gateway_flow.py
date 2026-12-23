@@ -67,7 +67,7 @@ class ResetGatewayFlowTests(unittest.IsolatedAsyncioTestCase):
                              cfg=SimpleNamespace(login_window_minutes=15, login_max_user_failures=5, login_max_ip_failures=20),
                              reset_challenges=challenges, reset_grants=Grants(conn, clock=lambda: 100),
                              api_reset_candidates=mock.AsyncMock(return_value=json_response({'details': displayed})),
-                             _dev_tokens={2: (tunnel, 'fake-web-token')}, _ov_cache={})
+                             _dev_tokens={2: (tunnel, 'fake-web-token')}, _ov_cache={}, _ov_good={})
         with mock.patch('gateway.app.reset_auth.verify_owner', new=mock.AsyncMock(return_value=True)):
             first = await Gateway.api_reset_authorize(gw, req, 'device')
             second = await Gateway.api_reset_authorize(gw, req, 'device')
@@ -127,7 +127,7 @@ class ResetGatewayFlowTests(unittest.IsolatedAsyncioTestCase):
                              cfg=SimpleNamespace(login_window_minutes=15, login_max_user_failures=5, login_max_ip_failures=20),
                              reset_challenges=challenges, reset_grants=grants,
                              api_reset_candidates=mock.AsyncMock(return_value=json_response({'details': displayed})),
-                             _dev_tokens={2: (tunnel, 'fake-web-token')}, _ov_cache={})
+                             _dev_tokens={2: (tunnel, 'fake-web-token')}, _ov_cache={}, _ov_good={})
         with mock.patch('gateway.app.reset_auth.verify_owner', new=mock.AsyncMock(return_value=True)):
             response = await Gateway.api_reset_authorize(gw, req, 'device')
         self.assertEqual(json.loads(response.body)['outcome'], 'reset')

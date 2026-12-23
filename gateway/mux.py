@@ -19,6 +19,8 @@ import struct
 
 REQ, REQ_BODY, REQ_END, RES, RES_BODY, RES_END, CANCEL, HELLO, CTRL = range(1, 10)
 PREVIEW = 10
+# Only the isolated mashu_orca endpoints dispatch these frames.
+ORCA_HTTP, ORCA_PAIR, ORCA_OPEN, ORCA_DATA, ORCA_CLOSE = range(11, 16)
 
 CHUNK = 64 * 1024
 PROTOCOL_VERSION = 1
