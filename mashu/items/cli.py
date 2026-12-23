@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import api, bots, bus, db as dbm, demo, host, maintain, memory, proposals, runtime, service, store, sync, types
+from . import api, bots, bus, db as dbm, demo, host, importers, maintain, memory, proposals, runtime, service, store, sync, types
 
 LIST_LIMIT = 20
 
@@ -166,6 +166,46 @@ def add_parsers(add):
     p.add_argument('--section', choices=['职责', '经验'], default='经验')
     p.add_argument('--quote', default='', help='机主这一轮的原话（agent 改 Soul 必填）')
     p.add_argument('--bot', default='')
+
+
+def add_import_parser(add):
+    s = add('import', help='从 Orca / Task Workbench 一次性导入（默认只预演，--apply 才写）')
+    s.add_argument('source', choices=['orca', 'workbench'])
+    s.add_argument('--apply', action='store_true', help='真正写入；重复执行不会重复')
+    s.add_argument('--root', help='orca：bot 目录（默认 ~/.orca/bots）')
+    s.add_argument('--bot', action='append', default=[], help='orca：只导这个 bot（可重复）')
+    s.add_argument('--map', action='append', default=[], metavar='BOT=工作区', help='orca：指定某个 bot 放哪个工作区（manager = 并进麻薯）')
+    s.add_argument('--items-json', help='orca：用这个 JSON 文件当事项来源，不调用 orca 命令')
+    s.add_argument('--no-items', action='store_true', help='orca：只导 bot 的 Soul、记忆和技能')
+    s.add_argument('--db', help='workbench：库文件（默认 ~/.mashu-workbench/tasks.sqlite）')
+    s.add_argument('--out', help='把完整清单写到这个文件')
+
+
+def run_import(args):
+    _wrap(args, _run_import)
+
+
+def _run_import(args):
+    S = host.studio
+    conn = S.db()
+    actor, _ = current_actor(conn)
+    require_owner(actor)
+    if args.source == 'orca':
+        overrides = {}
+        for pair in args.map:
+            name, sep, target = pair.partition('=')
+            if not sep or not target:
+                store.fail('invalid', f'--map 写成 BOT=工作区：{pair}')
+            overrides[name] = target
+        result = importers.run_orca(conn, root=args.root, only=args.bot, apply=args.apply, overrides=overrides,
+                                    items_file=args.items_json, with_items=not args.no_items)
+    else:
+        result = importers.run_workbench(conn, path=args.db, apply=args.apply)
+    text = importers.report(result)
+    if args.out:
+        Path(args.out).write_text(text + '\n', encoding='utf-8')
+        text = '\n'.join(l for l in text.split('\n') if not l.startswith('    ')) + f'\n完整清单：{args.out}'
+    S.out_ok(importers.summary(result), text, as_json=args.json)
 
 
 def current_actor(conn):

@@ -75,6 +75,14 @@ class MemoryTest(MemoryCase):
         self.assertIn('只能改自己的', self.refused('hub', 'memory', 'add', '--bot', other['id'], '偷写别人的', session=cam))
 
 
+class FalsePositiveTest(unittest.TestCase):
+    def test_ordinary_sentences_are_not_secrets(self):
+        for ok in ('token 为主、墙钟小时为辅', 'Token：到可看成品时提交一次', '租户编号 764837123456789012', '密码是什么时候改的'):
+            self.assertEqual(memory.problem(ok), '', ok)
+        for bad in ('密码是 abc123456', 'token: ya29.a0AfH6SMBx', '身份证 110101199003074233'):
+            self.assertTrue(memory.problem(bad), bad)
+
+
 class SoulTest(MemoryCase):
     def test_owner_word_changes_soul_then_undo(self):
         before = self.soul()

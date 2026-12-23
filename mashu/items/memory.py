@@ -26,11 +26,13 @@ MAX_FILE = 64 * 1024
 _SENSITIVE = [
     ('密钥或令牌', re.compile(r'sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|xox[abp]-[A-Za-z0-9-]{10,}|'
                           r'AIza[0-9A-Za-z_-]{30,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.|-----BEGIN [A-Z ]*PRIVATE KEY')),
-    ('密码或口令', re.compile(r'(?i)(password|passwd|secret|token|api[_-]?key|密码|口令|密钥|验证码)\s*(是|为|[:=：])\s*\S{4,}')),
+    ('密码或口令', re.compile(r'(?i)(password|passwd|secret|token|api[_-]?key|密码|口令|密钥|验证码)\s*(是|为|[:=：])\s*'
+                         r'["\'`]?[A-Za-z0-9_+/=.!@#$%^&*-]{6,}')),
     ('带凭证的链接', re.compile(r'https?://[^/\s:@]+:[^/\s@]+@|[?&](token|key|secret|password|access_token|signature)=[^&\s]{6,}')),
-    ('长串密文', re.compile(r'(?<![A-Za-z0-9/._-])(?=[A-Za-z0-9+_-]*\d)(?=[A-Za-z0-9+_-]*[A-Za-z])[A-Za-z0-9+_-]{40,}(?![A-Za-z0-9/._-])')),
+    # 要带 g–z 的字母：纯十六进制是提交号、哈希，不算密钥
+    ('长串密文', re.compile(r'(?<![A-Za-z0-9/._-])(?=[A-Za-z0-9+_-]*\d)(?=[A-Za-z0-9+_-]*[g-zG-Z])[A-Za-z0-9+_-]{40,}(?![A-Za-z0-9/._-])')),
     ('手机号', re.compile(r'(?<!\d)1[3-9]\d{9}(?!\d)')),
-    ('身份证号', re.compile(r'(?<!\d)\d{17}[\dXx](?!\d)')),
+    ('身份证号', re.compile(r'(?<!\d)[1-8]\d{5}(19|20)\d{2}(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)')),
     ('邮箱', re.compile(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}')),
 ]
 _WORK_STATE = re.compile(r'(?i)(\b(MR|PR)\s*[#!]?\s*\d+|(?<![A-Za-z])[#!]\d{1,6}\b|\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b|'

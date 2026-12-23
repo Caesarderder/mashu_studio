@@ -23387,6 +23387,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('-y', '--yes', action='store_true', help='import：跳过确认直接写入')
     s.add_argument('--confirm', action='store_true', help='同 --yes')
     item_cli.add_parsers(add)
+    item_cli.add_import_parser(add)
     if include_selfiter:
         selfiter_call('add_parser', sub)          # 每日自迭代（hooks 和状态栏调用频繁，不加载）
         si = sub.choices.get('self-iterate')
@@ -23526,7 +23527,8 @@ def main(argv=None):
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,
         'release': cmd_release, 'restart-server': cmd_restart_server, 'state-probe': cmd_state_probe, 'invariants': cmd_invariants, 'gemini-models': cmd_gemini_models, 'platforms': cmd_platforms,
         'opencode-models': cmd_opencode_models, 'init': cmd_init, 'account': cmd_account, 'preset': cmd_preset, 'config': cmd_config,
-        'self-iterate': cmd_self_iterate, 'task': item_cli.run, 'hub': item_cli.run_hub}[cmd]
+        'self-iterate': cmd_self_iterate, 'task': item_cli.run, 'hub': item_cli.run_hub,
+        'import': item_cli.run_import}[cmd]
     try:
         if cmd == 'self-iterate' and as_json:
             import contextlib, io

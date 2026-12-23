@@ -13,6 +13,7 @@
       "items": { "type": "object", "properties": { "text": { "type": "string" }, "done": { "type": "boolean" } }, "required": ["text"] }
     },
     "flow": { "type": "string", "title": "流程图" },
+    "detail": { "type": "string", "title": "其它记录" },
     "numbers": {
       "type": "object", "title": "数值表",
       "properties": {
@@ -27,7 +28,8 @@
     { "kind": "link", "title": "试玩", "field": "playtest" },
     { "kind": "checklist", "title": "试玩检查点", "field": "checks" },
     { "kind": "table", "title": "数值", "field": "numbers" },
-    { "kind": "diagram", "title": "流程", "field": "flow" }
+    { "kind": "diagram", "title": "流程", "field": "flow" },
+    { "kind": "text", "title": "其它记录", "field": "detail" }
   ],
   "progress": "checks",
   "methods": {

@@ -107,8 +107,8 @@ def workspace(conn, ref):
 
 def add_workspace(conn, ws_id, title, *, group=''):
     """新建一个没有代码目录的工作区（有代码的用 mashu add-project 登记项目）。"""
-    if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,30}', ws_id or ''):
-        store.fail('invalid', '工作区 id 用小写字母、数字、-、_')
+    if not re.fullmatch(r'[a-z0-9\u4e00-\u9fff][a-z0-9\u4e00-\u9fff_-]{0,30}', ws_id or ''):
+        store.fail('invalid', '工作区 id 用小写字母、数字、汉字、-、_')
     title = store.clean_line(title, 40, '工作区名')
     if not title:
         store.fail('invalid', '工作区要有名字')

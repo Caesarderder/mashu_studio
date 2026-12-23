@@ -13,12 +13,14 @@
       "type": "array", "title": "验收条件",
       "items": { "type": "object", "properties": { "text": { "type": "string" }, "done": { "type": "boolean" } }, "required": ["text"] }
     },
-    "diagram": { "type": "string", "title": "方案图" }
+    "diagram": { "type": "string", "title": "方案图" },
+    "detail": { "type": "string", "title": "其它记录" }
   },
   "blocks": [
     { "kind": "facts", "title": "要点", "fields": ["stage", "solution", "focus"] },
     { "kind": "checklist", "title": "验收条件", "field": "criteria" },
     { "kind": "diagram", "title": "方案图", "field": "diagram" },
+    { "kind": "text", "title": "其它记录", "field": "detail" },
     { "kind": "link", "title": "工单", "field": "source" }
   ],
   "progress": "criteria",
