@@ -17,9 +17,10 @@ related:
   - reference.index-docs
 ---
 
-# 事项网页接口 v1
+# Mashu 工作台 Task 接口 v1
 
-两条线共用。数据层在 `mashu/items/api.py`，路由在 `mashu/server.py`。
+两条线共用。数据层在 `mashu/items/api.py`，路由在 `mashu/server.py`。产品名「Mashu 工作台」，对话的总对接人叫「麻薯」。
+界面和命令统一叫 **Task**；接口路径沿用 `/api/items`（和最初约定一致）。结构是三层：麻薯 → 工作区 bot → worker。
 
 ## 鉴权
 
@@ -53,7 +54,11 @@ ItemCard = {
   progress?: { done: number, total: number },
   cover?: string,             // /api/items/<id>/assets/<n>
   updated_at: string,         // ISO 8601
-  unseen: boolean             // 上次打开详情之后有值得看的新变化
+  unseen: boolean,            // 上次打开详情之后有值得看的新变化
+  workspace: { id: string, title: string },        // 负责 bot 所在工作区；没有时两个都是 ""
+  workers: { running: number, total: number },     // 这个 Task 的 worker 摘要
+  listed: boolean,            // 在不在机主的 Task 列表里（不在 = 只在「全部记录」）
+  held: boolean               // 机主设了「先放着」
 }
 ```
 
@@ -65,15 +70,19 @@ ItemCard = {
 { manager: { id: "mashu", name: "麻薯", state: "offline" | "queued" | "idle" | "busy" },
   needs_you: { items: ItemCard[], more: number },   // 最多 5；出问题的在前，同级里等得最久的在前
   focus:     { items: ItemCard[], more: number },   // 最多 7；机主定的名单里没结束的
+  tasks: ItemCard[],          // 机主列表里全部没结束的 Task：等机主处理的最前，其余按机主手排顺序，放着的最后
   groups:    { id, title, parent?, counts: { [status]: number } }[],   // 只数没结束的；子类的数也计入父类
   running: number }                                  // 正在干活的 worker 数
 ```
 
 麻薯的对话沿用现有接口：频道 `assistant`，`POST /api/send`、`GET /api/messages?ch=assistant`。
 
-### `GET /api/items?group=&status=&type=&bot=&q=&cursor=`
+### `GET /api/items?group=&status=&type=&bot=&q=&listed=&cursor=`
 
-`{ items: ItemCard[], next_cursor: string | null }`。默认不含 `done / canceled`；`status` 可逗号分隔；`group` 含其子类。每页 30。
+`{ items: ItemCard[], next_cursor: string | null }`，即「全部记录」。默认不含 `done / canceled`；`status` 可逗号分隔；
+`group` 含其子类；`listed=1|0` 只看在 / 不在机主列表的。每页 30。
+
+系统、导入和审批卡生成的记录默认 `listed: false`；它们在等机主时照样出现在 `needs_you`。
 
 ### `GET /api/items/<id>`
 
@@ -82,7 +91,10 @@ ItemCard = {
 ```ts
 { version: number, done_means: string, fields: object,
   blocks: Block[], assets: { id, name, mime, size, url }[],
-  workers: { id, kind: "worker" | "crew", bot, state, model, channel, started_at, ended_at?, reason? }[],
+  workers: WorkerRow[],       // 注意：详情里 workers 是明细数组；摘要在 workers_summary
+  workers_summary: { running, total },
+  steps: { id, title, who, state: "todo" | "doing" | "done" }[],     // who 例：worker:7
+  helpers: { id, name }[],    // 协作的 bot
   events: Event[],            // 最近 5 条，新的在前
   events_cursor: string | null }
 
@@ -94,6 +106,30 @@ Block = { kind, title } & (
   | { kind: "link", links: {label, url}[] } | { kind: "table", columns: string[], rows: string[][] }
   | { kind: "diagram", mermaid: string })
 ```
+
+### `GET /api/workers`
+
+谁在做、属于哪个 Task、状态、一句进展。
+
+```ts
+{ workers: WorkerRow[] }
+WorkerRow = { id: string,             // "w7" = bot 派的 worker，"c12" = 旧功能流程的执行者
+  kind: "worker" | "crew", bot: { id, name } | null, workspace: { id, title },
+  item: { id, num, title } | null, state: "queued" | "running" | "asked" | "waiting" | "reported" | "idle",
+  note: string, model: string, channel: string, started_at, ended_at? }
+```
+
+### `GET /api/tree`
+
+`{ manager, workspaces: [{ id, title, group, has_code, bots: [{ id, name, purpose, state, channel, counts, workers: WorkerRow[] }] }] }`
+
+和任何一个 bot 聊天：用它的 `channel`，走现有的 `POST /api/send` 和 `GET /api/messages?ch=<channel>`。
+worker 的会话同样有频道 `worker:<n>`。
+
+### `GET /api/proposals`
+
+`{ proposals: [{ id, title, why, type, group, status: "pending" | "asked", bot: {id, name}, at }] }`
+麻薯送到机主面前的那条，同时以一个问题出现在 `needs_you`（回答「加入 / 不要」）。
 
 `blocks` 由事项类型决定；附件是 agent 写进来的内容，链接和图表按不可信内容渲染。
 
@@ -112,12 +148,24 @@ Block = { kind, title } & (
 | `focus` / `unfocus` | | 加入 / 移出今日关注 |
 | `set_status` | `status`；`waiting` 时要 `waiting_for` 和 `wake`；`canceled` 可带 `comment` | |
 | `call` | `method`、`input` | 调用类型自定义方法 |
+| `hold` / `resume` | | 先放着（停掉在做的 worker）/ 重新拿起来 |
+| `keep` / `unlist` | | 从全部记录挑进机主列表 / 移出 |
 
 成功返回写完后的详情（同 `GET /api/items/<id>`）。
 
 错误体 `{ ok: false, code, error }`：409 `version_conflict`（附当前 `version`）/ `idempotency_conflict` / `already_closed`；404 `not_found`；403 `permission_denied`；其余 400。
 
-## 相对最初约定的细化（新增，不改原字段）
+## 其它写接口
+
+| 接口 | 请求体 | 说明 |
+| --- | --- | --- |
+| `POST /api/items` | `{title, key, type?, group?, bot?, done_means?, note?}` | 机主新加一个 Task（不指定 bot 就由麻薯分派），返回详情 |
+| `POST /api/items/order` | `{ids: string[], key}` | 手动排序：给到的这些按此顺序排 |
+| `POST /api/proposals/<id>` | `{action: "accept" \| "reject"}` | 同意或不要一条提议 |
+
+鉴权与动作接口相同。
+
+## 相对最初约定的细化
 
 - `GET /api/items` 多了 `bot=` 筛选；新增 `GET /api/items/<id>/events?cursor=` 翻更早的时间线。
 - 详情多了 `pending_asks`（还排着几个问题）、`focused`、`methods: {name,label,handler}[]`，`waiting` 时有 `waiting_for`、`wake`。

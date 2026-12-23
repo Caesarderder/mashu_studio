@@ -9,7 +9,7 @@ reconcile 幂等，调度器每拍和接口读之前都跑。
 import json
 import traceback
 
-from . import db as dbm
+from . import bots, db as dbm
 from . import host, store
 
 QUESTIONS_KEY = 'questions'
@@ -33,10 +33,11 @@ def _report_item(conn, r):
         title = data.get('title') or seq
     else:
         title = f'{f["title"]} 的决定' if f else '麻薯要你拍板的事'
+    bot = bots.of_legacy(conn, film, r.get('bot')) if film else None
     return store.create(conn, title=store.clip(title, store.TITLE_MAX), actor='system', headline=store.clip(r['summary'] or r['text']),
                         group=store.group_of_project(film), project=film, status='working', source='report',
-                        source_key=str(r['id']), film_id=film or None, seq_key=seq or None,
-                        merge_key=None if seq else f'cards:{film}')
+                        bot_id=bot['id'] if bot else '', source_key=str(r['id']), film_id=film or None, seq_key=seq or None,
+                        merge_key=None if seq else f'cards:{film}', listed=False)
 
 
 def _question_of(r, meta):

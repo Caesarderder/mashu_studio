@@ -312,7 +312,7 @@ class HttpTest(ItemsCase):
         store.deliver(self.conn, it['id'], '做好了', actor='mashu', files=[shot, page])
         code, home = self.get('/api/home')
         self.assertEqual(code, 200)
-        self.assertEqual(set(home), {'manager', 'needs_you', 'focus', 'groups', 'running'})
+        self.assertEqual(set(home), {'manager', 'needs_you', 'focus', 'tasks', 'groups', 'running'})
         card = home['needs_you']['items'][0]
         self.assertLessEqual({'id', 'num', 'title', 'type', 'type_label', 'group', 'status', 'headline', 'bot', 'updated_at',
                               'unseen', 'ask', 'cover'}, set(card))

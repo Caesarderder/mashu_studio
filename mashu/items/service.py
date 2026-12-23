@@ -1,16 +1,17 @@
-"""机主对事项做动作，以及动作带来的副作用：批审批卡、把回复交给提问的 bot / worker。
+"""机主的动作，以及动作带来的副作用：批审批卡、把回复交给提问的 bot / worker、让人接着推进。
 
-网页（POST /api/items/<id>/action）和命令行（机主在终端里）走同一套。
+网页（POST /api/items…）和命令行（机主在终端里）走同一套。
 """
-from . import api, bots, bus, db as dbm, host, runtime, store, sync
+from . import api, bots, bus, db as dbm, host, proposals, runtime, store, sync, types
 
-ACTIONS = ('answer', 'accept', 'return', 'comment', 'focus', 'unfocus', 'set_status', 'call')
+ACTIONS = ('answer', 'accept', 'return', 'comment', 'focus', 'unfocus', 'set_status', 'call', 'hold', 'resume', 'keep', 'unlist')
 
 
 def responsible(conn, item):
-    """现在该把话递给谁：在跑的 worker > 负责的 bot > 麻薯。"""
-    if runtime.active_dispatch(conn, item['id']):
-        return f'worker:{item["num"]}'
+    """现在该把话递给谁：在等回复的 worker > 负责的 bot > 麻薯。"""
+    asked = runtime.of_item(conn, item['id'], ('asked',))
+    if asked:
+        return f'worker:{asked[-1]["n"]}'
     b = bots.get(conn, item['bot_id']) if item['bot_id'] else None
     return b['id'] if b else store.MANAGER
 
@@ -20,10 +21,13 @@ def _route(conn, item, address, mtype, text, key):
         return
     try:
         bus.send(conn, store.OWNER, address, mtype, text, item=item, key=key)
-    except store.ItemError as exc:           # 提问的 bot 已经被删：交给麻薯，不丢
+    except store.ItemError as exc:           # 提问的 bot 已经归档：交给麻薯，不丢
         if exc.code != 'not_found':
             raise
-        bus.send(conn, store.OWNER, store.MANAGER, mtype, text, item=item, key=key)
+        address = store.MANAGER
+        bus.send(conn, store.OWNER, address, mtype, text, item=item, key=key)
+    if address != store.MANAGER and mtype == 'reply':      # 麻薯记一笔就够，不叫醒
+        bus.send(conn, store.OWNER, store.MANAGER, 'status', text, item=item, key=key and f'{key}:copy')
 
 
 def _answer_report(conn, ask, text, answers, trusted):
@@ -48,20 +52,22 @@ def answer(conn, item, text, *, ask_id=None, version=None, key=None, trusted=Fal
     meta = ask['meta']
     if ask['report_id'] and meta.get('questions'):
         return _answer_multi(conn, item, ask, text, version=version, key=key, trusted=trusted)
+    if meta.get('effect') == 'proposal' and text not in proposals.OPTIONS:
+        store.fail('invalid', f'提议只能回答 {" 或 ".join(proposals.OPTIONS)}')
     if ask['report_id']:
         _answer_report(conn, ask, text, None, trusted)
     out = store.close_ask(conn, ask['id'], answer=text, actor=store.OWNER, key=key)
     if ask['report_id']:
-        out = sync.settle_auto(conn, out['id'])
-    elif meta.get('effect'):
-        out = runtime.apply_effect(conn, out, ask, text)
-    else:
-        _route(conn, out, ask['reply_to'], 'reply', f'机主对「{ask["question"]}」的回答：{text}', f'answer:{ask["id"]}')
+        return sync.settle_auto(conn, out['id'])
+    if meta.get('effect'):
+        return runtime.apply_effect(conn, out, ask, text)
+    _route(conn, out, ask['reply_to'], 'reply', f'机主对「{ask["question"]}」的回答：{text}', f'answer:{ask["id"]}')
     return out
 
 
 def _answer_multi(conn, item, ask, text, *, version, key, trusted):
     """多问题卡一题一题给机主；最后一题答完才批那张卡。"""
+    import json
     meta = ask['meta']
     qs, index = meta['questions'], meta.get('index', 0)
     answers = dict(meta.get('answers') or {}, **{str(index + 1): text})
@@ -73,7 +79,6 @@ def _answer_multi(conn, item, ask, text, *, version, key, trusted):
     options = [o['label'] for o in q.get('options') or []]
 
     def apply(cur):
-        import json
         conn.execute('UPDATE item_asks SET question=?, options=?, recommended=?, meta=? WHERE id=?',
                      (store.clip(q['question'], store.QUESTION_MAX), json.dumps(options, ensure_ascii=False),
                       q.get('recommend') or (options[0] if options else ''),
@@ -88,7 +93,7 @@ def accept(conn, item, *, comment='', version=None, key=None):
     ask = next((a for a in store.open_asks(conn, item['id']) if a['kind'] == 'accept'), None)
     out = store.accept(conn, item['id'], comment=comment, version=version, key=key)
     runtime.item_closed(conn, out)
-    if ask and out['bot_id'] and out['bot_id'] != store.MANAGER:
+    if ask and bots.get(conn, out['bot_id']) and out['bot_id'] != store.MANAGER:
         bus.send(conn, store.OWNER, out['bot_id'], 'status', '机主验收通过' + (f'：{comment}' if comment else ''), item=out,
                  key=f'accept:{ask["id"]}')
     return out
@@ -97,20 +102,20 @@ def accept(conn, item, *, comment='', version=None, key=None):
 def send_back(conn, item, comment, *, version=None, key=None):
     ask = next((a for a in store.open_asks(conn, item['id']) if a['kind'] == 'accept'), None)
     out = store.send_back(conn, item['id'], comment, version=version, key=key)
-    reply_to = (ask or {}).get('reply_to') or responsible(conn, out)
-    _route(conn, out, reply_to, 'handoff', f'机主退回了这次交付：{comment}\n改完再 mashu item deliver {out["num"]}。',
+    bot = bots.get(conn, out['bot_id']) if out['bot_id'] else None
+    reply_to = (ask or {}).get('reply_to') or runtime.reply_to_for_delivery(conn, out) or (bot['id'] if bot else store.MANAGER)
+    _route(conn, out, reply_to, 'handoff', f'机主退回了这次交付：{comment}\n改完再 mashu task deliver {out["num"]}。',
            f'return:{(ask or {}).get("id")}')
     return out
 
 
 def comment(conn, item, text, *, version=None, key=None):
-    def apply(cur):
-        return {}, dict(text=str(text).strip()[:4000])
-
     if not str(text or '').strip():
         store.fail('invalid', '留言不能为空')
-    out = store.mutate(conn, item['id'], store.OWNER, 'comment', apply, version=version, key=key, request=dict(text=text))
-    _route(conn, out, responsible(conn, out), 'reply', f'机主在事项上留言：{text}', f'comment:{key}' if key else None)
+    out = store.mutate(conn, item['id'], store.OWNER, 'comment', lambda cur: ({}, dict(text=str(text).strip()[:4000])),
+                       version=version, key=key, request=dict(text=text))
+    if not out['held'] and out['status'] not in store.CLOSED:
+        _route(conn, out, responsible(conn, out), 'handoff', f'机主在 Task 上留言：{text}', f'comment:{key}' if key else None)
     return out
 
 
@@ -126,6 +131,58 @@ def set_status(conn, item, status, *, waiting_for='', wake=None, comment='', ver
     return store.update(conn, item['id'], actor=store.OWNER, status=status, version=version, key=key)
 
 
+def hold(conn, item, on, *, actor=store.OWNER, version=None, key=None):
+    out = store.set_held(conn, item['id'], on, actor=actor, version=version, key=key)
+    if on:
+        runtime.on_hold(conn, out)
+    elif item['held']:
+        runtime.on_resume(conn, out)
+    return out
+
+
+def keep(conn, item, on, *, actor=store.OWNER, version=None, key=None):
+    """从「全部记录」挑进机主列表，或移出。"""
+    out = store.set_listed(conn, item['id'], on, actor=actor, version=version, key=key)
+    if on and not item['listed']:
+        runtime.announce(conn, out, actor)
+    return out
+
+
+def add_task(conn, body):
+    """网页上机主新加一个 Task：{title, key, type?, group?, bot?, done_means?, note?}。"""
+    if not isinstance(body, dict) or not str(body.get('key') or ''):
+        store.fail('invalid', '要带 key（防重复提交）')
+    bot = bots.require(conn, body['bot']) if body.get('bot') else None
+    note = str(body.get('note') or '').strip()
+    type_id = str(body.get('type') or types.DEFAULT_TYPE)
+    item = store.create(conn, title=body.get('title'), actor=store.OWNER, type_id=type_id,
+                        group=str(body.get('group') or ''), bot_id=bot['id'] if bot and not bot['is_manager'] else '',
+                        done_means=str(body.get('done_means') or ''), key=f'api:add:{body["key"]}')
+    runtime.announce(conn, item, store.OWNER, note)
+    return api.detail(conn, item['id'])
+
+
+def reorder(conn, body):
+    if not isinstance(body, dict) or not isinstance(body.get('ids'), list) or not str(body.get('key') or ''):
+        store.fail('invalid', '要带 ids（按想要的顺序）和 key')
+    store.reorder(conn, body['ids'], actor=store.OWNER, key=f'api:order:{body["key"]}')
+    return dict(ok=True)
+
+
+def decide_proposal(conn, pid, body):
+    name = (body or {}).get('action')
+    if name not in ('accept', 'reject'):
+        store.fail('invalid', 'action 只能是 accept / reject')
+    p = proposals.get(conn, pid)
+    if p['status'] in ('accepted', 'rejected') and (p['status'] == 'accepted') == (name == 'accept'):
+        item = store.find(conn, p['item_id']) if p['item_id'] else None      # 重复提交
+    else:
+        ask = store.ask_row(conn, p['ask_id']) if p['ask_id'] else None
+        answered = store.find(conn, ask['item_id']) if ask else None
+        item = proposals.decide(conn, p['id'], name == 'accept', answered_item=answered)
+    return dict(ok=True, item=api.Cards(conn).card(item) if name == 'accept' and item else None)
+
+
 def action(conn, ref, body, *, trusted=False):
     """网页动作：{action, version, key, ...}。版本不符抛 version_conflict；同 key 重复提交只生效一次。"""
     if not isinstance(body, dict):
@@ -134,7 +191,7 @@ def action(conn, ref, body, *, trusted=False):
     if name not in ACTIONS:
         store.fail('invalid', f'action 只能是 {" / ".join(ACTIONS)}')
     if not isinstance(version, int) or isinstance(version, bool):
-        store.fail('invalid', '要带 version（你看到的事项版本）')
+        store.fail('invalid', '要带 version（你看到的版本）')
     if not key:
         store.fail('invalid', '要带 key（防重复提交）')
     item = store.get(conn, ref)
@@ -143,11 +200,10 @@ def action(conn, ref, body, *, trusted=False):
     if store.receipt(conn, api_key, request):            # 重复提交：直接回当前状态，不再做一遍
         return api.detail(conn, item['id'])
     if version != item['version']:
-        store.fail('version_conflict', f'事项 #{item["num"]} 已经变了，刷新后重试', version=item['version'])
+        store.fail('version_conflict', f'#{item["num"]} 已经变了，刷新后重试', version=item['version'])
     inner = f'act:{key}'
     if name == 'answer':
-        answer(conn, item, body.get('choice') or body.get('text'), ask_id=body.get('ask_id'), version=None, key=inner,
-               trusted=trusted)
+        answer(conn, item, body.get('choice') or body.get('text'), ask_id=body.get('ask_id'), key=inner, trusted=trusted)
     elif name == 'accept':
         accept(conn, item, comment=str(body.get('comment') or ''), version=version, key=inner)
     elif name == 'return':
@@ -156,6 +212,10 @@ def action(conn, ref, body, *, trusted=False):
         comment(conn, item, body.get('text') or body.get('comment'), version=version, key=inner)
     elif name in ('focus', 'unfocus'):
         store.focus(conn, item['id'], name == 'focus', actor=store.OWNER, version=version, key=inner)
+    elif name in ('hold', 'resume'):
+        hold(conn, item, name == 'hold', version=version, key=inner)
+    elif name in ('keep', 'unlist'):
+        keep(conn, item, name == 'keep', version=version, key=inner)
     elif name == 'set_status':
         set_status(conn, item, body.get('status'), waiting_for=body.get('waiting_for') or '', wake=body.get('wake'),
                    comment=str(body.get('comment') or ''), version=version, key=inner)

@@ -12,9 +12,19 @@ CREATE TABLE IF NOT EXISTS items(
   done_means TEXT NOT NULL DEFAULT '', waiting_for TEXT, wake TEXT, resume_status TEXT,
   focused_at REAL, version INTEGER NOT NULL DEFAULT 1, notable INTEGER NOT NULL DEFAULT 0,
   seen INTEGER NOT NULL DEFAULT 0, merge_key TEXT, source TEXT, source_key TEXT,
-  film_id TEXT, seq_key TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, closed_at REAL);
+  film_id TEXT, seq_key TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL, closed_at REAL,
+  listed INTEGER NOT NULL DEFAULT 0, rank REAL NOT NULL DEFAULT 0, held INTEGER NOT NULL DEFAULT 0,
+  helpers TEXT NOT NULL DEFAULT '[]');
 CREATE UNIQUE INDEX IF NOT EXISTS items_source ON items(source, source_key) WHERE source_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS items_status ON items(status, updated_at);
+CREATE TABLE IF NOT EXISTS item_steps(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, title TEXT NOT NULL, who TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT 'todo', updated_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS item_steps_item ON item_steps(item_id, id);
+CREATE TABLE IF NOT EXISTS item_proposals(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, why TEXT NOT NULL DEFAULT '', type TEXT NOT NULL DEFAULT 'task',
+  grp TEXT NOT NULL DEFAULT '', bot_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', ask_id INTEGER,
+  item_id TEXT, created_at REAL NOT NULL, decided_at REAL);
 CREATE TABLE IF NOT EXISTS item_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, ts REAL NOT NULL, actor TEXT NOT NULL,
   kind TEXT NOT NULL, version INTEGER NOT NULL, data TEXT NOT NULL DEFAULT '{}');
@@ -35,33 +45,43 @@ CREATE TABLE IF NOT EXISTS item_assets(
   sha TEXT NOT NULL DEFAULT '', added_by TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS item_assets_item ON item_assets(item_id);
 CREATE TABLE IF NOT EXISTS item_receipts(key TEXT PRIMARY KEY, signature TEXT NOT NULL, response TEXT NOT NULL, ts REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS hub_workspaces(
+  id TEXT PRIMARY KEY, title TEXT NOT NULL, grp TEXT NOT NULL DEFAULT '', film_id TEXT, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS hub_bots(
-  id TEXT PRIMARY KEY, name TEXT NOT NULL, purpose TEXT NOT NULL DEFAULT '', cli TEXT NOT NULL DEFAULT '',
-  model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '', is_manager INTEGER NOT NULL DEFAULT 0,
-  legacy_film TEXT, legacy_bot TEXT, source TEXT NOT NULL DEFAULT 'user', created_at TEXT NOT NULL,
-  archived INTEGER NOT NULL DEFAULT 0);
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, workspace TEXT NOT NULL DEFAULT '', purpose TEXT NOT NULL DEFAULT '',
+  cli TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '',
+  is_manager INTEGER NOT NULL DEFAULT 0, legacy_film TEXT, legacy_bot TEXT, source TEXT NOT NULL DEFAULT 'user',
+  created_at TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0);
 CREATE UNIQUE INDEX IF NOT EXISTS hub_bots_legacy ON hub_bots(legacy_film, legacy_bot) WHERE legacy_film IS NOT NULL;
-CREATE TABLE IF NOT EXISTS hub_bot_projects(bot_id TEXT NOT NULL, film_id TEXT NOT NULL, PRIMARY KEY(bot_id, film_id));
 CREATE TABLE IF NOT EXISTS hub_mail(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, sender TEXT NOT NULL, recipient TEXT NOT NULL,
   type TEXT NOT NULL, item_id TEXT, text TEXT NOT NULL, message_id INTEGER, key TEXT UNIQUE);
-CREATE TABLE IF NOT EXISTS hub_dispatches(
-  id TEXT PRIMARY KEY, item_id TEXT NOT NULL, bot_id TEXT NOT NULL, camera_id INTEGER, brief TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS item_workers(
+  n INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, bot_id TEXT NOT NULL, camera_id INTEGER, brief TEXT NOT NULL,
   cwd TEXT NOT NULL, cli TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', effort TEXT NOT NULL DEFAULT '',
-  state TEXT NOT NULL, reason TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL, ended_at REAL, stopped_seen REAL);
-CREATE INDEX IF NOT EXISTS hub_dispatches_item ON hub_dispatches(item_id, created_at);
+  state TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', report TEXT NOT NULL DEFAULT '',
+  reported_at REAL, launch_fails INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, ended_at REAL);
+CREATE INDEX IF NOT EXISTS item_workers_item ON item_workers(item_id, n);
+CREATE INDEX IF NOT EXISTS item_workers_state ON item_workers(state);
 CREATE TABLE IF NOT EXISTS maintain_runs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, day TEXT NOT NULL, bot_id TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL, status TEXT NOT NULL, tokens INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '{}',
   before TEXT, after TEXT, undone_at REAL);
 """
 
-TABLES = ('items', 'item_events', 'item_asks', 'item_assets', 'item_receipts', 'hub_bots', 'hub_bot_projects',
-          'hub_mail', 'hub_dispatches', 'maintain_runs')
+TABLES = ('items', 'item_steps', 'item_proposals', 'item_events', 'item_asks', 'item_assets', 'item_receipts',
+          'hub_workspaces', 'hub_bots', 'hub_mail', 'item_workers', 'maintain_runs')
+# 开发期间建过旧结构的数据目录补列（新表由上面的 CREATE 负责）
+ADDED = (('items', 'listed INTEGER NOT NULL DEFAULT 0'), ('items', 'rank REAL NOT NULL DEFAULT 0'),
+         ('items', 'held INTEGER NOT NULL DEFAULT 0'), ('items', "helpers TEXT NOT NULL DEFAULT '[]'"),
+         ('hub_bots', "workspace TEXT NOT NULL DEFAULT ''"))
 
 
 def init(conn):
     conn.executescript(SCHEMA)
+    for table, col in ADDED:
+        if col.split()[0] not in {r[1] for r in conn.execute(f'PRAGMA table_info({table})')}:
+            conn.execute(f'ALTER TABLE {table} ADD COLUMN {col}')
 
 
 @contextlib.contextmanager

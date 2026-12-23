@@ -48,6 +48,7 @@ def _row(r):
     if not r:
         return None
     r['fields'] = json.loads(r['fields'] or '{}')
+    r['helpers'] = json.loads(r.get('helpers') or '[]')
     r['wake'] = json.loads(r['wake']) if r['wake'] else None
     return r
 
@@ -135,7 +136,7 @@ def assets(conn, item_id):
 
 
 def dispatch_count(conn, item_id):
-    return dbm.one(conn, 'SELECT COUNT(*) n FROM hub_dispatches WHERE item_id=?', item_id)['n']
+    return dbm.one(conn, 'SELECT COUNT(*) n FROM item_workers WHERE item_id=?', item_id)['n']
 
 
 def accepted(conn, item_id):
@@ -234,7 +235,14 @@ def mutate(conn, ref, actor, kind, apply, *, version=None, key=None, request=Non
 
 
 def create(conn, *, title, actor, type_id=types.DEFAULT_TYPE, headline='', group='', bot_id='', project='', fields=None,
-           done_means='', status='planned', key=None, source=None, source_key=None, film_id=None, seq_key=None, merge_key=None):
+           done_means='', status='planned', key=None, source=None, source_key=None, film_id=None, seq_key=None, merge_key=None,
+           listed=None):
+    """listed：进不进机主的 Task 列表。不写 = 机主 / 麻薯建的进，系统和导入建的只进「全部记录」。
+    bot 和 worker 不能往列表里加，只能提议（propose）。"""
+    if actor not in (OWNER, MANAGER, 'system') and (listed or listed is None) and source is None:
+        fail('rule', 'Task 列表由机主定：bot 和 worker 只能提议（mashu task propose "标题" --why "…"）')
+    if listed is None:
+        listed = actor in (OWNER, MANAGER) and source in (None, 'demo')
     definition = types.get(type_id)
     title = clean_line(title, TITLE_MAX, '标题')
     if not title:
@@ -261,10 +269,11 @@ def create(conn, *, title, actor, type_id=types.DEFAULT_TYPE, headline='', group
         item_id = 'it_' + uuid.uuid4().hex[:12]
         num = dbm.one(conn, 'SELECT IFNULL(MAX(num),0)+1 n FROM items')['n']
         conn.execute('INSERT INTO items(id, num, type, title, headline, status, grp, bot_id, project, fields, done_means, '
-                     'merge_key, source, source_key, film_id, seq_key, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+                     'merge_key, source, source_key, film_id, seq_key, created_at, updated_at, listed, rank) '
+                     'VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
                      (item_id, num, type_id, title, headline, status, group, bot_id, project,
                       json.dumps(fields, ensure_ascii=False), done_means or definition.get('done_means', ''),
-                      merge_key, source, source_key, film_id, seq_key, now, now))
+                      merge_key, source, source_key, film_id, seq_key, now, now, int(bool(listed)), _next_rank(conn)))
         eid = add_event(conn, item_id, actor, 'create', 1, dict(title=title, type=type_id, status=status))
         if actor != OWNER:
             conn.execute('UPDATE items SET notable=? WHERE id=?', (eid, item_id))
@@ -272,10 +281,14 @@ def create(conn, *, title, actor, type_id=types.DEFAULT_TYPE, headline='', group
         return get(conn, item_id)
 
 
+def _next_rank(conn):
+    return dbm.one(conn, 'SELECT IFNULL(MAX(rank),0)+1 n FROM items')['n']
+
+
 def update(conn, ref, *, actor, title=None, headline=None, group=None, bot_id=None, project=None, fields=None,
-           done_means=None, status=None, progress_note=None, version=None, key=None):
+           done_means=None, status=None, progress_note=None, helpers=None, version=None, key=None):
     request = dict(title=title, headline=headline, group=group, bot=bot_id, project=project, fields=fields,
-                   done_means=done_means, status=status, note=progress_note)
+                   done_means=done_means, status=status, note=progress_note, helpers=helpers)
     if headline is not None:
         headline = clean_line(headline, HEADLINE_MAX, '一句话现状')
     if title is not None:
@@ -298,6 +311,11 @@ def update(conn, ref, *, actor, title=None, headline=None, group=None, bot_id=No
             if v is not None:
                 changes[col] = v
                 data[col] = v
+        if headline is not None and actor != OWNER and actor in item['helpers'] and actor != item['bot_id']:
+            fail('rule', '一句现状由负责的 bot 更新；协作的 bot 改步骤清单或记 --note')
+        if helpers is not None:
+            changes['helpers'] = json.dumps(sorted(set(helpers)), ensure_ascii=False)
+            data['helpers'] = sorted(set(helpers))
         if fields:
             definition = types.get(item['type'])
             types.check_fields(definition, fields)
@@ -596,6 +614,98 @@ def add_asset(conn, item_id, *, path=None, url=None, name='', actor=''):
         return conn.execute('INSERT INTO item_assets(item_id, name, path, mime, size, sha, added_by, created_at) VALUES(?,?,?,?,?,?,?,?)',
                             (item_id, name or src.name, str(dest), mimetypes.guess_type(src.name)[0] or 'application/octet-stream',
                              size, digest, actor, dbm.now())).lastrowid
+
+
+# ---------- Task 列表（机主定） ----------
+
+def set_listed(conn, ref, on, *, actor, version=None, key=None):
+    if actor not in (OWNER, MANAGER):
+        fail('rule', 'Task 列表由机主定（麻薯按机主的话代办）')
+
+    def apply(item):
+        changes = dict(listed=int(on))
+        if on and not item['listed']:
+            changes['rank'] = _next_rank(conn)
+        return changes, {}
+
+    return mutate(conn, ref, actor, 'list' if on else 'unlist', apply, version=version, key=key, request=dict(on=on))
+
+
+def set_held(conn, ref, on, *, actor, version=None, key=None):
+    """先放着：不推进、不派 worker、不花 token。"""
+    if actor not in (OWNER, MANAGER):
+        fail('rule', '先放着 / 拿起来由机主定')
+
+    def apply(item):
+        if item['status'] in CLOSED:
+            fail('rule', f'事项 #{item["num"]} 已结束')
+        return dict(held=int(on)), {}
+
+    return mutate(conn, ref, actor, 'hold' if on else 'resume', apply, version=version, key=key, request=dict(on=on))
+
+
+def reorder(conn, refs, *, actor, key=None):
+    """机主手动排序：按给的顺序排到一起（没给到的位置不变）。"""
+    if actor not in (OWNER, MANAGER):
+        fail('rule', 'Task 的顺序由机主定')
+    ids = [get(conn, r)['id'] for r in refs]
+    if len(ids) != len(set(ids)):
+        fail('invalid', '排序里有重复的 Task')
+    request = ['reorder', ids]
+    with dbm.tx(conn):
+        if receipt(conn, key, request):
+            return ids
+        if ids:
+            marks = ','.join('?' * len(ids))
+            ranks = sorted(r['rank'] for r in dbm.rows(conn, f'SELECT rank FROM items WHERE id IN ({marks})', *ids))
+            for item_id, rank in zip(ids, ranks):
+                conn.execute('UPDATE items SET rank=? WHERE id=?', (rank, item_id))
+        store_receipt(conn, key, request, dict(ids=ids))
+    return ids
+
+
+# ---------- 步骤清单（拆出来的活是 Task 里的步骤，不另开 Task） ----------
+
+STEP_STATES = ('todo', 'doing', 'done')
+
+
+def steps(conn, item_id):
+    return dbm.rows(conn, 'SELECT * FROM item_steps WHERE item_id=? ORDER BY id', item_id)
+
+
+def add_step(conn, ref, title, *, actor, who='', state='todo', key=None):
+    title = clean_line(title, 120, '步骤')
+    if not title or state not in STEP_STATES:
+        fail('invalid', f'步骤要有内容，状态是 {" / ".join(STEP_STATES)}')
+
+    def apply(item):
+        if item['status'] in CLOSED:
+            fail('rule', f'事项 #{item["num"]} 已结束')
+        if len(steps(conn, item['id'])) >= 50:
+            fail('rule', '一个 Task 最多 50 步')
+        sid = conn.execute('INSERT INTO item_steps(item_id, title, who, state, updated_at) VALUES(?,?,?,?,?)',
+                           (item['id'], title, clean_line(who, 40, '谁在做'), state, dbm.now())).lastrowid
+        return {}, dict(step=sid, text=f'加步骤：{title}')
+
+    return mutate(conn, ref, actor, 'step', apply, key=key, request=dict(title=title, who=who, state=state))
+
+
+def set_step(conn, ref, step_id, *, actor, state=None, who=None, title=None, key=None):
+    if state is not None and state not in STEP_STATES:
+        fail('invalid', f'步骤状态是 {" / ".join(STEP_STATES)}')
+
+    def apply(item):
+        row = dbm.one(conn, 'SELECT * FROM item_steps WHERE id=? AND item_id=?', int(step_id), item['id'])
+        if not row:
+            fail('not_found', f'事项 #{item["num"]} 没有步骤 {step_id}')
+        changes = {k: v for k, v in (('state', state), ('who', who), ('title', title)) if v is not None}
+        if not changes:
+            fail('invalid', '没有要改的内容')
+        changes['updated_at'] = dbm.now()
+        conn.execute(f'UPDATE item_steps SET {", ".join(k + "=?" for k in changes)} WHERE id=?', (*changes.values(), row['id']))
+        return {}, dict(step=row['id'], text=f'步骤「{row["title"]}」' + (f' → {state}' if state else ' 更新'))
+
+    return mutate(conn, ref, actor, 'step', apply, key=key, request=dict(step=step_id, state=state, who=who, title=title))
 
 
 # ---------- 归类 ----------

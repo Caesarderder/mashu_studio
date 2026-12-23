@@ -61,10 +61,10 @@ import context_budget as ctxbudget  # noqa: E402   上下文预算：token 估�
 import testlock  # noqa: E402   全机测试锁：持有者 / 排队登记（#53、#60 C）
 import heavy_tasks  # noqa: E402
 import release_progress  # noqa: E402
-import items as hub  # noqa: E402   麻薯后台：事项账本、独立 bot、派工、自动维护（见 mashu/items/）
-from items import cli as item_cli, db as item_db, sync as item_sync  # noqa: E402
+import items as item_pkg  # noqa: E402   Mashu 工作台后台：Task 账本、工作区 bot、worker、自动维护（见 mashu/items/）
+from items import bots as hub_bots, cli as item_cli, db as item_db, runtime as hub, sync as item_sync  # noqa: E402
 
-hub.bind(sys.modules[__name__])
+item_pkg.bind(sys.modules[__name__])
 
 CODE = Path(__file__).resolve().parent.parent
 CONTENT = Path(os.environ.get('MASHU_CONTENT') or (
@@ -122,6 +122,13 @@ DEFAULTS = dict(
     opencode='opencode',          # OpenCode CLI 的可执行文件；OpenCode 会话通过 OPENCODE_CONFIG_DIR 加载麻薯插件，不改 ~/.config/opencode
     platform_versions={},         # 额外认可的 CLI 版本前缀：{"codex": ["0.170"]}；不在已验证范围内的平台不能选（安全拦截没验证过）
     tmux_session='mashu-studio',
+    item_worker_slots=3,          # 同时干活的 worker 上限
+    item_bot_slots=3,             # 同时运行的独立 bot 会话上限
+    item_worker_model='',         # worker 默认模型 / 思考强度（空 = 该 CLI 默认；派工时 --model 优先）
+    item_worker_effort='',
+    item_idle_grace_seconds=90,   # worker 一轮结束后这么久没交代结果，算这次没做成
+    item_handover_minutes=15,     # worker 交了结果而 bot 迟迟不交机主 / 提议没人处理：到点由系统接手
+    item_stall_minutes=120,       # 机主列表里的 Task 这么久没人推进：叫麻薯接着派
     tmux_socket='',
     port=8770,
     notify=True,                  # macOS 系统通知
@@ -185,7 +192,7 @@ LEVELS = ['crew', 'producer', 'assistant', 'executive']
 LONG_RUN_MINUTES, LONG_RUN_TOKENS = 180, 30_000_000     # 简报里标出跑得特别久 / 特别费的执行者
 ASK_MERGE_MINUTES = 30      # 同一会话的上一条请示还没回、且在这么多分钟内发的，就不再发新卡，让它合并
 ASK_MAX_CHARS = 400          # 自迭代 #81：多问题塞进一条请示，用户只答一半
-LEVEL_LABEL = {'crew': '执行者', 'producer': '子脑', 'assistant': '主脑', 'executive': '用户', 'system': '调度器', 'digest': '简报',
+LEVEL_LABEL = {'crew': '执行者', 'producer': '子脑', 'assistant': '主脑', 'executive': '用户', 'system': '调度器', 'digest': '简报', 'bot': 'bot', 'worker': 'worker',
                'external': '外部'}
 ASSISTANT_SUB = '麻薯'           # 每个项目的子脑也是麻薯（同一个人格、同一份记忆），只是专注于一个项目
 GATES = {'prod': '生产操作 / 受保护分支', 'irreversible': '不可逆操作', 'preview': '进入测试环境',
@@ -555,7 +562,7 @@ def audit(conn, actor, action, film=None, seq=None, detail='', *, commit=True):
 # 投递目标：'web'（只显示）| 'assistant' | 'producer:<film>' | 'crew:<film>/<seq>'
 
 def split_channel(channel):
-    if channel == 'assistant':
+    if channel == 'assistant' or channel.startswith(('bot:', 'worker:')):
         return None, None
     film, _, seq = channel.partition('/')
     return film.partition('@')[0], (seq or None)
@@ -563,8 +570,8 @@ def split_channel(channel):
 
 def parse_channel(channel):
     """频道 → (项目, 功能 key, bot id)。'<项目>' 和 '<项目>@<bot>' 是 bot 的对话（没写 bot = 默认 bot，bot 为 None）；
-    '<项目>/<功能>' 是执行者的。"""
-    if channel == 'assistant':
+    '<项目>/<功能>' 是执行者的；'bot:<id>' / 'worker:<n>' 不属于任何项目。"""
+    if channel == 'assistant' or channel.startswith(('bot:', 'worker:')):
         return None, None, None
     film, _, seq = channel.partition('/')
     film, _, bot = film.partition('@')
@@ -711,6 +718,8 @@ def find_window(name):
 
 
 def window_name(cam):
+    if cam['role'] in hub.ROLES:
+        return hub.window(cam)
     return 'desk' if cam['role'] == 'assistant' else f'film-{cam["film_id"]}'
 
 
@@ -3963,6 +3972,8 @@ def pick_song(conn, film_id, key):
 
 
 def camera_title(conn, cam):
+    if cam['role'] in hub.ROLES:
+        return hub.title(conn, cam)
     if cam['role'] == 'assistant':
         return f'{ASSISTANT_NAME} · 主脑'
     f = film(conn, cam['film_id'])
@@ -3981,6 +3992,8 @@ def create_camera(conn, role, film_id, key, prompt, resume_sid=None, last_from=N
     crew_role, stage_no = None, None
     if role == 'assistant':
         name = ASSISTANT_NAME
+    elif role in hub.ROLES:
+        name = name or hub.name(conn, role, bot, key)
     elif role == 'producer':
         bot = bot or default_bot_id(conn, film_id)
         b = find_bot(conn, film_id, bot) or {}
@@ -3995,7 +4008,7 @@ def create_camera(conn, role, film_id, key, prompt, resume_sid=None, last_from=N
     cur = conn.execute('INSERT INTO cameras(role, film_id, seq_key, name, crew_role, stage_no, state, prompt, resume_sid, '
                        'claude_sid, last_from, updated, bot) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',
                        (role, film_id, key, name, crew_role, stage_no, 'queued', prompt, resume_sid, resume_sid, last_from,
-                        time.time(), bot if role == 'producer' else None))
+                        time.time(), bot if role == 'producer' or role in hub.ROLES else None))
     if commit:
         conn.commit()
     cam = camera(conn, cur.lastrowid)
@@ -4182,6 +4195,8 @@ HANDOFF_KEEP = 50
 
 
 def handoff_path(conn, c):
+    if c['role'] in hub.ROLES:
+        return hub.handoff_path(conn, c)
     if c['role'] == 'assistant':
         return HOME / 'handoff' / 'handoff.md'
     f = film(conn, c['film_id'])
@@ -4386,11 +4401,14 @@ def relaunch(conn, c, forced=False):
     tip = f'前任（同一个你）已交接，handoff.md（{p}）附在启动上下文里：先读它，核对「未决事项」，按「下一步」续做。'
     if c['role'] == 'assistant':
         prompt = f'[系统] 你是麻薯主脑换上的新会话。{tip}'
+    elif c['role'] in hub.ROLES:
+        prompt = f'[系统] 你是接手的新会话。{tip}'
     elif c['role'] == 'producer':
         prompt = producer_prompt(f, f'[系统] 你是{"子脑" if cam_bot(c) == MAIN_BOT else "这个 bot"}换上的新会话。{tip}', bot_of_cam(conn, c))
     else:
         prompt = continue_prompt(f, c['seq_key'], f'[系统] {tip}')
-    new = create_camera(conn, c['role'], c['film_id'], c['seq_key'], prompt, last_from='handoff', name=c['name'], quiet=True, bot=cam_bot(c))
+    new = create_camera(conn, c['role'], c['film_id'], c['seq_key'], prompt, last_from='handoff', name=c['name'], quiet=True,
+                        bot=c['bot'] if c['role'] in hub.ROLES else cam_bot(c))
     post(conn, 'system', channel_of(c), 'handover',
          f'—— 上下文交接{"（强制）" if forced else ""}：「{c["name"]}」换新会话接着做，交接见 {p} ——', camera=new)
     if c['pane'] and c['pane'] in alive_panes():
@@ -5174,6 +5192,8 @@ def f_of(conn, cam):
 
 
 def camera_cwd(conn, cam):
+    if cam['role'] in hub.ROLES:
+        return hub.cwd(conn, cam)
     if cam['role'] == 'assistant':
         HOME.mkdir(parents=True, exist_ok=True)
         return HOME
@@ -5337,7 +5357,12 @@ def brain_profile(role, f=None, bot_id=None):
         if path.is_file():
             text += f'\n\n## {path.stem}（{path}）\n' + strip_frontmatter(path.read_text())
     if role == 'producer' and f:
-        mine = brainmem.render(f['path'], bot_id=bot_id)     # #23：这个项目子脑自己的人格与记忆；改了会经 collaboration_context 推给在跑的子脑
+        conn = db()
+        try:
+            home = hub_bots.brain_root(conn, f['id'], bot_id or MAIN_BOT)
+        finally:
+            conn.close()
+        mine = '' if home else brainmem.render(f['path'], bot_id=bot_id)     # #23：这个项目子脑自己的人格与记忆；改了会经 collaboration_context 推给在跑的子脑
         if mine:
             text += '\n\n' + mine + f'\n\n（每天按 {KMAP / "workflows" / "brain-memory.md"} 复盘、维护上面两份文件。）'
     return text + '\n\n' + (PROMPTS / 'brain.md').read_text()
@@ -5345,6 +5370,8 @@ def brain_profile(role, f=None, bot_id=None):
 
 def system_prompt(conn, cam):
     """系统提示只放身份 + 入口路由 + 每轮必须生效的硬规则；手册、命令、流程在 docs/ 里按需读。"""
+    if cam['role'] in hub.ROLES:
+        return hub.system_prompt(conn, cam)
     role_file = {'assistant': 'assistant.md', 'producer': 'producer.md', 'crew': 'crew.md'}[cam['role']]
     text = (PROMPTS / role_file).read_text()
     f = film(conn, cam['film_id']) if cam['film_id'] else None
@@ -5409,6 +5436,12 @@ def system_prompt(conn, cam):
         text += '\n\n' + codex + '\n\n' + parallel_roster(conn, f)
         conn.execute('INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)', (f'collab:{cam["id"]}:codex', codex))
         conn.commit()
+    if cam['role'] == 'assistant':
+        text += '\n\n' + hub_bots.manager_prompt(conn)
+    elif cam['role'] == 'producer':
+        mine = hub_bots.of_camera(conn, cam)      # 迁移成工作区 bot 的子脑才接这一段
+        if mine:
+            text += '\n\n' + hub.bot_prompt(conn, mine)
     return text
 
 
@@ -5458,6 +5491,8 @@ def agy_cmd(conn, c, cwd, sid, as_file, no_prompt, exec_override=None):
 def extra_dirs(conn, c):
     """会话要能读写的额外目录：执行者的功能资料目录、麻薯的知识地图。"""
     dirs = [seq_dir(f_of(conn, c), c['seq_key'])] if c['role'] == 'crew' else []
+    if c['role'] in hub.ROLES:
+        dirs = hub.extra_dirs(conn, c)
     return dirs + [KMAP]
 
 
@@ -5664,6 +5699,9 @@ def launch(conn, cid, pane=None, no_prompt=False):
                '--settings', str(hooks_settings()), '--append-system-prompt', as_file('system', system_prompt(conn, c))]
         if c['role'] == 'crew':
             cmd += ['--add-dir', str(seq_dir(f_of(conn, c), c['seq_key']))]
+        if c['role'] in hub.ROLES:
+            for d in hub.extra_dirs(conn, c):
+                cmd += ['--add-dir', str(d)]
         cmd += ['--add-dir', str(KMAP)]            # 麻薯的知识地图（手册、命令、流程、记忆）
         host = skill_host()
         if host:
@@ -5693,6 +5731,8 @@ def launch(conn, cid, pane=None, no_prompt=False):
     model_for_record = (launch_ex.get('model') or '') if launch_ex else (pref.get('model') or '')
     script = HOME / 'launch' / f'{cid}.sh'
     exit_fp = shlex.quote(str(HOME / 'launch' / f'{cid}.exit'))
+    # 麻薯的会话不继承别的 Agent IDE 的环境变量（工作台独立运行，不回头调用它们）
+    pre = ['for v in $(env | sed -n "s/^\\(ORCA_[A-Za-z0-9_]*\\)=.*/\\1/p"); do unset "$v"; done', *pre]
     script.write_text(f'#!/bin/sh\nrm -f {exit_fp}\n' + ''.join(x + '\n' for x in pre) + ' '.join(f'"$(cat {shlex.quote(str(big[a]))})"' if a in big else shlex.quote(str(a))
                                                     for a in cmd) + f'\necho $? > {exit_fp}\n')
     cmd = ['/bin/sh', str(script)]
@@ -5764,6 +5804,8 @@ def launch(conn, cid, pane=None, no_prompt=False):
 
 
 def channel_of(cam):
+    if cam['role'] in hub.ROLES:
+        return hub.channel(cam)
     if cam['role'] == 'assistant':
         return 'assistant'
     if cam['role'] == 'producer':
@@ -5772,6 +5814,8 @@ def channel_of(cam):
 
 
 def target_of(cam):
+    if cam['role'] in hub.ROLES:
+        return hub.channel(cam)
     if cam['role'] == 'assistant':
         return 'assistant'
     if cam['role'] == 'producer':
@@ -5784,8 +5828,8 @@ def crash_looping(conn, role, film_id=None, key=None, bot=None):
     返回还要暂停的秒数（0 = 可以拉起）；暂停按连续次数翻倍：5、10、20、40、80 分钟封顶。
     （11-21 风暴：三分之一的秒退活了 30–60 秒，旧的「30 秒内」条件一直被打断，熔断没触发，自迭代 #94）"""
     recent = rows(conn, 'SELECT * FROM cameras WHERE role=? AND IFNULL(film_id,"")=? AND IFNULL(seq_key,"")=? '
-                        + (f'AND IFNULL(bot,"{MAIN_BOT}")=? ' if role == 'producer' and bot else '') +
-                        'ORDER BY id DESC LIMIT 12', role, film_id or '', key or '', *([bot] if role == 'producer' and bot else []))
+                        + (f'AND IFNULL(bot,"{MAIN_BOT}")=? ' if role in ('producer', 'bot') and bot else '') +
+                        'ORDER BY id DESC LIMIT 12', role, film_id or '', key or '', *([bot] if role in ('producer', 'bot') and bot else []))
     n = 0
     for c in recent:
         if not (c['ended_reason'] == 'exited' and c['started_at'] and c['updated'] - c['started_at'] < 120
@@ -8244,6 +8288,9 @@ def send_message(conn, cam, to, text, msg_type=None, options=None, recommend=Non
                  questions=None):
     """统一发送内核：send / ask / tell / report / note / memo / peer / sync 全部收敛于此。
     questions：多问题请示（已经 parse_questions 校验过的列表），与 options / recommend / 闸门互斥。"""
+    if cam and cam['role'] in hub.ROLES:
+        fail('rule', 'bot 和 worker 不直接找机主，也不用这条命令', fix='用 mashu task msg / ask / deliver 回写 Task',
+             exit_code=EXIT_RULE)
     dest = resolve_address(conn, cam, to)
     route = dest['route']
     if route == 'remote':
@@ -11778,7 +11825,7 @@ def report_timeouts(conn):
 
 
 def delivery_text(conn, m):
-    if m['kind'] in ('report', 'answer', 'forward'):
+    if m['kind'] in ('report', 'answer', 'forward', 'mail'):
         return m['text']
     if m['kind'] == 'notice':
         return f'[系统] {m["text"]}'
@@ -11868,6 +11915,10 @@ def deliver(conn):
         t = m['target']
         if t == 'assistant':
             c = active_assistant(conn)
+        elif t.startswith('bot:'):
+            c = hub.bot_camera(conn, t[4:])
+        elif t.startswith('worker:'):
+            c = hub.camera_of(conn, t[7:])
         elif t.startswith('producer:'):
             pf, _, pb = t.split(':', 1)[1].partition('@')
             c = active_producer(conn, pf, channel_bot_id(conn, pf, pb or None))
@@ -11913,7 +11964,12 @@ def deliver(conn):
         last_from = msgs[-1]['sender']
         if t == 'assistant':
             continue  # ensure_assistant 负责
-        if t.startswith('producer:'):
+        if t.startswith(('bot:', 'worker:')):
+            started = hub.start_bot(conn, t[4:], extra, last_from) if t.startswith('bot:') \
+                else hub.start_worker(conn, int(t[7:]), extra, last_from)
+            if not started:
+                continue        # 名额满了或正在熔断：消息留着下一拍
+        elif t.startswith('producer:'):
             pf, _, pb = t.split(':', 1)[1].partition('@')
             f = film(conn, pf)
             if not f:
@@ -12755,7 +12811,8 @@ def _tick(conn, steps=None):
     if steps is not None:
         steps['reap_lost'] = time.time() - s_cam
     _run('session_recovery', recovery.tick, conn)
-    _run('items_sync', item_sync.reconcile, conn)     # 审批卡 / 功能 → 事项
+    _run('items_sync', item_sync.reconcile, conn)     # 审批卡 / 功能 → Task
+    _run('items_runtime', hub.tick, conn, alive_panes())   # worker 对账、唤醒、停滞、交付兜底
     _run('ensure_assistant', ensure_assistant, conn)
     _run('auto_confirm', auto_confirm_dialogs, conn)
     _run('terminal_prompts', terminal_prompt_tick, conn, alive)     # #36：终端选择框 → 网页卡片
@@ -12803,6 +12860,7 @@ def _tick(conn, steps=None):
     _run('apply_prefs', apply_prefs, conn)
     _run('offduty_producers', offduty_producers, conn)
     _run('launch_queue', launch_queue, conn)
+    _run('hub_launch', hub.launch_queue, conn)
 
 
 # ---------- transcript 与预算 ----------
@@ -13595,6 +13653,10 @@ def live_replies(conn):
 def camera_of_channel(conn, channel):
     if channel == 'assistant':
         return active_assistant(conn)
+    if channel.startswith('bot:'):
+        return hub.bot_camera(conn, channel[4:])
+    if channel.startswith('worker:'):
+        return hub.camera_of(conn, channel[7:])
     film_id, key, bot = parse_channel(channel)
     return active_crew(conn, film_id, key) if key else active_producer(conn, film_id, channel_bot_id(conn, film_id, bot))
 
@@ -14043,6 +14105,10 @@ def role_default_exec(role):
 
 
 def _base_exec_without_chat_fields(conn, c):
+    return hub.base_exec(conn, c, _role_exec_without_chat_fields(conn, c))
+
+
+def _role_exec_without_chat_fields(conn, c):
     """不含对话单改字段的基准执行配置：对话选的预设 > 功能开工 exec（预设或字段）> 角色默认预设 > CLI 默认。"""
     role = c['role']
     cur = role_default_exec(role)
@@ -14390,6 +14456,10 @@ def code_mode_of(conn, sid):
 
 
 def _channel_dummy_cam(channel):
+    if channel.startswith('bot:'):
+        return dict(id=0, role='bot', film_id=None, seq_key=None, resume_sid=None, claude_sid=None, bot=channel[4:])
+    if channel.startswith('worker:'):
+        return dict(id=0, role='worker', film_id=None, seq_key=f'w{channel[7:]}', resume_sid=None, claude_sid=None, bot=None)
     if channel == 'assistant':
         return dict(id=0, role='assistant', film_id=None, seq_key=None, resume_sid=None, claude_sid=None)
     fid, key, bot = parse_channel(channel)
@@ -16775,6 +16845,14 @@ def _pretool(tool, ti):
         return
     gate, label = hit
     detail = json.dumps(ti, ensure_ascii=False)[:300]
+    if c['role'] in hub.ROLES:       # 只认机主对这个 worker 本身的批准，不吃全局的空批准
+        if one(conn, 'SELECT id FROM approvals WHERE film_id IS NULL AND seq_key=? AND gate=? AND expires_at>?',
+               c['seq_key'] or f'bot:{c["bot"]}', gate, time.time()):
+            audit(conn, actor_label(c), 'use-approval', None, c['seq_key'], f'{label}：{detail}')
+            return
+        audit(conn, actor_label(c), 'blocked', None, c['seq_key'], f'{label}：{detail}')
+        return deny(f'安全拦截：{label}（{GATES.get(gate, gate)}）需要机主批准。先 `mashu task ask <编号> "要做什么、影响范围、怎么回退" '
+                    f'--gate {gate}`，然后结束本轮；批准后会叫醒你。')
     ap = one(conn, 'SELECT * FROM approvals WHERE film_id IS ? AND (seq_key IS ? OR seq_key IS NULL) AND gate=? AND expires_at>? '
                    'ORDER BY id DESC LIMIT 1', c['film_id'], c['seq_key'], gate, time.time())
     if ap:
@@ -16864,6 +16942,8 @@ def session_context(conn, c):
             return Path(p).read_text()[-n:]
         except OSError:
             return '（无）'
+    if c['role'] in hub.ROLES:
+        return hub.session_context(conn, c)
     if c['role'] == 'assistant':
         ensure_memory()
         return (f'[上下文恢复 · 主脑]\n记忆索引（{MEMORY_INDEX}）：\n{strip_frontmatter(head(MEMORY_INDEX, 5000))[:4000]}\n\n'
@@ -17968,7 +18048,8 @@ def status_data(conn, *, background=False):
     _trace_mark('films')
     cams = [cam_view(c, alive) | dict(title=camera_title(conn, c), film_id=c['film_id'], seq_key=c['seq_key'], provider=cam_provider(conn, c),
                                      account=meta_get(conn, f'camacct:{c["id"]}') or '')
-            for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("queued","running","idle") ORDER BY role="crew", role="producer", id')]
+            for c in rows(conn, 'SELECT * FROM cameras WHERE state IN ("queued","running","idle") AND role NOT IN ("bot","worker") '
+                                'ORDER BY role="crew", role="producer", id')]
     asst = cam_view_bg(conn, active_assistant(conn), alive)
     a_exec_own = [r for r in all_open_reports if r['holder'] == 'executive' and not r['film_id']]
     a_self = [r for r in all_open_reports if r['holder'] == 'assistant']
@@ -20644,6 +20725,13 @@ def checked_plan(conn, path, film_id, key=None):
     return plan, review, stamp
 
 
+def item_runtime_task_for_feature(conn, c, args):
+    """迁到 Mashu 工作台之后：派功能执行者也要挂在 Task 上（麻薯不直接派）。没迁移过的目录行为不变。"""
+    if not c or not one(conn, 'SELECT 1 x FROM hub_bots WHERE legacy_film IS NOT NULL LIMIT 1'):
+        return None
+    return hub.task_for_feature(conn, c, getattr(args, 'task', None))
+
+
 def cmd_pitch(args):
     conn = db()
     c = caller(conn)
@@ -20656,6 +20744,7 @@ def cmd_pitch(args):
     if preset_arg and (args.cli or getattr(args, 'cli_account', None)):
         fail('usage_error', '--preset 不能和 --cli / --cli-account 同时使用',
              fix='只传 --preset <id> 或只传 --cli <cli>', exit_code=EXIT_USAGE)
+    task_item = item_runtime_task_for_feature(conn, c, args)
     if preset_arg:
         ensure_migrated()
         pr = find_preset(preset_arg)
@@ -20685,6 +20774,8 @@ def cmd_pitch(args):
         out_ok(dict(film=f['id'], key=key, kickoff_pending=bool(rid), **receipt),
                f'已复用 {seq_label(f, key)}（{key}）{details}。', as_json=getattr(args, 'json', False))
         return
+    if task_item:
+        hub.link_feature(conn, task_item, f['id'], key, args.title or args.slug, hub_bots.of_camera(conn, c)['id'])
     if c:
         record_decision(conn, c, f['id'], key, f'开新功能 {seq_label(f, key)}：{args.title or args.slug}（等用户批准开工）')
     advice = _worktree_advice(conn, f, key, args.touches) if (c and not getattr(args, 'worktree', False)) else None
@@ -22895,7 +22986,7 @@ CMD_EXAMPLES = {
 
 CMD_ALIASES = {
     'callsheet': 'status', 'greenlight': 'add-project', 'pitch': 'new-feature', 'workflow': 'playbook',
-    'action': 'start', 'cut': 'stop', 'retake': 'restart', 'wrap': 'finish', 'seq': 'feature',
+    'action': 'start', 'cut': 'stop', 'retake': 'restart', 'wrap': 'finish', 'seq': 'feature', 'item': 'task',
 }
 
 
@@ -23039,6 +23130,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('--model', help='执行者的模型（该 CLI 的模型名，mashu platforms 可查；不写 = 默认）')
     s.add_argument('--effort', choices=EFFORTS, help='执行者的思考程度（不写 = 默认）')
     s.add_argument('--bot', help='挂在哪个 bot 名下（子脑 / 执行者开功能默认挂在自己的 bot 下；网页和终端默认挂默认 bot）')
+    s.add_argument('--task', help='这批活推进哪个 Task（工作区 bot 派工必填）')
     s.add_argument('--budget', help='功能合计 token 预算（含缓存读写，支持 4000万 / 40M / 40000000；不写从方案自动解析）')
     s.add_argument('--session-budget', help=argparse.SUPPRESS)   # 已取消单会话预算，参数仅为兼容旧命令，忽略
     s = add('playbook', aliases=['workflow'], help='工作流（可复用流程）')
@@ -23360,7 +23452,7 @@ def main(argv=None):
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,
         'release': cmd_release, 'restart-server': cmd_restart_server, 'state-probe': cmd_state_probe, 'invariants': cmd_invariants, 'gemini-models': cmd_gemini_models, 'platforms': cmd_platforms,
         'opencode-models': cmd_opencode_models, 'init': cmd_init, 'account': cmd_account, 'preset': cmd_preset, 'config': cmd_config,
-        'self-iterate': cmd_self_iterate, 'item': item_cli.run}[cmd]
+        'self-iterate': cmd_self_iterate, 'task': item_cli.run, 'hub': item_cli.run_hub}[cmd]
     try:
         if cmd == 'self-iterate' and as_json:
             import contextlib, io

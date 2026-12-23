@@ -34,7 +34,7 @@ import codex_reset  # noqa: E402
 import reset_presence  # noqa: E402
 import reset_remote  # noqa: E402
 import reset_service  # noqa: E402
-from items import api as item_api, service as item_service, store as item_store, types as item_types  # noqa: E402
+from items import api as item_api, bots as item_bots, service as item_service, store as item_store, types as item_types  # noqa: E402
 
 WEB = studio.CODE / 'web'
 STARTED = time.time()     # 服务启动时间：mashu/*.py 比它新，说明代码改过、要重启才生效
@@ -468,7 +468,7 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/api/notes/asset':
             return self.notes_get_asset(q.get('path', [''])[0])
         conn = studio.db()
-        if url.path == '/api/home' or url.path == '/api/items' or url.path.startswith('/api/items/'):
+        if url.path in ('/api/home', '/api/items', '/api/workers', '/api/tree', '/api/proposals') or url.path.startswith('/api/items/'):
             return self.items_get(conn, url.path, {k: v[0] for k, v in q.items()})
         if url.path == '/api/bot-memory':      # #61 bot 的人格与记忆：读不占全局锁
             code, res = bot_memory_api(conn, {k: v[0] for k, v in q.items()})
@@ -973,7 +973,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json({'ok': False, 'code': 'error', 'error': f'{type(exc).__name__}: {exc}'}, 500)
         m = re.fullmatch(r'/api/items/([A-Za-z0-9_#]+)/action', url.path)
         if m:
-            return self.items_action(m.group(1))
+            return self.items_write(lambda conn, data, trusted: item_service.action(conn, m.group(1), data, trusted=trusted))
+        if url.path == '/api/items':
+            return self.items_write(lambda conn, data, trusted: item_service.add_task(conn, data))
+        if url.path == '/api/items/order':
+            return self.items_write(lambda conn, data, trusted: item_service.reorder(conn, data))
+        p = re.fullmatch(r'/api/proposals/(\d+)', url.path)
+        if p:
+            return self.items_write(lambda conn, data, trusted: item_service.decide_proposal(conn, p.group(1), data))
         try:
             data = self.body()
             conn = studio.db()
@@ -1004,6 +1011,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(item_api.home(conn), compress=True)
             if path == '/api/items':
                 return self.send_json(item_api.listing(conn, query), compress=True)
+            if path == '/api/workers':
+                return self.send_json(item_api.workers(conn), compress=True)
+            if path == '/api/tree':
+                return self.send_json(item_api.tree(conn), compress=True)
+            if path == '/api/proposals':
+                return self.send_json(item_api.proposal_list(conn))
             m = re.fullmatch(r'/api/items/([A-Za-z0-9_]+)(/events|/assets/(\d+))?', path)
             if not m:
                 return self.send_error(404)
@@ -1020,16 +1033,16 @@ class Handler(BaseHTTPRequestHandler):
         except item_store.ItemError as exc:
             return self._item_error(exc)
 
-    def items_action(self, ref):
+    def items_write(self, apply):
         try:
             data = self.body()
             pid = self.peer_pid()
-            if pid and studio.agent_depth(pid):        # 事项动作代表机主；agent 走 mashu item
-                return self.send_json({'ok': False, 'code': 'permission_denied', 'error': '这个入口只给机主，请用 mashu item'}, 403)
+            if pid and studio.agent_depth(pid):        # 这些写入代表机主本人；agent 走 mashu task
+                return self.send_json({'ok': False, 'code': 'permission_denied', 'error': '这个入口只给机主，请用 mashu task'}, 403)
             conn = studio.db()
             trusted = bool(self.workbench_principal(verify_peer=True))
-            with _hold_lock('POST /api/items/action'):
-                return self.send_json(item_service.action(conn, ref, data, trusted=trusted))
+            with _hold_lock('POST /api/items'):
+                return self.send_json(apply(conn, data, trusted))
         except item_store.ItemError as exc:
             return self._item_error(exc)
         except item_types.TypeError_ as exc:
@@ -1041,7 +1054,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({'error': str(exc)}, 400)
         except Exception as exc:
             traceback.print_exc()
-            studio.log_event(studio.db(), 'error', level='error', where='POST /api/items/action',
+            studio.log_event(studio.db(), 'error', level='error', where='POST /api/items',
                              err=f'{type(exc).__name__}: {exc}', tb=traceback.format_exc()[-1500:])
             return self.send_json({'error': f'{type(exc).__name__}: {exc}'}, 500)
 
@@ -1073,8 +1086,10 @@ class Handler(BaseHTTPRequestHandler):
             if not text:
                 raise ValueError('内容为空')
             channel = data.get('channel') or 'assistant'
-            if channel == 'assistant':
-                target = 'assistant'
+            if channel == 'assistant' or channel.startswith(('bot:', 'worker:')):
+                target = channel
+                if channel.startswith('bot:') and not item_bots.get(conn, channel[4:]):
+                    raise ValueError(f'没有 bot「{channel[4:]}」')
             else:
                 film_id, seq, bot_ref = studio.parse_channel(channel)
                 f = studio.require_film(conn, film_id)
@@ -1091,7 +1106,7 @@ class Handler(BaseHTTPRequestHandler):
                 principal = self.workbench_principal(verify_peer=True)
                 if principal:
                     workbench = (page, principal)
-            if channel == 'assistant':
+            if channel == 'assistant' or channel.startswith(('bot:', 'worker:')):
                 mid = studio.post(conn, 'executive', channel, 'chat', text, target=target, workbench=workbench)
             else:
                 mid = studio.user_chat(conn, channel, text, target, workbench=workbench)
@@ -1826,12 +1841,16 @@ def main():
     studio.ensure_agy_hooks(conn)
     for f in studio.films(conn):
         studio.ensure_film_docs(f)
+    try:
+        item_bots.sync_project_bots(conn)      # 项目下的 bot 登记成工作区 bot（只做一次，原文件不动）
+    except Exception:
+        traceback.print_exc()
     server = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     server.daemon_threads = True
     threading.Thread(target=lambda: studio.prewarm_feature_commits(studio.db()), daemon=True, name='commits-prewarm').start()   # #53 #241：重启后第一次打开网页直接命中提交缓存
     if not args.no_scheduler:
         threading.Thread(target=scheduler, args=(args.interval,), daemon=True).start()
-    print(f'麻薯电脑秘书：http://127.0.0.1:{port}/  （调度器{"关闭" if args.no_scheduler else "每 %.0fs 跑一轮" % args.interval}）', flush=True)
+    print(f'Mashu 工作台：http://127.0.0.1:{port}/  （调度器{"关闭" if args.no_scheduler else "每 %.0fs 跑一轮" % args.interval}）', flush=True)
     server.serve_forever()
 
 
