@@ -134,5 +134,5 @@ class SessionRecoveryTests(Base):
                 studio.platform_upgrade_tick(reopened, now=220)
             kinds = [r['kind'] for r in studio.rows(self.conn, 'SELECT kind FROM events WHERE kind LIKE "platform-upgrade-%"')]
             self.assertCountEqual(kinds, ['platform-upgrade-blocked', 'platform-upgrade-recovered'])
-            self.assertEqual(len(studio.rows(self.conn, 'SELECT id FROM messages WHERE channel="assistant" AND kind="reply"')), 1)
+            self.assertEqual(studio.rows(self.conn, 'SELECT id FROM messages'), [])      # 只记日志，不往机主对话里发
             self.assertFalse(studio.cfg('platform_versions'))

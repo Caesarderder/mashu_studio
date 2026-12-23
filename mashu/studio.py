@@ -5739,7 +5739,8 @@ def launch(conn, cid, pane=None, no_prompt=False):
             log_event(conn, 'launch-fail', c, level='error', err=st['reason'])
             notice(conn, channel_of(c), f'「{c["name"]}」的会话是 {PROV_LABEL.get(prov, prov)} 开的，现在不能用：{st["reason"]}')
             return None
-        notice(conn, channel_of(c), f'{PROV_LABEL.get(prov, prov)} 现在不能用（{st["reason"]}），这次改用 Claude 启动「{c["name"]}」')
+        if c['role'] not in ('assistant', *hub.ROLES):      # 麻薯和 bot / worker 退回 Claude 只记日志，不打扰机主
+            notice(conn, channel_of(c), f'{PROV_LABEL.get(prov, prov)} 现在不能用（{st["reason"]}），这次改用 Claude 启动「{c["name"]}」')
         log_event(conn, 'platform-fallback', c, level='warn', provider=prov, err=st['reason'])
         prov = 'claude'
         launch_ex = None
@@ -12953,7 +12954,8 @@ def _tick(conn, steps=None):
     _run('schedules_tick', schedules_tick, conn)
     _legacy('ensure_brain_schedules', ensure_brain_schedules, conn)
     _run('maybe_digest', maybe_digest, conn)
-    _legacy('selfiter', selfiter_call, 'maybe_run', conn)
+    if not hub_bots.active(conn):      # 有工作区 bot 以后旧的自迭代不再自己发请示，待定条数并进每日简报
+        _legacy('selfiter', selfiter_call, 'maybe_run', conn)
     _run('deliver', deliver, conn)
     _run('apply_prefs', apply_prefs, conn)
     _run('offduty_producers', offduty_producers, conn)
@@ -13920,8 +13922,7 @@ def platform_upgrade_tick(conn, now=None):
             inserted = conn.execute('INSERT OR IGNORE INTO meta(k,v) VALUES(?,?)', (once, str(now))).rowcount
             if inserted:
                 text = (f'{status["reason"]}。当前状态为待实测，建议先运行 `mashu platforms --check` 自检，'
-                        '再按平台说明做真实会话拦截实测。恢复已验证版本后可用。')
-                post(conn, 'assistant', 'assistant', 'reply', '⚠️ ' + text, commit=False)
+                        '再按平台说明做真实会话拦截实测。恢复已验证版本后可用。')      # 只记日志和本机通知，不往机主对话里发
         if inserted:
             mac_notify('麻薯 · CLI 版本待验证', text)
             log_event(conn, 'platform-upgrade-blocked', level='warn', provider=prov, version=version)

@@ -26,6 +26,14 @@ class FeatureAutomationTest(ItemsCase):
                 p.stop()
         return seen
 
+    def test_workbench_bots_silence_the_old_self_iteration(self):
+        studio.hub_bots.sync_project_bots(self.conn)
+        seen = []
+        with mock.patch.object(studio, 'selfiter_call', lambda fn, *a, **k: seen.append(fn)), \
+                mock.patch.object(studio, 'ensure_tmux', lambda: None), mock.patch.object(studio, 'ensure_assistant', lambda c: None):
+            studio._tick(self.conn)
+        self.assertNotIn('maybe_run', seen)
+
     def test_off_skips_every_step_that_acts_on_old_features(self):
         self.assertTrue(set(GATED) - {'selfiter_call'} <= self.calls())
         studio.CONFIG_OVERRIDES['feature_automation'] = False

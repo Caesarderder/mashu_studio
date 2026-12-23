@@ -356,6 +356,9 @@ def brief(conn):
     S.meta_set(conn, 'brief:at', time.time())
     if not parts:
         return ''
+    pending = S.selfiter_call('pending_count', conn, default=0)      # 旧自迭代的请示不单独弹，跟着简报提一句
+    if pending:
+        parts.append(f'自迭代建议 {pending} 条待定（自迭代页里看）')
     text = '今日简报\n' + '\n'.join(f'- {p}' for p in parts)
     S.post(conn, 'system', 'assistant', 'notice', text)
     return text

@@ -178,6 +178,12 @@ class SelfCheckTest(MaintainCase):
         maintain.self_check(self.conn)                                      # 没变化不重复发
         self.assertEqual(len(studio.rows(self.conn, 'SELECT * FROM hub_mail WHERE type="handoff"')), 1)
 
+    def test_old_self_iteration_asks_only_ride_along_with_the_brief(self):
+        with mock.patch.object(studio, 'selfiter_call', lambda fn, *a, default=None: 3 if fn == 'pending_count' else default):
+            self.assertEqual(maintain.brief(self.conn), '')                  # 只有待定条数不单独发
+            self.item(title='今天新加的事')
+            self.assertIn('自迭代建议 3 条待定', maintain.brief(self.conn))
+
     def test_brief_only_when_something_changed(self):
         self.assertEqual(maintain.brief(self.conn), '')
         it = self.item(title='写周报')
