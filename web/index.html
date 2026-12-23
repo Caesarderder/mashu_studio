@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="mashu-remote" content="__REMOTE__">
   <meta name="mashu-device" content="__DEVICE__">
-  <title>麻薯电脑秘书</title>
+  <title>Mashu 工作台</title>
   <link rel="icon" href="/static/device-avatar.png">
   <link rel="stylesheet" href="/static/style.css?v=__V__">
   <script>try { const t = localStorage.getItem('mashu.theme') || 'auto'; document.documentElement.dataset.theme = t === 'dark' || (t === 'auto' && matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light'; } catch (e) {}</script>
@@ -32,6 +32,7 @@
       <nav id="slate" aria-label="项目与功能"></nav>
       <div class="drawer-only drawer-actions">
         <button id="drawerQuota" aria-expanded="false" aria-controls="sideFoot">额度与用量 <span class="caret" aria-hidden="true">›</span></button>
+        <button data-drawer-view="task">Task</button>
         <button data-drawer-view="accounts">模型池</button>
         <button data-theme-toggle>切换主题</button>
       </div>
@@ -45,6 +46,7 @@
       <button type="button" class="m-menu" id="mMenu" data-drawer-open title="会话列表" aria-label="打开会话列表" aria-controls="side" aria-expanded="false"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h16"/></svg><i class="m-menu-dot" id="mMenuDot" hidden></i></button>
       <button type="button" id="sideToggle" class="ghost-btn side-toggle" data-side-toggle aria-label="收起侧栏" title="收起侧栏（⌘B）" aria-controls="side" aria-expanded="true"><svg class="ic" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/></svg></button>
       <div class="tabs-bar" id="tabsBar">
+        <button data-view="task"><span>Task</span></button>
         <button data-view="chat"><span>聊天</span></button>
         <button data-view="notes"><span>笔记</span></button>
         <button data-view="wall"><span>会话监控</span></button>
@@ -57,6 +59,7 @@
     <div class="ws-stage" id="wsStage">
       <div class="ws-col" id="wsCol">
         <div class="ws-pane ws-main" id="mainViews" data-slot="main">
+          <section class="view scroll" id="view-task"></section>
           <section class="view" id="view-chat">
             <div class="head-row" id="headRow">
               <header class="chat-head" id="chatHead"></header>
@@ -117,11 +120,11 @@
   <div class="palette" id="palette" hidden><div class="pal-box">
     <input class="pal-in" placeholder="跳到对话、功能、页面，或执行操作…（↑↓ 选择，Enter 确认，Esc 关闭）" autocomplete="off">
     <div class="pal-list"></div>
-    <div class="pal-foot"><span><span class="kbd">⌘K</span> 打开</span><span><span class="kbd">⌘J</span> 下一件待办</span><span><span class="kbd">⌥1–5</span> 切页面</span><span><span class="kbd">⌘\</span> 右侧分屏</span><span><span class="kbd">⌘B</span> 左侧栏</span><span><span class="kbd">/</span> 输入</span></div>
+    <div class="pal-foot"><span><span class="kbd">⌘K</span> 打开</span><span><span class="kbd">⌘J</span> 下一件待办</span><span><span class="kbd">⌥0–5</span> 切页面</span><span><span class="kbd">⌘\</span> 右侧分屏</span><span><span class="kbd">⌘B</span> 左侧栏</span><span><span class="kbd">/</span> 输入</span></div>
   </div></div>
   <div class="modal" id="modal" hidden><div class="modal-box" id="modalBox"></div></div>
 
   <script>window.MASHU_TOKEN = "__TOKEN__";</script>
-  <script src="/static/app.js?v=__V__" data-notes-editor="/static/vendor/cm6.js?v=__V__"></script>
+  <script src="/static/app.js?v=__V__" data-notes-editor="/static/vendor/cm6.js?v=__V__" data-mermaid="/static/vendor/mermaid.min.js?v=__V__"></script>
 </body>
 </html>

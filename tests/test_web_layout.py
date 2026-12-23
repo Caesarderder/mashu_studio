@@ -69,15 +69,16 @@ class WebDraggableLayoutTests(unittest.TestCase):
         const emptyMain = normalizeLayout({ main: [], right: ['notes', 'chat'], rightActive: 'notes' });
         process.stdout.write(JSON.stringify({ d, dup, emptyMain }));
         """)
-        self.assertEqual(res['d']['main'], ['chat', 'notes', 'wall', 'accounts', 'selfiter'])
+        self.assertEqual(res['d']['main'], ['task', 'chat', 'notes', 'wall', 'accounts', 'selfiter'])
         self.assertEqual(res['d']['right'], [])
         self.assertEqual(res['d']['bottom'], [])
-        self.assertEqual(res['d']['mainActive'], 'chat')
+        self.assertEqual(res['d']['mainActive'], 'task')       # 打开默认就是 Task
 
-        # 去重补全，全部 5 个核心视图不重不漏
+        # 去重补全，全部 6 个核心视图不重不漏；旧布局里没有 Task，补在第一个
         all_dup = res['dup']['main'] + res['dup']['right'] + res['dup']['bottom']
-        self.assertEqual(sorted(all_dup), sorted(['chat', 'notes', 'wall', 'accounts', 'selfiter']))
-        self.assertEqual(len(all_dup), 5)
+        self.assertEqual(sorted(all_dup), sorted(['task', 'chat', 'notes', 'wall', 'accounts', 'selfiter']))
+        self.assertEqual(len(all_dup), 6)
+        self.assertEqual(res['dup']['main'][0], 'task')
         self.assertEqual(res['dup']['rightWidth'], 1200)
         self.assertEqual(res['dup']['bottomHeight'], 160)
         self.assertEqual(res['dup']['sideWidth'], 200)
@@ -88,7 +89,7 @@ class WebDraggableLayoutTests(unittest.TestCase):
 
     def test_dock_undock_reorder_swap_and_toggle(self):
         res = run_layout_harness("""
-        let l = layoutReset();
+        let l = layoutActivate(layoutReset(), 'chat');
         // 1) 把笔记拖到右侧栏
         l = layoutDock(l, 'notes', 'right');
         const step1 = { main: l.main, mainActive: l.mainActive, right: l.right, rightActive: l.rightActive, vis: [...layoutVisibleViews(l)].sort() };
@@ -115,6 +116,7 @@ class WebDraggableLayoutTests(unittest.TestCase):
 
         // 7) 把所有视图都尽量拖到右侧，确保拖最后一个 main 时自动与右侧互换，main 永不为空
         l = layoutReset();
+        l = layoutDock(l, 'task', 'right');
         l = layoutDock(l, 'notes', 'right');
         l = layoutDock(l, 'wall', 'right');
         l = layoutDock(l, 'accounts', 'right');
@@ -124,7 +126,7 @@ class WebDraggableLayoutTests(unittest.TestCase):
         const step7 = { main: l.main, mainActive: l.mainActive, right: l.right, rightActive: l.rightActive };
 
         // 8) 空右侧栏按 ⌘\\ (layoutToggleDock) -> 智能拉出笔记停靠右侧；再按一次收起
-        let t = layoutReset();
+        let t = layoutActivate(layoutReset(), 'chat');
         t = layoutToggleDock(t, 'right');
         const step8a = { right: t.right, rightActive: t.rightActive, rightCollapsed: t.rightCollapsed, mainActive: t.mainActive };
         t = layoutToggleDock(t, 'right');

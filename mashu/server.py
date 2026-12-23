@@ -404,17 +404,6 @@ class Handler(BaseHTTPRequestHandler):
             page = ((WEB / 'index.html').read_text().replace('__TOKEN__', self.token).replace('__V__', v)
                     .replace('__REMOTE__', '1' if remote else '').replace('__DEVICE__', html.escape(dev, quote=True)))
             return self.send_body(page.encode(), 'text/html; charset=utf-8')
-        if url.path == '/next':      # 末尾没有斜杠时，页面里的相对地址会指错
-            self.send_response(302); self.send_header('Location', '/next/'); self.send_header('Content-Length', '0'); self.end_headers()
-            return None
-        if url.path.startswith('/next/'):      # Mashu 工作台新网页（web/next/）：只读静态文件，不含令牌和数据
-            root = (WEB / 'next').resolve()
-            f = (root / (unquote(url.path[len('/next/'):]) or 'index.html')).resolve()
-            if root not in f.parents or not f.is_file():
-                return self.send_error(404)
-            stat = f.stat()
-            return self.send_body(f.read_bytes(), mimetypes.guess_type(f.name)[0] or 'application/octet-stream', cache='private, no-cache',
-                                  compress=f.suffix in ('.js', '.css', '.svg'), etag=f'W/"{stat.st_mtime_ns:x}-{stat.st_size:x}"')
         if url.path == '/static/device-avatar.png':
             try:
                 with (studio.HOME / 'device-avatar.png').open('rb') as f:

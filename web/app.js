@@ -4,6 +4,7 @@ let AVATAR = '/static/device-avatar.png';
 const MAIN = 'assistant';
 const $ = (s) => document.querySelector(s);
 const NOTES_EDITOR_SRC = document.currentScript?.dataset.notesEditor;
+const MERMAID_SRC = document.currentScript?.dataset.mermaid;
 
 let messages = [];
 let lastId = 0;
@@ -12,7 +13,7 @@ let state = { films: [], cameras: [], inbox: [], stages: { used: 0, max: 0 }, de
 const reports = {};
 let live = {};   // 频道 → 正在进行的回复（SSE live 推送）
 let current = load('mashu.channel', MAIN);
-let view = load('mashu.view', 'chat');
+let view = load('mashu.view', 'task');
 if (['board', 'decisions', 'library', 'budget', 'mail'].includes(view)) view = 'chat';   // 这几页顶部不显示了：上次停在那里就回聊天
 let seen = loadJSON('mashu.seen', {});
 let collapsed = loadJSON('mashu.collapsed', { _cands: true });
@@ -748,10 +749,12 @@ function markSeen() {
   save('mashu.seen', seen);
 }
 // ---------- 工作台可拖拽布局状态机 ----------
-const CORE_VIEWS = ['chat', 'notes', 'wall', 'accounts', 'selfiter'];
+const CORE_VIEWS = ['task', 'chat', 'notes', 'wall', 'accounts', 'selfiter'];
 const AUX_VIEWS = ['board', 'decisions', 'budget', 'library', 'schedules'];
 const VIEW_META = {
   preview: { ic: 'play', label: '试玩' },
+  task: { ic: 'clipboard', label: 'Task' },
+  taskd: { ic: 'doc', label: 'Task 详情' },
   chat: { ic: 'chat', label: '聊天' },
   notes: { ic: 'notes', label: '笔记' },
   wall: { ic: 'monitor', label: '会话监控' },
@@ -764,8 +767,8 @@ const VIEW_META = {
   schedules: { ic: 'clock', label: '定时任务', aux: true },
 };
 const LAYOUT_DEFAULTS = {
-  main: ['chat', 'notes', 'wall', 'accounts', 'selfiter'],
-  mainActive: 'chat',
+  main: ['task', 'chat', 'notes', 'wall', 'accounts', 'selfiter'],
+  mainActive: 'task',
   right: [],
   rightActive: null,
   rightCollapsed: false,
@@ -802,7 +805,7 @@ function normalizeLayout(raw) {
   const right = pick(src.right);
   const bottom = pick(src.bottom);
   for (const v of CORE_VIEWS) {
-    if (!seenSet.has(v)) { seenSet.add(v); main.push(v); }
+    if (!seenSet.has(v)) { seenSet.add(v); v === 'task' ? main.unshift(v) : main.push(v); }   // 旧布局里没有 Task：补在第一个
   }
   if (!main.length) {
     if (right.length) main.push(right.shift());
@@ -1187,6 +1190,7 @@ function applyLayout({ noHash = false, enterSlot = null, pulseSlot = null } = {}
 
   // 视图生命周期：进入可见时加载，离开可见时清理
   if (prevVis.has('notes') && !nextVis.has('notes') && typeof leaveNotesView === 'function') leaveNotesView();
+  if (nextVis.has('task') && !prevVis.has('task')) { renderTasks(); refreshTasks(); }
   if (nextVis.has('notes') && !prevVis.has('notes') && typeof renderNotes === 'function') renderNotes();
   else if (nextVis.has('notes')) remeasureNotes();
   if (nextVis.has('board') && !prevVis.has('board') && typeof renderBoard === 'function') renderBoard();
@@ -1238,7 +1242,10 @@ function flashTo(id, tries = 0) {
   const input = el.querySelector('input');
   if (input) input.focus({ preventScroll: true });
 }
-function hashOf() { return `#/${view}/${encodeURIComponent(current)}${focusEl ? '/' + focusEl : ''}`; }
+function hashOf() {
+  if (['task', 'taskd'].includes(view)) return `#/task/${encodeURIComponent(current)}${taskDetailNum ? '/T' + taskDetailNum : ''}`;
+  return `#/${view}/${encodeURIComponent(current)}${focusEl ? '/' + focusEl : ''}`;
+}
 function pushHash() { if (location.hash !== hashOf()) history.pushState(null, '', hashOf()); }
 function readHash() {
   const m = location.hash.match(/^#\/(\w+)\/([^/]+)(?:\/(.+))?$/);
@@ -1247,11 +1254,13 @@ function readHash() {
 window.addEventListener('popstate', () => {
   const h = readHash();
   if (!h) return;
+  if (h.view === 'task') { current = h.channel; return taskFromHash(h.focus); }
   if (h.view !== 'chat') { current = h.channel; setView(h.view, true); renderAll(); gwNavNotify(); return; }
   go(h.channel, h.focus, true);
 });
 function nextPending(afterId) {
   const list = state.inbox || [];
+  if (!list.length && taskNeeds()) return setView('task');
   if (!list.length) return toast('没有待您处理的事了');
   const i = list.findIndex((r) => r.id > (afterId || 0));
   const r = list[i >= 0 ? i : 0];
@@ -1268,6 +1277,7 @@ function setView(v, noHash) {
 
 // ---------- 标签页角标与停靠栏头部 ----------
 function viewBadgeHtml(v) {
+  if (v === 'task') return taskNeeds() ? ` <span class="badge gold">${taskNeeds()}</span>` : '';
   if (v === 'chat') {
     const n = (state.inbox || []).length;
     return n ? ` <span class="badge gold">${n}</span>` : '';
@@ -1290,7 +1300,7 @@ function renderDockHeader(slot) {
   const active = slot === 'right' ? layout.rightActive : layout.bottomActive;
   const tabsHtml = list.map((v) => {
     const m = VIEW_META[v] || { ic: 'circle', label: v };
-    return `<button class="dock-tab${v === active ? ' active' : ''}" data-dock-tab="${esc(v)}" data-slot="${slot}" draggable="false" title="${esc(m.label)}（拖动可移回顶部或切换停靠位置）">${icon('grip', 11, 'drag-grip')}${icon(m.ic, 14)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}<span class="dt-x" data-undock="${esc(v)}" title="放回顶部标签栏">×</span></button>`;
+    return `<button class="dock-tab${v === active ? ' active' : ''}" data-dock-tab="${esc(v)}" data-slot="${slot}" draggable="false" title="${esc(m.label)}（拖动可移回顶部或切换停靠位置）">${icon('grip', 11, 'drag-grip')}${icon(m.ic, 14)}<span>${esc(m.label)}</span>${viewBadgeHtml(v)}<span class="dt-x" ${v === 'taskd' ? 'data-task-close title="关闭详情"' : `data-undock="${esc(v)}" title="放回顶部标签栏"`}>×</span></button>`;
   }).join('');
   const otherSlot = slot === 'right' ? 'bottom' : 'right';
   const otherLabel = slot === 'right' ? '移到底部' : '移到右侧';
@@ -1338,7 +1348,7 @@ function renderTabs() {
       if (b._html !== h) { b.innerHTML = h; b._html = h; }
     }
   }
-  $('#mMenuDot').hidden = !(state.inbox || []).length;
+  $('#mMenuDot').hidden = !(state.inbox || []).length && !taskNeeds();
   renderDockHeader('right');
   renderDockHeader('bottom');
   const lb = $('[data-layout-menu]');
@@ -1362,6 +1372,369 @@ function moveTabInd() {
     bar.scrollTo({ left: Math.max(0, b.offsetLeft - (bar.clientWidth - b.offsetWidth) / 2), behavior: 'smooth' });
   }
 }
+
+// ---------- Task：机主的 Task 列表和详情 ----------
+// 列表里每件一行；等你处理的排最前，在这一行里就能拍板或验收。外观全部用现有的卡片、胶囊、选项和折叠。
+let taskHome = null, taskErr = '', taskOffUntil = 0;     // taskOffUntil：后台还没有这组接口时，一分钟内不再问
+let taskOpen = null;                                     // 展开哪一件：null = 默认第一件，'' = 都收起
+let taskSettled = null, taskTimer = null;                // 刚处理完、还停在原位的那一件
+let taskOrder = null, taskSorting = false, taskBy = load('mashu.task.by', 'mine');
+let taskDetailNum = 0, taskDetail = null, taskDetailErr = '', taskShot = 0;
+let taskRec = { q: '', items: null, next: null, total: 0 }, taskProps = null, taskFresh = '';
+const taskPick = {}, taskWhy = {}, taskFail = {}, taskBusy = new Set(), taskFlight = new Map(), taskKeys = new Map();
+const taskKey = () => (crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(16).slice(2)}`);
+const taskLead = (s) => (/^[《「『“（【]/.test(s || '') ? ' tk-lead' : '');     // 《 开头的标题往回收半个字，和别的行左边对齐
+const taskAskKind = (it) => it.ask?.kind || (it.ask?.options?.length ? 'choose' : 'accept');
+const taskOwner = (it) => { const w = it.workspace?.title, b = it.bot?.name || ''; return w && w !== b ? `${w} · ${b}` : b; };
+function taskNeeds() { return taskHome ? taskHome.needs_you.length + (taskHome.proposals?.length ? 1 : 0) : 0; }
+function taskById(id) { return [...(taskHome?.needs_you || []), ...(taskHome?.tasks || []), taskDetail].find((x) => x && x.id === id); }
+
+async function refreshTasks(force) {
+  if (!force && Date.now() < taskOffUntil) return;
+  try { taskHome = await api('/api/home', undefined, 12000); taskErr = ''; }
+  catch (e) { if (e.status === 404) taskOffUntil = Date.now() + 60000; taskErr = e.status === 404 ? '后台还没有接上 Task。' : e.message; }
+  renderTasks(); renderTabs();
+}
+// 同一件、同一版本、同一个动作只有一个防重复键：连点直接返回还没回来的那次；断网重试沿用原键，后台不会做两遍
+function taskAct(it, action, extra = {}) {
+  const slot = [it.id, it.version, action, it.ask?.id || '', extra.option || '', extra.status || '', extra.before ?? ''].join('|');
+  if (taskFlight.has(slot)) return taskFlight.get(slot);
+  if (!taskKeys.has(slot)) taskKeys.set(slot, taskKey());
+  const p = api(`/api/items/${encodeURIComponent(it.id)}/action`, { action, version: it.version, key: taskKeys.get(slot), ...extra })
+    .then((r) => { taskKeys.delete(slot); return r; }).finally(() => taskFlight.delete(slot));
+  taskFlight.set(slot, p);
+  return p;
+}
+async function taskSubmit(id, action) {
+  const it = taskById(id);
+  if (!it || !it.ask || taskBusy.has(id)) return;
+  const option = taskPick[id] || it.ask.recommended || it.ask.options?.[0]?.id, why = (taskWhy[id] || '').trim();
+  if (action === 'return' && !why) return;
+  taskBusy.add(id); delete taskFail[id]; paintTask();
+  try {
+    await taskAct(it, action, action === 'answer' ? { option } : action === 'return' ? { text: why } : {});
+    const label = it.ask.options?.find((o) => o.id === option)?.label;
+    delete taskWhy[id]; delete taskPick[id];
+    const at = (taskHome?.needs_you || []).findIndex((x) => x.id === id);
+    if (at >= 0) {
+      taskSettled = { id, at, item: it, text: action === 'answer' ? `已定：${label}` : action === 'accept' ? '验收通过' : '已退回，会按你说的改' };
+      taskOpen = id; clearTimeout(taskTimer); taskTimer = setTimeout(taskAdvance, 1700);
+    }
+  } catch (e) {
+    if (e.status === 409) toast('这件 Task 刚更新过，请再看一眼');
+    else taskFail[id] = e.status ? e.message : '没发出去，网络断了一下。再点一次就行，不会重复提交。';
+  } finally { taskBusy.delete(id); }
+  await Promise.all([refreshTasks(true), taskDetail?.id === id ? loadTaskDetail() : null]);
+}
+function taskAdvance() {
+  clearTimeout(taskTimer);
+  const inList = $('#tkList')?.contains(document.activeElement);
+  taskSettled = null; taskOpen = null; renderTasks();
+  if (inList || document.activeElement === document.body) $('#tkList .tk-line')?.focus({ preventScroll: true });
+}
+
+// ---- 一行一件：类型、标题、一句进展、走到哪、谁负责、几个 worker 在跑、状态 ----
+function taskTag(it) { return `<span class="tag ${{ media: 'k-gate', choice: 'k-ask', track: 'k-confirm', report: 'k-note' }[it.layout] || ''}">${esc(it.type_label || 'Task')}</span>`; }
+function taskPill(it) {
+  if (it.status === 'needs_you') return taskAskKind(it) === 'accept' ? '<span class="pill st-approve">待验收</span>' : '<span class="pill st-answer">待拍板</span>';
+  if (it.status === 'planned') return '<span class="pill st-off">先放着</span>';
+  if (it.status === 'canceled') return '<span class="pill st-off">已取消</span>';
+  return pill({ working: 'busy', waiting: 'wait', done: 'done' }[it.status] || 'idle');
+}
+function taskViewHtml(it) {                 // 这一格按类型变样：成品给小图，工单和功能给走到哪步，发版给进度，提醒什么都不放
+  const p = it.progress;
+  if (it.layout === 'media' && it.cover?.path) return `<img class="tk-thumb" loading="lazy" src="${esc(blobUrl(it.cover.path))}" alt="${esc(it.cover.alt || '')}">`;
+  if (p?.steps?.length) return `<span class="tk-stage">${esc(p.steps[Math.min(p.done, p.steps.length - 1)])}</span><span class="segbar">${p.steps.map((s, i) => `<i class="${i < p.done ? 'done' : i === p.done ? 'doing' : ''}" title="${esc(s)}"></i>`).join('')}</span>`;
+  if (p?.total) return `<span class="tk-stage">${p.done}/${p.total}</span><span class="vd-bar"><i style="width:${Math.round((p.done / p.total) * 100)}%"></i></span>`;
+  return '';
+}
+function taskRowHtml(it, { grip = false, quiet = false } = {}) {
+  const run = it.workers_running || 0;
+  return `<div class="tk-row${taskFresh === it.id ? ' flash' : ''}" data-tk="${esc(it.id)}">${grip ? `<button type="button" class="tk-grip" data-tk-grip="${esc(it.id)}" aria-label="移动「${esc(it.title)}」，按上下方向键" title="拖动排序">${icon('grip', 14)}</button>` : ''}
+    <button type="button" class="tk-line${taskDetailNum === it.num ? ' active' : ''}" data-task="${it.num}" title="${esc(it.title)}">
+      ${taskTag(it)}<span class="tk-t${taskLead(it.title)}${it.unseen ? ' new' : ''}">${esc(it.title)}</span>
+      <span class="tk-now" title="${esc(it.headline)}">${run && !quiet ? '<span class="dots"><i></i><i></i><i></i></span>' : ''}<span>${esc(it.headline)}</span></span>
+      <span class="tk-v">${quiet ? '' : taskViewHtml(it)}</span><span class="tk-by" title="${esc(taskOwner(it))}">${esc(it.bot?.name || '')}</span>
+      <span class="tk-n">${run && !quiet ? `${run} 在跑` : ''}</span>${taskPill(it)}</button></div>`;
+}
+function taskAskHtml(it) {
+  const ask = it.ask, busy = taskBusy.has(it.id), off = busy ? 'disabled' : '', fail = taskFail[it.id];
+  const q = `<div class="q-title">${esc(ask.question)}${ask.merged > 1 ? ` <span class="tag">${ask.merged} 条合并</span>` : ''}</div>`;
+  let body = '';
+  if (taskAskKind(it) === 'choose') {
+    const on = taskPick[it.id] || ask.recommended || ask.options[0].id, label = ask.options.find((o) => o.id === on)?.label || '';
+    body = `<div class="q-opts" role="radiogroup" aria-label="${esc(ask.question)}">${ask.options.map((o) => `<button type="button" role="radio" aria-checked="${o.id === on}" class="q-opt${o.id === on ? ' on' : ''}${o.id === ask.recommended ? ' rec' : ''}" data-tk-pick="${esc(it.id)}" data-opt="${esc(o.id)}" ${off}>
+        <span class="q-opt-t">${o.id === ask.recommended ? icon('star', 12) : ''}${esc(o.label)}</span>${o.note ? `<span class="q-opt-d">${esc(o.note)}</span>` : ''}</button>`).join('')}</div>
+      ${ask.why ? `<div class="rec-line">${icon('star', 13)}推荐理由：${esc(ask.why)}</div>` : ''}
+      <div class="acts"><button type="button" class="btn primary" data-tk-do="answer" data-id="${esc(it.id)}" ${off}>${busy ? '正在提交…' : `就定「${esc(firstLine(label, 14))}」`}</button><button type="button" class="btn" data-tk-talk="${it.num}" ${off}>先聊聊</button></div>`;
+  } else if (taskWhy[it.id] !== undefined) {
+    body = `<div class="acts reject"><input data-tk-why="${esc(it.id)}" value="${esc(taskWhy[it.id])}" placeholder="哪里要改？例如：第 3 幕人物太靠边" ${off}>
+      <button type="button" class="btn primary" data-tk-do="return" data-id="${esc(it.id)}" ${busy || !taskWhy[it.id].trim() ? 'disabled' : ''}>${busy ? '正在提交…' : '退回修改'}</button><button type="button" class="btn" data-tk-unwhy="${esc(it.id)}" ${off}>取消</button></div>`;
+  } else {
+    body = `<div class="acts"><button type="button" class="btn primary" data-tk-do="accept" data-id="${esc(it.id)}" ${off}>${busy ? '正在提交…' : `${icon('check', 14)}验收通过`}</button><button type="button" class="btn" data-tk-return="${esc(it.id)}" ${off}>退回修改</button></div>`;
+  }
+  return `<div class="tk-ask" aria-busy="${busy}">${q}${body}${fail ? `<div class="done-line bad" role="alert">${esc(fail)}</div>` : ''}</div>`;
+}
+function taskNeedHtml(it, open) {
+  if (taskSettled?.id === it.id) return `<div class="tk-row settled"><div class="done-line ok" role="status">${icon('check-c', 16)}<b>${esc(taskSettled.text)}</b><span class="tk-t${taskLead(it.title)}">${esc(it.title)}</span></div><button type="button" class="btn small" data-tk-next>下一件</button></div>`;
+  const cover = it.cover?.path;
+  return `<div class="tk-row need${open ? ' open' : ''}" data-tk="${esc(it.id)}"><button type="button" class="tk-line" data-tk-open="${esc(it.id)}" aria-expanded="${open}">
+      ${taskTag(it)}<span class="tk-t${taskLead(it.title)} new">${esc(it.title)}</span><span class="tk-now"><span>${esc(open ? it.headline : it.ask.question)}</span></span><span class="tk-by" title="${esc(taskOwner(it))}">${esc(it.bot?.name || '')}</span>${taskPill(it)}</button>
+    ${open ? `<div class="tk-body${cover ? ' has-pic' : ''}">${cover ? `<div class="tk-cover" data-tk-cover="${it.num}">${imgHtml(cover, it.cover.alt)}${it.media_count > 1 ? `<span class="tag">共 ${it.media_count} 张</span>` : ''}</div>` : ''}
+      <div class="tk-main">${taskAskHtml(it)}</div><a class="card-go" data-task="${it.num}">详情${icon('arrow-r', 13)}</a></div>` : ''}</div>`;
+}
+// bot 不能自己往列表里加。它们的提议由麻薯合成一条，你点头才进来
+function taskPropsHtml(list, open) {
+  const on = taskProps || list.map((p) => p.id), busy = taskBusy.has('props');
+  return `<div class="tk-row need${open ? ' open' : ''}"><button type="button" class="tk-line" data-tk-open="props" aria-expanded="${open}"><span class="tag">提议</span><span class="tk-t new">麻薯提议加 ${list.length} 件 Task</span><span class="tk-now"><span>你点头才会进列表</span></span><span class="tk-by">麻薯</span><span class="pill st-answer">待挑选</span></button>
+    ${open ? `<div class="tk-body"><div class="tk-main">${list.map((p) => `<label class="tk-prop"><input type="checkbox" data-tk-prop="${esc(p.id)}" ${on.includes(p.id) ? 'checked' : ''} ${busy ? 'disabled' : ''}><span><b>${esc(p.title)}</b><small>${esc(p.from)}：${esc(p.why)}</small></span></label>`).join('')}
+      <div class="acts"><button type="button" class="btn primary" data-tk-props="yes" ${busy || !on.length ? 'disabled' : ''}>${busy ? '正在提交…' : `加进列表（${on.length}）`}</button><button type="button" class="btn" data-tk-props="no" ${busy ? 'disabled' : ''}>都不加</button></div></div></div>` : ''}</div>`;
+}
+function taskFold(key, name, body) { return `<details class="chat-fold page-fold" data-dkey="${key}" ${detailsOpen(key)}><summary>${icon('chev-r', 14)}${name}</summary>${body}</details>`; }
+function taskRecHtml() {
+  const r = taskRec;
+  return `<div class="side-tools tk-find"><input type="search" data-tk-find value="${esc(r.q)}" placeholder="搜标题、编号或 bot" aria-label="搜全部记录" autocomplete="off"></div>
+    ${!r.items ? '<p class="hint">正在取…</p>' : r.items.length ? `<div class="tk-box">${r.items.map((it) => taskRowHtml(it, { quiet: true })).join('')}</div>${r.next ? `<button type="button" class="btn small" data-tk-more>再显示 60 件，还有 ${r.total - r.items.length} 件</button>` : ''}` : '<p class="hint">没有找到。换个词试试。</p>'}`;
+}
+function taskListHtml() {
+  const h = taskHome;
+  if (!h) return `<div class="empty">${taskErr ? `${esc(taskErr)}<br><button type="button" class="btn" data-tk-retry>再试一次</button>` : '正在取 Task…'}</div>`;
+  const props = h.proposals || [];
+  let needs = h.needs_you;
+  if (taskSettled) { needs = needs.filter((x) => x.id !== taskSettled.id); needs = [...needs.slice(0, taskSettled.at), taskSettled.item, ...needs.slice(taskSettled.at)]; }     // 处理完先停在原位给反馈
+  const cur = taskOpen === null ? needs[0]?.id || (props.length ? 'props' : '') : taskOpen, n = taskNeeds();
+  const tasks = taskOrder ? taskOrder.map((id) => h.tasks.find((t) => t.id === id)).filter(Boolean) : h.tasks;
+  const top = (id) => h.groups.find((g) => g.id === id)?.parent || id;
+  const rest = !tasks.length ? '<p class="hint">列表是空的。在上面写一句话，或者直接跟麻薯说。</p>'
+    : taskBy === 'group' ? h.groups.filter((g) => !g.parent).map((g) => { const mine = tasks.filter((t) => top(t.group) === g.id); return mine.length ? `<div class="group-title">${esc(g.title)}</div><div class="tk-box">${mine.map((t) => taskRowHtml(t)).join('')}</div>` : ''; }).join('')
+    : `<div class="tk-box${taskSorting ? ' sorting' : ''}" id="tkSort">${tasks.map((t) => taskRowHtml(t, { grip: true })).join('')}</div>`;
+  const working = state.films.flatMap((f) => botsOf(f).map((b) => [b, f.sequences.filter((s) => botOfSeq(f, s) === b.id && ['busy', 'waiting', 'peer', 'queued'].includes(SEQ_ST[s.status])).map((s) => `<button type="button" class="tk-line wk" data-go="${esc(`${f.id}/${s.key}`)}">${sdot(SEQ_ST[s.status])}<span class="tk-t">${esc(s.title)}</span><span class="tk-now"><span>${esc(s.detail || '')}</span></span></button>`)])).filter(([, l]) => l.length);
+  const run = working.reduce((x, [, l]) => x + l.length, 0);
+  return `${n || taskSettled ? `<h3>等你处理${n ? ` <span class="badge gold">${n}</span>` : ''}</h3><div class="tk-box hot">${needs.map((it) => taskNeedHtml(it, it.id === cur)).join('')}${props.length ? taskPropsHtml(props, cur === 'props') : ''}</div>`
+      : `<div class="tk-clear">${icon('check-c', 16)}没有等你的事。有要你定的，会排在这里。</div>`}
+    <div class="tk-h"><h3>在推进 <span class="fc">${tasks.length}</span></h3>${taskBy !== 'group' && tasks.length > 1 ? `<button type="button" class="btn small tk-sort" data-tk-sorting aria-pressed="${taskSorting}">${taskSorting ? '排好了' : '排序'}</button>` : ''}
+      <div class="seg" role="group" aria-label="怎么排">${[['mine', '我的顺序'], ['group', '按范围']].map(([k, t]) => `<button type="button" class="${taskBy === k ? 'active' : ''}" data-tk-by="${k}" aria-pressed="${taskBy === k}">${t}</button>`).join('')}</div></div>${rest}
+    ${run ? taskFold('tk-run', `${run} 个 worker 在干活`, working.map(([b, l]) => `<div class="group-title">${esc(b.name)}</div><div class="tk-box">${l.join('')}</div>`).join('')) : ''}
+    ${h.done_today.length ? taskFold('tk-done', `今天做完 ${h.done_today.length} 件`, `<div class="tk-box">${h.done_today.map((t) => taskRowHtml(t, { quiet: true })).join('')}</div>`) : ''}
+    ${h.parked.length ? taskFold('tk-parked', `先放着 ${h.parked.length} 件`, `<div class="tk-box">${h.parked.map((t) => taskRowHtml(t, { quiet: true })).join('')}</div>`) : ''}
+    ${taskFold('tk-all', `全部记录 ${h.total} 件`, taskRecHtml())}`;
+}
+let taskComposing = false;     // 正在用输入法打字时不重画，免得打断
+function taskPaint(el, html) {
+  if (el._html === html || (taskComposing && el.contains(document.activeElement))) return;
+  const a = document.activeElement, keep = el.contains(a) && a.matches('input:not([type=checkbox])') ? [Object.keys(a.dataset)[0], a.selectionStart] : null, hold = el.contains(a) && !keep ? Object.entries(a.dataset).slice(0, 3) : null;
+  el.innerHTML = html; el._html = html;
+  const attr = (k) => `data-${k.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+  if (keep) { const i = el.querySelector(`[${attr(keep[0])}]`); if (i) { i.focus({ preventScroll: true }); i.setSelectionRange(keep[1], keep[1]); } }
+  else if (hold?.length) el.querySelector(hold.map(([k, v]) => `[${attr(k)}="${CSS.escape(v)}"]`).join(''))?.focus({ preventScroll: true });
+}
+function renderTasks() {
+  const box = $('#view-task');
+  if (!isViewVisible('task')) return;
+  if (!$('#tkList')) box.innerHTML = `<div class="tk"><div class="tk-brief" id="tkBrief" data-go="${MAIN}" title="跟麻薯聊"></div>
+    <form class="tk-add" id="tkAdd"><input id="tkInput" placeholder="写一句话，加一件 Task…" aria-label="加一件 Task" maxlength="200" autocomplete="off" enterkeyhint="done"><button type="submit" class="btn primary">${icon('plus', 14)}加进列表</button></form><div id="tkList"></div></div>`;
+  const brief = taskHome?.manager?.brief?.text;
+  taskPaint($('#tkBrief'), brief ? `${deviceAvatar()}<span>${esc(brief)}</span>` : '');
+  $('#tkBrief').hidden = !brief;
+  if (!taskDrag) taskPaint($('#tkList'), taskListHtml());
+}
+function paintTask() { renderTasks(); renderTaskDetail(); }
+
+// ---- 详情：优先放右侧停靠栏；手机上整页打开 ----
+function openTaskDetail(num, silent) {
+  const slot = isMobile() ? 'main' : 'right';
+  if (!$('#view-taskd')) { const el = document.createElement('section'); el.id = 'view-taskd'; el.className = 'view scroll'; $('#mainViews').append(el); }
+  if (!CORE_VIEWS.includes('taskd')) { CORE_VIEWS.push('taskd'); layout[slot].push('taskd'); }
+  if (taskDetailNum !== num) { taskDetailNum = num; taskDetail = null; taskDetailErr = ''; taskShot = 0; }
+  layout = layoutDock(layout, 'taskd', isMobile() ? 'main' : slotOfView('taskd') === 'main' && !isMobile() ? 'right' : slotOfView('taskd'));
+  if (!silent) { applyLayout({ noHash: true }); pushHash(); }
+  renderTasks(); loadTaskDetail();
+}
+function closeTaskDetail(silent) {
+  if (!taskDetailNum) return;
+  taskDetailNum = 0; taskDetail = null;
+  const slot = slotOfView('taskd');
+  CORE_VIEWS.splice(CORE_VIEWS.indexOf('taskd'), 1);
+  layout[slot] = layout[slot].filter((v) => v !== 'taskd');
+  if (layout.mainActive === 'taskd') layout.mainActive = 'task';
+  $('#view-taskd')?.remove();
+  applyLayout({ noHash: true });
+  if (!silent) pushHash();
+  renderTasks();
+}
+function taskFromHash(focus) {
+  const num = /^T\d+$/.test(focus || '') ? Number(focus.slice(1)) : 0;
+  if (num) { if (!isMobile()) layout = layoutActivate(layout, 'task'); openTaskDetail(num, true); applyLayout({ noHash: true }); } else { closeTaskDetail(true); setView('task', true); }
+}
+async function loadTaskDetail() {
+  const num = taskDetailNum;
+  try { const d = await api(`/api/items/${num}`, undefined, 12000); if (num !== taskDetailNum) return; taskDetail = d; taskDetailErr = ''; }
+  catch (e) { if (num !== taskDetailNum) return; taskDetailErr = e.status === 404 ? `没有 #${num} 这件 Task，可能已经合并到别的 Task。` : e.message; }
+  renderTaskDetail();
+}
+const TASK_BLOCK = {
+  text: (b) => `<div class="md-body">${md(b.text)}</div>`,
+  facts: (b) => b.items.map((f) => `<div class="kv tk-kv"><span class="k">${esc(f.label)}</span><span class="v">${esc(f.value)}</span></div>`).join(''),
+  checklist: (b) => b.items.map((c) => `<div class="ac-row ${c.done ? 'ok' : 'no'}">${icon(c.done ? 'check' : 'circle', 13)}${esc(c.text)}</div>`).join(''),
+  link: (b) => `<a class="btn tk-link" href="${/^(https?:|\/)/i.test(b.href || '') ? esc(b.href) : '#'}" target="_blank" rel="noopener">${icon('arrow-ur', 14)}<span>${esc(b.text || b.href)}</span></a>${b.note ? `<div class="hint-inline">${esc(b.note)}</div>` : ''}`,
+  table: (b) => `<div class="tk-table"><table><thead><tr>${b.columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr></thead><tbody>${b.rows.map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`,
+  diagram: (b) => `<button type="button" class="tk-mm" data-mm="${esc(b.source)}" data-title="${esc(b.title || '')}" title="点开放大">${mmCache[mmKey(b.source)] || '<span class="hint-inline">正在画图…</span>'}</button>`,
+  gallery: (b) => {
+    const list = b.items, at = Math.min(taskShot, list.length - 1), it = list[at];
+    return it ? `<div data-gallery="${esc(JSON.stringify(list.map((x) => [x.path, x.caption || x.alt || ''])))}"><div class="tk-shot">${imgHtml(it.path, it.alt)}</div><div class="hint-inline">${esc(it.caption || it.alt || '')}</div></div>
+      ${list.length > 1 ? `<div class="img-strip tk-strip">${list.map((x, i) => `<button type="button" class="${i === at ? 'on' : ''}" data-tk-shot="${i}" aria-label="第 ${i + 1} 张：${esc(x.caption || x.alt || '')}"><img loading="lazy" src="${esc(blobUrl(x.path))}" alt=""></button>`).join('')}</div>` : ''}` : '';
+  },
+};
+function renderTaskDetail() {
+  const box = $('#view-taskd');
+  if (!box || !isViewVisible('taskd')) return;
+  const back = isMobile() ? `<button type="button" class="btn small tk-back" data-task-close>${icon('chev-l', 13)}Task 列表</button>` : '';
+  const d = taskDetail;
+  if (!d) return taskPaint(box, `<div class="tkd">${back}<div class="empty">${taskDetailErr ? `${esc(taskDetailErr)}<br><button type="button" class="btn" data-tk-reload>再试一次</button>` : '正在取…'}</div></div>`);
+  const step = (s) => `<div class="tk-step ${s.state}">${s.state === 'done' ? icon('check-c', 15) : s.state === 'now' ? (d.status === 'needs_you' ? icon('hand', 15) : icon('loader', 15)) : icon('circle', 15)}<span class="tk-step-t">${esc(s.title)}</span>
+    <span class="tk-step-w">${(s.workers || []).map((w) => `<button type="button" data-go="${esc(w.channel)}" title="打开「${esc(w.name)}」的对话">${w.name === s.title ? '' : `<b>${esc(w.name)}</b>`}<span>${esc(w.note || '')}</span>${icon('chev-r', 12)}</button>`).join('')}</span></div>`;
+  const shelf = ['working', 'waiting', 'planned'].includes(d.status);
+  taskPaint(box, `<div class="tkd">${back}
+    <div class="card-main"><div class="ch">${taskTag(d)}${taskPill(d)}<span class="rid">#${d.num}</span><span>${esc(taskOwner(d))}</span><span class="time">${esc(ago(d.updated_at))}</span></div>
+      <h2 class="${taskLead(d.title).trim()}">${esc(d.title)}</h2><p class="tkd-now">${esc(d.headline)}</p></div>
+    ${d.ask ? `<div class="tk-box hot tkd-ask">${taskAskHtml(d)}</div>` : ''}
+    ${(d.blocks || []).map((b) => (b.kind === 'question' ? '' : `<section>${b.title ? `<h3>${esc(b.title)}</h3>` : ''}${(TASK_BLOCK[b.kind] || TASK_BLOCK.text)(b)}</section>`)).join('')}
+    ${d.done_means ? `<section><h3>怎样算做完</h3><p class="tkd-p">${esc(d.done_means)}</p></section>` : ''}
+    <section><h3>步骤和谁在推进</h3><div class="row tkd-bot" data-go="${esc(d.bot.channel || MAIN)}" title="打开对话">${d.workspace ? letterAv(d.bot.name, 'av sm') : mashuAv('av sm')}<span class="rt"><b>${esc(d.bot.name)}</b> 负责${d.workers_running ? `，${d.workers_running} 个 worker 在跑` : ''}</span><span class="card-go">对话${icon('arrow-r', 13)}</span></div>
+      ${(d.steps || []).map(step).join('')}</section>
+    ${(d.events || []).length ? taskFold(`tkd-ev:${d.num}`, `过程 <span class="fold-count">最近 ${d.events.length} 条</span>`, `<ol class="process-events">${d.events.map((e) => `<li><span class="hint-inline">${esc(ago(e.at))} · ${esc(e.who)}</span><div>${esc(e.text)}</div></li>`).join('')}</ol>`) : ''}
+    <div class="acts tkd-foot"><button type="button" class="btn" data-tk-talk="${d.num}">${icon('chat', 14)}跟麻薯说这件</button>${shelf ? `<button type="button" class="btn" data-tk-shelf>${d.status === 'planned' ? '拿回列表' : '先放着'}</button>` : ''}</div></div>`);
+  drawDiagrams(box);
+}
+async function taskCover(im) {      // 列表里只有封面，点开时再取这件的全部图
+  let list = [];
+  try { list = (await api(`/api/items/${im.closest('[data-tk-cover]').dataset.tkCover}`)).blocks.filter((b) => b.kind === 'gallery').flatMap((b) => b.items).map((x) => [x.path, x.caption || x.alt || '']); } catch { /* 取不到就只看封面 */ }
+  lightbox(im.dataset.img, list.some((x) => x[0] === im.dataset.img) ? JSON.stringify(list) : '');
+}
+function taskTalk(num, draft) {
+  const it = [...(taskHome?.needs_you || []), ...(taskHome?.tasks || []), taskDetail].find((x) => x && x.num === num);
+  drafts[MAIN] = draft || drafts[MAIN] || `关于 #${num}${it ? ` ${it.title}` : ''}：`;
+  go(MAIN); $('#input').value = drafts[MAIN]; autosize(); $('#input').focus();
+}
+// ---- 流程图和思维导图：本地组件，页面里真有图时才加载 ----
+const mmCache = {}; let mmReady = null, mmQueue = Promise.resolve(), mmSeq = 0;
+const mmKey = (src) => `${document.documentElement.dataset.theme}|${src}`;
+function loadMermaid() {
+  mmReady ||= new Promise((ok, no) => {
+    const s = document.createElement('script'); s.src = MERMAID_SRC; s.onload = () => ok(window.mermaid);
+    s.onerror = () => { mmReady = null; no(new Error('图表组件没加载出来')); }; document.head.append(s);
+  });
+  return mmReady;
+}
+function drawDiagrams(box) {
+  for (const el of box.querySelectorAll('.tk-mm')) {
+    const src = el.dataset.mm, key = mmKey(src);
+    if (mmCache[key]) continue;
+    mmQueue = mmQueue.catch(() => {}).then(async () => {
+      const m = await loadMermaid(), css = getComputedStyle(document.documentElement), v = (n) => css.getPropertyValue(n).trim(), tone = {};
+      for (let i = 0; i < 12; i++) Object.assign(tone, { [`cScale${i}`]: v('--card-2'), [`cScaleLabel${i}`]: v('--text'), [`cScaleInv${i}`]: v('--line-strong') });
+      m.initialize({ startOnLoad: false, securityLevel: 'strict', theme: 'base', fontFamily: v('--sans'), flowchart: { curve: 'basis', padding: 14, htmlLabels: false },
+        themeVariables: { darkMode: document.documentElement.dataset.theme === 'dark', background: v('--card'), primaryColor: v('--card-2'), primaryBorderColor: v('--line-strong'), primaryTextColor: v('--text'), secondaryColor: v('--card-2'), tertiaryColor: v('--card'), lineColor: v('--muted'), textColor: v('--text'), edgeLabelBackground: v('--card'), git0: v('--accent'), gitBranchLabel0: '#fff', fontSize: '14px', ...tone } });
+      mmCache[key] = (await m.render(`mm${++mmSeq}`, src)).svg;
+    }).catch((e) => { mmCache[key] = `<pre>${esc(src)}</pre><span class="hint-inline">这张图画不出来：${esc(firstLine(e.message, 60))}</span>`; }).then(() => renderTaskDetail());
+  }
+}
+
+// ---- 操作 ----
+async function taskAdd(ev) {
+  ev.preventDefault();
+  const inp = $('#tkInput'), text = inp.value.trim(), btn = ev.target.querySelector('button');
+  if (!text || btn.disabled) return;
+  if (taskAdd.text !== text) Object.assign(taskAdd, { text, key: taskKey() });
+  btn.disabled = true;
+  try { const r = await api('/api/items', { text, key: taskAdd.key }); taskAdd.text = ''; inp.value = ''; taskFresh = r.item.id; toast(`加上了 #${r.item.num}，交给${r.item.bot?.name || '麻薯'}`); await refreshTasks(true); setTimeout(() => { taskFresh = ''; }, 3200); }
+  catch (e) { toast(e.status ? e.message : '没加上，网络断了一下。内容还在，再按一次回车就行'); }
+  finally { btn.disabled = false; }
+}
+async function taskPropose(yes) {
+  const list = taskHome.proposals, on = yes ? taskProps || list.map((p) => p.id) : [];
+  if (taskBusy.has('props')) return;
+  taskBusy.add('props'); taskPropose.key ||= taskKey(); renderTasks();
+  try { await api('/api/proposals', { accept: on, reject: list.map((p) => p.id).filter((id) => !on.includes(id)), key: taskPropose.key }); taskPropose.key = ''; taskProps = null; taskOpen = null; toast(on.length ? `加了 ${on.length} 件 Task` : '都没加'); }
+  catch (e) { toast(e.status ? e.message : '没发出去，再点一次就行'); }
+  finally { taskBusy.delete('props'); refreshTasks(true); }
+}
+async function taskShelf() {
+  const d = taskDetail, back = d.status === 'planned';
+  try { await taskAct(d, 'set_status', { status: back ? 'working' : 'planned' }); toast(back ? '拿回列表了' : '先放着，收到列表底部了'); }
+  catch (e) { toast(e.status === 409 ? '刚更新过，再点一次' : '没成功，再点一次'); }
+  await Promise.all([refreshTasks(true), loadTaskDetail()]);
+}
+async function taskMove(id, to) {
+  const ids = (taskOrder || taskHome.tasks.map((t) => t.id)), it = taskHome.tasks.find((t) => t.id === id), rest = ids.filter((x) => x !== id), at = Math.max(0, Math.min(rest.length, to));
+  taskOrder = [...rest.slice(0, at), id, ...rest.slice(at)]; renderTasks();
+  try { await taskAct(it, 'move', { before: rest[at] || null }); await refreshTasks(true); } catch { toast('顺序没存上，再拖一次'); } finally { taskOrder = null; renderTasks(); }
+}
+async function taskRecords(more) {
+  const q = taskRec.q, cur = more ? taskRec.next : '';
+  try { const d = await api(`/api/items?limit=60&q=${encodeURIComponent(q)}${cur ? `&cursor=${encodeURIComponent(cur)}` : ''}`, undefined, 12000); if (q !== taskRec.q) return; taskRec = { q, items: more ? [...taskRec.items, ...d.items] : d.items, next: d.next_cursor, total: d.total ?? d.items.length }; renderTasks(); }
+  catch (e) { toast(e.message); }
+}
+let taskDrag = null;      // 拖动排序：只在抓手上起作用，鼠标和触屏都能用
+document.addEventListener('pointerdown', (ev) => {
+  const g = ev.target.closest?.('[data-tk-grip]'); if (!g || ev.button) return;
+  ev.preventDefault(); g.setPointerCapture(ev.pointerId);
+  const rows = [...$('#tkSort').children], from = rows.findIndex((r) => r.dataset.tk === g.dataset.tkGrip);
+  taskDrag = { rows, from, to: from, y: ev.clientY, h: rows[from].offsetHeight, tops: rows.map((r) => r.offsetTop) };
+  rows[from].classList.add('dragging');
+});
+document.addEventListener('pointermove', (ev) => {
+  const d = taskDrag; if (!d) return;
+  const dy = ev.clientY - d.y, mid = d.tops[d.from] + dy + d.h / 2;
+  d.to = Math.max(0, d.tops.filter((t, i) => mid > t + d.rows[i].offsetHeight * (i < d.from ? 1 : 0)).length - 1);
+  d.rows.forEach((r, i) => { r.style.transform = i === d.from ? `translateY(${dy}px)` : i > d.from && i <= d.to ? `translateY(${-d.h}px)` : i < d.from && i >= d.to ? `translateY(${d.h}px)` : ''; });
+});
+for (const type of ['pointerup', 'pointercancel']) document.addEventListener(type, () => {
+  const d = taskDrag; if (!d) return; taskDrag = null;
+  d.rows.forEach((r) => { r.style.transform = ''; r.classList.remove('dragging'); });
+  if (type === 'pointerup' && d.to !== d.from) taskMove(d.rows[d.from].dataset.tk, d.to); else renderTasks();
+});
+document.addEventListener('submit', (ev) => { if (ev.target.id === 'tkAdd') taskAdd(ev); });
+document.addEventListener('compositionstart', (ev) => { taskComposing = !!ev.target.closest?.('#view-task, #view-taskd'); });
+document.addEventListener('compositionend', () => { taskComposing = false; });
+document.addEventListener('input', (ev) => {
+  const d = ev.target.dataset || {};
+  if (d.tkWhy) { taskWhy[d.tkWhy] = ev.target.value; const b = ev.target.parentElement.querySelector('[data-tk-do]'); if (b) b.disabled = !ev.target.value.trim(); }
+  if (d.tkFind !== undefined) { taskRec.q = ev.target.value.trim(); clearTimeout(taskRecords.t); taskRecords.t = setTimeout(() => taskRecords(), 250); }
+  if (d.tkProp) { const on = new Set(taskProps || taskHome.proposals.map((p) => p.id)); ev.target.checked ? on.add(d.tkProp) : on.delete(d.tkProp); taskProps = [...on]; renderTasks(); }
+});
+document.addEventListener('toggle', (ev) => { if (ev.target.dataset?.dkey === 'tk-all' && ev.target.open && !taskRec.items) taskRecords(); }, true);
+document.addEventListener('keydown', (ev) => {
+  const g = ev.target.closest?.('[data-tk-grip]'), step = { ArrowUp: -1, ArrowDown: 1 }[ev.key];
+  if (g && step) { ev.preventDefault(); const ids = taskOrder || taskHome.tasks.map((t) => t.id), i = ids.indexOf(g.dataset.tkGrip); if (ids[i + step]) taskMove(g.dataset.tkGrip, i + step); return; }
+  const o = ev.target.closest?.('[data-tk-pick]'), move = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[ev.key];
+  if (o && move) { ev.preventDefault(); const all = [...o.parentElement.children], n = all[(all.indexOf(o) + move + all.length) % all.length]; taskPick[n.dataset.tkPick] = n.dataset.opt; n.focus(); paintTask(); }
+  if (ev.key === 'Enter' && ev.target.dataset?.tkWhy && !ev.isComposing) taskSubmit(ev.target.dataset.tkWhy, 'return');
+  if (ev.key === 'Escape' && taskDetailNum && $('#modal').hidden && $('#palette').hidden && ev.target.closest?.('#view-task, #view-taskd')) closeTaskDetail();
+});
+document.addEventListener('click', (ev) => {
+  const t = ev.target.closest('[data-task],[data-task-close],[data-tk-open],[data-tk-pick],[data-tk-do],[data-tk-return],[data-tk-unwhy],[data-tk-next],[data-tk-by],[data-tk-sorting],[data-tk-props],[data-tk-talk],[data-tk-shelf],[data-tk-shot],[data-tk-more],[data-tk-retry],[data-tk-reload],[data-mm]');
+  if (!t) return;
+  const d = t.dataset;
+  if (d.task) return openTaskDetail(Number(d.task));
+  if ('taskClose' in d) return closeTaskDetail();
+  if (d.tkOpen) { const cur = t.getAttribute('aria-expanded') === 'true'; taskOpen = cur ? '' : d.tkOpen; return renderTasks(); }
+  if (d.tkPick) { taskPick[d.tkPick] = d.opt; return paintTask(); }
+  if (d.tkDo) return taskSubmit(d.id, d.tkDo);
+  if (d.tkReturn) { const scope = t.closest('.view'); taskWhy[d.tkReturn] = ''; paintTask(); return scope.querySelector(`[data-tk-why="${CSS.escape(d.tkReturn)}"]`)?.focus(); }
+  if (d.tkUnwhy) { delete taskWhy[d.tkUnwhy]; return paintTask(); }
+  if ('tkNext' in d) return taskAdvance();
+  if (d.tkBy) { taskBy = d.tkBy; taskSorting = false; save('mashu.task.by', taskBy); return renderTasks(); }
+  if ('tkSorting' in d) { taskSorting = !taskSorting; return renderTasks(); }
+  if (d.tkProps) return taskPropose(d.tkProps === 'yes');
+  if (d.tkTalk) return taskTalk(Number(d.tkTalk));
+  if ('tkShelf' in d) return taskShelf();
+  if (d.tkShot) { taskShot = Number(d.tkShot); return renderTaskDetail(); }
+  if ('tkMore' in d) return taskRecords(true);
+  if ('tkRetry' in d) return refreshTasks(true);
+  if ('tkReload' in d) return loadTaskDetail();
+  if (d.mm) return lightboxSvg(mmCache[mmKey(d.mm)], d.title);
+});
 
 // ---------- 左侧：状态 ----------
 // 统一的执行状态（侧栏只用直白说法，一眼能看懂）
@@ -2231,7 +2604,7 @@ function renderSide() {
       const rows = archived.filter(matches).sort((x, y) => (y.archived_at || 0) - (x.archived_at || 0));
       archAll.push([f, archived.length, rows, seqRow]);
     }
-    const bots = botsOf(f), multi = bots.length > 1, dBot = defBot(f);
+    const bots = botsOf(f), multi = true, dBot = defBot(f);     // 三层固定：工作区是卡片标题，bot 各占一行，worker 挂在自己的 bot 下面
     const bk = multi ? brainStateBot(f, dBot) : brainState(f);
     if (showingMatches && !seqs.length && !(pass(bk) && hit(f.title, f.id)) && !(multi && bots.some((b) => hit(b.name)))) continue;
     const nRun = all.filter(([, k]) => ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
@@ -2252,7 +2625,7 @@ function renderSide() {
       <div class="fh-top">
         <button class="caret ${open ? 'open' : ''}" data-toggle="${esc(f.id)}" data-default-closed="${defaultClosed}" aria-expanded="${open}" aria-label="${open ? '收起' : '展开'}功能" ${showingMatches ? 'disabled' : ''}>${icon('chev-r', 12)}</button>
         ${multi ? '' : sdot(fLive ? liveKey(dBot.channel) : bk)}<span class="ft">${esc(f.title)}</span>
-        <span class="fc">${multi ? `${bots.length} 个 bot · ` : ''}${nLive || ''}${nRun ? ` · ${nRun} 在跑` : ''}</span>
+        <span class="fc">${bots.length > 1 ? `${bots.length} 个 bot` : ''}${nRun ? `${bots.length > 1 ? ' · ' : ''}${nRun} 在跑` : ''}</span>
         ${multi ? '' : `${unreadBadge(open ? [dBot.channel] : [dBot.channel, ...subChs])}${ctxChip(dBot.producer)}${fLive && !['busy', 'stuck', 'apierr'].includes(bk) ? pill(liveKey(dBot.channel)) : pill(bk)}`}
         <button class="mini-btn" data-addbot="${esc(f.id)}" aria-label="添加 bot" title="添加 bot：给这个项目再加一个长期负责某一块的 bot">${icon('plus', 13)}<span class="mb-t">bot</span></button>
         <button class="mini-btn" data-pitch="${esc(f.id)}" aria-label="新功能" title="新功能">${icon('plus', 13)}</button>
@@ -2264,7 +2637,7 @@ function renderSide() {
       const nDone = rowsAll.filter(([s, , k]) => k === 'done' && !s.blocker && (!s.check_review || s.check_review.status !== 'pending')).length;
       const completed = new Set(showingMatches ? [] : rowsShown.filter(([s, displayState, k]) => {
         const ch = `${f.id}/${s.key}`;
-        return k === 'done' && displayState === 'done' && ch !== current && !unseenDone(s) && !unreadList(ch).length;
+        return ['done', 'idle', 'off', 'rest'].includes(displayState) && ch !== current && !unseenDone(s) && !unreadList(ch).length;
       }));
       const active = rowsShown.filter((row) => !completed.has(row));
       if (acctsOf(f)) {
@@ -2279,7 +2652,7 @@ function renderSide() {
       } else active.forEach(seqRow);
       if (completed.size || nDone) {
         const key = `side-done:${foldKey}`;
-        html.push(`<details class="chat-fold side-done" data-dkey="${esc(key)}" ${detailsOpen(key)}><summary>${icon('chev-r', 11)}${completed.size ? `已读完成（${completed.size}）` : '归档已完成'}</summary>`);
+        html.push(`<details class="chat-fold side-done" data-dkey="${esc(key)}" ${detailsOpen(key)}><summary>${icon('chev-r', 11)}${completed.size ? `没动静（${completed.size}）` : '归档已完成'}</summary>`);
         if (acctsOf(f)) {
           for (const [a, items] of acctGroups(f, [...completed], (x) => x[0])) {
             if (!items.length) continue;
@@ -2305,8 +2678,8 @@ function renderSide() {
         if (!bShow) continue;
         const bNrun = bAll.filter(([, k]) => ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
         html.push(`<div class="bot-row ${current === b.channel ? 'active' : ''}" data-go="${esc(b.channel)}" title="${esc(`${b.name}${b.is_default ? '（默认 bot）' : ''}${b.scope_text ? `\n负责：${b.scope_text}` : ''}${b.purpose ? `\n用途：${b.purpose}` : ''}`)}">
-          <div class="br-top">${sdot(bLive ? liveKey(b.channel) : bs)}<span class="bn">${esc(b.name)}</span>${b.is_default ? '<span class="bot-tag">默认</span>' : ''}
-          <span class="fc">${bAll.length || ''}${bNrun ? ` · ${bNrun} 在跑` : ''}</span>
+          <div class="br-top">${sdot(bLive ? liveKey(b.channel) : bs)}<span class="bn">${esc(b.name)}</span>${b.is_default && bots.length > 1 ? '<span class="bot-tag">默认</span>' : ''}
+          <span class="fc">${bNrun ? `${bNrun} 在跑` : ''}</span>
           ${unreadBadge([b.channel])}${ctxChip(b.producer)}${bLive && !['busy', 'stuck', 'apierr'].includes(bs) ? pill(liveKey(b.channel)) : pill(bs)}</div>
           ${bDet.text ? `<div class="fh-detail ${detailTone(bs, bLive)}" title="${esc(bDet.full)}"><span class="st-dt">${esc(bDet.text)}</span>${bDet.age ? `<span class="st-age">${esc(bDet.age)}</span>` : ''}</div>` : ''}</div>`);
         seqBlock(bAll, bShown, `${f.id}@${b.id}`);
@@ -7183,15 +7556,40 @@ document.addEventListener('drop', (ev) => {
   if (!dirs.length) return addFiles([...ev.dataTransfer.files]);
   addFiles(entries.filter((e) => e.isFile).map((e) => ev.dataTransfer.files[entries.indexOf(e)]).filter(Boolean));
 });
-function lightbox(p) {
-  openModal(`<div class="lightbox"><header class="lb-head"><button type="button" class="btn lb-close" data-close>${icon('x', 16)}关闭</button></header>
-    <img src="${esc(blobUrl(p))}" alt="${esc(baseName(p))}">
+// 大图里滚轮 / 双指缩放、拖动、双击切换大小；list 是同一组图时左右翻页
+function lbZoom() {
+  const st = $('.lb-stage'), el = st?.firstElementChild, pts = new Map(); let x = 0, y = 0, k = 1, g = null;
+  if (!st) return;
+  const paint = () => { el.style.transform = k === 1 ? '' : `translate(${x}px,${y}px) scale(${k})`; st.classList.toggle('zoomed', k > 1); };
+  const at = (n, cx, cy) => { const r = st.getBoundingClientRect(), px = cx - r.left - r.width / 2, py = cy - r.top - r.height / 2, to = Math.max(1, Math.min(8, n)); x = to === 1 ? 0 : px - ((px - x) / k) * to; y = to === 1 ? 0 : py - ((py - y) / k) * to; k = to; paint(); };
+  const two = () => { const [a, b] = [...pts.values()]; return [Math.hypot(a.x - b.x, a.y - b.y), (a.x + b.x) / 2, (a.y + b.y) / 2]; };
+  st.addEventListener('wheel', (ev) => { ev.preventDefault(); at(k * Math.exp(-ev.deltaY * (ev.ctrlKey ? 0.012 : 0.0022)), ev.clientX, ev.clientY); }, { passive: false });
+  st.addEventListener('dblclick', (ev) => at(k > 1 ? 1 : 2.5, ev.clientX, ev.clientY));
+  st.addEventListener('pointerdown', (ev) => { ev.preventDefault(); st.setPointerCapture(ev.pointerId); pts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY }); g = pts.size === 2 ? { d: two()[0], k } : { x: ev.clientX - x, y: ev.clientY - y }; });
+  st.addEventListener('pointermove', (ev) => { if (!pts.has(ev.pointerId)) return; pts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY }); if (g.d && pts.size === 2) { const [d, cx, cy] = two(); at(g.k * (d / g.d), cx, cy); } else if (!g.d && k > 1) { x = ev.clientX - g.x; y = ev.clientY - g.y; paint(); } });
+  for (const t of ['pointerup', 'pointercancel']) st.addEventListener(t, (ev) => { pts.delete(ev.pointerId); if (!pts.size) g = null; });
+}
+function lightboxSvg(svg, title) {
+  if (!svg || !svg.startsWith('<svg')) return;
+  openModal(`<div class="lightbox"><header class="lb-head"><b>${esc(title || '')}</b><button type="button" class="btn lb-close" data-close>${icon('x', 16)}关闭</button></header><div class="lb-stage"><div class="lb-svg">${svg}</div></div></div>`);
+  $('#modalBox').classList.add('wide'); lbZoom();
+}
+function lightbox(p, gallery) {
+  const list = gallery ? JSON.parse(gallery) : [], at = list.findIndex((x) => x[0] === p), many = at >= 0 && list.length > 1;
+  const nav = (d, ic, name) => `<button type="button" class="btn lb-close" data-lb="${(at + d + list.length) % list.length}" aria-label="${name}">${icon(ic, 16)}</button>`;
+  openModal(`<div class="lightbox"${many ? ` data-list="${esc(gallery)}"` : ''}><header class="lb-head">${many ? `<b>${at + 1} / ${list.length}　${esc(list[at][1])}</b>${nav(-1, 'chev-l', '上一张')}${nav(1, 'chev-r', '下一张')}` : ''}<button type="button" class="btn lb-close" data-close>${icon('x', 16)}关闭</button></header>
+    <div class="lb-stage"><img src="${esc(blobUrl(p))}" alt="${esc(baseName(p))}"></div>
     <div class="lb-bar"><span class="path">${esc(p)}</span>
       <button class="btn" data-copy="${esc(p)}">复制路径</button>
       <button class="btn" data-reveal="${esc(p)}">${REVEAL_LABEL}</button>
       <a class="btn" href="${esc(blobUrl(p))}" target="_blank" rel="noopener">新标签打开</a></div></div>`);
-  $('#modalBox').classList.add('wide');
+  $('#modalBox').classList.add('wide'); lbZoom();
 }
+function lbGo(i) { const list = $('.lightbox')?.dataset.list; if (list) lightbox(JSON.parse(list)[i][0], list); }
+document.addEventListener('keydown', (ev) => {
+  const nav = { ArrowLeft: 0, ArrowRight: 1 }[ev.key], b = nav === undefined ? null : document.querySelectorAll('.lightbox [data-lb]')[nav];
+  if (b && !$('#modal').hidden) { ev.preventDefault(); lbGo(Number(b.dataset.lb)); }
+});
 // 聊天里的 .md 附件：点开直接在网页里排版显示，图片（绝对路径或相对 md 所在目录）经 /api/blob 显示
 async function mdViewer(p) {
   let text;
@@ -7308,7 +7706,7 @@ document.addEventListener('click', async (ev) => {
       closeDrawer();
       if (slotOfView('chat') !== 'main') undockView('chat', true);
     }
-    ensureViewVisible('chat');
+    ensureViewVisible('chat', true);      // 地址由 go 记一次：按返回直接回到刚才那页
     return go(t.dataset.go, t.dataset.focus);
   }
   if (t.dataset.doc) return openDoc(t.dataset.doc, t.dataset.path);
@@ -7479,8 +7877,8 @@ function applyTheme() {
   const b = $('#assistantItem [data-theme-toggle]');
   if (b) { b.innerHTML = icon({ auto: 'contrast', light: 'sun', dark: 'moon' }[themePref], 16); b.title = `主题：${{ auto: '跟随系统', light: '浅色', dark: '深色' }[themePref]}（点击切换）`; }
 }
-darkMQ?.addEventListener?.('change', applyTheme);
-function cycleTheme() { themePref = { auto: 'light', light: 'dark', dark: 'auto' }[themePref]; save('mashu.theme', themePref); applyTheme(); toast(`主题：${{ auto: '跟随系统', light: '浅色', dark: '深色' }[themePref]}`); }
+darkMQ?.addEventListener?.('change', () => { applyTheme(); renderTaskDetail(); });
+function cycleTheme() { themePref = { auto: 'light', light: 'dark', dark: 'auto' }[themePref]; save('mashu.theme', themePref); applyTheme(); renderTaskDetail(); toast(`主题：${{ auto: '跟随系统', light: '浅色', dark: '深色' }[themePref]}`); }
 let restartBusy = false;
 function confirmRepeatRestart(data, opts) {
   // 同版本 10 分钟内重复重启（#110）：服务端 409。重启不换版本、不会带走在跑的会话，确认框把它们列出来。
@@ -8161,6 +8559,7 @@ function paletteItems() {
     for (const b of botsOf(f)) out.push({ sec: '对话', ic: 'brain', t: botsOf(f).length > 1 ? `${f.title} · ${b.name}` : `${f.title} · 子脑`, s: f.id, run: () => go(b.channel) });
     for (const x of f.sequences) out.push({ sec: '功能', ic: 'hash', t: `${f.title} #${x.num} ${x.title}`, s: statusName(x), run: () => go(`${f.id}/${x.key}`) });
   }
+  out.push({ sec: '页面', ic: 'clipboard', t: 'Task', s: '⌥0', run: () => setView('task') });
   VIEWS.forEach(([v, ic, t], i) => out.push({ sec: '页面', ic, t, s: `⌥${i + 1}`, run: () => setView(v) }));
   out.push({ sec: '页面', ic: 'clock', t: '定时任务', s: '', run: () => setView('schedules') });
   out.push({ sec: '布局', ic: 'panel', t: '右侧分屏打开笔记（或收起右侧栏）', s: '⌘\\', run: () => (slotOfView('notes') === 'right' ? toggleDock('right') : dockViewTo('notes', 'right')) });
@@ -8225,6 +8624,7 @@ document.addEventListener('keydown', (ev) => {
   if (mod && ev.key === '\\') { ev.preventDefault(); return toggleDock('right'); }
   if (mod && ev.key.toLowerCase() === 'b' && !ev.target.closest?.('.cm-editor')) { ev.preventDefault(); return toggleSide(); }
   if (mod && ev.key.toLowerCase() === 'j') { ev.preventDefault(); return nextPending(focusEl && /^card-/.test(focusEl) ? Number(focusEl.split('-')[1]) : 0); }
+  if (ev.altKey && ev.code === 'Digit0') { ev.preventDefault(); return setView('task'); }
   if (ev.altKey && /^Digit[1-8]$/.test(ev.code) && VIEWS[Number(ev.code.slice(5)) - 1]) { ev.preventDefault(); return setView(VIEWS[Number(ev.code.slice(5)) - 1][0]); }
   if (!typing && !mod && ev.key === '/') { ev.preventDefault(); ensureViewVisible('chat'); return $('#input').focus(); }
 });
@@ -8272,7 +8672,9 @@ document.addEventListener('click', (ev) => {
     return revealFile(rv.dataset.reveal);
   }
   const im = ev.target.closest('[data-img]');
-  if (im && !im.classList.contains('broken')) return lightbox(im.dataset.img);
+  const lb = ev.target.closest('[data-lb]');
+  if (lb) return lbGo(Number(lb.dataset.lb));
+  if (im && !im.classList.contains('broken')) return im.closest('[data-tk-cover]') ? taskCover(im) : lightbox(im.dataset.img, im.closest('[data-gallery]')?.dataset.gallery);
   const sl = ev.target.closest('[data-slash]');
   if (sl) return runSlash(Number(sl.dataset.slash));
 });
@@ -8404,8 +8806,8 @@ function renderAll(stick) {
   if (stateLoaded) markDoneSeen();
   if (messagesSynced) markSeen();   // 缓存仅供先浏览，等消息同步后再记已读
   renderSide(); renderHead(); applyProjMode(); renderPendingBar(); renderMessages(stick); renderPanel(); renderTabs();
-  const n = state.inbox.length;
-  document.title = (n ? `(${n}) ` : '') + (MASHU_NAME || '麻薯电脑秘书');
+  const n = state.inbox.length + taskNeeds();
+  document.title = (n ? `(${n}) ` : '') + (MASHU_NAME || 'Mashu 工作台');
   setFaviconDot(n > 0);
   if (!stateLoaded) return;
   const ids = new Set(state.inbox.map((r) => r.id));
@@ -8522,6 +8924,7 @@ function refreshState(force) {
       if (ap && h !== acctPageLast && !ap.contains(document.activeElement) && !ap.querySelector('#vd-roles[open]')) { ap.innerHTML = h; acctPageLast = h; }
     }
     renderAll(false);
+    refreshTasks();
     if (isViewVisible('board')) renderBoard();
     saveChatCache();
   }).catch((error) => syncFailed('state', error)).finally(() => {
@@ -8654,15 +9057,17 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refresh(false);
 });
 const initial = readHash();
+if (!initial) layout = layoutActivate(layout, 'task');
 if (initial) {
   current = initial.channel;
-  focusEl = initial.focus;
+  focusEl = initial.view === 'task' ? null : initial.focus;
   layout = layoutActivate(layout, initial.view);
   if (GW_EMBED && MOBILE_MQ.matches && CORE_VIEWS.includes(initial.view)) layout.mainActive = initial.view;
 }
 if (focusEl === 'addbot') { focusEl = null; setTimeout(() => openAddBotWhenReady(current), 300); }
 let chatCache;
 try { chatCache = JSON.parse(sessionStorage.getItem(CHAT_CACHE_KEY)); } catch { /* 隐私模式或缓存损坏 */ }
+if (initial?.view === 'task' && /^T\d+$/.test(initial.focus || '')) openTaskDetail(Number(initial.focus.slice(1)), true);
 applyLayout({ noHash: true });
 history.replaceState(null, '', hashOf());
 gwNavNotify();

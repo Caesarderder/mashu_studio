@@ -1,0 +1,3331 @@
+{
+ "types": {
+  "ticket": {
+   "label": "工单",
+   "mark": "工",
+   "layout": "track"
+  },
+  "feature": {
+   "label": "游戏功能",
+   "mark": "功",
+   "layout": "track"
+  },
+  "acceptance": {
+   "label": "成品验收",
+   "mark": "验",
+   "layout": "media"
+  },
+  "decision": {
+   "label": "拍板",
+   "mark": "拍",
+   "layout": "choice"
+  },
+  "research": {
+   "label": "市场调研",
+   "mark": "研",
+   "layout": "report"
+  },
+  "release": {
+   "label": "发版",
+   "mark": "版",
+   "layout": "track"
+  },
+  "reminder": {
+   "label": "提醒",
+   "mark": "提",
+   "layout": "line"
+  },
+  "contract": {
+   "label": "合同",
+   "mark": "合",
+   "layout": "report"
+  }
+ },
+ "groups": [
+  {
+   "id": "builda",
+   "title": "Builda"
+  },
+  {
+   "id": "company",
+   "title": "游戏公司"
+  },
+  {
+   "id": "studio",
+   "title": "游戏工作室"
+  },
+  {
+   "id": "xianjue",
+   "title": "仙诀",
+   "parent": "studio"
+  },
+  {
+   "id": "sanguo",
+   "title": "三国文明",
+   "parent": "studio"
+  }
+ ],
+ "workspaces": [
+  {
+   "id": "builda",
+   "title": "Builda",
+   "bots": [
+    {
+     "id": "builda",
+     "name": "Builda"
+    }
+   ]
+  },
+  {
+   "id": "company",
+   "title": "游戏公司",
+   "bots": [
+    {
+     "id": "gm",
+     "name": "总经理"
+    },
+    {
+     "id": "market",
+     "name": "市场运营"
+    },
+    {
+     "id": "engine",
+     "name": "引擎"
+    }
+   ]
+  },
+  {
+   "id": "xianjue",
+   "title": "仙诀",
+   "bots": [
+    {
+     "id": "xianjue",
+     "name": "仙诀"
+    }
+   ]
+  },
+  {
+   "id": "sanguo",
+   "title": "三国文明",
+   "bots": [
+    {
+     "id": "sanguo",
+     "name": "三国文明"
+    }
+   ]
+  }
+ ],
+ "owner": {
+  "1169": "market",
+  "1175": "mashu",
+  "1187": "engine",
+  "1198": "gm",
+  "1214": "gm",
+  "1873": "gm",
+  "1875": "gm",
+  "1899": "gm"
+ },
+ "by_group": {
+  "builda": "builda",
+  "company": "market",
+  "xianjue": "xianjue",
+  "sanguo": "sanguo"
+ },
+ "roles": {
+  "ticket": "修复",
+  "feature": "实现",
+  "research": "查资料",
+  "release": "回归测试",
+  "contract": "核对条款"
+ },
+ "brief": {
+  "normal": "今天先定《仙诀》的首发时间，别的都不急。",
+  "empty": "今天没有要你定的事。《仙诀》真机走查下午出结果。",
+  "stress": "等你的事有点多，先看《仙诀》这两件，其余晚上再看也行。"
+ },
+ "normal": [
+  {
+   "num": 1207,
+   "type": "acceptance",
+   "group": "xianjue",
+   "status": "needs_you",
+   "ago": 26,
+   "unseen": true,
+   "title": "《仙诀》开场剧情插画",
+   "headline": "五张都画完了，已经放进游戏里跑通",
+   "ask": {
+    "id": "a1207",
+    "kind": "accept",
+    "question": "这五张的画风和分镜，可以定稿吗？"
+   },
+   "cover": {
+    "alt": "天门崩塌，仙界只剩最后一位剑尊",
+    "w": 1280,
+    "h": 592,
+    "file": "xj-dream.webp"
+   },
+   "media_count": 5,
+   "done_means": "五张插画定稿，放进第一章开场，手机上文字不挡主体。",
+   "blocks": [
+    {
+     "kind": "gallery",
+     "title": "成品",
+     "items": [
+      {
+       "alt": "天门崩塌",
+       "w": 1280,
+       "h": 592,
+       "caption": "第 1 幕　天门崩塌，仙界只剩最后一位剑尊",
+       "file": "xj-dream.webp"
+      },
+      {
+       "alt": "天门之战前夜",
+       "w": 1280,
+       "h": 592,
+       "caption": "第 2 幕　天门之战前夜",
+       "file": "xj-gate.webp"
+      },
+      {
+       "alt": "魔尊登场",
+       "w": 1280,
+       "h": 592,
+       "caption": "第 3 幕　魔尊：「说过了，会一直追。」",
+       "file": "xj-demon.webp"
+      },
+      {
+       "alt": "门缝里的镜光",
+       "w": 1280,
+       "h": 592,
+       "caption": "第 4 幕　门缝里，有一点镜光",
+       "file": "xj-seal.webp"
+      },
+      {
+       "alt": "莲塘里的小师弟",
+       "w": 1280,
+       "h": 592,
+       "caption": "第 5 幕　莲塘边的小师弟，往事收尾",
+       "file": "xj-lotus.webp"
+      }
+     ]
+    },
+    {
+     "kind": "text",
+     "title": "这一版改了什么",
+     "text": "按你上次说的三点改：\n\n1. **整体压暗**，只留朱砂红和纸色，和主城画面接得上。\n2. **魔尊不露脸**，只给到肩膀，第三章再正式登场。\n3. **文字让开主体**\n   - 台词统一放在下方三分之一处\n   - 「跳过」按钮挪到右上角，不压画面\n\n> 第 5 幕的莲塘是新加的。没有它，从天门直接跳到青石渡会很突然。"
+    },
+    {
+     "kind": "checklist",
+     "title": "完成标准",
+     "items": [
+      {
+       "text": "五张插画按顺序放进第一章开场",
+       "done": true
+      },
+      {
+       "text": "390 宽的手机上，台词不挡人物",
+       "done": true
+      },
+      {
+       "text": "全部加载完不超过 2 秒（实测 1.3 秒）",
+       "done": true
+      },
+      {
+       "text": "你确认画风和分镜",
+       "done": false
+      }
+     ]
+    },
+    {
+     "kind": "facts",
+     "title": "规格",
+     "items": [
+      {
+       "label": "尺寸",
+       "value": "2560×1184，共 5 张"
+      },
+      {
+       "label": "总大小",
+       "value": "4.1 MB"
+      },
+      {
+       "label": "用在哪",
+       "value": "第一章开场、老玩家回顾"
+      }
+     ]
+    },
+    {
+     "kind": "link",
+     "title": "试玩",
+     "href": "https://example.com/xianjue/opening",
+     "text": "从第一章开场开始玩",
+     "note": "手机浏览器可以直接打开，大约 40 秒"
+    }
+   ],
+   "steps": [
+    [
+     "重画五张插画",
+     "done",
+     0
+    ],
+    [
+     "接进第一章开场",
+     "done",
+     1
+    ],
+    [
+     "手机排版检查",
+     "done",
+     2
+    ],
+    [
+     "你验收",
+     "now"
+    ]
+   ],
+   "workers": [
+    {
+     "name": "插画定稿",
+     "state": "done",
+     "note": "五张导出完成"
+    },
+    {
+     "name": "接进开场",
+     "state": "done",
+     "note": "第一章跑通，录了一遍"
+    },
+    {
+     "name": "手机排版检查",
+     "state": "done",
+     "note": "390 和 430 两种宽度都看过"
+    }
+   ],
+   "events": [
+    {
+     "ago": 26,
+     "who": "麻薯",
+     "text": "交付五张插画，等你验收"
+    },
+    {
+     "ago": 64,
+     "who": "手机排版检查",
+     "text": "第 3 幕台词压到了魔尊的手，已经下移"
+    },
+    {
+     "ago": 190,
+     "who": "接进开场",
+     "text": "第一章开场跑通，加载 1.3 秒"
+    },
+    {
+     "ago": 1500,
+     "who": "你",
+     "text": "退回：太亮了，和主城不像一个游戏"
+    },
+    {
+     "ago": 1720,
+     "who": "麻薯",
+     "text": "交付第一版四张"
+    }
+   ]
+  },
+  {
+   "num": 1198,
+   "type": "decision",
+   "group": "xianjue",
+   "status": "needs_you",
+   "ago": 48,
+   "unseen": true,
+   "title": "《仙诀》首发定在什么时候",
+   "headline": "版本周五下午能好，差你定时间",
+   "ask": {
+    "id": "a1198",
+    "kind": "choose",
+    "question": "周五晚上、周六上午，还是元旦后？",
+    "recommended": "fri",
+    "why": "周五晚上在线的人最多，真出问题也还有整个周末能修。",
+    "options": [
+     {
+      "id": "fri",
+      "label": "周五 20:00",
+      "note": "人最多。客服和值班已经排好"
+     },
+     {
+      "id": "sat",
+      "label": "周六 10:00",
+      "note": "多一晚测试，少一个高峰"
+     },
+     {
+      "id": "jan",
+      "label": "元旦后 1 月 4 日",
+      "note": "最稳，但会撞上两款同类新游"
+     }
+    ]
+   },
+   "done_means": "定下日期后，由总经理通知市场、客服和仙诀按这个时间排。",
+   "blocks": [
+    {
+     "kind": "table",
+     "title": "三个时间怎么比",
+     "columns": [
+      "时间",
+      "预计首日新增",
+      "测试余量",
+      "风险"
+     ],
+     "rows": [
+      [
+       "周五 20:00",
+       "约 3,200",
+       "6 小时",
+       "晚上出问题要当场修"
+      ],
+      [
+       "周六 10:00",
+       "约 2,400",
+       "20 小时",
+       "错过周五晚高峰"
+      ],
+      [
+       "1 月 4 日",
+       "约 1,900",
+       "10 天",
+       "同周有两款修仙新游"
+      ]
+     ]
+    },
+    {
+     "kind": "diagram",
+     "title": "定下来以后怎么走",
+     "source": "flowchart LR\n  A[你定时间] --> B[总经理通知]\n  B --> C[市场排预热]\n  B --> D[客服排班]\n  B --> E[仙诀打正式包]\n  E --> F{真机走查}\n  F -->|通过| G[上架]\n  F -->|不通过| E"
+    }
+   ],
+   "workers": [],
+   "events": [
+    {
+     "ago": 48,
+     "who": "麻薯",
+     "text": "市场、客服和打包都问过了，只差定时间"
+    }
+   ]
+  },
+  {
+   "num": 1842,
+   "type": "ticket",
+   "group": "builda",
+   "status": "needs_you",
+   "ago": 95,
+   "title": "云存档在弱网下会丢最后一步",
+   "headline": "测试服修好了，等你同意上线",
+   "progress": {
+    "done": 3,
+    "total": 5,
+    "steps": [
+     "方案",
+     "开发",
+     "测试服",
+     "验收",
+     "上线"
+    ]
+   },
+   "ask": {
+    "id": "a1842",
+    "kind": "choose",
+    "question": "现在上线，还是等周五的游戏先发完？",
+    "recommended": "now",
+    "why": "改动只有存档这一处，能单独退回。先上，《仙诀》首发就不会丢档。",
+    "options": [
+     {
+      "id": "now",
+      "label": "今天就上线",
+      "note": "约 10 分钟，不停服"
+     },
+     {
+      "id": "later",
+      "label": "等周五发完再上",
+      "note": "首发那晚仍可能丢最后一步"
+     }
+    ]
+   },
+   "done_means": "断网、切后台、直接杀进程，三种情况都不丢最后一步。",
+   "blocks": [
+    {
+     "kind": "text",
+     "title": "原因和改法",
+     "text": "断网时，**最后一次存档只留在内存里**，切到后台就没了。\n\n现在先写进本地，联网后再补传；本地和云端对不上时，用时间更新的那份，旧的留 7 天备查。"
+    },
+    {
+     "kind": "checklist",
+     "title": "完成标准",
+     "items": [
+      {
+       "text": "断网 30 秒后恢复，进度不丢",
+       "done": true
+      },
+      {
+       "text": "切后台再杀进程，进度不丢",
+       "done": true
+      },
+      {
+       "text": "两台设备同时玩，以更新的为准",
+       "done": true
+      },
+      {
+       "text": "正式服观察 24 小时，丢档报告为 0",
+       "done": false
+      }
+     ]
+    },
+    {
+     "kind": "table",
+     "title": "测试服结果",
+     "columns": [
+      "场景",
+      "次数",
+      "丢档"
+     ],
+     "rows": [
+      [
+       "断网 30 秒",
+       "200",
+       "0"
+      ],
+      [
+       "切后台杀进程",
+       "200",
+       "0"
+      ],
+      [
+       "两台设备同时玩",
+       "50",
+       "0"
+      ]
+     ]
+    }
+   ],
+   "workers": [
+    {
+     "name": "存档修复",
+     "state": "done",
+     "note": "代码已合到测试分支"
+    },
+    {
+     "name": "弱网回归",
+     "state": "done",
+     "note": "450 次全部通过"
+    }
+   ],
+   "events": [
+    {
+     "ago": 95,
+     "who": "麻薯",
+     "text": "测试服通过，等你同意上线"
+    },
+    {
+     "ago": 210,
+     "who": "弱网回归",
+     "text": "450 次测试，丢档 0 次"
+    },
+    {
+     "ago": 520,
+     "who": "存档修复",
+     "text": "找到原因：最后一次写入只在内存里"
+    }
+   ]
+  },
+  {
+   "num": 1175,
+   "type": "reminder",
+   "group": "company",
+   "status": "needs_you",
+   "ago": 140,
+   "title": "电脑磁盘只剩 15.8 GB",
+   "headline": "能清出 38 GB，都是能重新生成的东西",
+   "ask": {
+    "id": "a1175",
+    "kind": "choose",
+    "question": "清哪些？",
+    "recommended": "all",
+    "merged": 3,
+    "why": "旧构建和缓存都能重新生成，清完不影响周五的包。",
+    "options": [
+     {
+      "id": "all",
+      "label": "缓存和旧构建都清",
+      "note": "清出 38 GB"
+     },
+     {
+      "id": "cache",
+      "label": "只清缓存",
+      "note": "清出 21 GB"
+     },
+     {
+      "id": "keep",
+      "label": "先不清",
+      "note": "低于 10 GB 再来问你"
+     }
+    ]
+   },
+   "done_means": "低于 20 GB 就提醒你；清完回到 40 GB 以上，周五的包不受影响。",
+   "blocks": [
+    {
+     "kind": "facts",
+     "title": "占地方的是这些",
+     "items": [
+      {
+       "label": "旧的游戏构建",
+       "value": "17.2 GB，都超过 14 天"
+      },
+      {
+       "label": "依赖和浏览器缓存",
+       "value": "21.1 GB"
+      },
+      {
+       "label": "不会动",
+       "value": "源码、素材、存档、聊天记录"
+      }
+     ]
+    }
+   ],
+   "workers": [],
+   "events": [
+    {
+     "ago": 140,
+     "who": "麻薯",
+     "text": "同类提醒合并成一条（磁盘、构建缓存、日志）"
+    }
+   ]
+  },
+  {
+   "num": 1214,
+   "type": "release",
+   "group": "xianjue",
+   "status": "working",
+   "ago": 12,
+   "unseen": true,
+   "title": "《仙诀》首发清单",
+   "headline": "18 项做完 14 项，还差真机走查和商店图",
+   "progress": {
+    "done": 14,
+    "total": 18,
+    "label": "真机走查"
+   },
+   "done_means": "18 项全部打勾，正式包能装、能玩、能付款。",
+   "blocks": [
+    {
+     "kind": "checklist",
+     "title": "还没完成的 4 项",
+     "items": [
+      {
+       "text": "安卓真机走查（3 台）",
+       "done": false
+      },
+      {
+       "text": "商店截图换成新主城",
+       "done": false
+      },
+      {
+       "text": "正式包签名",
+       "done": false
+      },
+      {
+       "text": "你定首发时间",
+       "done": false
+      }
+     ]
+    }
+   ],
+   "workers": [
+    {
+     "name": "真机走查",
+     "state": "working",
+     "note": "第 2 台，跑到第一章末尾"
+    }
+   ],
+   "events": [
+    {
+     "ago": 12,
+     "who": "麻薯",
+     "text": "客服话术已经备好"
+    }
+   ]
+  },
+  {
+   "num": 1203,
+   "type": "feature",
+   "group": "xianjue",
+   "status": "working",
+   "ago": 34,
+   "title": "《仙诀》主城栖云坊",
+   "headline": "十座建筑摆好了，在调人物被屋檐挡住的问题",
+   "progress": {
+    "done": 2,
+    "total": 5,
+    "steps": [
+     "方案",
+     "美术",
+     "实现",
+     "联调",
+     "验收"
+    ]
+   },
+   "cover": {
+    "alt": "栖云坊主城，中间是藏经楼",
+    "w": 1280,
+    "h": 592,
+    "file": "xj-town.webp"
+   },
+   "media_count": 4,
+   "done_means": "主城能逛、能进店，手机上稳定 50 帧以上。",
+   "blocks": [
+    {
+     "kind": "gallery",
+     "title": "现在的样子",
+     "items": [
+      {
+       "alt": "栖云坊主城",
+       "w": 1280,
+       "h": 592,
+       "caption": "主城全景",
+       "file": "xj-town.webp"
+      },
+      {
+       "alt": "栖云坊街口",
+       "w": 1280,
+       "h": 592,
+       "caption": "街口，灯笼会随时间亮起",
+       "file": "xj-town2.webp"
+      },
+      {
+       "alt": "主线石碑",
+       "w": 1280,
+       "h": 592,
+       "caption": "主线石碑前",
+       "file": "xj-town3.webp"
+      },
+      {
+       "alt": "十座建筑",
+       "w": 1280,
+       "h": 411,
+       "caption": "十座建筑的单体图",
+       "file": "xj-build.webp"
+      }
+     ]
+    }
+   ],
+   "workers": [
+    {
+     "name": "遮挡处理",
+     "state": "working",
+     "note": "在改屋檐的前后层"
+    },
+    {
+     "name": "灯笼光照",
+     "state": "working",
+     "note": "入夜后逐盏点亮"
+    }
+   ],
+   "events": [
+    {
+     "ago": 34,
+     "who": "麻薯",
+     "text": "十座建筑全部摆好"
+    }
+   ]
+  },
+  {
+   "num": 1188,
+   "type": "feature",
+   "group": "sanguo",
+   "status": "working",
+   "ago": 71,
+   "title": "《三国文明》襄阳城经营",
+   "headline": "农田、伐木场、兵营都能升级了，在配数值",
+   "progress": {
+    "done": 3,
+    "total": 5,
+    "steps": [
+     "方案",
+     "美术",
+     "实现",
+     "联调",
+     "验收"
+    ]
+   },
+   "cover": {
+    "alt": "襄阳城内的农田、兵营和城主府",
+    "w": 390,
+    "h": 844,
+    "file": "sg-city.webp"
+   },
+   "media_count": 2,
+   "done_means": "玩满 20 回合不缺粮也不爆仓。",
+   "blocks": [
+    {
+     "kind": "gallery",
+     "title": "现在的样子",
+     "items": [
+      {
+       "alt": "襄阳城",
+       "w": 390,
+       "h": 844,
+       "caption": "襄阳城，兵营升到 2 级",
+       "file": "sg-city.webp"
+      },
+      {
+       "alt": "每回合收支",
+       "w": 390,
+       "h": 912,
+       "caption": "每回合收支，一眼看出缺什么",
+       "file": "sg-income.webp"
+      }
+     ]
+    }
+   ],
+   "workers": [
+    {
+     "name": "数值配置",
+     "state": "working",
+     "note": "跑 20 回合模拟"
+    }
+   ],
+   "events": [
+    {
+     "ago": 71,
+     "who": "麻薯",
+     "text": "三种建筑都能升到 3 级"
+    }
+   ]
+  },
+  {
+   "num": 1160,
+   "type": "research",
+   "group": "company",
+   "status": "working",
+   "ago": 180,
+   "title": "近 90 天修仙新游怎么起量",
+   "headline": "12 款里 7 款靠短剧买量，留得住人的只有 2 款",
+   "done_means": "说清楚谁起量了、为什么，以及《仙诀》能学哪一条。",
+   "blocks": [
+    {
+     "kind": "text",
+     "title": "先说结论",
+     "text": "**短剧能把人带来，留不住人。** 留存最好的两款都没买短剧量，靠的是开局 3 分钟内就给一次「打赢」的爽感。\n\n### 《仙诀》能学的\n\n- 把第一场打赢提前到 **90 秒内**，现在是 2 分 40 秒\n- 商店首图用打斗画面，不用立绘\n  - 用打斗图的 5 款，点击率平均高四成\n  - 立绘图适合放到第三张以后\n- 短剧先不投，等次日留存过 35% 再说"
+    },
+    {
+     "kind": "table",
+     "title": "留存最好的和最差的",
+     "columns": [
+      "游戏",
+      "起量方式",
+      "次日留存",
+      "7 日留存"
+     ],
+     "rows": [
+      [
+       "新游 A",
+       "口碑、主播试玩",
+       "41%",
+       "17%"
+      ],
+      [
+       "新游 B",
+       "商店推荐",
+       "38%",
+       "15%"
+      ],
+      [
+       "新游 C",
+       "短剧买量",
+       "22%",
+       "4%"
+      ],
+      [
+       "新游 D",
+       "短剧买量",
+       "19%",
+       "3%"
+      ]
+     ]
+    },
+    {
+     "kind": "diagram",
+     "title": "12 款怎么分",
+     "source": "mindmap\n  root((修仙新游))\n    短剧买量 7 款\n      前三天冲得高\n      七日留存 5% 以下\n    商店推荐 3 款\n      靠首图和评分\n    口碑 2 款\n      开局 3 分钟内打赢\n      主播愿意播"
+    }
+   ],
+   "workers": [
+    {
+     "name": "留存数据核对",
+     "state": "working",
+     "note": "还差 2 款"
+    }
+   ],
+   "events": [
+    {
+     "ago": 180,
+     "who": "麻薯",
+     "text": "补完 10 款的留存数据"
+    }
+   ]
+  },
+  {
+   "num": 1191,
+   "type": "feature",
+   "group": "sanguo",
+   "status": "working",
+   "ago": 205,
+   "title": "《三国文明》出征和攻城",
+   "headline": "九座城都能打了，在教曹操主动进攻",
+   "progress": {
+    "done": 2,
+    "total": 5,
+    "steps": [
+     "方案",
+     "美术",
+     "实现",
+     "联调",
+     "验收"
+    ]
+   },
+   "cover": {
+    "alt": "天下地图，洛阳被选中",
+    "w": 1280,
+    "h": 800,
+    "file": "sg-world.webp"
+   },
+   "media_count": 3,
+   "done_means": "电脑对手会主动出兵，20 回合内能分出胜负。",
+   "blocks": [
+    {
+     "kind": "gallery",
+     "title": "现在的样子",
+     "items": [
+      {
+       "alt": "天下地图",
+       "w": 1280,
+       "h": 800,
+       "caption": "天下地图",
+       "file": "sg-world.webp"
+      },
+      {
+       "alt": "洛阳攻防",
+       "w": 1280,
+       "h": 800,
+       "caption": "洛阳攻防",
+       "file": "sg-war.webp"
+      },
+      {
+       "alt": "选将出征",
+       "w": 390,
+       "h": 844,
+       "caption": "手机上选将出征",
+       "file": "sg-march.webp"
+      }
+     ]
+    }
+   ],
+   "workers": [
+    {
+     "name": "电脑对手",
+     "state": "working",
+     "note": "曹操会先打最弱的邻城"
+    }
+   ],
+   "events": [
+    {
+     "ago": 205,
+     "who": "麻薯",
+     "text": "九座城的攻防都跑通了"
+    }
+   ]
+  },
+  {
+   "num": 1187,
+   "type": "feature",
+   "group": "company",
+   "status": "working",
+   "ago": 160,
+   "title": "引擎在低端手机上发烫",
+   "headline": "一帧里重复算了三次阴影，改掉后降了 6 度",
+   "progress": {
+    "done": 2,
+    "total": 5,
+    "steps": [
+     "方案",
+     "美术",
+     "实现",
+     "联调",
+     "验收"
+    ]
+   },
+   "done_means": "玩 20 分钟，机身不超过 42 度，帧率不低于 50。",
+   "blocks": [],
+   "workers": [
+    {
+     "name": "阴影合并",
+     "state": "working",
+     "note": "在两台旧手机上对比"
+    }
+   ],
+   "events": [
+    {
+     "ago": 160,
+     "who": "麻薯",
+     "text": "找到发烫的原因"
+    }
+   ]
+  },
+  {
+   "num": 1169,
+   "type": "release",
+   "group": "xianjue",
+   "status": "waiting",
+   "ago": 320,
+   "title": "应用商店提审",
+   "headline": "资料交齐了，审核一般要 1～2 个工作日",
+   "progress": {
+    "done": 3,
+    "total": 4,
+    "label": "等审核"
+   },
+   "done_means": "审核通过，可以随时上架。",
+   "blocks": [],
+   "workers": [],
+   "events": []
+  },
+  {
+   "num": 1220,
+   "type": "research",
+   "group": "company",
+   "status": "planned",
+   "ago": 1500,
+   "title": "赛季制策略游戏怎么做续玩",
+   "headline": "等《三国文明》数值定了再开始",
+   "done_means": "",
+   "blocks": [],
+   "workers": [],
+   "events": []
+  },
+  {
+   "num": 1218,
+   "type": "feature",
+   "group": "sanguo",
+   "status": "planned",
+   "ago": 1700,
+   "title": "《三国文明》武将列传",
+   "headline": "排在出征之后",
+   "progress": {
+    "done": 0,
+    "total": 5,
+    "steps": [
+     "方案",
+     "美术",
+     "实现",
+     "联调",
+     "验收"
+    ]
+   },
+   "done_means": "",
+   "blocks": [],
+   "workers": [],
+   "events": []
+  },
+  {
+   "num": 1201,
+   "type": "acceptance",
+   "group": "xianjue",
+   "status": "done",
+   "ago": 25,
+   "title": "《仙诀》战斗界面第二版",
+   "headline": "你验收通过，已经进首发包",
+   "cover": {
+    "alt": "战斗界面",
+    "w": 1280,
+    "h": 592,
+    "file": "xj-stage.webp"
+   },
+   "media_count": 3,
+   "done_means": "",
+   "blocks": [
+    {
+     "kind": "gallery",
+     "title": "成品",
+     "items": [
+      {
+       "alt": "战斗界面",
+       "w": 1280,
+       "h": 592,
+       "caption": "闯关",
+       "file": "xj-stage.webp"
+      },
+      {
+       "alt": "连击",
+       "w": 1280,
+       "h": 592,
+       "caption": "连击和击杀",
+       "file": "xj-fight.webp"
+      },
+      {
+       "alt": "结算",
+       "w": 1280,
+       "h": 592,
+       "caption": "通关结算",
+       "file": "xj-result.webp"
+      }
+     ]
+    }
+   ],
+   "workers": [],
+   "events": []
+  },
+  {
+   "num": 1830,
+   "type": "ticket",
+   "group": "builda",
+   "status": "done",
+   "ago": 55,
+   "title": "登录验证码偶尔收不到",
+   "headline": "换了备用通道，三天没有再出现",
+   "progress": {
+    "done": 5,
+    "total": 5,
+    "steps": [
+     "方案",
+     "开发",
+     "测试服",
+     "验收",
+     "上线"
+    ]
+   },
+   "done_means": "",
+   "blocks": [],
+   "workers": [],
+   "events": []
+  }
+ ],
+ "empty": {
+  "1175": {
+   "status": "done",
+   "headline": "清出 38 GB，还剩 53.6 GB"
+  },
+  "1198": {
+   "status": "done",
+   "headline": "定在周五 20:00，市场、客服和打包都排好了"
+  },
+  "1207": {
+   "status": "done",
+   "headline": "你昨晚验收通过，已经进首发包"
+  },
+  "1842": {
+   "status": "working",
+   "headline": "已经上线，观察 24 小时，目前没有丢档",
+   "progress": {
+    "done": 4,
+    "total": 5,
+    "steps": [
+     "方案",
+     "开发",
+     "测试服",
+     "验收",
+     "上线"
+    ]
+   }
+  }
+ },
+ "stress": [
+  {
+   "num": 1872,
+   "type": "ticket",
+   "group": "builda",
+   "status": "needs_you",
+   "title": "三张工单都在等你同意上线",
+   "headline": "都在测试服通过了，可以一起上",
+   "ago": 150,
+   "progress": {
+    "done": 3,
+    "total": 5,
+    "steps": [
+     "方案",
+     "开发",
+     "测试服",
+     "验收",
+     "上线"
+    ]
+   },
+   "ask": {
+    "kind": "choose",
+    "question": "三张一起上，还是分开？",
+    "recommended": "together",
+    "why": "互不影响，一起上只停一次。",
+    "options": [
+     {
+      "id": "together",
+      "label": "一起上线",
+      "note": "今晚 23:00"
+     },
+     {
+      "id": "split",
+      "label": "分三次上",
+      "note": "每天一张"
+     }
+    ]
+   }
+  },
+  {
+   "num": 1873,
+   "type": "contract",
+   "group": "company",
+   "status": "needs_you",
+   "title": "配音外包合同",
+   "headline": "对方加了一条：样音也算交付，要另付 20%",
+   "ago": 187,
+   "ask": {
+    "kind": "choose",
+    "question": "这一条接不接受？",
+    "recommended": "no",
+    "why": "上次合作样音没有单独收费。",
+    "options": [
+     {
+      "id": "no",
+      "label": "不接受，按老合同",
+      "note": "他们大概率会同意"
+     },
+     {
+      "id": "half",
+      "label": "样音付 10%",
+      "note": "折中"
+     },
+     {
+      "id": "yes",
+      "label": "接受",
+      "note": "多花约 3,600 元"
+     }
+    ]
+   }
+  },
+  {
+   "num": 1886,
+   "type": "ticket",
+   "group": "builda",
+   "status": "working",
+   "title": "素材库搜索搜不到中文标签，英文标签正常，带空格的标签也搜不到",
+   "headline": "分词没配好，换完要重建一次索引，预计今晚跑完，不影响白天使用，明早给结果",
+   "ago": 224,
+   "progress": {
+    "done": 1,
+    "total": 5,
+    "steps": [
+     "方案",
+     "开发",
+     "测试服",
+     "验收",
+     "上线"
+    ]
+   },
+   "workers": 3
+  },
+  {
+   "num": 1881,
+   "type": "ticket",
+   "group": "builda",
+   "status": "working",
+   "title": "在线房间偶尔进不去",
+   "headline": "复现出来了：同名房间会撞",
+   "ago": 261,
+   "progress": {
+    "done": 1,
+    "total": 5,
+    "steps": [
+     "方案",
+     "开发",
+     "测试服",
+     "验收",
+     "上线"
+    ]
+   },
+   "workers": 2
+  },
+  {
+   "num": 1904,
+   "type": "feature",
+   "group": "xianjue",
+   "status": "planned",
+   "title": "《仙诀》宗门战",
+   "headline": "等首发后看人数再决定",
+   "ago": 298,
+   "progress": {
+    "done": 0,
+    "total": 5,
+    "steps": [
+     "方案",
+     "美术",
+     "实现",
+     "联调",
+     "验收"
+    ]
+   }
+  },
+  {
+   "num": 1905,
+   "type": "feature",
+   "group": "sanguo",
+   "status": "planned",
+   "title": "《三国文明》联盟",
+   "headline": "排在出征之后",
+   "ago": 335,
+   "progress": {
+    "done": 0,
+    "total": 5,
+    "steps": [
+     "方案",
+     "美术",
+     "实现",
+     "联调",
+     "验收"
+    ]
+   }
+  },
+  {
+   "num": 1907,
+   "type": "research",
+   "group": "company",
+   "status": "planned",
+   "title": "海外商店上架要求",
+   "headline": "元旦后开始",
+   "ago": 372
+  }
+ ],
+ "past": [
+  {
+   "type": "research",
+   "group": "company",
+   "title": "策略游戏的留存",
+   "headline": "结论已经写进方案",
+   "num": 1150,
+   "status": "done",
+   "ago": 1500
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "标签页在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1149,
+   "status": "done",
+   "ago": 2110
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "标签页偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1148,
+   "status": "done",
+   "ago": 2720
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "支付页打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1147,
+   "status": "done",
+   "ago": 3330
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "作者主页断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1146,
+   "status": "done",
+   "ago": 3940
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "发布按钮在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1145,
+   "status": "done",
+   "ago": 4550
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》角色立绘第一版",
+   "headline": "你验收通过了",
+   "num": 1144,
+   "status": "done",
+   "ago": 5160
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "证书到期（9 月）",
+   "headline": "按时办完了",
+   "num": 1143,
+   "status": "done",
+   "ago": 5770
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》灵石掉落手感调整",
+   "headline": "做完并合入主线",
+   "num": 1142,
+   "status": "done",
+   "ago": 6380
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "作者主页偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1141,
+   "status": "done",
+   "ago": 6990
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "私信提醒断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1140,
+   "status": "done",
+   "ago": 7600
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "数据面板在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1139,
+   "status": "done",
+   "ago": 8210
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "评论区在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1138,
+   "status": "done",
+   "ago": 8820
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "作品封面深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1137,
+   "status": "done",
+   "ago": 9430
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》角色立绘第二版",
+   "headline": "你验收通过了",
+   "num": 1136,
+   "status": "done",
+   "ago": 10040
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "标签页打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1135,
+   "status": "done",
+   "ago": 10650
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "关注列表断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1134,
+   "status": "done",
+   "ago": 11260
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "素材库断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1133,
+   "status": "done",
+   "ago": 11870
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "搜索结果断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1132,
+   "status": "done",
+   "ago": 12480
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "草稿保存偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1131,
+   "status": "done",
+   "ago": 13090
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》芦苇滩第一版",
+   "headline": "做完并合入主线",
+   "num": 1130,
+   "status": "done",
+   "ago": 13700
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》音效第一版",
+   "headline": "做完并合入主线",
+   "num": 1129,
+   "status": "done",
+   "ago": 14310
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》掉落提示手感调整",
+   "headline": "做完并合入主线",
+   "num": 1128,
+   "status": "canceled",
+   "ago": 14920
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "策略游戏的头部产品",
+   "headline": "结论已经写进方案",
+   "num": 1127,
+   "status": "done",
+   "ago": 15530
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "评论区偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1126,
+   "status": "done",
+   "ago": 16140
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》心法图鉴手机适配",
+   "headline": "做完并合入主线",
+   "num": 1125,
+   "status": "done",
+   "ago": 16750
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》心法图鉴数值平衡",
+   "headline": "做完并合入主线",
+   "num": 1124,
+   "status": "done",
+   "ago": 17360
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》军报手感调整",
+   "headline": "做完并合入主线",
+   "num": 1123,
+   "status": "done",
+   "ago": 17970
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "评论区深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1122,
+   "status": "done",
+   "ago": 18580
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "反馈表单偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1121,
+   "status": "done",
+   "ago": 19190
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "主播合作的头部产品",
+   "headline": "结论已经写进方案",
+   "num": 1120,
+   "status": "done",
+   "ago": 19800
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "收藏夹断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1119,
+   "status": "done",
+   "ago": 20410
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "私信提醒偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1118,
+   "status": "done",
+   "ago": 21020
+  },
+  {
+   "type": "acceptance",
+   "group": "sanguo",
+   "title": "《三国文明》城池图标定稿",
+   "headline": "你验收通过了",
+   "num": 1117,
+   "status": "done",
+   "ago": 21630
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "标签页深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1116,
+   "status": "done",
+   "ago": 22240
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "域名续费（9 月）",
+   "headline": "按时办完了",
+   "num": 1115,
+   "status": "done",
+   "ago": 22850
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "作者主页打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1114,
+   "status": "done",
+   "ago": 23460
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "协作邀请偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1113,
+   "status": "done",
+   "ago": 24070
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》剑意连击手感调整",
+   "headline": "做完并合入主线",
+   "num": 1112,
+   "status": "done",
+   "ago": 24680
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "登录页深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1111,
+   "status": "done",
+   "ago": 25290
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》结算页定稿",
+   "headline": "你验收通过了",
+   "num": 1110,
+   "status": "done",
+   "ago": 25900
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》角色立绘定稿",
+   "headline": "你验收通过了",
+   "num": 1109,
+   "status": "done",
+   "ago": 26510
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "备案更新（7 月）",
+   "headline": "按时办完了",
+   "num": 1108,
+   "status": "done",
+   "ago": 27120
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "头像上传在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1107,
+   "status": "done",
+   "ago": 27730
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》小地图第一版",
+   "headline": "做完并合入主线",
+   "num": 1106,
+   "status": "done",
+   "ago": 28340
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》芦苇滩手机适配",
+   "headline": "做完并合入主线",
+   "num": 1105,
+   "status": "canceled",
+   "ago": 28950
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》音效手机适配",
+   "headline": "做完并合入主线",
+   "num": 1104,
+   "status": "done",
+   "ago": 29560
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》宣传图定稿",
+   "headline": "你验收通过了",
+   "num": 1103,
+   "status": "done",
+   "ago": 30170
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》芦苇滩数值平衡",
+   "headline": "做完并合入主线",
+   "num": 1102,
+   "status": "done",
+   "ago": 30780
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》音效数值平衡",
+   "headline": "做完并合入主线",
+   "num": 1101,
+   "status": "done",
+   "ago": 31390
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "消息红点深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1100,
+   "status": "done",
+   "ago": 32000
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "试玩链接断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1099,
+   "status": "done",
+   "ago": 32610
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "草稿保存打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1098,
+   "status": "done",
+   "ago": 33220
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "协作邀请断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1097,
+   "status": "done",
+   "ago": 33830
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "历史版本在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1096,
+   "status": "done",
+   "ago": 34440
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "服务器续费（9 月）",
+   "headline": "按时办完了",
+   "num": 1095,
+   "status": "done",
+   "ago": 35050
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "评论区打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1094,
+   "status": "done",
+   "ago": 35660
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "头像上传深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1093,
+   "status": "done",
+   "ago": 36270
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》掉落提示第一版",
+   "headline": "做完并合入主线",
+   "num": 1092,
+   "status": "done",
+   "ago": 36880
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》武将任命手感调整",
+   "headline": "做完并合入主线",
+   "num": 1091,
+   "status": "done",
+   "ago": 37490
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "税表提交（9 月）",
+   "headline": "按时办完了",
+   "num": 1090,
+   "status": "done",
+   "ago": 38100
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "反馈表单打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1089,
+   "status": "done",
+   "ago": 38710
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "私信提醒打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1088,
+   "status": "done",
+   "ago": 39320
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "版本对比断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1087,
+   "status": "done",
+   "ago": 39930
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》农田手感调整",
+   "headline": "做完并合入主线",
+   "num": 1086,
+   "status": "done",
+   "ago": 40540
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "协作邀请打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1085,
+   "status": "done",
+   "ago": 41150
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "素材库偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1084,
+   "status": "done",
+   "ago": 41760
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "消息红点在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1083,
+   "status": "done",
+   "ago": 42370
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "支付页断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1082,
+   "status": "canceled",
+   "ago": 42980
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "反馈表单断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1081,
+   "status": "done",
+   "ago": 43590
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "举报入口深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1080,
+   "status": "done",
+   "ago": 44200
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "登录页在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1079,
+   "status": "done",
+   "ago": 44810
+  },
+  {
+   "type": "acceptance",
+   "group": "sanguo",
+   "title": "《三国文明》武将头像第一版",
+   "headline": "你验收通过了",
+   "num": 1078,
+   "status": "done",
+   "ago": 45420
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "证书到期（7 月）",
+   "headline": "按时办完了",
+   "num": 1077,
+   "status": "done",
+   "ago": 46030
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "海外渠道的价格",
+   "headline": "结论已经写进方案",
+   "num": 1076,
+   "status": "done",
+   "ago": 46640
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "举报入口断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1075,
+   "status": "done",
+   "ago": 47250
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "举报入口偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1074,
+   "status": "done",
+   "ago": 47860
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "作品封面偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1073,
+   "status": "done",
+   "ago": 48470
+  },
+  {
+   "type": "acceptance",
+   "group": "sanguo",
+   "title": "《三国文明》武将头像第二版",
+   "headline": "你验收通过了",
+   "num": 1072,
+   "status": "done",
+   "ago": 49080
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "草稿保存断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1071,
+   "status": "done",
+   "ago": 49690
+  },
+  {
+   "type": "acceptance",
+   "group": "sanguo",
+   "title": "《三国文明》开场画面第一版",
+   "headline": "你验收通过了",
+   "num": 1070,
+   "status": "done",
+   "ago": 50300
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "小游戏买量的价格",
+   "headline": "结论已经写进方案",
+   "num": 1069,
+   "status": "done",
+   "ago": 50910
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》存档手机适配",
+   "headline": "做完并合入主线",
+   "num": 1068,
+   "status": "done",
+   "ago": 51520
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》存档数值平衡",
+   "headline": "做完并合入主线",
+   "num": 1067,
+   "status": "done",
+   "ago": 52130
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "登录页偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1066,
+   "status": "done",
+   "ago": 52740
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "作者主页在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1065,
+   "status": "done",
+   "ago": 53350
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "备案更新（11 月）",
+   "headline": "按时办完了",
+   "num": 1064,
+   "status": "done",
+   "ago": 53960
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "素材库打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1063,
+   "status": "done",
+   "ago": 54570
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "试玩链接偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1062,
+   "status": "done",
+   "ago": 55180
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "收藏夹偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1061,
+   "status": "done",
+   "ago": 55790
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》小地图手感调整",
+   "headline": "做完并合入主线",
+   "num": 1060,
+   "status": "done",
+   "ago": 56400
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》青石渡手感调整",
+   "headline": "做完并合入主线",
+   "num": 1059,
+   "status": "canceled",
+   "ago": 57010
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "服务器续费（11 月）",
+   "headline": "按时办完了",
+   "num": 1058,
+   "status": "done",
+   "ago": 57620
+  },
+  {
+   "type": "acceptance",
+   "group": "sanguo",
+   "title": "《三国文明》开场画面第二版",
+   "headline": "你验收通过了",
+   "num": 1057,
+   "status": "done",
+   "ago": 58230
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "关注列表深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1056,
+   "status": "done",
+   "ago": 58840
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "私信提醒在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1055,
+   "status": "done",
+   "ago": 59450
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "作品封面断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1054,
+   "status": "done",
+   "ago": 60060
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》技能图标第一版",
+   "headline": "你验收通过了",
+   "num": 1053,
+   "status": "done",
+   "ago": 60670
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "域名续费（7 月）",
+   "headline": "按时办完了",
+   "num": 1052,
+   "status": "done",
+   "ago": 61280
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "素材库深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1051,
+   "status": "done",
+   "ago": 61890
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "试玩链接深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1050,
+   "status": "done",
+   "ago": 62500
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "举报入口打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1049,
+   "status": "done",
+   "ago": 63110
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "作品封面打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1048,
+   "status": "done",
+   "ago": 63720
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "关注列表在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1047,
+   "status": "done",
+   "ago": 64330
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "素材库在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1046,
+   "status": "done",
+   "ago": 64940
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "搜索结果在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1045,
+   "status": "done",
+   "ago": 65550
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "搜索结果深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1044,
+   "status": "done",
+   "ago": 66160
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》技能图标第二版",
+   "headline": "你验收通过了",
+   "num": 1043,
+   "status": "done",
+   "ago": 66770
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "登录页打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1042,
+   "status": "done",
+   "ago": 67380
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "收藏夹在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1041,
+   "status": "done",
+   "ago": 67990
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》灵石掉落手机适配",
+   "headline": "做完并合入主线",
+   "num": 1040,
+   "status": "done",
+   "ago": 68600
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "主播合作的价格",
+   "headline": "结论已经写进方案",
+   "num": 1039,
+   "status": "done",
+   "ago": 69210
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "试玩链接打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1038,
+   "status": "done",
+   "ago": 69820
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》灵石掉落数值平衡",
+   "headline": "做完并合入主线",
+   "num": 1037,
+   "status": "done",
+   "ago": 70430
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "发布按钮偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1036,
+   "status": "canceled",
+   "ago": 71040
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "收藏夹打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1035,
+   "status": "done",
+   "ago": 71650
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "头像上传偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1034,
+   "status": "done",
+   "ago": 72260
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》武将任命第一版",
+   "headline": "做完并合入主线",
+   "num": 1033,
+   "status": "done",
+   "ago": 72870
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "服务器续费（7 月）",
+   "headline": "按时办完了",
+   "num": 1032,
+   "status": "done",
+   "ago": 73480
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "海外渠道的留存",
+   "headline": "结论已经写进方案",
+   "num": 1031,
+   "status": "done",
+   "ago": 74090
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "证书到期（11 月）",
+   "headline": "按时办完了",
+   "num": 1030,
+   "status": "done",
+   "ago": 74700
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "税表提交（7 月）",
+   "headline": "按时办完了",
+   "num": 1029,
+   "status": "done",
+   "ago": 75310
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》技能图标定稿",
+   "headline": "你验收通过了",
+   "num": 1028,
+   "status": "done",
+   "ago": 75920
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》心法图鉴第一版",
+   "headline": "做完并合入主线",
+   "num": 1027,
+   "status": "done",
+   "ago": 76530
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "域名续费（11 月）",
+   "headline": "按时办完了",
+   "num": 1026,
+   "status": "done",
+   "ago": 77140
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "消息红点偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1025,
+   "status": "done",
+   "ago": 77750
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》宣传图第一版",
+   "headline": "你验收通过了",
+   "num": 1024,
+   "status": "done",
+   "ago": 78360
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "搜索结果偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 1023,
+   "status": "done",
+   "ago": 78970
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "小游戏买量的留存",
+   "headline": "结论已经写进方案",
+   "num": 1022,
+   "status": "done",
+   "ago": 79580
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》农田第一版",
+   "headline": "做完并合入主线",
+   "num": 1021,
+   "status": "done",
+   "ago": 80190
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》掉落提示手机适配",
+   "headline": "做完并合入主线",
+   "num": 1020,
+   "status": "done",
+   "ago": 80800
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "试玩链接在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1019,
+   "status": "done",
+   "ago": 81410
+  },
+  {
+   "type": "acceptance",
+   "group": "sanguo",
+   "title": "《三国文明》开场画面定稿",
+   "headline": "你验收通过了",
+   "num": 1018,
+   "status": "done",
+   "ago": 82020
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》掉落提示数值平衡",
+   "headline": "做完并合入主线",
+   "num": 1017,
+   "status": "done",
+   "ago": 82630
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》宣传图第二版",
+   "headline": "你验收通过了",
+   "num": 1016,
+   "status": "done",
+   "ago": 83240
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "协作邀请在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1015,
+   "status": "done",
+   "ago": 83850
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》军报手机适配",
+   "headline": "做完并合入主线",
+   "num": 1014,
+   "status": "done",
+   "ago": 84460
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "标签页断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 1013,
+   "status": "canceled",
+   "ago": 85070
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》军报数值平衡",
+   "headline": "做完并合入主线",
+   "num": 1012,
+   "status": "done",
+   "ago": 85680
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "修仙题材的头部产品",
+   "headline": "结论已经写进方案",
+   "num": 1011,
+   "status": "done",
+   "ago": 86290
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "海外渠道的头部产品",
+   "headline": "结论已经写进方案",
+   "num": 1010,
+   "status": "done",
+   "ago": 86900
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "版本对比在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 1009,
+   "status": "done",
+   "ago": 87510
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "小游戏买量的头部产品",
+   "headline": "结论已经写进方案",
+   "num": 1008,
+   "status": "done",
+   "ago": 88120
+  },
+  {
+   "type": "acceptance",
+   "group": "sanguo",
+   "title": "《三国文明》城池图标第一版",
+   "headline": "你验收通过了",
+   "num": 1007,
+   "status": "done",
+   "ago": 88730
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "发布按钮打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1006,
+   "status": "done",
+   "ago": 89340
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》存档第一版",
+   "headline": "做完并合入主线",
+   "num": 1005,
+   "status": "done",
+   "ago": 89950
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "头像上传打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 1004,
+   "status": "done",
+   "ago": 90560
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》军报第一版",
+   "headline": "做完并合入主线",
+   "num": 1003,
+   "status": "done",
+   "ago": 91170
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》剑意连击手机适配",
+   "headline": "做完并合入主线",
+   "num": 1002,
+   "status": "done",
+   "ago": 91780
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "版本对比深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 1001,
+   "status": "done",
+   "ago": 92390
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》剑意连击数值平衡",
+   "headline": "做完并合入主线",
+   "num": 1000,
+   "status": "done",
+   "ago": 93000
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "数据面板偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 999,
+   "status": "done",
+   "ago": 93610
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》心法图鉴手感调整",
+   "headline": "做完并合入主线",
+   "num": 998,
+   "status": "done",
+   "ago": 94220
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "支付页在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 997,
+   "status": "done",
+   "ago": 94830
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "反馈表单在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 996,
+   "status": "done",
+   "ago": 95440
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "消息红点打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 995,
+   "status": "done",
+   "ago": 96050
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "发布按钮断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 994,
+   "status": "done",
+   "ago": 96660
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "修仙题材的价格",
+   "headline": "结论已经写进方案",
+   "num": 993,
+   "status": "done",
+   "ago": 97270
+  },
+  {
+   "type": "acceptance",
+   "group": "sanguo",
+   "title": "《三国文明》城池图标第二版",
+   "headline": "你验收通过了",
+   "num": 992,
+   "status": "done",
+   "ago": 97880
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "搜索结果打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 991,
+   "status": "done",
+   "ago": 98490
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "数据面板断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 990,
+   "status": "canceled",
+   "ago": 99100
+  },
+  {
+   "type": "reminder",
+   "group": "company",
+   "title": "税表提交（11 月）",
+   "headline": "按时办完了",
+   "num": 989,
+   "status": "done",
+   "ago": 99710
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "评论区断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 988,
+   "status": "done",
+   "ago": 100320
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "支付页深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 987,
+   "status": "done",
+   "ago": 100930
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "举报入口在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 986,
+   "status": "done",
+   "ago": 101540
+  },
+  {
+   "type": "acceptance",
+   "group": "sanguo",
+   "title": "《三国文明》武将头像定稿",
+   "headline": "你验收通过了",
+   "num": 985,
+   "status": "done",
+   "ago": 102150
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "版本对比偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 984,
+   "status": "done",
+   "ago": 102760
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》武将任命手机适配",
+   "headline": "做完并合入主线",
+   "num": 983,
+   "status": "done",
+   "ago": 103370
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "主播合作的留存",
+   "headline": "结论已经写进方案",
+   "num": 982,
+   "status": "done",
+   "ago": 103980
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》武将任命数值平衡",
+   "headline": "做完并合入主线",
+   "num": 981,
+   "status": "done",
+   "ago": 104590
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "关注列表偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 980,
+   "status": "done",
+   "ago": 105200
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "草稿保存在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 979,
+   "status": "done",
+   "ago": 105810
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》芦苇滩手感调整",
+   "headline": "做完并合入主线",
+   "num": 978,
+   "status": "done",
+   "ago": 106420
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》音效手感调整",
+   "headline": "做完并合入主线",
+   "num": 977,
+   "status": "done",
+   "ago": 107030
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》农田手机适配",
+   "headline": "做完并合入主线",
+   "num": 976,
+   "status": "done",
+   "ago": 107640
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "反馈表单深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 975,
+   "status": "done",
+   "ago": 108250
+  },
+  {
+   "type": "feature",
+   "group": "sanguo",
+   "title": "《三国文明》农田数值平衡",
+   "headline": "做完并合入主线",
+   "num": 974,
+   "status": "done",
+   "ago": 108860
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》灵石掉落第一版",
+   "headline": "做完并合入主线",
+   "num": 973,
+   "status": "done",
+   "ago": 109470
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》剑意连击第一版",
+   "headline": "做完并合入主线",
+   "num": 972,
+   "status": "done",
+   "ago": 110080
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "策略游戏的价格",
+   "headline": "结论已经写进方案",
+   "num": 971,
+   "status": "done",
+   "ago": 110690
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "数据面板打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 970,
+   "status": "done",
+   "ago": 111300
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "收藏夹深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 969,
+   "status": "done",
+   "ago": 111910
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》商店首图第一版",
+   "headline": "你验收通过了",
+   "num": 968,
+   "status": "done",
+   "ago": 112520
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "历史版本偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 967,
+   "status": "canceled",
+   "ago": 113130
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "作者主页深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 966,
+   "status": "done",
+   "ago": 113740
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "作品封面在手机上错位",
+   "headline": "已上线，三天没有再出现",
+   "num": 965,
+   "status": "done",
+   "ago": 114350
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "私信提醒深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 964,
+   "status": "done",
+   "ago": 114960
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》结算页第一版",
+   "headline": "你验收通过了",
+   "num": 963,
+   "status": "done",
+   "ago": 115570
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "头像上传断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 962,
+   "status": "done",
+   "ago": 116180
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》商店首图第二版",
+   "headline": "你验收通过了",
+   "num": 961,
+   "status": "done",
+   "ago": 116790
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "版本对比打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 960,
+   "status": "done",
+   "ago": 117400
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "关注列表打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 959,
+   "status": "done",
+   "ago": 118010
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》商店首图定稿",
+   "headline": "你验收通过了",
+   "num": 958,
+   "status": "done",
+   "ago": 118620
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "协作邀请深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 957,
+   "status": "done",
+   "ago": 119230
+  },
+  {
+   "type": "acceptance",
+   "group": "xianjue",
+   "title": "《仙诀》结算页第二版",
+   "headline": "你验收通过了",
+   "num": 956,
+   "status": "done",
+   "ago": 119840
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "支付页偶尔失败",
+   "headline": "已上线，三天没有再出现",
+   "num": 955,
+   "status": "done",
+   "ago": 120450
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "历史版本断网后没提示",
+   "headline": "已上线，三天没有再出现",
+   "num": 954,
+   "status": "done",
+   "ago": 121060
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》小地图手机适配",
+   "headline": "做完并合入主线",
+   "num": 953,
+   "status": "done",
+   "ago": 121670
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》小地图数值平衡",
+   "headline": "做完并合入主线",
+   "num": 952,
+   "status": "done",
+   "ago": 122280
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》青石渡手机适配",
+   "headline": "做完并合入主线",
+   "num": 951,
+   "status": "done",
+   "ago": 122890
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "数据面板深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 950,
+   "status": "done",
+   "ago": 123500
+  },
+  {
+   "type": "feature",
+   "group": "xianjue",
+   "title": "《仙诀》青石渡数值平衡",
+   "headline": "做完并合入主线",
+   "num": 949,
+   "status": "done",
+   "ago": 124110
+  },
+  {
+   "type": "research",
+   "group": "company",
+   "title": "修仙题材的留存",
+   "headline": "结论已经写进方案",
+   "num": 948,
+   "status": "done",
+   "ago": 124720
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "历史版本打开很慢",
+   "headline": "已上线，三天没有再出现",
+   "num": 947,
+   "status": "done",
+   "ago": 125330
+  },
+  {
+   "type": "ticket",
+   "group": "builda",
+   "title": "草稿保存深色模式看不清",
+   "headline": "已上线，三天没有再出现",
+   "num": 946,
+   "status": "done",
+   "ago": 125940
+  }
+ ],
+ "proposals": [
+  {
+   "id": "p1",
+   "title": "《仙诀》把第一场打赢提前到 90 秒内",
+   "why": "留存最好的两款新游都这么做",
+   "from": "市场运营"
+  },
+  {
+   "id": "p2",
+   "title": "工单列表按版本筛选",
+   "why": "这周有 4 个人问过",
+   "from": "Builda"
+  }
+ ],
+ "chat": {
+  "normal": [
+   {
+    "id": 1000,
+    "who": "me",
+    "text": "登录验证码那个问题还有人报吗？",
+    "at": "1969-12-29T23:35:00.000Z"
+   },
+   {
+    "id": 1001,
+    "who": "bot",
+    "text": "没有了。换到备用通道以后，三天里 0 条新报告，#1830 已经结掉。",
+    "at": "1969-12-29T23:36:00.000Z"
+   },
+   {
+    "id": 1002,
+    "who": "me",
+    "text": "仙诀的开场插画太亮了，和主城不像一个游戏",
+    "at": "1969-12-30T22:00:00.000Z"
+   },
+   {
+    "id": 1003,
+    "who": "bot",
+    "text": "已经退回给仙诀重画，要求是：**整体压暗，只留朱砂红和纸色**。大约今天早上给你新的一版。",
+    "at": "1969-12-30T22:01:00.000Z"
+   },
+   {
+    "id": 1004,
+    "who": "me",
+    "text": "市场那边帮我查一下最近修仙新游都是怎么起量的，别给我一大堆链接",
+    "at": "1969-12-30T22:50:00.000Z"
+   },
+   {
+    "id": 1005,
+    "who": "bot",
+    "text": "好，已经交给市场运营。只给你三样：结论、一张对比表、《仙诀》能学哪一条。",
+    "at": "1969-12-30T22:51:00.000Z"
+   },
+   {
+    "id": 1006,
+    "who": "bot",
+    "text": "**今天的安排**\n\n等你的有 4 件，两件最好上午看：\n\n1. 首发时间（#1198）。版本周五下午能好，我建议**周五 20:00**。\n2. 开场插画（#1207）。按你上次说的压暗了，五张都放进游戏里了。\n\n另外两件不急：云存档上线、清磁盘。bot 提议加两件新 Task，我合成了一条，放在列表里等你看。",
+    "at": "1969-12-31T23:10:00.000Z",
+    "activity": {
+     "steps": 6,
+     "secs": 72,
+     "label": "看了 6 个 bot 的汇报"
+    }
+   },
+   {
+    "id": 1007,
+    "who": "me",
+    "text": "周五那晚谁值班？",
+    "at": "1969-12-31T23:16:00.000Z"
+   },
+   {
+    "id": 1008,
+    "who": "bot",
+    "text": "客服小组排了 18:00 到凌晨 1:00，服务器由 Builda 盯着。要是改到周六，我再重新排。",
+    "at": "1969-12-31T23:17:00.000Z"
+   }
+  ],
+  "empty": [
+   {
+    "id": 1000,
+    "who": "me",
+    "text": "登录验证码那个问题还有人报吗？",
+    "at": "1969-12-29T23:35:00.000Z"
+   },
+   {
+    "id": 1001,
+    "who": "bot",
+    "text": "没有了。换到备用通道以后，三天里 0 条新报告，#1830 已经结掉。",
+    "at": "1969-12-29T23:36:00.000Z"
+   },
+   {
+    "id": 1002,
+    "who": "me",
+    "text": "仙诀的开场插画太亮了，和主城不像一个游戏",
+    "at": "1969-12-30T22:00:00.000Z"
+   },
+   {
+    "id": 1003,
+    "who": "bot",
+    "text": "已经退回给仙诀重画，要求是：**整体压暗，只留朱砂红和纸色**。大约今天早上给你新的一版。",
+    "at": "1969-12-30T22:01:00.000Z"
+   },
+   {
+    "id": 1004,
+    "who": "me",
+    "text": "市场那边帮我查一下最近修仙新游都是怎么起量的，别给我一大堆链接",
+    "at": "1969-12-30T22:50:00.000Z"
+   },
+   {
+    "id": 1005,
+    "who": "bot",
+    "text": "好，已经交给市场运营。只给你三样：结论、一张对比表、《仙诀》能学哪一条。",
+    "at": "1969-12-30T22:51:00.000Z"
+   },
+   {
+    "id": 1006,
+    "who": "bot",
+    "text": "**今天的安排**\n\n没有要你定的事，都在往前走：\n\n- 《仙诀》首发清单做完 14 项，真机走查下午出结果\n- 《三国文明》在配襄阳城的数值\n\n有要你看的我再叫你。",
+    "at": "1969-12-31T23:10:00.000Z",
+    "activity": {
+     "steps": 6,
+     "secs": 72,
+     "label": "看了 6 个 bot 的汇报"
+    }
+   }
+  ],
+  "stress": [
+   {
+    "id": 1000,
+    "who": "me",
+    "text": "登录验证码那个问题还有人报吗？",
+    "at": "1969-12-29T23:35:00.000Z"
+   },
+   {
+    "id": 1001,
+    "who": "bot",
+    "text": "没有了。换到备用通道以后，三天里 0 条新报告，#1830 已经结掉。",
+    "at": "1969-12-29T23:36:00.000Z"
+   },
+   {
+    "id": 1002,
+    "who": "me",
+    "text": "仙诀的开场插画太亮了，和主城不像一个游戏",
+    "at": "1969-12-30T22:00:00.000Z"
+   },
+   {
+    "id": 1003,
+    "who": "bot",
+    "text": "已经退回给仙诀重画，要求是：**整体压暗，只留朱砂红和纸色**。大约今天早上给你新的一版。",
+    "at": "1969-12-30T22:01:00.000Z"
+   },
+   {
+    "id": 1004,
+    "who": "me",
+    "text": "市场那边帮我查一下最近修仙新游都是怎么起量的，别给我一大堆链接",
+    "at": "1969-12-30T22:50:00.000Z"
+   },
+   {
+    "id": 1005,
+    "who": "bot",
+    "text": "好，已经交给市场运营。只给你三样：结论、一张对比表、《仙诀》能学哪一条。",
+    "at": "1969-12-30T22:51:00.000Z"
+   },
+   {
+    "id": 1006,
+    "who": "bot",
+    "text": "**今天的安排**\n\n列表里 15 件，等你的有 6 件，不用一次看完：\n\n1. 开场插画（#1207）和首发时间（#1198），影响周五，先看这两件。\n2. 三张工单合成了一条（#1872），点一次就行。\n3. 其余 3 件都不影响周五，晚上看也来得及。",
+    "at": "1969-12-31T23:10:00.000Z",
+    "activity": {
+     "steps": 6,
+     "secs": 72,
+     "label": "看了 6 个 bot 的汇报"
+    }
+   },
+   {
+    "id": 1007,
+    "who": "me",
+    "text": "周五那晚谁值班？",
+    "at": "1969-12-31T23:16:00.000Z"
+   },
+   {
+    "id": 1008,
+    "who": "bot",
+    "text": "客服小组排了 18:00 到凌晨 1:00，服务器由 Builda 盯着。要是改到周六，我再重新排。",
+    "at": "1969-12-31T23:17:00.000Z"
+   }
+  ]
+ }
+}

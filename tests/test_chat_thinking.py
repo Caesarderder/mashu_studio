@@ -25,7 +25,7 @@ const setTimeout = (fn, ms) => {
 };
 const clearTimeout = key => timers.delete(key);
 const api = () => new Promise(resolve => calls.push(resolve));
-const syncStatus = () => {}, saveChatCache = () => {}, renderAll = () => {};
+const syncStatus = () => {}, saveChatCache = () => {}, renderAll = () => {}, refreshTasks = () => {};
 const isViewVisible = () => false;
 ''' + refresh + '''
 async function advance(ms) {
