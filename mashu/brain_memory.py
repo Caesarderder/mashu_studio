@@ -20,8 +20,14 @@ DATED = re.compile(r'^\s*[-*]\s+(\d{4}-\d{2}-\d{2})\b')
 MAIN_BOT = 'main'
 
 
+class Home(type(Path())):
+    """独立 bot 的家目录：人格与记忆就直接放在这个目录里，不再往下分 docs/brain。"""
+
+
 def brain_dir(root, bot_id=None):
     """默认放 docs/brain/（或 .mashu/brain/）；#58 非 main 的 bot 各有一个子目录 bots/<id>/。"""
+    if isinstance(root, Home):
+        return Path(root)
     root = Path(root)
     d = root / 'docs' / 'brain' if (root / 'docs' / 'indexes' / 'docs.md').is_file() else root / '.mashu' / 'brain'
     return d / 'bots' / bot_id if bot_id and bot_id != MAIN_BOT else d

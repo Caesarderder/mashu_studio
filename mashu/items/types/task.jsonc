@@ -1,0 +1,32 @@
+// 普通事项：没有更合适的类型时用它。
+{
+  "type": "task",
+  "label": "事项",
+  "description": "一件要跟到结果的事。",
+  "done_means": "结果交给机主看过并通过",
+  "fields": {
+    "detail": { "type": "string", "title": "说明" },
+    "checks": {
+      "type": "array", "title": "步骤",
+      "items": { "type": "object", "properties": { "text": { "type": "string" }, "done": { "type": "boolean" } }, "required": ["text"] }
+    },
+    "links": {
+      "type": "array", "title": "链接",
+      "items": { "type": "object", "properties": { "label": { "type": "string" }, "url": { "type": "string" } }, "required": ["url"] }
+    }
+  },
+  "blocks": [
+    { "kind": "text", "title": "说明", "field": "detail" },
+    { "kind": "checklist", "title": "步骤", "field": "checks" },
+    { "kind": "link", "title": "链接", "field": "links" }
+  ],
+  "progress": "checks",
+  "methods": {
+    "describe": { "label": "改说明", "handler": "set", "field": "detail" },
+    "add_step": { "label": "加一步", "handler": "append", "field": "checks" },
+    "check": { "label": "勾选步骤", "handler": "check", "field": "checks" }
+  },
+  "prompts": {
+    "work": "按说明和完成标准把事做完；不确定的方向先问，不要自己扩大范围。"
+  }
+}

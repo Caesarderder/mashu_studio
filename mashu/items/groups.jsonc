@@ -1,0 +1,7 @@
+// 事项归类：机主的三个范围。机主改 <运行数据>/item-groups.jsonc 覆盖这一份（mashu item group add 会生成它）。
+// parent 用来在「游戏工作室」下按游戏再分；projects 里的项目，其审批卡生成的事项自动归到这一组。
+[
+  { "id": "builda", "title": "Builda", "projects": [] },
+  { "id": "company", "title": "游戏公司运行", "projects": [] },
+  { "id": "studio", "title": "游戏工作室", "projects": [] }
+]

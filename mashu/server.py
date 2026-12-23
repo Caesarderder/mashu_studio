@@ -34,13 +34,14 @@ import codex_reset  # noqa: E402
 import reset_presence  # noqa: E402
 import reset_remote  # noqa: E402
 import reset_service  # noqa: E402
+from items import api as item_api, service as item_service, store as item_store, types as item_types  # noqa: E402
 
 WEB = studio.CODE / 'web'
 STARTED = time.time()     # 服务启动时间：mashu/*.py 比它新，说明代码改过、要重启才生效
 
 
 def code_stale():
-    return any(p.stat().st_mtime > STARTED for p in (studio.CODE / 'mashu').glob('*.py'))
+    return any(p.stat().st_mtime > STARTED for p in (studio.CODE / 'mashu').rglob('*.py'))
 
 
 def restart_later():
@@ -467,6 +468,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/api/notes/asset':
             return self.notes_get_asset(q.get('path', [''])[0])
         conn = studio.db()
+        if url.path == '/api/home' or url.path == '/api/items' or url.path.startswith('/api/items/'):
+            return self.items_get(conn, url.path, {k: v[0] for k, v in q.items()})
         if url.path == '/api/bot-memory':      # #61 bot 的人格与记忆：读不占全局锁
             code, res = bot_memory_api(conn, {k: v[0] for k, v in q.items()})
             return self.send_json(res, code)
@@ -968,6 +971,9 @@ class Handler(BaseHTTPRequestHandler):
                 studio.log_event(studio.db(), 'error', level='error', where='POST /api/restart-server',
                                  err=f'{type(exc).__name__}: {exc}', tb=traceback.format_exc()[-1500:])
                 return self.send_json({'ok': False, 'code': 'error', 'error': f'{type(exc).__name__}: {exc}'}, 500)
+        m = re.fullmatch(r'/api/items/([A-Za-z0-9_#]+)/action', url.path)
+        if m:
+            return self.items_action(m.group(1))
         try:
             data = self.body()
             conn = studio.db()
@@ -985,6 +991,59 @@ class Handler(BaseHTTPRequestHandler):
             studio.log_event(studio.db(), 'error', level='error', where=f'POST {self.path.split("?")[0]}', err=f'{type(exc).__name__}: {exc}',
                              tb=traceback.format_exc()[-1500:])
             self.send_json({'error': f'{type(exc).__name__}: {exc}'}, 500)
+
+    # ---------- 事项（接口约定 v1，docs/references/items-api.md） ----------
+    def _item_error(self, exc):
+        code = 409 if exc.code in ('version_conflict', 'idempotency_conflict', 'already_closed') else \
+            404 if exc.code == 'not_found' else 400
+        return self.send_json(dict({'ok': False, 'code': exc.code, 'error': exc.message}, **exc.data), code)
+
+    def items_get(self, conn, path, query):
+        try:
+            if path == '/api/home':
+                return self.send_json(item_api.home(conn), compress=True)
+            if path == '/api/items':
+                return self.send_json(item_api.listing(conn, query), compress=True)
+            m = re.fullmatch(r'/api/items/([A-Za-z0-9_]+)(/events|/assets/(\d+))?', path)
+            if not m:
+                return self.send_error(404)
+            if m.group(3):
+                file, mime, _ = item_api.asset_file(conn, m.group(1), m.group(3))
+                # 附件是 agent 写进来的内容：只让图片 / 视频 / 纯文本内联，其余一律下载，避免在控制台来源下执行脚本
+                inline = mime.startswith(('image/', 'video/', 'audio/')) and mime != 'image/svg+xml'
+                return self.send_body(file.read_bytes(), mime if inline else
+                                      'text/plain; charset=utf-8' if mime.startswith('text/') else 'application/octet-stream',
+                                      cache='private, max-age=3600')
+            if m.group(2):
+                return self.send_json(item_api.events_page(conn, m.group(1), query.get('cursor')))
+            return self.send_json(item_api.detail(conn, m.group(1), mark_seen=True), compress=True)
+        except item_store.ItemError as exc:
+            return self._item_error(exc)
+
+    def items_action(self, ref):
+        try:
+            data = self.body()
+            pid = self.peer_pid()
+            if pid and studio.agent_depth(pid):        # 事项动作代表机主；agent 走 mashu item
+                return self.send_json({'ok': False, 'code': 'permission_denied', 'error': '这个入口只给机主，请用 mashu item'}, 403)
+            conn = studio.db()
+            trusted = bool(self.workbench_principal(verify_peer=True))
+            with _hold_lock('POST /api/items/action'):
+                return self.send_json(item_service.action(conn, ref, data, trusted=trusted))
+        except item_store.ItemError as exc:
+            return self._item_error(exc)
+        except item_types.TypeError_ as exc:
+            return self.send_json({'ok': False, 'code': 'invalid', 'error': str(exc)}, 400)
+        except studio.MashuError as exc:
+            return self.send_json({'ok': False, 'code': exc.code, 'error': exc.message},
+                                  403 if exc.code == 'permission_denied' else 409 if exc.code == 'already_closed' else 400)
+        except ValueError as exc:
+            return self.send_json({'error': str(exc)}, 400)
+        except Exception as exc:
+            traceback.print_exc()
+            studio.log_event(studio.db(), 'error', level='error', where='POST /api/items/action',
+                             err=f'{type(exc).__name__}: {exc}', tb=traceback.format_exc()[-1500:])
+            return self.send_json({'error': f'{type(exc).__name__}: {exc}'}, 500)
 
     def _ui_events(self):
         import selfiter_sources

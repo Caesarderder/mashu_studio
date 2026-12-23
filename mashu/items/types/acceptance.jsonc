@@ -1,0 +1,28 @@
+// 成品验收：东西已经做出来了，等机主看。
+{
+  "type": "acceptance",
+  "label": "成品验收",
+  "description": "一件可以看、可以试的成品。",
+  "done_means": "机主验收通过",
+  "fields": {
+    "summary": { "type": "string", "title": "做了什么", "maxLength": 500 },
+    "where": { "type": "string", "title": "在哪看" },
+    "checks": {
+      "type": "array", "title": "请看这几点",
+      "items": { "type": "object", "properties": { "text": { "type": "string" }, "done": { "type": "boolean" } }, "required": ["text"] }
+    }
+  },
+  "blocks": [
+    { "kind": "text", "title": "做了什么", "field": "summary" },
+    { "kind": "gallery", "title": "画面" },
+    { "kind": "link", "title": "在哪看", "field": "where" },
+    { "kind": "checklist", "title": "请看这几点", "field": "checks" }
+  ],
+  "progress": "checks",
+  "methods": {
+    "check": { "label": "勾选", "handler": "check", "field": "checks" }
+  },
+  "prompts": {
+    "work": "交付必须让机主不用读过程就能判断：成品入口、截图、要看的几点。"
+  }
+}

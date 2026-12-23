@@ -1,0 +1,41 @@
+// 游戏功能：以玩家体验和试玩为中心。
+{
+  "type": "game.feature",
+  "label": "游戏功能",
+  "description": "按玩法目标、试玩和画面组织。",
+  "done_means": "能试玩到这个改动，机主试玩通过",
+  "fields": {
+    "goal": { "type": "string", "title": "玩家应感受到什么", "maxLength": 300 },
+    "category": { "type": "string", "title": "类别", "enum": ["玩法", "美术", "音效", "系统", "数值", "运营"] },
+    "playtest": { "type": "string", "title": "试玩入口" },
+    "checks": {
+      "type": "array", "title": "试玩检查点",
+      "items": { "type": "object", "properties": { "text": { "type": "string" }, "done": { "type": "boolean" } }, "required": ["text"] }
+    },
+    "flow": { "type": "string", "title": "流程图" },
+    "numbers": {
+      "type": "object", "title": "数值表",
+      "properties": {
+        "columns": { "type": "array", "items": { "type": "string" } },
+        "rows": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } }
+      }
+    }
+  },
+  "blocks": [
+    { "kind": "facts", "title": "目标", "fields": ["goal", "category"] },
+    { "kind": "gallery", "title": "画面" },
+    { "kind": "link", "title": "试玩", "field": "playtest" },
+    { "kind": "checklist", "title": "试玩检查点", "field": "checks" },
+    { "kind": "table", "title": "数值", "field": "numbers" },
+    { "kind": "diagram", "title": "流程", "field": "flow" }
+  ],
+  "progress": "checks",
+  "methods": {
+    "update": { "label": "更新要点", "handler": "patch", "fields": ["goal", "category", "playtest", "flow", "numbers"] },
+    "add_check": { "label": "加检查点", "handler": "append", "field": "checks" },
+    "check": { "label": "勾选检查点", "handler": "check", "field": "checks" }
+  },
+  "prompts": {
+    "work": "做完要能试玩；交付时附能看到效果的截图或短录屏。"
+  }
+}

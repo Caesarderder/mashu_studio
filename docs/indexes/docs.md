@@ -49,6 +49,7 @@ related:
 | 状态文件、验收标准、claim | [功能状态文件](../workflows/feature-state.md) |
 | 子脑的人格、记忆、每日复盘 | [子脑的人格与记忆](../workflows/brain-memory.md) |
 | 查某个 `mashu` 命令 | [命令参考](../references/commands.md) |
+| 事项网页接口、演示数据 | [事项网页接口 v1](../references/items-api.md) |
 | Claude / Gemini / Codex / OpenCode 怎么接、hooks 怎么注入、会话记录在哪、已知限制 | [平台说明](../references/platforms.md) |
 | 改麻薯的记忆 | [记忆索引](../memory/index.md)（记忆文件也是 docs 节点，保留 frontmatter，只改正文） |
 | 改提示词 / 调度器 | `mashu/prompts/`（只放身份 + 入口）、`mashu/studio.py` |

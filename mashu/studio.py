@@ -61,6 +61,10 @@ import context_budget as ctxbudget  # noqa: E402   上下文预算：token 估�
 import testlock  # noqa: E402   全机测试锁：持有者 / 排队登记（#53、#60 C）
 import heavy_tasks  # noqa: E402
 import release_progress  # noqa: E402
+import items as hub  # noqa: E402   麻薯后台：事项账本、独立 bot、派工、自动维护（见 mashu/items/）
+from items import cli as item_cli, db as item_db, sync as item_sync  # noqa: E402
+
+hub.bind(sys.modules[__name__])
 
 CODE = Path(__file__).resolve().parent.parent
 CONTENT = Path(os.environ.get('MASHU_CONTENT') or (
@@ -432,6 +436,7 @@ def db():
     conn.executescript(EVENTS_SCHEMA)
     conn.executescript(UI_EVENTS_SCHEMA)
     conn.executescript(recovery.SCHEMA)
+    item_db.init(conn)
     conn.commit()
     return conn
 
@@ -12750,6 +12755,7 @@ def _tick(conn, steps=None):
     if steps is not None:
         steps['reap_lost'] = time.time() - s_cam
     _run('session_recovery', recovery.tick, conn)
+    _run('items_sync', item_sync.reconcile, conn)     # 审批卡 / 功能 → 事项
     _run('ensure_assistant', ensure_assistant, conn)
     _run('auto_confirm', auto_confirm_dialogs, conn)
     _run('terminal_prompts', terminal_prompt_tick, conn, alive)     # #36：终端选择框 → 网页卡片
@@ -19329,7 +19335,7 @@ def schedule_server_restart():
 
 def _assert_compiles(repo, target_sha):
     """不跑检查直接发布时的最低保障：目标提交的 mashu/*.py 都能编译，语法错的代码不上线（否则重启后网页直接起不来）。毫秒级。"""
-    rc, names, _ = _git_output(repo, 'ls-tree', '--name-only', f'{target_sha}', 'mashu/')
+    rc, names, _ = _git_output(repo, 'ls-tree', '-r', '--name-only', f'{target_sha}', 'mashu/')
     for name in (names.splitlines() if rc == 0 else []):
         if not name.endswith('.py'):
             continue
@@ -23214,6 +23220,7 @@ def build_parser(include_selfiter=True):
     s.add_argument('--dry-run', action='store_true', help='import：只预览差异，不写入')
     s.add_argument('-y', '--yes', action='store_true', help='import：跳过确认直接写入')
     s.add_argument('--confirm', action='store_true', help='同 --yes')
+    item_cli.add_parsers(add)
     if include_selfiter:
         selfiter_call('add_parser', sub)          # 每日自迭代（hooks 和状态栏调用频繁，不加载）
         si = sub.choices.get('self-iterate')
@@ -23353,7 +23360,7 @@ def main(argv=None):
         'hook-pretool': cmd_hook_pretool, 'hook-session': cmd_hook_session,
         'release': cmd_release, 'restart-server': cmd_restart_server, 'state-probe': cmd_state_probe, 'invariants': cmd_invariants, 'gemini-models': cmd_gemini_models, 'platforms': cmd_platforms,
         'opencode-models': cmd_opencode_models, 'init': cmd_init, 'account': cmd_account, 'preset': cmd_preset, 'config': cmd_config,
-        'self-iterate': cmd_self_iterate}[cmd]
+        'self-iterate': cmd_self_iterate, 'item': item_cli.run}[cmd]
     try:
         if cmd == 'self-iterate' and as_json:
             import contextlib, io

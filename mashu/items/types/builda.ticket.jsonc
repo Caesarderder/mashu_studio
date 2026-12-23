@@ -1,0 +1,33 @@
+// Builda 工单：完整事实在 wf 工单里，这里只摘机主要看的。
+{
+  "type": "builda.ticket",
+  "label": "Builda 工单",
+  "description": "从 wf 工单摘出机主关注点；方案、验收和发布记录以工单为准。",
+  "done_means": "工单上线并过了观察期",
+  "fields": {
+    "source": { "type": "string", "title": "wf 工单" },
+    "solution": { "type": "string", "title": "一句话方案", "maxLength": 200 },
+    "focus": { "type": "string", "title": "要你关注的点", "maxLength": 200 },
+    "stage": { "type": "string", "title": "阶段", "enum": ["需求", "实现", "评审", "本地测试", "测试服", "发布", "观察"] },
+    "criteria": {
+      "type": "array", "title": "验收条件",
+      "items": { "type": "object", "properties": { "text": { "type": "string" }, "done": { "type": "boolean" } }, "required": ["text"] }
+    },
+    "diagram": { "type": "string", "title": "方案图" }
+  },
+  "blocks": [
+    { "kind": "facts", "title": "要点", "fields": ["stage", "solution", "focus"] },
+    { "kind": "checklist", "title": "验收条件", "field": "criteria" },
+    { "kind": "diagram", "title": "方案图", "field": "diagram" },
+    { "kind": "link", "title": "工单", "field": "source" }
+  ],
+  "progress": "criteria",
+  "methods": {
+    "update": { "label": "更新要点", "handler": "patch", "fields": ["source", "solution", "focus", "stage", "diagram"] },
+    "add_criterion": { "label": "加验收条件", "handler": "append", "field": "criteria" },
+    "check": { "label": "勾选验收条件", "handler": "check", "field": "criteria" }
+  },
+  "prompts": {
+    "work": "按 wf 工单流程推进，工单是事实来源；这里只回填一句话方案、阶段和要机主关注的点。"
+  }
+}
