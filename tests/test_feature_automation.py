@@ -34,6 +34,13 @@ class FeatureAutomationTest(ItemsCase):
             studio._tick(self.conn)
         self.assertNotIn('maybe_run', seen)
 
+    def test_workbench_mode_shows_no_self_iteration_badge(self):
+        with mock.patch.object(studio, 'selfiter_call', lambda fn, *a, default=None: 7 if fn == 'pending_count' else default), \
+                mock.patch.object(studio, 'alive_panes', lambda: set()):
+            self.assertEqual(studio.status_data(self.conn)['self_iterate_pending'], 7)
+            studio.hub_bots.sync_project_bots(self.conn)
+            self.assertEqual(studio.status_data(self.conn)['self_iterate_pending'], 0)
+
     def test_off_skips_every_step_that_acts_on_old_features(self):
         self.assertTrue(set(GATED) - {'selfiter_call'} <= self.calls())
         studio.CONFIG_OVERRIDES['feature_automation'] = False

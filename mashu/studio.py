@@ -18243,7 +18243,8 @@ def status_data(conn, *, background=False):
         inbox=[dict(r, origin=' · '.join(report_origin(conn, r)), merged_into=report_meta(r).get('merged_into'))
                for r in open_reports(conn, 'executive')],
         decisions_pending=one(conn, 'SELECT COUNT(*) n FROM decisions WHERE status="待追认"')['n'],
-        self_iterate_pending=selfiter_call('pending_count', conn, default=0),
+        # 有工作区 bot 以后旧自迭代不用角标打扰机主：待定条数跟着每日简报说一句
+        self_iterate_pending=0 if hub_bots.active(conn) else selfiter_call('pending_count', conn, default=0),
         tmux=session_name(), stage_names=STAGES, approval_ttl_hours=cfg('approval_ttl_hours'),
         live=live_map, limits=limits, cli_accounts=accounts, vendors=vendor_info(),
         today_usage=dict(tokens=today_tokens, cost=today_cost if today_cost > 0 else None),
