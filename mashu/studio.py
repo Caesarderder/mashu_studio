@@ -90,6 +90,7 @@ ACTIVE = ('queued', 'running', 'idle')
 LIVE = ('running', 'idle')
 
 DEFAULTS = dict(
+    feature_automation=True,      # False = 旧功能线不再自己动：不清理 worktree、不归档、不跑适配器和自迭代、不催办转交、不替人请发布（手动操作照常）
     brain_review_enabled=False,   # #23：默认关闭（验收后再开）；打开后给每个项目建「子脑每日复盘」定时任务（建出默认停用，确认后再启用）
     brain_review_time='03:30',
     stages=0,                     # 已废弃：不再限制每个 CLI 账号同时跑的执行者数（用户 2026-11-30）；留着兼容旧配置
@@ -12859,6 +12860,10 @@ def tick(conn):
 
 def _tick(conn, steps=None):
     _TICK_NO[0] += 1
+    automate = bool(cfg('feature_automation'))
+
+    def _legacy(name, fn, *args, **kwargs):      # 旧功能线自己会动的几步，一个开关管
+        return _run(name, fn, *args, **kwargs) if automate else None
 
     def _run(name, fn, *args, **kwargs):
         if steps is None:
@@ -12911,7 +12916,7 @@ def _tick(conn, steps=None):
     _run('resume_prompts', resume_prompts, conn)
     _run('health_guard', health_guard, conn)
     _run('platform_upgrade', platform_upgrade_tick, conn)
-    _run('watch_stages', watch_stages, conn)
+    _legacy('watch_stages', watch_stages, conn)
     _run('context_guard', context_guard, conn)
     _run('reconcile_agy_stops', reconcile_agy_stops, conn, alive)
     _run('capture_reply_process', capture_due_reply_process, conn)
@@ -12922,32 +12927,32 @@ def _tick(conn, steps=None):
     if steps is not None:
         steps['handle_wrap'] = time.time() - s_wrap
     _run('crew_linger_guard', crew_linger_guard, conn)
-    _run('post_done_guard', post_done_activity_guard, conn, alive)
-    _run('overlap_conflicts', overlap_conflict_tick, conn)      # #57：真冲突预演，每 15 分钟一次
+    _legacy('post_done_guard', post_done_activity_guard, conn, alive)
+    _legacy('overlap_conflicts', overlap_conflict_tick, conn)      # #57：真冲突预演，每 15 分钟一次
     _run('bg_done_wake', bg_done_wake, conn, alive)
     _run('idle_nudge_tick', idle_nudge_tick, conn, alive)
     _run('crew_heartbeat_tick', crew_heartbeat_tick, conn, alive)     # #197：连续干活超 10 分钟不说话，替它贴一条进行中
-    _run('adapters_tick', adapters_tick, conn, threaded=ADAPTER_THREADED)
+    _legacy('adapters_tick', adapters_tick, conn, threaded=ADAPTER_THREADED)
     _run('accounts_tick', accounts_tick, conn)
     _run('refresh_running_usage', refresh_running_usage, conn)
-    _run('report_timeouts', report_timeouts, conn)
-    _run('release_intent', release_intent_safe, conn)          # #110：麻薯功能合入 main 后替主脑请发布（每个 HEAD 一次）
-    _run('origin_divergence', origin_divergence_tick, conn)
-    _run('release_deferred', release_deferred_safe, conn)      # #53：负载高推迟的发布，降下来后自动重试一次
+    _legacy('report_timeouts', report_timeouts, conn)
+    _legacy('release_intent', release_intent_safe, conn)          # #110：麻薯功能合入 main 后替主脑请发布（每个 HEAD 一次）
+    _legacy('origin_divergence', origin_divergence_tick, conn)
+    _legacy('release_deferred', release_deferred_safe, conn)      # #53：负载高推迟的发布，降下来后自动重试一次
     _run('disk_guard', disk_guard_safe, conn)                  # #53：磁盘余量两档预警
     _run('commit_index', commit_index_safe)                    # #53 #241：main / worktree HEAD 动了就增量更新提交索引
-    _run('triage_reports', triage_reports, conn)
-    _run('done_notice_close', auto_close_done_notices, conn)   # #114：完成通报满 2 小时无未结请求、无活动会话则自动结案
-    _run('stale_blocking_tick', stale_blocking_tick, conn)
-    _run('crew_ask_park', crew_ask_park, conn)
-    _run('peer_wait_tick', peer_wait_tick, conn)
-    _run('feature_wait_tick', feature_wait_tick, conn)
-    _run('auto_archive_tick', auto_archive_tick, conn)
-    _run('worktree_tick', worktree_tick, conn)
+    _legacy('triage_reports', triage_reports, conn)
+    _legacy('done_notice_close', auto_close_done_notices, conn)   # #114：完成通报满 2 小时无未结请求、无活动会话则自动结案
+    _legacy('stale_blocking_tick', stale_blocking_tick, conn)
+    _legacy('crew_ask_park', crew_ask_park, conn)
+    _legacy('peer_wait_tick', peer_wait_tick, conn)
+    _legacy('feature_wait_tick', feature_wait_tick, conn)
+    _legacy('auto_archive_tick', auto_archive_tick, conn)
+    _legacy('worktree_tick', worktree_tick, conn)
     _run('schedules_tick', schedules_tick, conn)
-    _run('ensure_brain_schedules', ensure_brain_schedules, conn)
+    _legacy('ensure_brain_schedules', ensure_brain_schedules, conn)
     _run('maybe_digest', maybe_digest, conn)
-    _run('selfiter', selfiter_call, 'maybe_run', conn)
+    _legacy('selfiter', selfiter_call, 'maybe_run', conn)
     _run('deliver', deliver, conn)
     _run('apply_prefs', apply_prefs, conn)
     _run('offduty_producers', offduty_producers, conn)
