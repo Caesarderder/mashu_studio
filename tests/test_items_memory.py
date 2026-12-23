@@ -52,6 +52,11 @@ class MemoryTest(MemoryCase):
         self.ok('hub', 'memory', 'undo', session=cam)
         self.assertIn('中文短句', self.mem())
 
+    def test_manager_still_knows_where_the_long_term_memory_is(self):
+        cam_id = self.conn.execute('INSERT INTO cameras(role, name, state, started_at, last_active, last_stop) '
+                                   'VALUES("assistant","麻薯","running",1,1,1)').lastrowid
+        self.assertIn(str(studio.MEMORY_INDEX), studio.system_prompt(self.conn, studio.camera(self.conn, cam_id)))
+
     def test_undo_and_forget_say_what_is_void_right_away(self):
         cam = self.say('以后回复开头加「好的」')
         self.ok('hub', 'memory', 'add', '机主偏好：回复开头加「好的」', session=cam)
