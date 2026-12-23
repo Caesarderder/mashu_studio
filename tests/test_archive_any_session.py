@@ -11,7 +11,7 @@ class ArchiveAnySessionTests(unittest.TestCase):
 
     def test_sidebar_row_archive_button_not_limited_to_status_list(self):
         self.assertNotIn("['done', 'blocked', 'idle', 'off'].includes(k) ? `<button class=\"row-act\" data-cam=\"archive\"", self.js)
-        self.assertIn("const act = k !== 'archived' ? `<button class=\"row-act\" data-cam=\"archive\"", self.js)
+        self.assertIn("const act = s.hub ? '' : k !== 'archived' ? `<button class=\"row-act\" data-cam=\"archive\"", self.js)
 
     def test_session_detail_head_has_archive_button(self):
         self.assertIn('<button class="btn" data-cam="archive" data-ref="${esc(ref)}"', self.js)
