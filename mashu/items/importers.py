@@ -506,7 +506,7 @@ def apply_item(conn, p):
     if p['state'] in store.CLOSED:
         store.close(conn, item['id'], p['state'], actor=store.OWNER, comment=p['headline'] or '导入时已结束')
     if p.get('focused'):
-        store.focus(conn, item['id'], True, actor=store.OWNER)
+        _take_over(conn, item['id'])
     created, updated = p.get('created'), p.get('updated')
     conn.execute('UPDATE items SET created_at=IFNULL(?, created_at), updated_at=IFNULL(?, updated_at) WHERE id=?',
                  (created, updated or created, item['id']))
@@ -515,6 +515,44 @@ def apply_item(conn, p):
     for uid in p.get('links') or []:
         remember(conn, 'orca', uid, item['id'])
     return True
+
+
+def _take_over(conn, item_id):
+    """旧系统「今日关注」里没做完的：进机主列表并标今日关注，但先放着——机主自己点开始才推进，不会自动派给谁。"""
+    if store.get(conn, item_id)['status'] in store.CLOSED:
+        return
+    store.set_held(conn, item_id, True, actor=store.OWNER)
+    store.set_listed(conn, item_id, True, actor=store.OWNER)
+    store.focus(conn, item_id, True, actor=store.OWNER)
+
+
+# ---------- 旧功能线 ----------
+
+def plan_features(conn):
+    """项目里登记过的旧功能 → 只进「全部记录」的 Task。不和功能关联：旧功能以后怎么变都不会自己冒出验收或推进。"""
+    S = host.studio
+    out, removed = [], []
+    for f in S.films(conn, include_archived=True):
+        for s in S.sequences(conn, f):
+            data = S.seq_state(f, s['key']) or {}
+            key = f'{f["id"]}/{s["key"]}'
+            where = f'功能 {key}'
+            title = scrub(str(data.get('title') or s.get('title') or s['key']), where, removed) or s['key']
+            done = bool(data) and S.seq_done(data) or bool(s.get('archived'))
+            note = '' if done else '旧系统里还没做完'
+            brief = scrub(str(data.get('brief') or s.get('brief') or ''), where, removed)
+            detail = f'旧功能线：{f["title"]} #{s["num"]}（{key}）' + (f'\n\n{brief}' if brief else '')
+            out.append(dict(source='feature', key=key, title=store.clip(title, store.TITLE_MAX), type='task',
+                            state='done' if done else 'planned', headline=note, fields=dict(detail=detail[:19000]), done_means='',
+                            bot_id='', created=_stamp(s.get('created_at')), updated=_stamp(data.get('updated_at') or s.get('created_at')),
+                            events=[], raw=dict(feature=key), already=bool(mapped(conn, 'feature', key))))
+    return out, removed
+
+
+def run_features(conn, *, apply=False):
+    plans, removed = plan_features(conn)
+    written = sum(bool(apply_item(conn, p)) for p in plans) if apply else 0
+    return dict(source='features', applied=apply, items=plans, removed=removed, problems=[], written=dict(items=written))
 
 
 def _join_detail(first, label, second):
@@ -547,8 +585,8 @@ def _merge_workbench_into(conn, item_id, p):
         _history(conn, item_id, e)
     if p['state'] in store.CLOSED and item['status'] not in store.CLOSED:
         store.close(conn, item_id, p['state'], actor=store.OWNER, comment='导入时已结束')
-    if p.get('focused') and store.get(conn, item_id)['status'] not in store.CLOSED:
-        store.focus(conn, item_id, True, actor=store.OWNER)
+    if p.get('focused'):
+        _take_over(conn, item_id)
     remember(conn, p['source'], p['key'], item_id)
     remember(conn, 'orca-merged', (p.get('links') or [''])[0], item_id)
     for uid in p.get('links') or []:
@@ -620,7 +658,8 @@ def report(result):
     lines.append(f'\nTask：{len(items)} 条（新 {fresh}，已导过 {len(items) - fresh}）；状态 '
                  + '，'.join(f'{store.STATUS_LABEL[k]} {v}' for k, v in by_state.items())
                  + ('；类型 ' + '，'.join(f'{k} {v}' for k, v in by_type.items()) if by_type else '')
-                 + '。全部进「全部记录」，不进机主列表。')
+                 + '。进「全部记录」；旧系统今日关注且没做完的 '
+                 + f'{sum(bool(p.get("focused")) for p in items)} 条进机主列表并先放着。')
     if result['removed']:
         lines.append(f'Task 里剔除 {len(result["removed"])} 处：')
         lines += [f'  {r["where"]}　{r["why"]}　{r["text"]}' for r in result['removed']]

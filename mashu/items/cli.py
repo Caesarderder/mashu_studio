@@ -171,8 +171,8 @@ def add_parsers(add):
 
 
 def add_import_parser(add):
-    s = add('import', help='从 Orca / Task Workbench 一次性导入（默认只预演，--apply 才写）')
-    s.add_argument('source', choices=['orca', 'workbench'])
+    s = add('import', help='从 Orca / Task Workbench / 旧功能线一次性导入（默认只预演，--apply 才写）')
+    s.add_argument('source', choices=['orca', 'workbench', 'features'])
     s.add_argument('--apply', action='store_true', help='真正写入；重复执行不会重复')
     s.add_argument('--root', help='orca：bot 目录（默认 ~/.orca/bots）')
     s.add_argument('--bot', action='append', default=[], help='orca：只导这个 bot（可重复）')
@@ -201,6 +201,8 @@ def _run_import(args):
             overrides[name] = target
         result = importers.run_orca(conn, root=args.root, only=args.bot, apply=args.apply, overrides=overrides,
                                     items_file=args.items_json, with_items=not args.no_items)
+    elif args.source == 'features':
+        result = importers.run_features(conn, apply=args.apply)
     else:
         result = importers.run_workbench(conn, path=args.db, apply=args.apply)
     text = importers.report(result)

@@ -90,6 +90,7 @@ ACTIVE = ('queued', 'running', 'idle')
 LIVE = ('running', 'idle')
 
 DEFAULTS = dict(
+    protected_dirs=[],            # 这些工程现在由别处在做：不往里派 worker，麻薯起的会话也不能用编辑工具改里面的文件
     feature_automation=True,      # False = 旧功能线不再自己动：不清理 worktree、不归档、不跑适配器和自迭代、不催办转交、不替人请发布（手动操作照常）
     brain_review_enabled=False,   # #23：默认关闭（验收后再开）；打开后给每个项目建「子脑每日复盘」定时任务（建出默认停用，确认后再启用）
     brain_review_time='03:30',
@@ -16890,12 +16891,25 @@ def record_docs_usage(conn, c, f, tool, ti):
 RAN_CHECK_RX = re.compile(r'\.mashu/check\.sh|caesar[-_]docs\S*\s+validate\b')
 
 
+def protected_dir(path):
+    """path 落在哪个受保护的工程目录里；不在返回空串。"""
+    p = Path(path).expanduser().resolve()
+    for raw in cfg('protected_dirs') or []:
+        root = Path(str(raw)).expanduser().resolve()
+        if p == root or root in p.parents:
+            return str(root)
+    return ''
+
+
 def memory_guard(conn, c, tool, ti):
     """Soul / 记忆的归属：各改各的，worker 不能改，改 Soul 走带机主原话的命令。"""
     if tool == 'Bash':
         return hub_memory.guard_shell(ti.get('command', '')) if c['role'] != 'crew' else ''
     if tool not in ('Edit', 'Write', 'MultiEdit', 'NotebookEdit'):
         return ''
+    target = ti.get('file_path') or ti.get('notebook_path') or ''
+    if target and protected_dir(target):
+        return f'{protected_dir(target)} 现在由别处在做，麻薯的会话不改里面的文件；要改先跟机主说（settings.protected_dirs）'
     mine = hub_bots.of_camera(conn, c)
     if not mine and c['role'] != 'worker':
         return ''

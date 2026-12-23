@@ -255,6 +255,8 @@ def dispatch(conn, ref, brief, *, actor, cli='', model='', effort='', cwd_dir=''
         d.mkdir(parents=True, exist_ok=True)
     if not d.is_dir():
         store.fail('invalid', f'工作目录不存在：{d}')
+    if S.protected_dir(d):
+        store.fail('rule', f'{d} 现在由别处在做，不派 worker 进去。告诉机主这件事要在那边做，或让机主放开（settings.protected_dirs）')
     if step is not None and not dbm.one(conn, 'SELECT 1 x FROM item_steps WHERE id=? AND item_id=?', int(step), item['id']):
         store.fail('not_found', f'Task #{item["num"]} 没有步骤 {step}')
     # 派工参数 > 工作台的 worker 默认（只对 claude，模型名不通用）> 同一种 CLI 下沿用 bot 的设置

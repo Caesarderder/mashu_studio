@@ -304,7 +304,7 @@ def self_check(conn):
     seen = {}
     for item in sorted(open_items, key=lambda i: i['num']):
         key = (store.clip(item['title'], 80).strip().lower(), item['grp'])
-        if not item['title'] or item['merge_key'] or item['seq_key']:
+        if not item['listed'] or not item['title'] or item['merge_key'] or item['seq_key']:      # 全部记录里的旧账不查重
             continue
         first = seen.get(key)
         if not first:

@@ -89,6 +89,16 @@ class WorkersCase(ItemsCase):
 
 
 class ChainTest(WorkersCase):
+    def test_protected_folder_gets_no_worker_and_no_edits(self):
+        item, boss = self.task_with_bot()
+        studio.CONFIG_OVERRIDES['protected_dirs'] = [str(self.repo)]
+        code, out = self.cli('task', 'dispatch', str(item['num']), '--brief', '改 README', session=boss)
+        self.assertNotEqual(code, 0, out)
+        self.assertIn('现在由别处在做', out)
+        self.assertEqual(self.cams('worker'), [])
+        self.assertIn('现在由别处在做', studio.memory_guard(self.conn, boss, 'Edit', dict(file_path=str(self.repo / 'README.md'))))
+        self.assertEqual(studio.memory_guard(self.conn, boss, 'Edit', dict(file_path=str(self.base / 'other.md'))), '')
+
     def test_full_chain(self):
         item, boss = self.task_with_bot()
         self.assertEqual(boss['bot'], self.bot['id'])

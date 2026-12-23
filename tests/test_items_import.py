@@ -155,14 +155,32 @@ class WorkbenchImportTest(ItemsCase):
         self.assertIn('a-->b', ticket['fields']['diagram'])
         self.assertIn('改脚本', ticket['fields']['detail'])
         self.assertIn('内容不能丢', found['自定义类型']['fields']['detail'])
+        # 今日关注且没做完的进机主列表，但先放着：不会自己推进
         self.assertTrue(ticket['focused_at'])
-        self.assertTrue(all(not i['listed'] for i in found.values()))
+        self.assertEqual((ticket['listed'], ticket['held']), (1, 1))
+        self.assertTrue(all(not i['listed'] for t, i in found.items() if t != '发布偶发失败'))
+        self.assertEqual(api.home(self.conn)['tasks'], [])
+        self.assertEqual([c['title'] for c in api.home(self.conn)['parked']], ['发布偶发失败'])
         events = json.dumps(api.events_page(self.conn, ticket['id']), ensure_ascii=False)
         self.assertIn('定位到并行上传', events)
         self.assertEqual(self.cli('task', 'type-check')[0], 0)
         self.cli('import', 'workbench', '--db', str(self.path), '--apply')
         self.assertEqual(len(store.items(self.conn, include_closed=True)), 4)
         self.assertEqual(hashlib.sha256(self.path.read_bytes()).hexdigest(), before)
+
+
+class FeatureImportTest(ItemsCase):
+    def test_old_features_become_records_only(self):
+        studio.pitch(self.conn, 'demo', 'old-thing', '把旧事情做完', title='旧功能')
+        code, out = self.cli('import', 'features')
+        self.assertEqual(code, 0, out)
+        self.assertIn('Task：1 条（新 1', out)
+        self.assertEqual(store.items(self.conn, include_closed=True), [])
+        self.assertEqual(self.cli('import', 'features', '--apply')[0], 0)
+        self.cli('import', 'features', '--apply')
+        [item] = store.items(self.conn, include_closed=True)
+        self.assertEqual((item['title'], item['status'], item['listed'], item['seq_key']), ('旧功能', 'planned', 0, None))
+        self.assertIn('把旧事情做完', item['fields']['detail'])
 
 
 class MergeTest(ItemsCase):
