@@ -11,6 +11,8 @@
 import argparse
 import asyncio
 import getpass
+import json
+import stat
 import os
 import signal
 import sys
@@ -36,8 +38,32 @@ def _password(args, prompt='密码'):
     return a
 
 
+def build_gateway(cfg, store=None):
+    feature = cfg.get('mashu_orca')
+    if feature is None or (isinstance(feature, dict) and feature.get('enabled') is False):
+        return Gateway(cfg, store=store)
+    from mashu_orca.production import PortGateway
+    return PortGateway(cfg, store=store)
+
+
+def production_overlay(cfg, path):
+    """The service reads one root-owned feature file without rewriting the main configuration."""
+    if path != '/etc/mashu-gateway/gateway.json':
+        return
+    try:
+        fd = os.open('/etc/mashu-gateway/mashu_orca.json', os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(fd)
+        if (cfg.get('mashu_orca') is not None or st.st_uid or not stat.S_ISREG(st.st_mode)
+                or st.st_nlink != 1 or st.st_mode & 0o022 or st.st_size > 4096):
+            raise PermissionError('invalid mashu_orca overlay')
+        cfg['mashu_orca'] = json.load(f)
+
+
 async def serve(cfg):
-    gw = Gateway(cfg)
+    gw = build_gateway(cfg)
     srv = await Server(gw, cfg.listen_host, int(cfg.listen_port)).start()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
@@ -81,6 +107,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     cfg = cfgmod.load(args.config)
     if args.cmd == 'serve':
+        production_overlay(cfg, args.config)
         asyncio.run(serve(cfg))
         return 0
     store = Store(cfg.db_path)

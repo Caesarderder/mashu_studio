@@ -142,7 +142,7 @@ class Tunnel:
         if self.closed.is_set():
             raise TunnelError('设备离线')
         sid = self._sid()
-        q = asyncio.Queue(maxsize=128 if frame == mux.PREVIEW else 0)
+        q = asyncio.Queue(maxsize=128 if frame in (mux.PREVIEW, mux.ORCA_HTTP, mux.ORCA_PAIR) else 0)
         self.streams[sid] = q
         try:
             await self.ws.send(mux.pack(sid, frame, request))

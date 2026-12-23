@@ -34,7 +34,8 @@ CREATE TABLE IF NOT EXISTS guest_links(
   revoked INTEGER NOT NULL DEFAULT 0, created_by INTEGER, created REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions(
   id_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, kind TEXT NOT NULL, device_id INTEGER, parent TEXT,
-  created REAL NOT NULL, last_seen REAL NOT NULL, expires REAL NOT NULL, ip TEXT DEFAULT '', ua TEXT DEFAULT '');
+  created REAL NOT NULL, last_seen REAL NOT NULL, expires REAL NOT NULL, ip TEXT DEFAULT '', ua TEXT DEFAULT '',
+  assist_mfa_at REAL);
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS sessions_parent ON sessions(parent);
 CREATE TABLE IF NOT EXISTS tickets(
@@ -84,6 +85,24 @@ class Store(SuperadminStore):
         self.migrate_superadmin()
 
     def _migrate(self):
+        cols = {r['name'] for r in self.q('PRAGMA table_info(sessions)')}
+        if 'assist_mfa_at' not in cols:
+            self.x('ALTER TABLE sessions ADD COLUMN assist_mfa_at REAL')
+        self.x('CREATE TRIGGER IF NOT EXISTS assist_clear_mfa AFTER UPDATE OF '
+               'pw_hash,totp_secret,totp_enabled,disabled,role,guest_link_id ON users '
+               'BEGIN UPDATE sessions SET assist_mfa_at=NULL WHERE user_id=NEW.id; END')
+        with self.write_transaction():
+            session_cols = {r['name'] for r in self.q('PRAGMA table_info(sessions)')}
+            if 'assist_revoked' not in session_cols:
+                self.x('ALTER TABLE sessions ADD COLUMN assist_revoked INTEGER NOT NULL DEFAULT 0')
+                # Older rows can still be logged in after changing their own credentials.
+                self.x("UPDATE sessions SET assist_revoked=1 WHERE kind='main' AND EXISTS ("
+                       "SELECT 1 FROM audit JOIN users ON audit.user=users.username COLLATE NOCASE "
+                       "WHERE users.id=sessions.user_id AND audit.ts>=sessions.created "
+                       "AND audit.action IN ('password_change','totp_enable','totp_disable'))")
+            self.x('CREATE TRIGGER IF NOT EXISTS assist_revoke_login AFTER UPDATE OF '
+                   'pw_hash,totp_secret,totp_enabled,disabled,role,guest_link_id ON users '
+                   'BEGIN UPDATE sessions SET assist_revoked=1 WHERE user_id=NEW.id; END')
         cols = {r['name'] for r in self.q('PRAGMA table_info(devices)')}
         if 'owner_id' not in cols:
             self.x('ALTER TABLE devices ADD COLUMN owner_id INTEGER')
@@ -495,12 +514,13 @@ class Store(SuperadminStore):
             self.kill_user_sessions(u['id'])
 
     # ---- 会话 ----
-    def create_session(self, uid, ttl, kind='main', device_id=None, parent=None, ip='', ua=''):
+    def create_session(self, uid, ttl, kind='main', device_id=None, parent=None, ip='', ua='', *, assist_mfa=False):
         token = sec.new_token(32)
         now = self.clock()
-        self.x('INSERT INTO sessions(id_hash, user_id, kind, device_id, parent, created, last_seen, expires, ip, ua) '
-               'VALUES(?,?,?,?,?,?,?,?,?,?)', (sec.token_hash(token), uid, kind, device_id, parent, now, now, now + ttl,
-                                               ip[:64], (ua or '')[:200]))
+        mfa_at = now if assist_mfa and kind == 'main' and device_id is None and parent is None else None
+        self.x('INSERT INTO sessions(id_hash, user_id, kind, device_id, parent, created, last_seen, expires, ip, ua, assist_mfa_at) '
+               'VALUES(?,?,?,?,?,?,?,?,?,?,?)', (sec.token_hash(token), uid, kind, device_id, parent, now, now, now + ttl,
+                                                 ip[:64], (ua or '')[:200], mfa_at))
         return token
 
     def session(self, token, idle):

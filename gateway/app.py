@@ -123,7 +123,9 @@ def sensitive_device_file(raw):
 
 # ---------- 统一界面摘要（/api/overview） ----------
 OVERVIEW_TTL = 5.0             # 每台设备的摘要缓存秒数：同一账号多标签、多账号看同一台设备都不重复打设备
-OVERVIEW_TIMEOUT = 3.0         # 单台设备取数超时（取令牌 + 取状态合计）
+OVERVIEW_TIMEOUT = 3.0         # /api/overview 最多等单台设备这么久；没等到不取消，取数在后台继续
+OVERVIEW_FETCH_TIMEOUT = 15.0  # 单台设备取数超时（取令牌 + 取状态合计）：跨境链路偶尔一个请求就要好几秒
+OVERVIEW_STALE = 60.0          # 在线设备偶尔没取到时，这么久以内照用上一次成功的状态，不报错
 OVERVIEW_MAX_BYTES = 32 * 1024 * 1024
 # ---- #50 设备邮箱 ----
 MAIL_TYPES = ('ask', 'fyi', 'handoff', 'done', 'blocked', 'reply')   # ask = question；reply 必须对上一条原消息
@@ -399,6 +401,7 @@ class Gateway:
         self._gc_at = 0
         self._ov_cache = {}        # 设备 id → (monotonic 时刻, 摘要)
         self._ov_inflight = {}     # 设备 id → 正在取的 Future（并发请求合并成一次）
+        self._ov_good = {}         # 设备 id → (monotonic 时刻, 最后一次成功的摘要)
         self._quota_last = {}      # 设备 id → (取到时的墙钟秒, 额度摘要)：设备离线 / 取数失败时左下角显示最后一次数据
         self._dev_tokens = {}      # 设备 id → (隧道, 设备麻薯网页令牌)：只在内存，换隧道即作废，从不返回给页面
         self.mail_ttl = float(cfg.mail_ttl_seconds or MAIL_TTL)
@@ -693,24 +696,27 @@ class Gateway:
         if not ok:
             self.store.audit('login_fail', user=username, ip=ip, status=401)
             return json_response({'error': '用户名或密码不对'}, 401)
-        saved_hash = u['pw_hash']
-        u = self.store.user(u['id'])        # 哈希校验完成后检查凭据仍是同一版本
-        if u and u['pw_hash'] != saved_hash:
-            return json_response({'error': '凭据已变更，请重新登录'}, 401)
-        if not self.store.user_active(u):
-            self.store.forget_failures(pending)
-            self.store.audit('login_inactive', user=username, ip=ip, status=403)
-            return json_response({'error': '账号已停用或访客链接已失效'}, 403)
-        if u['totp_enabled']:
-            if not code:
+        with self.store.write_transaction():
+            saved_hash = u['pw_hash']
+            u = self.store.user(u['id'])        # 哈希校验完成后检查凭据仍是同一版本
+            if u and u['pw_hash'] != saved_hash:
+                return json_response({'error': '凭据已变更，请重新登录'}, 401)
+            if not self.store.user_active(u):
                 self.store.forget_failures(pending)
-                return json_response({'error': '请输入二次验证码', 'need_totp': True}, 401)
-            if not self.store.totp_check(u, code):
-                self.store.audit('login_totp_fail', user=username, ip=ip, status=401)
-                return json_response({'error': '二次验证码不对', 'need_totp': True}, 401)
-        self.store.forget_failures(pending)
-        self.store.clear_failures(uk)
-        tok = self.store.create_session(u['id'], self.max_age, ip=ip, ua=req.h.get('user-agent', ''))
+                self.store.audit('login_inactive', user=username, ip=ip, status=403)
+                return json_response({'error': '账号已停用或访客链接已失效'}, 403)
+            if u['totp_enabled']:
+                if not code:
+                    self.store.forget_failures(pending)
+                    return json_response({'error': '请输入二次验证码', 'need_totp': True}, 401)
+                if not self.store.totp_check(u, code):
+                    self.store.audit('login_totp_fail', user=username, ip=ip, status=401)
+                    return json_response({'error': '二次验证码不对', 'need_totp': True}, 401)
+            self.store.forget_failures(pending)
+            self.store.clear_failures(uk)
+            tok = self.store.create_session(
+                u['id'], self.max_age, ip=ip, ua=req.h.get('user-agent', ''),
+                assist_mfa=bool(u['totp_enabled'] and req.h.get('origin') == self.cfg.main_origin))
         self.store.audit('login', user=u['username'], ip=ip, status=200)
         return json_response({'ok': True, 'user': self.user_view(u), 'must_totp': self.must_totp(u)},
                              headers=[self.set_cookie('main', tok, self.max_age)])
@@ -1008,9 +1014,11 @@ class Gateway:
     async def device_summary(self, d):
         did = d['id']
         if d.get('disabled'):
+            self._ov_good.pop(did, None)
             return {'status': 'offline'}
         if not self.hub.online(did):
             self._ov_cache.pop(did, None)
+            self._ov_good.pop(did, None)
             return {'status': 'offline', **self._last_quota(did)}
         hit = self._ov_cache.get(did)
         if hit and time.monotonic() - hit[0] < OVERVIEW_TTL:
@@ -1023,7 +1031,14 @@ class Gateway:
                 if self._ov_inflight.get(did) is done:
                     self._ov_inflight.pop(did, None)
             fut.add_done_callback(forget)
-        return await asyncio.shield(fut)
+        try:
+            return await asyncio.wait_for(asyncio.shield(fut), OVERVIEW_TIMEOUT)
+        except asyncio.TimeoutError:
+            return self._or_last_good(did, {'status': 'error', 'error': '设备响应超时', **self._last_quota(did)})
+
+    def _or_last_good(self, did, failed):
+        hit = self._ov_good.get(did)
+        return hit[1] if hit and time.monotonic() - hit[0] < OVERVIEW_STALE else failed
 
     def _last_quota(self, did):
         hit = self._quota_last.get(did)
@@ -1033,7 +1048,7 @@ class Gateway:
         did = d['id']
         task = asyncio.current_task()
         try:
-            st = await asyncio.wait_for(self._fetch_state(d), OVERVIEW_TIMEOUT)
+            st = await asyncio.wait_for(self._fetch_state(d), OVERVIEW_FETCH_TIMEOUT)
             out = {'status': 'ok', **summarize_state(st)}
             if self._ov_inflight.get(did) is task and (out.get('quota') or {}).get('items'):
                 self._quota_last[did] = (self.clock(), out['quota'])
@@ -1043,7 +1058,11 @@ class Gateway:
             out = {'status': 'offline', **self._last_quota(d['id'])} if not self.hub.online(d['id']) else {'status': 'error', 'error': _s(exc, 80), **self._last_quota(d['id'])}
         except Exception:
             out = {'status': 'error', 'error': '取数失败', **self._last_quota(d['id'])}
-        if self._ov_inflight.get(did) is task:
+        if self._ov_inflight.get(did) is task:      # 设备被重置 / 转移后，旧的取数结果不落任何缓存
+            if out['status'] == 'ok':
+                self._ov_good[did] = (time.monotonic(), out)
+            elif out['status'] == 'error':
+                out = self._or_last_good(did, out)
             self._ov_cache[did] = (time.monotonic(), out)
         return out
 
@@ -1077,13 +1096,14 @@ class Gateway:
             cached = self._dev_tokens.get(d['id'])
             tok = cached[1] if cached and cached[0] is t else None
             if not tok:
-                status, page = await self._device_get(t, '/', base)
+                status, page = await self._device_get(t, '/', base, timeout=OVERVIEW_FETCH_TIMEOUT)
                 m = TOKEN_RX.search(page) if status == 200 else None
                 if not m:
                     raise TunnelError('读不到设备麻薯的页面')
                 tok = m.group(1).decode()
                 self._dev_tokens[d['id']] = (t, tok)
-            status, data = await self._device_get(t, '/api/state', base + [('X-Mashu-Token', tok)])
+            status, data = await self._device_get(t, '/api/state', base + [('X-Mashu-Token', tok)],
+                                                  timeout=OVERVIEW_FETCH_TIMEOUT)
             if status == 403 and attempt == 0:
                 self._dev_tokens.pop(d['id'], None)
                 continue
@@ -1198,6 +1218,7 @@ class Gateway:
         outcome = result.get('outcome') if isinstance(result, dict) else None
         if status == 200 and outcome in ('reset', 'alreadyRedeemed', 'nothingToReset', 'noCredit', 'notDispatched', 'unknown'):
             self._ov_cache.pop(dev['id'], None)
+            self._ov_good.pop(dev['id'], None)
             self.store.audit('reset_result', user=user['username'], ip=req.client_ip, device=dev['name'], detail=outcome, status=200)
             return json_response({'outcome': outcome})
         return json_response({'error': '兑换结果未确认，请勿重复尝试'}, 503)
@@ -1509,6 +1530,7 @@ class Gateway:
                 self.hub.detach(did, tunnel)
                 old.append(tunnel)
             self._ov_cache.pop(did, None)
+            self._ov_good.pop(did, None)
             self._quota_last.pop(did, None)
             self._ov_inflight.pop(did, None)
             self._dev_tokens.pop(did, None)

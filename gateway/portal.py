@@ -2204,6 +2204,14 @@ async function select(name, ch, fromClick, focus) {
     if (FRAMES[name]) FRAMES[name].hidden = true;
     return;
   }
+  if (d.mashu_orca) {
+    if (!d.mine || d.perm !== 'control') {
+      note('<div class="card"><h2>mashu_orca</h2><p>仅设备所有者可以打开。</p></div>');
+      return;
+    }
+    note(`<div class="card"><h2>mashu_orca</h2><a href="/mashu_orca" target="_blank" rel="noopener">打开 mashu2 并确认配对</a></div>`);
+    return;
+  }
   note('');
   const hash = '#/chat/' + encodeURIComponent(SEL.ch) + (focus ? '/' + focus : '');
   let f = FRAMES[name];
