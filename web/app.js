@@ -1907,7 +1907,7 @@ function placeWin(v, place) {
 function winBody(id, w) {
   const el = document.createElement('div');
   el.className = `win-frame t-${w.type}`; el.dataset.win = id;
-  if (w.type === 'agent') el.innerHTML = `<iframe data-pane title="${esc(chanName(w.ch))}" src="${esc(`${location.pathname}?pane=1#/chat/${encodeURIComponent(w.ch)}`)}"></iframe>`;
+  if (w.type === 'agent') el.innerHTML = `<div class="win-tip"><span class="dots"><i></i><i></i><i></i></span><span>正在打开 ${esc(chanName(w.ch))}…</span></div><iframe data-pane onload="this.previousElementSibling?.remove()" title="${esc(chanName(w.ch))}" src="${esc(`${location.pathname}?pane=1#/chat/${encodeURIComponent(w.ch)}`)}"></iframe>`;
   else el.innerHTML = `<form class="win-bar" data-win-form="${id}"><button type="button" class="icon-btn" data-win-reload="${id}" title="重新加载" aria-label="重新加载">${icon('refresh', 14)}</button>
       <input name="url" value="${esc(w.url || '')}" placeholder="${w.type === 'web' ? '网址，或本机端口号，例如 5173' : '视频文件路径、网址，或 .m3u8 直播地址'}" aria-label="地址" autocomplete="off" spellcheck="false">
       <a class="icon-btn" target="_blank" rel="noopener" title="在新标签打开" aria-label="在新标签打开">${icon('undock', 14)}</a></form><div class="win-main"></div>`;
@@ -4675,7 +4675,11 @@ async function loadChatProcess(fold, offset) {
   page.html = html;
   page.request = false;
   const visible = $('#messages').querySelector(`[data-process-ref="${ref}"] .process-content`);
-  if (visible && visible.innerHTML !== html) visible.innerHTML = html;
+  if (visible && visible.innerHTML !== html) {
+    const box = $('#messages'), stick = liveTurn && box.scrollHeight - box.scrollTop - box.clientHeight < 160;      // 正看着最下面时，过程变长就跟着往下
+    visible.innerHTML = html;
+    if (stick) box.scrollTop = box.scrollHeight;
+  }
   if (liveTurn || !page.done && page.status) {
     if (processTimer == null) processTimer = setTimeout(() => {
       processTimer = null;

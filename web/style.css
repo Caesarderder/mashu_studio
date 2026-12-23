@@ -3313,3 +3313,4 @@ body.dragging-win, body.dragging-win * { cursor: move !important; user-select: n
 .msg.full.live .process-hint { display: none; } .tk-line.more { display: block; padding-left: 81px; color: var(--accent); font-size: 13px; } @container task (max-width: 860px) { .tk-line.more { padding-left: 79px; } }
 #tabsBar button[data-view="task"] .badge { margin-block: -.5px; }
 @container workspace (max-width: 760px) { #tabsBar button[data-view="task"] .badge { margin-block: -2px; } }
+.win-frame.t-agent > .win-tip { position: absolute; inset: 0; margin: auto; width: fit-content; height: fit-content; } .win-frame.t-agent iframe { background: transparent; }
