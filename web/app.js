@@ -293,6 +293,10 @@ const GW_SHELL = GW_INFO.shell === 1 || GW_INFO.shell === 2;
 if (GW_EMBED) document.documentElement.classList.add(GW_SHELL ? 'gw-shell' : 'embedded');
 if (GW_INFO.shell === 1) document.documentElement.classList.add('gw-slot');
 if (GW_SHELL) MASHU_NAME = '';      // 设备名已经写在网关那一行，这里和本机打开一样叫麻薯
+if (GW_SHELL && GW_INFO.soft === 1) {      // 网关只是打开这台设备，没有指定去哪：回到这台设备上次的样子；之后刷新照常认地址
+  try { sessionStorage.setItem('mashu.gwEmbed', JSON.stringify({ ...GW_INFO, soft: 0 })); } catch (e) { /* 隐私模式 */ }
+  history.replaceState(null, '', location.pathname + location.search);
+}
 let gwNavSent = '';
 function gwNavNotify() {
   if (!GW_EMBED || typeof current !== 'string' || current === gwNavSent) return;
@@ -355,7 +359,9 @@ function gwDockWatch() {
   for (const el of [$('#modal'), $('#palette')]) if (el) seen.observe(el, { attributes: true, attributeFilter: ['hidden'] });
   $('#side').addEventListener('transitionend', near);
   window.addEventListener('resize', near);
-  setInterval(() => { if (!document.hidden) gwDockNotify(); }, 800);
+  // 停靠栏有滑入动画，动到一半报的位置不作数；动完再核对一次试玩画面的位置
+  for (const k of ['transitionend', 'animationend']) document.addEventListener(k, () => syncPreviewTab(), true);
+  setInterval(() => { if (!document.hidden) { gwDockNotify(); syncPreviewTab(); } }, 800);
   gwDockNotify(true);
 }
 let GW_ME;          // 经远程网关访问时的当前网关账号（/__gw/me，由网关回答；本机访问为 undefined）
@@ -1552,6 +1558,8 @@ async function refreshTasks(force) {
   if (!force && Date.now() < taskOffUntil) return;
   try {
     const h = await api('/api/home', undefined, 12000);
+    if (!Array.isArray(h?.needs_you)) throw Object.assign(new Error('后台还没有接上 Task。'), { status: 404 });      // 回了个空壳也当没有，别让整页停在半路
+    for (const k of ['tasks', 'parked', 'done_today', 'proposals']) h[k] = Array.isArray(h[k]) ? h[k] : [];
     if (taskAllNeeds && h.needs_you_more) { const all = await api('/api/items?status=needs_you&limit=100', undefined, 12000), have = new Set(h.needs_you.map((x) => x.id)); h.needs_you.push(...all.items.filter((x) => !have.has(x.id))); h.needs_you_more = 0; }
     taskHome = h; taskErr = '';
   }
@@ -9564,10 +9572,6 @@ window.addEventListener('online', () => {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refresh(false);
 });
-if (GW_SHELL && GW_INFO.soft === 1) {      // 网关只是打开这台设备，没有指定去哪：回到这台设备上次的样子；之后刷新照常认地址
-  try { sessionStorage.setItem('mashu.gwEmbed', JSON.stringify({ ...GW_INFO, soft: 0 })); } catch (e) { /* 隐私模式 */ }
-  history.replaceState(null, '', location.pathname + location.search);
-}
 const initial = readHash();
 if (!initial) layout = layoutActivate(layout, 'task');
 if (initial) {
