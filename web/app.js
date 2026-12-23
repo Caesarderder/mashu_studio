@@ -273,7 +273,7 @@ function blobUrl(p) {
 // 经远程网关（设备子域名）访问时没有「本机访达」：打开文件 = 在浏览器里打开 / 下载，数据经网关传输（#39）
 const REMOTE = typeof location !== 'undefined' && !/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname);
 // 经网关远程访问时（首页由服务端按网关头填 meta）：左上角资料卡和标签页标题显示这台设备的麻薯名字；本机仍是「麻薯」
-const MASHU_NAME = (() => {
+let MASHU_NAME = (() => {
   const m = (n) => (typeof document === 'undefined' ? '' : document.querySelector(`meta[name="${n}"]`)?.content || '');
   return m('mashu-remote') === '1' && m('mashu-device').trim() ? m('mashu-device').trim() : '';
 })();
@@ -281,12 +281,18 @@ const MASHU_NAME = (() => {
 // 内嵌时隐藏自己的侧栏（网关左侧已有跨设备侧栏），切会话时只向这个 origin 发 {type:'mashu:nav', ch}；新标签直接打开照常显示侧栏。
 const GW_EMBED = (() => {
   try {
-    if (typeof window === 'undefined' || window.top === window.self) return '';
+    if (typeof window === 'undefined' || window.top === window.self || (typeof PANE !== 'undefined' && PANE)) return '';      // 工作台里的小窗口归主页面管，不直接跟网关说话
     const v = JSON.parse(sessionStorage.getItem('mashu.gwEmbed') || 'null');
     return v && typeof v.origin === 'string' && /^https?:\/\/[^/?#\s]+$/.test(v.origin) ? v.origin : '';
   } catch (e) { return ''; }
 })();
-if (GW_EMBED) document.documentElement.classList.add('embedded');
+// 新网关（进入页写了 shell）让本页显示完整的工作台：侧栏、标签、窗口都是自己的，只在侧栏最上面空出一行给网关画「设备 + 账号」。
+// shell:2 是打开别人分享的设备，网关留着自己的顶栏，不用空那一行。老网关不写 shell，照旧隐藏侧栏；老版本的设备页不认 shell，网关等不到 mashu:dock 就退回自己的列表。
+const GW_INFO = (() => { try { return GW_EMBED ? JSON.parse(sessionStorage.getItem('mashu.gwEmbed')) : {}; } catch (e) { return {}; } })();
+const GW_SHELL = GW_INFO.shell === 1 || GW_INFO.shell === 2;
+if (GW_EMBED) document.documentElement.classList.add(GW_SHELL ? 'gw-shell' : 'embedded');
+if (GW_INFO.shell === 1) document.documentElement.classList.add('gw-slot');
+if (GW_SHELL) MASHU_NAME = '';      // 设备名已经写在网关那一行，这里和本机打开一样叫麻薯
 let gwNavSent = '';
 function gwNavNotify() {
   if (!GW_EMBED || typeof current !== 'string' || current === gwNavSent) return;
@@ -323,8 +329,35 @@ function gwCmd(ev) {
   if (m.cmd === 'layout') return openLayoutPop();
   if (m.cmd === 'restart') return restartServer({ same: true });
   if (m.cmd === 'head') return gwHeadNotify(true);
+  if (m.cmd === 'dock') return gwDockNotify(true);
+  if (m.cmd === 'drawerClose') return closeDrawer();
 }
 if (GW_EMBED) window.addEventListener('message', gwCmd);
+// 只报空出来那一行在哪、看不看得见、深浅色；设备名和账号由网关自己画，本页拿不到
+let gwDockSent = '';
+function gwDockNotify(force) {
+  if (!GW_SHELL) return;
+  const el = $('#gwDock'), r = el.getBoundingClientRect(), side = $('#side').getBoundingClientRect();
+  const whole = r.width > 0 && r.height > 0 && r.left >= 0 && side.right >= r.right - 1;
+  const seen = whole && [.1, .5, .9].every((k) => el.contains(document.elementFromPoint(r.left + r.width * k, r.top + r.height / 2)));      // 被弹窗、遮罩盖住时也算看不见
+  const m = { type: 'mashu:dock', box: seen ? [r.left, r.top, r.width, r.height].map(Math.round) : null, theme: document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light' };
+  const key = JSON.stringify(m);
+  if (!force && key === gwDockSent) return;
+  gwDockSent = key;
+  try { window.parent.postMessage(m, GW_EMBED); } catch (e) { /* 外壳已离开 */ }
+}
+function gwDockWatch() {
+  const near = () => requestAnimationFrame(() => gwDockNotify());
+  const size = new ResizeObserver(near); size.observe($('#side')); size.observe($('#gwDock'));
+  const seen = new MutationObserver(near);
+  seen.observe(document.body, { attributes: true, childList: true });
+  seen.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'class'] });
+  for (const el of [$('#modal'), $('#palette')]) if (el) seen.observe(el, { attributes: true, attributeFilter: ['hidden'] });
+  $('#side').addEventListener('transitionend', near);
+  window.addEventListener('resize', near);
+  setInterval(() => { if (!document.hidden) gwDockNotify(); }, 800);
+  gwDockNotify(true);
+}
 let GW_ME;          // 经远程网关访问时的当前网关账号（/__gw/me，由网关回答；本机访问为 undefined）
 let gwMeRequest;
 function loadGwMe() {
@@ -1958,9 +1991,10 @@ function winLoad(id) {        // 网页 / 视频的内容；换地址或点重�
   const src = w.type === 'web' ? w.url : /^(https?:|\/api\/)/.test(w.url || '') ? w.url : w.url ? blobUrl(w.url) : '';
   const link = el.querySelector('a.icon-btn'); link.hidden = !src; if (src) link.href = src;
   if (!src) { box.innerHTML = `<div class="win-tip">${icon(WIN_TYPES[w.type].ic, 26)}<b>${w.type === 'web' ? '打开一个网页' : '播放视频或直播流'}</b><span>${w.type === 'web' ? '在上面填网址。本机正在跑的页面只写端口号就行。' : '在上面填本机视频的完整路径，或者网址。支持 mp4、webm、mp3、HLS（.m3u8）和摄像头图片流（MJPEG）。'}</span></div>`; return; }
+  const local = /^https?:\/\/(localhost|127\.|\[::1\])/i.test(src);
+  if (REMOTE && local) { box.innerHTML = `<div class="win-tip">${icon('alert', 26)}<b>这是那台电脑本机的页面</b><span>你现在是远程打开的，浏览器连不到 ${esc(winShort(src))}。请在那台电脑上打开；静态页面和小游戏也可以让麻薯登记成「试玩」，对话里会出现能直接点开的链接。</span></div>`; return; }
+  if (location.protocol === 'https:' && /^http:/i.test(src)) { box.innerHTML = `<div class="win-tip">${icon('alert', 26)}<b>这个地址没有加密，嵌不进来</b><span>你现在用的是 https 网关，浏览器不允许在里面打开 http 的${w.type === 'web' ? '网页' : '视频'}。换成 https 地址，或者在新标签里看。</span><a class="btn" href="${esc(src)}" target="_blank" rel="noopener noreferrer">在新标签打开</a></div>`; return; }
   if (w.type === 'web') {
-    const local = /^https?:\/\/(localhost|127\.|\[::1\])/i.test(src);
-    if (REMOTE && local) { box.innerHTML = `<div class="win-tip">${icon('alert', 26)}<b>这是那台电脑本机的页面</b><span>你现在是远程打开的，浏览器连不到 ${esc(winShort(src))}。请在那台电脑上打开，或者用网关的「试玩」。</span></div>`; return; }
     box.innerHTML = `<iframe title="${esc(winShort(src))}" src="${esc(src)}" allow="autoplay; fullscreen; clipboard-read; clipboard-write; gamepad; encrypted-media; picture-in-picture" referrerpolicy="no-referrer-when-downgrade"></iframe><div class="win-note">一直空白的话，是这个网站不允许嵌入，点右上角在新标签打开。</div>`;
     const fr = box.querySelector('iframe'), note = box.querySelector('.win-note'); fr.addEventListener('load', () => setTimeout(() => note.classList.add('out'), 4000), { once: true });
     return;
@@ -2182,6 +2216,7 @@ window.addEventListener('message', (ev) => {
   if (m.type === 'pane:ask' && d.kind === 'messages') { const go1 = () => reply({ messages: messages.filter((x) => x.channel === d.ch), last_id: lastId, revised_through: messageRevision, full: tailFull }); return messagesSynced ? go1() : void Promise.resolve(refreshMessages(false)).then(go1); }
   if (m.type === 'pane:open') { ensureViewVisible('chat', true); return go(d.ch, d.focus); }
   if (m.type === 'pane:lightbox') return lightbox(d.p, d.gallery);
+  if (m.type === 'pane:preview') return GW_EMBED ? window.parent.postMessage({ type: 'mashu:preview', id: d.id, device: d.device }, GW_EMBED) : toast('请登录网关，从统一界面的设备对话里打开试玩');
   if (m.type === 'pane:focus') { const id = fr.closest('.win-frame').dataset.win, t = layout.tiles[slotOfView(id)], top = Math.max(0, ...Object.values(layout.tiles).map((x) => x.rect?.z || 0)); if (t?.rect && t.rect.z < top) { t.rect.z = top + 1; applyLayout({ noHash: true }); } closeWinPop(); closeLayoutPop(); return; }
   if (m.type === 'pane:key') document.dispatchEvent(new KeyboardEvent('keydown', { ...d, bubbles: true, cancelable: true }));
 });
@@ -8178,6 +8213,7 @@ document.addEventListener('click', async (ev) => {
   if (ev.target.closest('summary')) return;
   const preview = ev.target.closest('[data-preview]');
   if (preview) {
+    if (PANE_EMBED) return toParent('pane:preview', { id: preview.dataset.preview, device: preview.dataset.device });
     if (!GW_EMBED) return toast('请登录网关，从统一界面的设备对话里打开试玩');
     if (document.body.dataset.chatDisplay) await toggleChatDisplay(document.body.dataset.chatDisplay);
     window.parent.postMessage({type:'mashu:preview', id:preview.dataset.preview, device:preview.dataset.device}, GW_EMBED);
@@ -9528,6 +9564,10 @@ window.addEventListener('online', () => {
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refresh(false);
 });
+if (GW_SHELL && GW_INFO.soft === 1) {      // 网关只是打开这台设备，没有指定去哪：回到这台设备上次的样子；之后刷新照常认地址
+  try { sessionStorage.setItem('mashu.gwEmbed', JSON.stringify({ ...GW_INFO, soft: 0 })); } catch (e) { /* 隐私模式 */ }
+  history.replaceState(null, '', location.pathname + location.search);
+}
 const initial = readHash();
 if (!initial) layout = layoutActivate(layout, 'task');
 if (initial) {
@@ -9543,6 +9583,7 @@ if (initial?.view === 'task' && /^T\d+$/.test(initial.focus || '')) openTaskDeta
 applyLayout({ noHash: true });
 history.replaceState(null, '', hashOf());
 gwNavNotify();
+if (GW_SHELL) gwDockWatch();
 $('#input').value = drafts[current] || ''; autosize();
 if (!REMOTE) restoreChatCache('local', chatCache);
 const gatewayIdentity = REMOTE ? loadGwMe().then(() => {
