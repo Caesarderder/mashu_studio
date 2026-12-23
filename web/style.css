@@ -2868,6 +2868,11 @@ body.is-tab-dragging * {
 .film-head button.caret, #slate > button.group-title { background: none; border: 0; }
 #slate > button.group-title { width: 100%; }
 
+/* 从新网关打开：侧栏最上面这一行由网关画（设备切换、账号），本页只留位置 */
+.gw-dock { display: none; }
+html.gw-slot .gw-dock { display: block; flex: none; height: 46px; }
+html.gw-shell .gw-user { display: none; }
+
 /* ============ 手机端适配（#42，≤760px）：抽屉入口、标签滑动、聊天头部精简、输入框安全区、气泡宽度 ============ */
 .tabs .m-menu, .drawer-head, .drawer-mask { display: none; }
 @media (max-width: 760px) {
