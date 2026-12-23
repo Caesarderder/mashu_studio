@@ -468,7 +468,8 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == '/api/notes/asset':
             return self.notes_get_asset(q.get('path', [''])[0])
         conn = studio.db()
-        if url.path in ('/api/home', '/api/items', '/api/workers', '/api/tree', '/api/proposals') or url.path.startswith('/api/items/'):
+        if url.path in ('/api/home', '/api/items', '/api/workers', '/api/tree', '/api/proposals', '/api/bots') \
+                or url.path.startswith(('/api/items/', '/api/bots/')):
             return self.items_get(conn, url.path, {k: v[0] for k, v in q.items()})
         if url.path == '/api/bot-memory':      # #61 bot 的人格与记忆：读不占全局锁
             code, res = bot_memory_api(conn, {k: v[0] for k, v in q.items()})
@@ -978,6 +979,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.items_write(lambda conn, data, trusted: item_service.add_task(conn, data))
         if url.path == '/api/items/order':
             return self.items_write(lambda conn, data, trusted: item_service.reorder(conn, data))
+        b = re.fullmatch(r'/api/bots/([A-Za-z0-9_-]+)/profile', url.path)
+        if b:
+            return self.items_write(lambda conn, data, trusted: item_service.edit_profile(conn, b.group(1), data))
         p = re.fullmatch(r'/api/proposals/(\d+)', url.path)
         if p:
             return self.items_write(lambda conn, data, trusted: item_service.decide_proposal(conn, p.group(1), data))
@@ -1017,6 +1021,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(item_api.tree(conn), compress=True)
             if path == '/api/proposals':
                 return self.send_json(item_api.proposal_list(conn))
+            if path == '/api/bots':
+                return self.send_json(item_api.bot_list(conn))
+            b = re.fullmatch(r'/api/bots/([A-Za-z0-9_-]+)/profile', path)
+            if b:
+                return self.send_json(item_api.bot_profile(conn, b.group(1)), compress=True)
+            if path.startswith('/api/bots/'):
+                return self.send_error(404)
             m = re.fullmatch(r'/api/items/([A-Za-z0-9_]+)(/events|/assets/(\d+))?', path)
             if not m:
                 return self.send_error(404)

@@ -12,7 +12,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import bots, bus, db as dbm
+from . import bots, bus, db as dbm, memory
 from . import host, store
 
 WORKER = 'worker'
@@ -150,7 +150,7 @@ def bot_prompt(conn, bot):
     for k, v in dict(name=bot['name'], id=bot['id'], workspace=(ws or {}).get('title', bot['workspace']),
                      purpose=bot['purpose'] or '（见你的 Soul）').items():
         text = text.replace('{{' + k + '}}', v)
-    return text + '\n\n' + bots.profile_text(bot)
+    return text + '\n\n' + memory.profile(conn, bot)
 
 
 def system_prompt(conn, c):
@@ -539,6 +539,15 @@ def apply_effect(conn, item, ask, answer):
         else:
             bus.send(conn, store.OWNER, store.MANAGER, 'status', f'机主没同意建 bot：{ask["meta"]["spec"]["name"]}')
         if not store.open_asks(conn, item['id']) and not item['listed']:
+            return store.close(conn, item['id'], 'done', actor='system', comment='已处理')
+    elif effect == 'soul':
+        bot_id, text = ask['meta']['bot'], ask['meta']['text']
+        if answer == '同意':
+            memory.edit_soul(conn, bot_id, actor=store.OWNER, source='owner', quote=text, add_text=text,
+                             section=bots.OWNER_SECTION)
+        bus.send(conn, store.OWNER, bot_id, 'reply' if answer == '同意' else 'status',
+                 f'机主{"同意，Soul 已改" if answer == "同意" else "没同意改 Soul"}：{text}', item=item, key=f'soul:{ask["id"]}')
+        if not store.open_asks(conn, item['id']):
             return store.close(conn, item['id'], 'done', actor='system', comment='已处理')
     elif effect == 'proposal':
         from . import proposals

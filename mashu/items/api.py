@@ -8,7 +8,7 @@ import base64
 import json
 from pathlib import Path
 
-from . import bots, bus, db as dbm, host, proposals, runtime, store, sync, types
+from . import bots, bus, db as dbm, host, memory, proposals, runtime, store, sync, types
 
 NEEDS_YOU_MAX = 5
 FOCUS_MAX = 7
@@ -242,6 +242,18 @@ def tree(conn):
                    for b in team if b['workspace'] == ws['id']]
         out.append(dict(id=ws['id'], title=ws['title'], group=ws['grp'], has_code=bool(ws['film_id']), bots=members))
     return dict(manager=_manager(conn), workspaces=out)
+
+
+def bot_list(conn):
+    alive = host.studio.alive_panes()
+    return dict(bots=[bots.public(conn, b, alive) for b in bots.listing(conn)])
+
+
+def bot_profile(conn, bot_id):
+    """Soul、记忆、改动历史。bot_id 是 shared 时是所有 bot 共用的机主偏好。"""
+    if bot_id != memory.SHARED:
+        bot_id = bots.require(conn, bot_id)['id']
+    return memory.view(conn, bot_id)
 
 
 def proposal_list(conn):

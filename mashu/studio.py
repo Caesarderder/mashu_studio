@@ -62,7 +62,7 @@ import testlock  # noqa: E402   全机测试锁：持有者 / 排队登记（#53
 import heavy_tasks  # noqa: E402
 import release_progress  # noqa: E402
 import items as item_pkg  # noqa: E402   Mashu 工作台后台：Task 账本、工作区 bot、worker、自动维护（见 mashu/items/）
-from items import bots as hub_bots, cli as item_cli, db as item_db, runtime as hub, sync as item_sync  # noqa: E402
+from items import bots as hub_bots, cli as item_cli, db as item_db, maintain as hub_maintain, memory as hub_memory, runtime as hub, sync as item_sync  # noqa: E402
 
 item_pkg.bind(sys.modules[__name__])
 
@@ -129,6 +129,14 @@ DEFAULTS = dict(
     item_idle_grace_seconds=90,   # worker 一轮结束后这么久没交代结果，算这次没做成
     item_handover_minutes=15,     # worker 交了结果而 bot 迟迟不交机主 / 提议没人处理：到点由系统接手
     item_stall_minutes=120,       # 机主列表里的 Task 这么久没人推进：叫麻薯接着派
+    maintenance_enabled=False,    # 自动维护总开关：默认关，mashu hub maintain enable-all 打开
+    maintenance_time='04:10',     # 每天几点整理记忆、自查 Task
+    maintenance_model='haiku',    # 整理用的便宜模型（不带任何工具）
+    maintenance_daily_tokens=200000,  # 整理每天最多用这么多 token（含缓存读写）
+    maintenance_timeout=180,
+    maintenance_cmd='',           # 换掉整理用的命令（从 stdin 读提示词，stdout 出 claude -p 的 JSON）
+    item_brief_time='09:00',      # 每天简报时间；没有实质变化不发
+    item_stale_days=3,            # 机主列表里的 Task 几天没动算长时间没动
     tmux_socket='',
     port=8770,
     notify=True,                  # macOS 系统通知
@@ -5348,6 +5356,17 @@ def sync_project_skills(conn, project=None):
         notice(conn, project or 'assistant', f'docs skill 同步提示：{error}')
 
 
+def project_brain_text(f, bot_id=None):
+    """项目子脑的人格与记忆；已迁成工作区 bot 的以它的家目录为准（在 bot 那一段里注入），这里返回空。"""
+    conn = sqlite3.connect(HOME / 'studio.db', timeout=15)      # 单独开一条只读查询，不碰调用方的连接
+    conn.row_factory = sqlite3.Row
+    try:
+        migrated = hub_bots.brain_root(conn, f['id'], bot_id or MAIN_BOT)
+    finally:
+        conn.close()
+    return '' if migrated else brainmem.render(f['path'], bot_id=bot_id)
+
+
 def brain_profile(role, f=None, bot_id=None):
     sources = [MEMORY / '人格.md']
     if role == 'producer' and f:
@@ -5357,12 +5376,7 @@ def brain_profile(role, f=None, bot_id=None):
         if path.is_file():
             text += f'\n\n## {path.stem}（{path}）\n' + strip_frontmatter(path.read_text())
     if role == 'producer' and f:
-        conn = db()
-        try:
-            home = hub_bots.brain_root(conn, f['id'], bot_id or MAIN_BOT)
-        finally:
-            conn.close()
-        mine = '' if home else brainmem.render(f['path'], bot_id=bot_id)     # #23：这个项目子脑自己的人格与记忆；改了会经 collaboration_context 推给在跑的子脑
+        mine = project_brain_text(f, bot_id)     # #23：这个项目子脑自己的人格与记忆；改了会经 collaboration_context 推给在跑的子脑
         if mine:
             text += '\n\n' + mine + f'\n\n（每天按 {KMAP / "workflows" / "brain-memory.md"} 复盘、维护上面两份文件。）'
     return text + '\n\n' + (PROMPTS / 'brain.md').read_text()
@@ -5371,7 +5385,10 @@ def brain_profile(role, f=None, bot_id=None):
 def system_prompt(conn, cam):
     """系统提示只放身份 + 入口路由 + 每轮必须生效的硬规则；手册、命令、流程在 docs/ 里按需读。"""
     if cam['role'] in hub.ROLES:
-        return hub.system_prompt(conn, cam)
+        text = hub.system_prompt(conn, cam)
+        if cam['role'] == 'bot':
+            hub_memory.remember_profile(conn, cam, hub_memory.profile(conn, hub_bots.require(conn, cam['bot'])))
+        return text
     role_file = {'assistant': 'assistant.md', 'producer': 'producer.md', 'crew': 'crew.md'}[cam['role']]
     text = (PROMPTS / role_file).read_text()
     f = film(conn, cam['film_id']) if cam['film_id'] else None
@@ -5442,6 +5459,10 @@ def system_prompt(conn, cam):
         mine = hub_bots.of_camera(conn, cam)      # 迁移成工作区 bot 的子脑才接这一段
         if mine:
             text += '\n\n' + hub.bot_prompt(conn, mine)
+    if cam['role'] in ('assistant', 'producer'):
+        mine = hub_bots.of_camera(conn, cam)
+        if mine:
+            hub_memory.remember_profile(conn, cam, hub_memory.profile(conn, mine))
     return text
 
 
@@ -9215,6 +9236,11 @@ def collaboration_context(conn, cam):
     f = film(conn, cam['film_id'])
     prefix = f'collab:{cam["id"]}:'
     out = []
+    mine = hub_bots.of_camera(conn, cam)
+    if mine:
+        changed = hub_memory.profile_changes(conn, cam, mine)
+        if changed:
+            out.append(changed)
     if cam['role'] in ('assistant', 'producer'):
         my_bot = bot_of_cam(conn, cam) if f else None      # #552：按 bot 取人格，和启动时一致，否则非默认 bot 会被换回默认人格
         profile = brain_profile(cam['role'], f, my_bot['id'] if my_bot else None)
@@ -10845,6 +10871,8 @@ def send_digest(conn):
 
 
 def maybe_digest(conn):
+    if cfg('maintenance_enabled'):      # 开了自动维护：一天一份简报（没变化不发），不再定时叫麻薯整理
+        return
     last = meta_get(conn, 'digest_last')
     if last is None:
         meta_set(conn, 'digest_last', time.time())
@@ -11955,6 +11983,7 @@ def deliver(conn):
         conn.execute('UPDATE cameras SET state="running", last_active=?, last_from=? WHERE id=?',
                      (time.time(), (urgent or msgs)[-1]['sender'], c['id']))
         conn.commit()
+        hub_memory.note_delivery(conn, c['id'], msgs)
         _after_deliver_live(conn, c, msgs, urgent)
     # 收件人不运行中：带着消息开机位
     for t, msgs in held.items():
@@ -12002,6 +12031,20 @@ def deliver(conn):
                 notify_post_done_activity(conn, f, key, reason=wake_reason, actor=last_from, cam=new_cam, was_archived=was_arch)
         conn.executemany('UPDATE messages SET delivered=1 WHERE id=?', [(m['id'],) for m in msgs])
         conn.commit()
+        opened = _camera_for_target(conn, t)
+        if opened:
+            hub_memory.note_delivery(conn, opened['id'], msgs)
+
+
+def _camera_for_target(conn, t):
+    if t.startswith('bot:'):
+        return hub.bot_camera(conn, t[4:])
+    if t.startswith('worker:'):
+        return hub.camera_of(conn, t[7:])
+    if t.startswith('producer:'):
+        pf, _, pb = t.split(':', 1)[1].partition('@')
+        return active_producer(conn, pf, channel_bot_id(conn, pf, pb or None))
+    return None
 
 
 def offduty_producers(conn, force_one=False):
@@ -12813,6 +12856,7 @@ def _tick(conn, steps=None):
     _run('session_recovery', recovery.tick, conn)
     _run('items_sync', item_sync.reconcile, conn)     # 审批卡 / 功能 → Task
     _run('items_runtime', hub.tick, conn, alive_panes())   # worker 对账、唤醒、停滞、交付兜底
+    _run('items_maintain', hub_maintain.tick, conn)        # 每日整理、自查、简报（总开关默认关）
     _run('ensure_assistant', ensure_assistant, conn)
     _run('auto_confirm', auto_confirm_dialogs, conn)
     _run('terminal_prompts', terminal_prompt_tick, conn, alive)     # #36：终端选择框 → 网页卡片
@@ -16103,6 +16147,7 @@ def cmd_hook_prompt(args):
     fmt = hook_fmt(args)
     if fmt in ('codex', 'opencode'):         # 格式和 Claude 一样（session_id / prompt）；会话 ID 要回写、记是哪家的
         note_session(conn, c, fmt, payload.get('session_id'), payload.get('transcript_path'))
+    hub_memory.turn_started(conn, c, payload.get('prompt') or '')
     conn.execute('UPDATE cameras SET state="running", last_active=?, claude_sid=COALESCE(?, claude_sid) WHERE id=?',
                  (time.time(), payload.get('session_id'), c['id']))
     conn.commit()
@@ -16280,6 +16325,12 @@ def _hook_stop(payload, agy, fmt='claude'):
     path = payload.get('transcript_path')
     if not agy and c['state'] == 'idle' and previous_stop and previous_stop >= c['last_active']:
         return          # 打断或重复 Stop 已为这一轮入库。只有新提示才能开启下一轮。
+    mine = hub_bots.of_camera(conn, c)
+    if mine:            # 这一轮里直接改过的 Soul / 记忆记进历史（绕过命令改「我是谁」会被还原）
+        try:
+            hub_memory.after_turn(conn, c, mine['id'])
+        except Exception as exc:
+            log_event(conn, 'error', c, level='error', where='memory.after_turn', err=f'{type(exc).__name__}: {exc}')
     if fmt in ('codex', 'opencode'):
         sid = note_session(conn, c, fmt, payload.get('session_id'), payload.get('transcript_path'))
         conn.execute('UPDATE cameras SET state="idle", last_stop=? WHERE id=?', (time.time(), c['id']))
@@ -16785,12 +16836,29 @@ def record_docs_usage(conn, c, f, tool, ti):
 RAN_CHECK_RX = re.compile(r'\.mashu/check\.sh|caesar[-_]docs\S*\s+validate\b')
 
 
+def memory_guard(conn, c, tool, ti):
+    """Soul / 记忆的归属：各改各的，worker 不能改，改 Soul 走带机主原话的命令。"""
+    if tool == 'Bash':
+        return hub_memory.guard_shell(ti.get('command', '')) if c['role'] != 'crew' else ''
+    if tool not in ('Edit', 'Write', 'MultiEdit', 'NotebookEdit'):
+        return ''
+    mine = hub_bots.of_camera(conn, c)
+    if not mine and c['role'] != 'worker':
+        return ''
+    return hub_memory.guard_write(conn, c, ti.get('file_path') or ti.get('notebook_path') or '',
+                                  bot_id=mine['id'] if mine else None)
+
+
 def _pretool(tool, ti):
     conn = db()
     c = env_camera(conn)       # 安全拦截对嵌套子会话照样生效，不用 hook_camera
     if not c:
         return
     f = film(conn, c['film_id']) if c['film_id'] else None
+    blocked = memory_guard(conn, c, tool, ti)
+    if blocked:
+        audit(conn, actor_label(c), 'blocked-memory', c['film_id'], c['seq_key'], blocked)
+        return deny(blocked)
     if tool == 'Bash':
         bad = forbidden_git(ti.get('command', ''))
         if bad:
@@ -22033,7 +22101,7 @@ def context_parts(conn, cam):
                 add(key, label, ('\n\n' if first else '') + f'\n\n## {path.stem}（{path}）\n' + strip_frontmatter(path.read_text()), path)
                 first = False
         if cam['role'] == 'producer' and f:
-            mine = brainmem.render(f['path'], bot_id=cam_bot(cam))
+            mine = project_brain_text(f, cam_bot(cam))
             if mine:              # render = 人格段 + '\n\n' + 记忆段（缺哪个就没有哪段）
                 bp = brainmem.paths(f['path'], cam_bot(cam))
                 cut = mine.find('## 你的记忆（')
@@ -22076,6 +22144,12 @@ def context_parts(conn, cam):
             add('project_rules', '项目规则（rules.md）', '\n\n## 项目规则（.mashu/rules.md）\n\n' + rules.read_text(), rules)
         add('codex', '工程法典（codex.md）', '\n\n' + project_codex(f), film_docs(f) / 'codex.md')
         add('roster', '当前并行功能（自动）', '\n\n' + parallel_roster(conn, f))
+    if cam['role'] == 'assistant':
+        add('workbench', '工作台总对接人（含记忆与 bot 名单）', '\n\n' + hub_bots.manager_prompt(conn))
+    elif cam['role'] == 'producer':
+        mine = hub_bots.of_camera(conn, cam)
+        if mine:
+            add('workbench', '工作区 bot（含 Soul 与记忆）', '\n\n' + hub.bot_prompt(conn, mine))
     return parts
 
 

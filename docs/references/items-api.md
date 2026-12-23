@@ -165,6 +165,30 @@ worker 的会话同样有频道 `worker:<n>`。
 
 鉴权与动作接口相同。
 
+## Bot 的 Soul 和记忆
+
+- `GET /api/bots` → `{ bots: [{ id, name, purpose, channel, workspace, manager, cli, model, effort, state }] }`
+- `GET /api/bots/<id>/profile` → 下面的结构；`<id>` 用 `mashu` 是麻薯，`shared` 是所有 bot 共用的机主偏好。
+
+```ts
+{ bot: string,
+  files: { name: "soul.md" | "memory.md" | "memory/<主题>.md" | "preferences.md", path: string, text: string }[],
+  history: { id, at, file, actor, source: "chat" | "owner" | "direct" | "guard" | "maintenance", quote, reason,
+             changes: string[] /* "+…" / "-…" */, undone: boolean }[] }   // 新的在前
+```
+
+- `POST /api/bots/<id>/profile`，体 `{ action, key, ... }`，返回改完后的同一结构：
+
+| action | 字段 |
+| --- | --- |
+| `save` | `file`、`text`、`base`（打开时的原文；对不上返回 409 `version_conflict`） |
+| `add` | `text`（记忆一条） |
+| `replace` | `old`（旧条目里的几个字）、`new` |
+| `forget` | `text`（要忘掉的条目里的几个字） |
+| `undo` | `change?`（不带 = 最近一次） |
+
+含密钥、手机号、邮箱等敏感内容返回 400。和 bot 聊天里让它改 / 撤回走的是同一份历史。
+
 ## 相对最初约定的细化
 
 - `GET /api/items` 多了 `bot=` 筛选；新增 `GET /api/items/<id>/events?cursor=` 翻更早的时间线。

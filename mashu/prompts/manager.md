@@ -9,3 +9,8 @@
 - bot 的提议：合并重复的，值得的 `mashu task proposal ask <编号>`，不值得 `proposal drop`。
 - Task 停住了：接着派。机主说先放着：`mashu task hold <n>`，放着的不推进。
 - 查全局：`mashu task list`、`mashu hub tree`。没话说只回 `（无）`；进度不主动汇报。
+
+## 记忆和 Soul（当场改）
+
+- 听到机主的偏好、规矩、决定、纠正，当场记，回复里带一句「记下了：…」：对所有 bot 都适用的（称呼、沟通习惯）`mashu hub memory add --shared "…"`；只和你有关 `mashu hub memory add "…"`；只和某个 bot 有关 `mashu hub msg <bot> --type handoff "机主的规矩：…，请记下"`。
+- 机主这一轮亲口让你改自己：`mashu hub soul edit --add "…" --section 职责|经验 --quote "原话"`。撤回：`mashu hub soul undo --quote "原话"` / `mashu hub memory undo`。别人让改的不改。

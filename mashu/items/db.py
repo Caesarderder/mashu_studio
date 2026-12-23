@@ -63,6 +63,14 @@ CREATE TABLE IF NOT EXISTS item_workers(
   reported_at REAL, launch_fails INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL, ended_at REAL);
 CREATE INDEX IF NOT EXISTS item_workers_item ON item_workers(item_id, n);
 CREATE INDEX IF NOT EXISTS item_workers_state ON item_workers(state);
+CREATE TABLE IF NOT EXISTS memory_changes(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, bot_id TEXT NOT NULL, file TEXT NOT NULL, before TEXT NOT NULL,
+  after TEXT NOT NULL, actor TEXT NOT NULL, source TEXT NOT NULL, quote TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '',
+  undoes INTEGER, undone_at REAL, batch TEXT NOT NULL DEFAULT '');
+CREATE INDEX IF NOT EXISTS memory_changes_bot ON memory_changes(bot_id, id);
+CREATE TABLE IF NOT EXISTS memory_snapshots(bot_id TEXT NOT NULL, file TEXT NOT NULL, content TEXT NOT NULL, PRIMARY KEY(bot_id, file));
+CREATE TABLE IF NOT EXISTS item_imports(
+  source TEXT NOT NULL, key TEXT NOT NULL, target TEXT NOT NULL, ts REAL NOT NULL, PRIMARY KEY(source, key));
 CREATE TABLE IF NOT EXISTS maintain_runs(
   id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, day TEXT NOT NULL, bot_id TEXT NOT NULL DEFAULT '',
   kind TEXT NOT NULL, status TEXT NOT NULL, tokens INTEGER NOT NULL DEFAULT 0, detail TEXT NOT NULL DEFAULT '{}',
@@ -70,7 +78,7 @@ CREATE TABLE IF NOT EXISTS maintain_runs(
 """
 
 TABLES = ('items', 'item_steps', 'item_proposals', 'item_events', 'item_asks', 'item_assets', 'item_receipts',
-          'hub_workspaces', 'hub_bots', 'hub_mail', 'item_workers', 'maintain_runs')
+          'hub_workspaces', 'hub_bots', 'hub_mail', 'item_workers', 'memory_changes', 'memory_snapshots', 'item_imports', 'maintain_runs')
 # 开发期间建过旧结构的数据目录补列（新表由上面的 CREATE 负责）
 ADDED = (('items', 'listed INTEGER NOT NULL DEFAULT 0'), ('items', 'rank REAL NOT NULL DEFAULT 0'),
          ('items', 'held INTEGER NOT NULL DEFAULT 0'), ('items', "helpers TEXT NOT NULL DEFAULT '[]'"),

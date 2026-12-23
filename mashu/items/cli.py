@@ -6,7 +6,7 @@ import json
 import sys
 from pathlib import Path
 
-from . import api, bots, bus, db as dbm, demo, host, proposals, runtime, service, store, sync, types
+from . import api, bots, bus, db as dbm, demo, host, maintain, memory, proposals, runtime, service, store, sync, types
 
 LIST_LIMIT = 20
 
@@ -147,6 +147,25 @@ def add_parsers(add):
     p = cmd('migrate', '把项目下的 bot 登记成工作区 bot（复制人格与记忆，原文件不动）', ref=False, parent=hs)
     p.add_argument('--dry-run', action='store_true')
     cmd('stop', '收掉所有 bot / worker 会话（回退到旧版本前用）', ref=False, parent=hs)
+
+    p = cmd('maintain', '自动维护：status / enable-all / disable / run / check / brief / undo <记录号>', ref=False, parent=hs)
+    p.add_argument('op', choices=['status', 'enable-all', 'disable', 'run', 'check', 'brief', 'undo'])
+    p.add_argument('run', nargs='?', help='undo：整理记录号')
+    p.add_argument('--bot', default='', help='run：只整理这一个')
+    p = cmd('memory', '记忆：add / replace / forget / list / undo（听到机主的偏好、规矩就当场记）', ref=False, parent=hs)
+    p.add_argument('op', choices=['add', 'replace', 'forget', 'list', 'undo'])
+    p.add_argument('text', nargs='?', help='add：内容；forget：要忘掉的条目里的几个字；undo：改动编号（不写 = 最近一次）')
+    p.add_argument('--old', help='replace：旧条目里的几个字'); p.add_argument('--new', help='replace：新内容')
+    p.add_argument('--topic', default='', help='记到 memory/<主题>.md'); p.add_argument('--quote', default='', help='依据的原话')
+    p.add_argument('--shared', action='store_true', help='所有 bot 共用的机主偏好（只有麻薯和机主能改）')
+    p.add_argument('--bot', default='', help='机主在终端里指定哪个 bot')
+    p = cmd('soul', 'Soul：show / edit / undo / propose', ref=False, parent=hs)
+    p.add_argument('op', choices=['show', 'edit', 'undo', 'propose'])
+    p.add_argument('text', nargs='?', help='undo：改动编号；propose：建议怎么改')
+    p.add_argument('--old'); p.add_argument('--new'); p.add_argument('--add')
+    p.add_argument('--section', choices=['职责', '经验'], default='经验')
+    p.add_argument('--quote', default='', help='机主这一轮的原话（agent 改 Soul 必填）')
+    p.add_argument('--bot', default='')
 
 
 def current_actor(conn):
@@ -591,6 +610,10 @@ def _run_hub(args):
             f'{w["id"]}  {w["title"]}' + ('' if w['film_id'] else '（无代码目录）') for w in found))
     if action == 'bot':
         return _bot(conn, args, actor)
+    if action == 'maintain':
+        return _maintain(conn, args, actor)
+    if action in ('memory', 'soul'):
+        return _memory(conn, args, actor, _)
     if action == 'msg':
         if actor.startswith(('worker:', 'crew:')):
             store.fail('rule', 'worker 用 mashu task msg 向自己的 bot 汇报')
@@ -642,3 +665,118 @@ def _bot(conn, args, actor):
         b = bots.edit(conn, args.name, name=args.rename, purpose=args.purpose, cli=args.cli, model=args.model,
                       effort=args.effort, workspace_ref=args.workspace, archived=True if args.op == 'archive' else None)
     return _out(args, dict(bot=b), f'{b["id"]}  {b["name"]}（{b["workspace"]}）' + (' 已归档' if args.op == 'archive' else ''))
+
+
+def _memory_target(conn, args, actor, writing):
+    """改哪个 bot 的：会话里只能是自己的；机主可以用 --bot 指定（默认麻薯）。"""
+    if actor.startswith(('worker:', 'crew:')):
+        if writing:
+            store.fail('rule', 'worker 不能改 Soul 和记忆：值得记的写在交付里「建议记下：…」，由它的 bot 决定')
+        store.fail('rule', 'worker 不读 bot 的记忆命令')
+    if getattr(args, 'shared', False):
+        if actor not in (store.OWNER, store.MANAGER):
+            store.fail('rule', '共用的机主偏好由麻薯维护：mashu hub msg mashu --type handoff "…"')
+        return memory.SHARED
+    want = bots.require(conn, args.bot)['id'] if args.bot else None
+    mine = store.MANAGER if actor == store.OWNER else actor
+    if want and want != mine and actor != store.OWNER:
+        store.fail('rule', '只能改自己的 Soul 和记忆；只和某个 bot 有关的规矩转给它记（mashu hub msg）')
+    return want or mine
+
+
+def _memory(conn, args, actor, c):
+    S = host.studio
+    if args.command == 'hub' and args.hub_action == 'soul':
+        return _soul(conn, args, actor, c)
+    bot_id = _memory_target(conn, args, actor, args.op != 'list')
+    memory.ensure(conn, bot_id)
+    source = 'owner' if actor == store.OWNER else 'chat'
+    quote = args.quote
+    if actor != store.OWNER and not quote:       # 没给原话就记下这一轮机主说的那条（有的话），历史里能看出依据
+        rows_ = S.one(conn, 'SELECT text FROM messages WHERE channel=? AND sender="executive" AND kind="chat" ORDER BY id DESC LIMIT 1',
+                      S.channel_of(c))
+        quote = store.clip((rows_ or {}).get('text') or '', 200)
+    kw = dict(actor=actor, source=source, quote=quote)
+    if args.op == 'list':
+        view = memory.view(conn, bot_id, history_limit=10)
+        text = '\n\n'.join(f'== {f["path"]} ==\n{f["text"].strip()}' for f in view['files'] if f['name'] != 'soul.md')
+        text += '\n\n最近改动：\n' + '\n'.join(f'{h["id"]} {h["at"][5:16]} {h["file"]} {h["reason"]}' for h in view['history'])
+        return _out(args, view, text)
+    if args.op == 'add':
+        cid = memory.add(conn, bot_id, args.text, topic=args.topic, **kw)
+        return _out(args, dict(change=cid), f'记下了（改动 {cid}）' if cid else '已经记过这一条')
+    if args.op == 'replace':
+        if not (args.old and args.new):
+            store.fail('invalid', 'replace 要给 --old 和 --new')
+        cid = memory.replace(conn, bot_id, args.old, args.new, topic=args.topic, **kw)
+        return _out(args, dict(change=cid), f'改好了（改动 {cid}），旧的那条进了归档')
+    if args.op == 'forget':
+        cid = memory.forget(conn, bot_id, args.text or args.old, topic=args.topic, **kw)
+        return _out(args, dict(change=cid), f'忘掉了（改动 {cid}），原条目进了归档')
+    row = dbm.one(conn, 'SELECT file FROM memory_changes WHERE bot_id=? AND id=?', bot_id, int(args.text)) if args.text else \
+        dbm.one(conn, 'SELECT file FROM memory_changes WHERE bot_id=? AND undone_at IS NULL AND undoes IS NULL ORDER BY id DESC', bot_id)
+    if row and row['file'] == 'soul.md' and actor != store.OWNER:
+        kw['quote'] = memory.owner_said(conn, c, args.quote)
+    done = memory.undo(conn, bot_id, args.text, **kw)
+    return _out(args, dict(undone=done), '已撤回改动 ' + '、'.join(map(str, done)))
+
+
+def _soul(conn, args, actor, c):
+    bot_id = _memory_target(conn, args, actor, args.op != 'show')
+    memory.ensure(conn, bot_id)
+    if args.op == 'show':
+        text = memory.read(bot_id, 'soul.md')
+        return _out(args, dict(bot=bot_id, soul=text), text.strip())
+    if args.op == 'propose':
+        if actor == store.OWNER or not args.text:
+            store.fail('invalid', 'propose 是给 bot 用的：写清想怎么改（机主自己改用 soul edit）')
+        item = proposals._inbox(conn)
+        store.ask(conn, item['id'], store.clip(f'{bus.name_of(conn, actor)} 想改自己的 Soul：{args.text}', store.QUESTION_MAX),
+                  actor='system', options=['同意', '不改'], recommended='同意',
+                  meta=dict(effect='soul', bot=actor, text=args.text), headline=store.clip('提议改 Soul'))
+        return _out(args, dict(ok=True), '已问机主')
+    quote = args.quote
+    if actor != store.OWNER:
+        quote = memory.owner_said(conn, c, args.quote)
+    source = 'owner' if actor == store.OWNER else 'chat'
+    if args.op == 'undo':
+        row = dbm.one(conn, 'SELECT id FROM memory_changes WHERE bot_id=? AND file="soul.md" AND undone_at IS NULL '
+                            'AND undoes IS NULL ORDER BY id DESC', bot_id)
+        if not (args.text or row):
+            store.fail('not_found', '没有可以撤回的 Soul 改动')
+        done = memory.undo(conn, bot_id, args.text or row['id'], actor=actor, source=source, quote=quote)
+        return _out(args, dict(undone=done), '已撤回改动 ' + '、'.join(map(str, done)))
+    section = bots.OWNER_SECTION if args.section == '职责' else memory.EXPERIENCE
+    cid = memory.edit_soul(conn, bot_id, actor=actor, source=source, quote=quote, old=args.old or '', new=args.new or '',
+                           add_text=args.add or '', section=section)
+    return _out(args, dict(change=cid), f'Soul 已改（改动 {cid}）' if cid else 'Soul 里已经是这样')
+
+
+def _maintain(conn, args, actor):
+    op = args.op
+    if op == 'status':
+        st = maintain.status(conn)
+        lines = [f'自动维护：{"开" if st["enabled"] else "关"}；模型 {st["model"]}；今天 {st["used_today"]}/{st["daily_tokens"]} token；'
+                 f'每天 {st["time"]}']
+        lines += [f'  {r["id"]} {r["ts"][5:16]} {r["kind"]} {r["bot_id"]} {r["status"]} {r["tokens"]}' for r in st['runs'][:10]]
+        return _out(args, st, '\n'.join(lines))
+    if op in ('enable-all', 'disable'):
+        require_owner(actor)
+        on = maintain.set_enabled(op == 'enable-all')
+        return _out(args, dict(enabled=on), '自动维护已全部开启' if on else '自动维护已关闭')
+    require_list_keeper(actor)
+    if op == 'run':
+        bot = bots.require(conn, args.bot)['id'] if args.bot else None
+        res = maintain.tidy_all(conn, only=bot)
+        return _out(args, dict(results=res), '\n'.join(
+            f'{r["bot"]}：{r["status"]}，改 {r["applied"]} 条，拒 {r["rejected"]} 条，{r["tokens"]} token（记录 {r["run"]}）' for r in res))
+    if op == 'check':
+        res = maintain.self_check(conn)
+        return _out(args, res, '\n'.join(res['fixed'] + res['doubts']) or '没有发现问题')
+    if op == 'brief':
+        text = maintain.brief(conn)
+        return _out(args, dict(brief=text), text or '没有实质变化，不发')
+    if not args.run:
+        store.fail('invalid', 'undo 要给整理记录号（mashu hub maintain status）')
+    done = maintain.undo_run(conn, args.run)
+    return _out(args, dict(undone=done), f'已撤回整理 {args.run}')

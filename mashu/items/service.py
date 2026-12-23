@@ -2,7 +2,7 @@
 
 网页（POST /api/items…）和命令行（机主在终端里）走同一套。
 """
-from . import api, bots, bus, db as dbm, host, proposals, runtime, store, sync, types
+from . import api, bots, bus, db as dbm, host, memory, proposals, runtime, store, sync, types
 
 ACTIONS = ('answer', 'accept', 'return', 'comment', 'focus', 'unfocus', 'set_status', 'call', 'hold', 'resume', 'keep', 'unlist')
 
@@ -181,6 +181,36 @@ def decide_proposal(conn, pid, body):
         answered = store.find(conn, ask['item_id']) if ask else None
         item = proposals.decide(conn, p['id'], name == 'accept', answered_item=answered)
     return dict(ok=True, item=api.Cards(conn).card(item) if name == 'accept' and item else None)
+
+
+PROFILE_ACTIONS = ('save', 'add', 'replace', 'forget', 'undo')
+
+
+def edit_profile(conn, bot_id, body):
+    """机主在网页上改某个 bot 的 Soul / 记忆或撤回改动。"""
+    if not isinstance(body, dict) or body.get('action') not in PROFILE_ACTIONS or not str(body.get('key') or ''):
+        store.fail('invalid', f'要带 action（{" / ".join(PROFILE_ACTIONS)}）和 key')
+    if bot_id != memory.SHARED:
+        bot_id = bots.require(conn, bot_id)['id']
+    memory.ensure(conn, bot_id)
+    name, request = body['action'], [bot_id, {k: v for k, v in body.items() if k != 'key'}]
+    api_key = f'api:profile:{body["key"]}'
+    if store.receipt(conn, api_key, request):
+        return api.bot_profile(conn, bot_id)
+    kw = dict(actor=store.OWNER, source='owner')
+    if name == 'save':
+        memory.save(conn, bot_id, str(body.get('file') or ''), body.get('text'), base_text=body.get('base'))
+    elif name == 'add':
+        memory.add(conn, bot_id, body.get('text'), **kw)
+    elif name == 'replace':
+        memory.replace(conn, bot_id, body.get('old'), body.get('new'), **kw)
+    elif name == 'forget':
+        memory.forget(conn, bot_id, body.get('text'), **kw)
+    else:
+        memory.undo(conn, bot_id, body.get('change'), **kw)
+    with dbm.tx(conn):
+        store.store_receipt(conn, api_key, request, dict(ok=True))
+    return api.bot_profile(conn, bot_id)
 
 
 def action(conn, ref, body, *, trusted=False):

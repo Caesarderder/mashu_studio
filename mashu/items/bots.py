@@ -373,5 +373,6 @@ def manager_prompt(conn):
     bot = manager(conn)
     team = '\n'.join(f'- `{b["id"]}` {b["name"]}（{b["workspace"]}）：{(b["purpose"] or "（职责没写）")[:60]}'
                      for b in listing(conn) if not b['is_manager'])
-    return ((S.PROMPTS / 'manager.md').read_text() + '\n' + profile_text(bot) + '\n\n## 现有的 bot\n'
+    from . import memory
+    return ((S.PROMPTS / 'manager.md').read_text() + '\n' + memory.profile(conn, bot) + '\n\n## 现有的 bot\n'
             + (team or '（还没有：请机主建，或用 mashu hub bot propose 提议）'))
