@@ -110,6 +110,14 @@ class ChainTest(WorkersCase):
         self.ok('hub', 'workspace', 'protect', 'demo')
         self.assertEqual(studio.protected_dir(self.repo / 'README.md'), str(self.repo))   # 目录记着
 
+    def test_archived_project_bot_still_dispatches_and_its_files_still_open(self):
+        import server
+        item, boss = self.task_with_bot()
+        self.conn.execute('UPDATE films SET archived=1 WHERE id="demo"')
+        self.conn.commit()
+        self.assertTrue(server.viewable(self.conn, (self.repo / 'README.md').resolve()))
+        self.ok('task', 'dispatch', str(item['num']), '--brief', '改 README', '--cwd', str(self.repo), session=boss)
+
     def test_protected_folder_gets_no_worker_and_no_edits(self):
         item, boss = self.task_with_bot()
         studio.CONFIG_OVERRIDES['protected_workspaces'] = {'other': dict(dirs=[str(self.repo)])}

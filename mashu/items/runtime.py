@@ -253,7 +253,7 @@ def dispatch(conn, ref, brief, *, actor, cli='', model='', effort='', cwd_dir=''
     f = S.film(conn, item['project']) if item['project'] else _workspace_film(conn, bot)
     if cwd_dir:
         d = Path(cwd_dir).expanduser().resolve()
-        roots = [Path(x['path']).resolve() for x in S.films(conn)] + [Path(S.HOME).resolve() / 'work']
+        roots = [Path(x['path']).resolve() for x in S.films(conn, include_archived=True)] + [Path(S.HOME).resolve() / 'work']
         if not any(d == r or r in d.parents for r in roots):
             store.fail('rule', '工作目录要在已登记的项目里，或工作台自己的 work/ 下')
     elif f:

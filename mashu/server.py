@@ -1755,7 +1755,7 @@ def viewable(conn, p):
     home = Path.home()
     roots = [studio.HOME / 'uploads', studio.CONTENT, studio.CODE, Path(tempfile.gettempdir()), Path('/tmp'), Path('/private/tmp'),
              home / 'Desktop', home / 'Downloads', home / 'Pictures']
-    roots += [Path(f['path']).expanduser() for f in studio.films(conn) if f.get('path')]
+    roots += [Path(f['path']).expanduser() for f in studio.films(conn, include_archived=True) if f.get('path')]
     shots = home / '.gemini' / 'antigravity-cli' / 'brain'     # 其他 agent 的截图草稿：只给图片
     if p.suffix.lower() in ('.png', '.jpg', '.jpeg', '.gif', '.webp') and shots.exists() and shots.resolve() in p.parents:
         return True
