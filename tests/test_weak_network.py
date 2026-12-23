@@ -98,6 +98,7 @@ class TestWeakNetworkReconnect(unittest.TestCase):
         const document = { hidden: true, addEventListener };
         const navigator = { onLine: true };
         const TOKEN = 'fixture';
+        const PANE = false, PANE_EMBED = false, pushPanes = () => {};
         """
         checks = r"""
         startEvents();

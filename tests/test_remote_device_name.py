@@ -66,7 +66,7 @@ class IndexPageTest(unittest.TestCase):
         js = (ROOT / 'web' / 'app.js').read_text()
         self.assertIn("meta[name=\"${n}\"]", js)
         self.assertIn("esc(MASHU_NAME || '麻薯')", js)
-        self.assertIn("(MASHU_NAME || '麻薯电脑秘书')", js)
+        self.assertIn("(MASHU_NAME || 'Mashu 工作台')", js)
 
 
 class GatewayForwardTest(unittest.TestCase):

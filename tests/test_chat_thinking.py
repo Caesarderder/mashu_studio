@@ -25,7 +25,7 @@ const setTimeout = (fn, ms) => {
 };
 const clearTimeout = key => timers.delete(key);
 const api = () => new Promise(resolve => calls.push(resolve));
-const syncStatus = () => {}, saveChatCache = () => {}, renderAll = () => {};
+const syncStatus = () => {}, saveChatCache = () => {}, renderAll = () => {}, refreshTasks = () => {}, pushPanes = () => {}, attachTeam = () => {}, refreshTeam = () => {}, PANE = false, PANE_EMBED = false;
 const isViewVisible = () => false;
 ''' + refresh + '''
 async function advance(ms) {
@@ -81,7 +81,7 @@ async function advance(ms) {
     def test_metrics_and_message_refresh(self):
         app = (pathlib.Path(__file__).resolve().parents[1] / 'web/app.js').read_text(encoding='utf-8')
         metrics = app[app.index('function fmtTok('):app.index('function resetIn(')]
-        events = app[app.index('function startEvents('):app.index('function poll()')]
+        events = app[app.index('async function onServerMsg('):app.index('function poll()')]
         script = '''
 const assert = require('node:assert/strict');
 const current = 'assistant';
@@ -117,6 +117,7 @@ assert.doesNotMatch(el.innerHTML, /1.2k tokens/);
 
 // 3. 已入库的消息绕开状态刷新。有旧请求在途时，结束后自动补消息。
 let eventStream, messagesRequest, lastId = 41;
+const PANE = false, PANE_EMBED = false, pushPanes = () => {};
 const calls = [];
 const TOKEN = 'test';
 class EventSource { addEventListener() {} }
