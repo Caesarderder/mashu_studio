@@ -1,4 +1,8 @@
-# 麻薯 Studio（mashu_studio）
+# Mashu 工作台（mashu_studio）
+
+打开就是机主的 Task 列表：机主 → **麻薯**（唯一总对接人）→ 工作区 bot → worker。
+自己的服务、自己的数据，不依赖任何别的 Agent 工具。细节见 [工作台参考](docs/references/items.md) 和 [网页接口](docs/references/items-api.md)。
+下面是原有的功能流程（仍然可用）。
 
 **一个管理电脑的 agent team。** 你在网页里跟「麻薯」聊天，她带着一队 Claude Code 会话，管这台电脑上所有工程的开发：登记项目、拆功能、派执行者、盯进度、拦危险操作、写简报、复盘、自我迭代。
 

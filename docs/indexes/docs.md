@@ -26,7 +26,7 @@ related:
   - memory.mashu-index
 ---
 
-# 麻薯的知识地图
+# Mashu 工作台的知识地图
 
 ## 范围与何时读
 

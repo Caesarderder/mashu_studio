@@ -21,6 +21,10 @@ related:
 
 # mashu 命令参考
 
+## Task、bot、worker（Mashu 工作台）
+
+`mashu task …`（别名 `item`）、`mashu hub …`、`mashu import …` 见 [工作台参考](items.md)；用 `mashu help task` / `mashu task <动作> --help` 查参数。
+
 ## 目标
 
 按角色列出 `mashu` 命令。会话里直接敲 `mashu`；找不到就用系统提示里给的完整路径。
