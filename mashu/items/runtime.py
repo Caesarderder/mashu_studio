@@ -602,6 +602,9 @@ def start_worker(conn, n, text, last_from):
     w = row(conn, n)
     item = store.find(conn, w['item_id']) if w else None
     if not item or item['status'] in store.CLOSED or item['held']:
+        b = bots.get(conn, w['bot_id']) if w else None      # 不能悄悄吞掉：在这个对话里说清为什么没人回
+        why = '先放着了' if item and item['held'] and item['status'] not in store.CLOSED else '已经结束'
+        S.notice(conn, f'worker:{n}', f'这个 worker 做的 Task {why}，它不会再回话。要接着做，跟「{b["name"] if b else "负责的 bot"}」说。')
         return True
     if w['state'] in ('failed', 'canceled'):
         bus.send(conn, 'system', w['bot_id'], 'handoff', f'给 worker {n} 号的话没法送达（这次派工已作废）：{text[:1500]}',

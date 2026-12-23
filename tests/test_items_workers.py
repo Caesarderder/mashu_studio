@@ -110,6 +110,17 @@ class ChainTest(WorkersCase):
         self.ok('hub', 'workspace', 'protect', 'demo')
         self.assertEqual(studio.protected_dir(self.repo / 'README.md'), str(self.repo))   # 目录记着
 
+    def test_message_to_a_finished_worker_is_answered_not_swallowed(self):
+        item, boss, worker = self.dispatched()
+        self.stop_turn(worker, '做完了')
+        store.close(self.conn, item['id'], 'canceled', actor=store.OWNER, comment='不做了')
+        studio.end_camera(self.conn, worker['id'], 'wrap')
+        studio.post(self.conn, 'executive', 'worker:1', 'chat', '改了哪个文件？', target='worker:1')
+        self.tick(2)
+        note = studio.one(self.conn, 'SELECT text FROM messages WHERE channel="worker:1" AND kind="notice"')
+        self.assertIn('已经结束', note['text'])
+        self.assertIn(self.bot['name'], note['text'])
+
     def test_full_bot_slots_retire_the_longest_idle_one(self):
         studio.CONFIG_OVERRIDES['item_bot_slots'] = 1
         other = bots.add(self.conn, '另一个 bot', 'demo')
