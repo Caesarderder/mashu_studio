@@ -639,7 +639,7 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_json(chat_trace.page(studio, conn, channel, before=q.get('before', ''),
                                               limit=int(q.get('limit') or chat_trace.PAGE_TURNS)), compress=True)
 
-    def events(self, q):
+    def events(self, q=None):
         """SSE：消息或状态有变化就推一条；正在写的回复单独推 live；断线时前端退回轮询。
         同一条连接还能订阅多个频道的过程（watch=频道|游标，可重复；中途用 POST /api/events/watch 增减）。
         断线重连时浏览器带回 Last-Event-ID（各频道已推到的游标），从那里接着推。"""
@@ -647,11 +647,11 @@ class Handler(BaseHTTPRequestHandler):
         try:
             resume = None
             try:
-                resume = json.loads(self.headers.get('Last-Event-ID') or 'null')
+                resume = json.loads((getattr(self, 'headers', None) or {}).get('Last-Event-ID') or 'null')
             except ValueError:
                 pass
             wanted = resume.items() if isinstance(resume, dict) else \
-                [(spec.partition('|')[0], spec.partition('|')[2]) for spec in q.get('watch', [])]
+                [(spec.partition('|')[0], spec.partition('|')[2]) for spec in (q or {}).get('watch', [])]
             for channel, cursor in wanted:
                 watch.add(channel, cursor)
         except ValueError as exc:
