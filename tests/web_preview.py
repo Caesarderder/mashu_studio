@@ -389,6 +389,9 @@ def build(mode='normal', port=8796, web=None, base=None):
                 me = next((v for v in live.values() if str(v['camera_id']) == cam), None)
                 self.send_json(dict(status='partial' if me else 'waiting', events=list(me['steps']) if me else [], stats=None, next=None, retrying=True))
                 return True
+            if url.path in ('/api/workspaces', '/api/workers') and self.api_ok(q):      # 演示的 bot 都在项目里，没有独立的
+                self.send_json({'workspaces': [], 'workers': []})
+                return True
             if not re.match(r'^/api/(home|items|proposals)(/|$)', url.path):
                 return False
             if not self.api_ok(q):

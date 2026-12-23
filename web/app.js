@@ -644,7 +644,8 @@ function botsOf(f) {
 function defBot(f) { const bs = botsOf(f); return bs.find((b) => b.is_default) || bs[0]; }
 // 频道对应的 bot：<项目> 是 main（main 被删了就是默认 bot）；<项目>@id 是 id
 function botOfCh(f, ch) {
-  const bs = botsOf(f), id = chBotId(ch);
+  const bs = botsOf(f), id = chBotId(ch), hub = isHubCh(ch) && bs.find((b) => b.channel === ch.split('~')[0]);
+  if (hub) return hub;
   return (id ? bs.find((b) => b.id === id) : (bs.find((b) => b.channel === f.id) || defBot(f))) || defBot(f);
 }
 // 一张卡出现在哪个对话里：项目里的卡落在所属 bot 的对话（没建过新 bot 就是项目频道）
@@ -670,7 +671,41 @@ function brainStateBot(f, b) {
   if (cs === 'idle' && b.waits && b.waits.length) return 'peer';
   return cs;
 }
+// 独立 bot（bot:<id>）和它的 worker（worker:<n>）不属于任何项目：按工作区并进同一份列表，侧栏、窗口、头部都不用分两套
+let team = null, teamTried = false, teamOffUntil = 0;
+const isHubCh = (ch) => /^(bot|worker):/.test(ch || '');
+const seqCh = (f, s) => s.channel || `${f.id}/${s.key}`;
+function attachTeam() {
+  if (!team) return;
+  const films = (state.films || []).filter((f) => !f.hub).map((f) => ({ ...f, bots: (f.bots || []).filter((b) => !b.hub), sequences: f.sequences.filter((x) => !x.hub) }));
+  for (const w of team.spaces) {
+    const own = (w.bots || []).map((b) => ({ ...b, channel: b.channel || b.chats?.[0]?.channel || `bot:${b.id}` })).filter((b) => isHubCh(b.channel));
+    if (!own.length) continue;
+    let f = films.find((x) => x.id === w.id);
+    if (!f) { f = { id: w.id, title: w.title, path: '', hub: true, bots: [], sequences: [] }; films.push(f); }
+    for (const b of own) {
+      const run = b.workers?.running || 0;
+      f.bots.push({ id: b.id, name: b.name, hub: true, channel: b.channel, needs: b.needs_you || 0, scope_dirs: [], scope_text: '', purpose: b.purpose || '', producer: { alive: true, busy: b.state === 'working' }, detail: run ? `${run} 个 worker 在做` : '' });
+      for (const x of team.workers) if (x.bot?.id === b.id && isHubCh(x.channel)) f.sequences.push({ key: x.id, num: null, title: x.name || x.item?.title || x.id, hub: true, bot: b.id, channel: x.channel, status: { working: 'shooting', waiting: 'waiting', failed: 'stuck', done: 'done' }[x.state] || 'idle', detail: x.note || x.item?.title || '', detail_since: Date.parse(x.started_at) / 1000 || null, seen: true, stages: [], stage_defs: [] });
+    }
+  }
+  state.films = films;
+}
+async function refreshTeam() {
+  if (Date.now() < teamOffUntil) return;
+  try {
+    const [a, b] = await Promise.all([api('/api/workspaces', undefined, 12000), api('/api/workers', undefined, 12000)]);
+    const next = { spaces: a.workspaces || [], workers: b.workers || [] }, sig = JSON.stringify(next);
+    if (team?.sig === sig) return;
+    team = { ...next, sig }; attachTeam(); renderAll(false); pushPanes('pane:state');
+  } catch (e) { if (e.status === 404) teamOffUntil = Date.now() + 60000; }      // 后台还没有这组接口：只显示原来的项目
+  finally { if (!teamTried) { teamTried = true; if (!PANE) renderSide(); } }
+}
 function seqOf(ch) {
+  if (isHubCh(ch)) {
+    for (const f of state.films) { const x = f.sequences.find((y) => y.channel === ch); if (x) return [f, x]; if (botsOf(f).some((b) => b.channel === ch.split('~')[0])) return [f, null]; }      // bot:<id>~<聊天> 是同一个 bot 另开的聊天
+    return [undefined, null];
+  }
   const [fid, key] = ch.split('/');
   const f = filmOf(fid);
   return f && key ? [f, f.sequences.find((s) => s.key === key)] : [f, null];
@@ -1504,15 +1539,15 @@ async function taskSubmit(id, action) {
   const it = taskById(id);
   if (!it || !it.ask || taskBusy.has(id)) return;
   const option = taskPick[id] || it.ask.recommended || it.ask.options?.[0]?.id, why = (taskWhy[id] || '').trim();
-  if (action === 'return' && !why) return;
+  if ((action === 'return' || action === 'answer' && !it.ask.options?.length) && !why) return;
   taskBusy.add(id); delete taskFail[id]; paintTask();
   try {
-    await taskAct(it, action, action === 'answer' ? { option } : action === 'return' ? { text: why } : {});
+    await taskAct(it, action, action === 'answer' ? (it.ask.options?.length ? { option } : { text: why }) : action === 'return' ? { text: why } : {});
     const label = it.ask.options?.find((o) => o.id === option)?.label;
     delete taskWhy[id]; delete taskPick[id];
     const at = (taskHome?.needs_you || []).findIndex((x) => x.id === id);
     if (at >= 0) {
-      taskSettled = { id, at, item: it, text: action === 'answer' ? `已定：${label}` : action === 'accept' ? '验收通过' : '已退回，会按你说的改' };
+      taskSettled = { id, at, item: it, text: action === 'answer' ? `已定：${label || why}` : action === 'accept' ? '验收通过' : '已退回，会按你说的改' };
       taskOpen = id; clearTimeout(taskTimer); taskTimer = setTimeout(taskAdvance, 1700);
     }
   } catch (e) {
@@ -1531,7 +1566,7 @@ function taskAdvance() {
 // ---- 一行一件：类型、标题、一句进展、走到哪、谁负责、几个 worker 在跑、状态 ----
 function taskTag(it) { return `<span class="tag ${{ media: 'k-gate', choice: 'k-ask', track: 'k-confirm', report: 'k-note' }[it.layout] || ''}">${esc(it.type_label || 'Task')}</span>`; }
 function taskPill(it) {
-  if (it.status === 'needs_you') return taskAskKind(it) === 'accept' ? '<span class="pill st-approve">待验收</span>' : '<span class="pill st-answer">待拍板</span>';
+  if (it.status === 'needs_you') return !it.ask ? '<span class="pill st-answer">等你看</span>' : taskAskKind(it) === 'accept' ? '<span class="pill st-approve">待验收</span>' : '<span class="pill st-answer">待拍板</span>';
   if (it.status === 'planned') return '<span class="pill st-off">先放着</span>';
   if (it.status === 'canceled') return '<span class="pill st-off">已取消</span>';
   return pill({ working: 'busy', waiting: 'wait', done: 'done' }[it.status] || 'idle');
@@ -1553,10 +1588,13 @@ function taskRowHtml(it, { grip = false, quiet = false } = {}) {
       <span class="tk-n">${run && !quiet ? `${run} 在跑` : ''}</span>${taskPill(it)}</button></div>`;
 }
 function taskAskHtml(it) {
+  if (!it.ask) return `<p class="hint">${esc(it.headline || '')}</p>`;
   const ask = it.ask, busy = taskBusy.has(it.id), off = busy ? 'disabled' : '', fail = taskFail[it.id];
   const q = `<div class="q-title">${esc(ask.question)}${ask.merged > 1 ? ` <span class="tag">${ask.merged} 条合并</span>` : ''}</div>`;
   let body = '';
-  if (taskAskKind(it) === 'choose') {
+  if (taskAskKind(it) === 'choose' && !ask.options?.length) {
+    body = `<div class="acts reject"><input data-tk-why="${esc(it.id)}" value="${esc(taskWhy[it.id] || '')}" placeholder="写你的回答" ${off}><button type="button" class="btn primary" data-tk-do="answer" data-id="${esc(it.id)}" ${busy || !(taskWhy[it.id] || '').trim() ? 'disabled' : ''}>${busy ? '正在提交…' : '回答'}</button></div>`;
+  } else if (taskAskKind(it) === 'choose') {
     const on = taskPick[it.id] || ask.recommended || ask.options[0].id, label = ask.options.find((o) => o.id === on)?.label || '';
     body = `<div class="q-opts" role="radiogroup" aria-label="${esc(ask.question)}">${ask.options.map((o) => `<button type="button" role="radio" aria-checked="${o.id === on}" class="q-opt${o.id === on ? ' on' : ''}${o.id === ask.recommended ? ' rec' : ''}" data-tk-pick="${esc(it.id)}" data-opt="${esc(o.id)}" ${off}>
         <span class="q-opt-t">${o.id === ask.recommended ? icon('star', 12) : ''}${esc(o.label)}</span>${o.note ? `<span class="q-opt-d">${esc(o.note)}</span>` : ''}</button>`).join('')}</div>
@@ -1574,7 +1612,7 @@ function taskNeedHtml(it, open) {
   if (taskSettled?.id === it.id) return `<div class="tk-row settled"><div class="done-line ok" role="status">${icon('check-c', 16)}<b>${esc(taskSettled.text)}</b><span class="tk-t${taskLead(it.title)}">${esc(it.title)}</span></div><button type="button" class="btn small" data-tk-next>下一件</button></div>`;
   const cover = it.cover?.src;
   return `<div class="tk-row need${open ? ' open' : ''}" data-tk="${esc(it.id)}"><button type="button" class="tk-line" data-tk-open="${esc(it.id)}" aria-expanded="${open}">
-      ${taskTag(it)}<span class="tk-t${taskLead(it.title)} new">${esc(it.title)}</span><span class="tk-now"><span>${esc(open ? it.headline : it.ask.question)}</span></span><span class="tk-by" title="${esc(taskOwner(it))}">${esc(it.bot?.name || '')}</span>${taskPill(it)}</button>
+      ${taskTag(it)}<span class="tk-t${taskLead(it.title)} new">${esc(it.title)}</span><span class="tk-now"><span>${esc(open || !it.ask ? it.headline : it.ask.question)}</span></span><span class="tk-by" title="${esc(taskOwner(it))}">${esc(it.bot?.name || '')}</span>${taskPill(it)}</button>
     ${open ? `<div class="tk-body${cover ? ' has-pic' : ''}">${cover ? `<div class="tk-cover" data-tk-cover="${it.num}">${imgHtml(cover, it.cover.alt)}${it.media_count > 1 ? `<span class="tag">共 ${it.media_count} 张</span>` : ''}</div>` : ''}
       <div class="tk-main">${taskAskHtml(it)}</div><a class="card-go" data-task="${it.num}">详情${icon('arrow-r', 13)}</a></div>` : ''}</div>`;
 }
@@ -1603,7 +1641,7 @@ function taskListHtml() {
   const rest = !tasks.length ? '<p class="hint">列表是空的。在上面写一句话，或者直接跟麻薯说。</p>'
     : taskBy === 'group' ? h.groups.filter((g) => !g.parent).map((g) => { const mine = tasks.filter((t) => top(t.group) === g.id); return mine.length ? `<div class="group-title">${esc(g.title)}</div><div class="tk-box">${mine.map((t) => taskRowHtml(t)).join('')}</div>` : ''; }).join('')
     : `<div class="tk-box${taskSorting ? ' sorting' : ''}" id="tkSort">${tasks.map((t) => taskRowHtml(t, { grip: true })).join('')}</div>`;
-  const working = state.films.flatMap((f) => botsOf(f).map((b) => [b, f.sequences.filter((s) => botOfSeq(f, s) === b.id && ['busy', 'waiting', 'peer', 'queued'].includes(SEQ_ST[s.status])).map((s) => `<button type="button" class="tk-line wk" data-go="${esc(`${f.id}/${s.key}`)}">${sdot(SEQ_ST[s.status])}<span class="tk-t">${esc(s.title)}</span><span class="tk-now"><span>${esc(s.detail || '')}</span></span></button>`)])).filter(([, l]) => l.length);
+  const working = state.films.flatMap((f) => botsOf(f).map((b) => [b, f.sequences.filter((s) => botOfSeq(f, s) === b.id && ['busy', 'waiting', 'peer', 'queued'].includes(SEQ_ST[s.status])).map((s) => `<button type="button" class="tk-line wk" data-go="${esc(seqCh(f, s))}">${sdot(SEQ_ST[s.status])}<span class="tk-t">${esc(s.title)}</span><span class="tk-now"><span>${esc(s.detail || '')}</span></span></button>`)])).filter(([, l]) => l.length);
   const run = working.reduce((x, [, l]) => x + l.length, 0);
   return `${n || taskSettled ? `<h3>等你处理${n ? ` <span class="badge gold">${n}</span>` : ''}</h3><div class="tk-box hot">${needs.map((it) => taskNeedHtml(it, it.id === cur)).join('')}${props.length ? taskPropsHtml(props, cur === 'props') : ''}${h.needs_you_more ? `<div class="tk-row"><button type="button" class="tk-line more" data-tk-needs>还有 ${h.needs_you_more} 件，点开全看</button></div>` : ''}</div>`
       : `<div class="tk-clear">${icon('check-c', 16)}没有等你的事。有要你定的，会排在这里。</div>`}
@@ -1804,7 +1842,7 @@ document.addEventListener('keydown', (ev) => {
   if (g && step) { ev.preventDefault(); const ids = taskOrder || taskHome.tasks.map((t) => t.id), i = ids.indexOf(g.dataset.tkGrip); if (ids[i + step]) taskMove(g.dataset.tkGrip, i + step); return; }
   const o = ev.target.closest?.('[data-tk-pick]'), move = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[ev.key];
   if (o && move) { ev.preventDefault(); const all = [...o.parentElement.children], n = all[(all.indexOf(o) + move + all.length) % all.length]; taskPick[n.dataset.tkPick] = n.dataset.opt; n.focus(); paintTask(); }
-  if (ev.key === 'Enter' && ev.target.dataset?.tkWhy && !ev.isComposing) taskSubmit(ev.target.dataset.tkWhy, 'return');
+  if (ev.key === 'Enter' && ev.target.dataset?.tkWhy && !ev.isComposing) ev.target.parentElement.querySelector('[data-tk-do]')?.click();
   if (ev.key === 'Escape' && taskDetailNum && $('#modal').hidden && $('#palette').hidden && ev.target.closest?.('#view-task, #view-taskd')) closeTaskDetail();
 });
 document.addEventListener('click', (ev) => {
@@ -2073,7 +2111,7 @@ function winPopHtml(q = '') {
   const rows = [hit('麻薯 主脑') ? row(MAIN, MASHU_NAME || '麻薯', '总管') : ''];
   for (const f of state.films) for (const b of botsOf(f)) {
     if (hit(`${f.title} ${b.name}`)) rows.push(row(b.channel, b.name, f.title === b.name ? 'bot' : `${f.title} · bot`));
-    for (const s of f.sequences) if (botOfSeq(f, s) === b.id && s.status !== 'archived' && hit(`${s.title} ${b.name}`) && (q || ['busy', 'waiting', 'peer', 'queued', 'followup'].includes(SEQ_ST[s.status]))) rows.push(row(`${f.id}/${s.key}`, s.title, `${b.name} 的 worker`));
+    for (const s of f.sequences) if (botOfSeq(f, s) === b.id && s.status !== 'archived' && hit(`${s.title} ${b.name}`) && (q || ['busy', 'waiting', 'peer', 'queued', 'followup'].includes(SEQ_ST[s.status]))) rows.push(row(seqCh(f, s), s.title, `${b.name} 的 worker`));
   }
   return rows.join('') || '<div class="lp-sub">没有找到</div>';
 }
@@ -2999,15 +3037,15 @@ function renderSide() {
     const archived = f.sequences.filter((s) => s.status === 'archived');
     const all = f.sequences.filter((s) => s.status !== 'archived').map((s) => {
       const k = seqStateKey(f, s);
-      if (mobile && k === 'blocked') blocked.push(`${f.id}/${s.key}`);
-      return [s, liveBusy(`${f.id}/${s.key}`) && ST_RANK[k] > 2 ? 'busy' : k, k];
+      if (mobile && k === 'blocked') blocked.push(seqCh(f, s));
+      return [s, liveBusy(seqCh(f, s)) && ST_RANK[k] > 2 ? 'busy' : k, k];
     });
     const matches = (s) => hit(f.title, f.id, s.title, s.key, s.crew?.name || s.last?.name || '');
     const seqs = all.filter(([s, , k]) => pass(k) && matches(s))
       .sort((x, y) => (ST_RANK[x[1]] ?? 9) - (ST_RANK[y[1]] ?? 9));
     // 先收集归档，项目被折叠或被搜索隐藏时仍可命中。
     const seqRow = ([s, , k]) => {
-      const ch = `${f.id}/${s.key}`;
+      const ch = seqCh(f, s);
       const c = s.crew;
       const who = (c || s.last)?.name || '';
       const busy = k === 'busy' || (k !== 'archived' && !inFilter(k, 'need') && liveBusy(ch));
@@ -3017,7 +3055,7 @@ function renderSide() {
       const fallback = who ? `「${who}」` : (s.num != null ? `#${s.num}` : '');
       const subTxt = sDet.text || (mobile ? '' : fallback);
       const rowTip = `${f.title} #${s.num ?? ''} ${s.title}${who ? ` · 「${who}」` : ''}${sDet.full ? `\n${sDet.full}` : ''}${s.transfers?.length ? `\n流转：${xferTitle(s)}` : ''}`;
-      const act = k !== 'archived' ? `<button class="row-act" data-cam="archive" data-ref="${esc(ch)}" aria-label="归档" title="归档：收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 13)}</button>`
+      const act = s.hub ? '' : k !== 'archived' ? `<button class="row-act" data-cam="archive" data-ref="${esc(ch)}" aria-label="归档" title="归档：收进「已归档」（在跑的执行者会先停掉）">${icon('archive', 13)}</button>`
         : `<button class="row-act" data-cam="unarchive" data-ref="${esc(ch)}" aria-label="取消归档" title="取消归档">${icon('undo', 13)}</button>`;
       html.push(`<div class="row seq-row ${s.num != null ? 'has-num' : ''} ${current === ch ? 'active' : ''} ${busy ? 'is-busy' : ''} ${fresh ? 'fresh' : ''}" data-go="${esc(ch)}" title="${esc(rowTip)}">
         ${fresh ? '<span class="fresh-dot" title="已完成，还没看结果"></span>' : ''}
@@ -3034,14 +3072,14 @@ function renderSide() {
     if (showingMatches && !seqs.length && !(pass(bk) && hit(f.title, f.id)) && !(multi && bots.some((b) => hit(b.name)))) continue;
     const nRun = all.filter(([, k]) => ['busy', 'followup', 'relay', 'queued', 'waiting', 'peer'].includes(k)).length;
     const nLive = all.length;
-    const subChs = all.map(([s]) => `${f.id}/${s.key}`);
+    const subChs = all.map(([s]) => seqCh(f, s));
     const botChs = bots.map((b) => b.channel);
     const fLive = liveBusy(dBot.channel) && !inFilter(bk, 'need');
     const fDet = compactSideDetail(dBot.detail || f.detail || dBot.producer?.detail || '', dBot.detail_since ?? f.detail_since ?? dBot.producer?.detail_since, bk, dBot.channel, dBot.waits);
     const fTone = detailTone(bk, fLive);
     const inFilm = chFilmOf(current) === f.id;
     const defaultClosed = mobile && !inFilm && !fLive && inFilter(bk, 'idle') &&
-      all.every(([s, k]) => (inFilter(k, 'idle') || (k === 'done' && !unseenDone(s))) && !unreadList(`${f.id}/${s.key}`).length) &&
+      all.every(([s, k]) => (inFilter(k, 'idle') || (k === 'done' && !unseenDone(s))) && !unreadList(seqCh(f, s)).length) &&
       !botChs.some((c) => unreadList(c).length);
     const closed = collapsed[f.id] ?? defaultClosed;
     const open = !closed || showingMatches;
@@ -3052,8 +3090,8 @@ function renderSide() {
         ${multi ? '' : sdot(fLive ? liveKey(dBot.channel) : bk)}<span class="ft">${esc(f.title)}</span>
         <span class="fc">${bots.length > 1 ? `${bots.length} 个 bot` : ''}${nRun ? `${bots.length > 1 ? ' · ' : ''}${nRun} 在跑` : ''}</span>
         ${multi ? '' : `${unreadBadge(open ? [dBot.channel] : [dBot.channel, ...subChs])}${ctxChip(dBot.producer)}${fLive && !['busy', 'stuck', 'apierr'].includes(bk) ? pill(liveKey(dBot.channel)) : pill(bk)}`}
-        <button class="mini-btn" data-addbot="${esc(f.id)}" aria-label="添加 bot" title="添加 bot：给这个项目再加一个长期负责某一块的 bot">${icon('plus', 13)}<span class="mb-t">bot</span></button>
-        <button class="mini-btn" data-pitch="${esc(f.id)}" aria-label="新功能" title="新功能">${icon('plus', 13)}</button>
+        ${f.hub ? '' : `<button class="mini-btn" data-addbot="${esc(f.id)}" aria-label="添加 bot" title="添加 bot：给这个项目再加一个长期负责某一块的 bot">${icon('plus', 13)}<span class="mb-t">bot</span></button>
+        <button class="mini-btn" data-pitch="${esc(f.id)}" aria-label="新功能" title="新功能">${icon('plus', 13)}</button>`}
       </div>
       ${!multi && fDet.text ? `<div class="fh-detail ${fTone}" title="${esc(fDet.full)}"><span class="st-dt">${esc(fDet.text)}</span>${fDet.age ? `<span class="st-age">${esc(fDet.age)}</span>` : ''}</div>` : ''}</div>`);
     if (!open) { html.push('</div>'); continue; }
@@ -3061,7 +3099,7 @@ function renderSide() {
     const seqBlock = (rowsAll, rowsShown, foldKey) => {
       const nDone = rowsAll.filter(([s, , k]) => k === 'done' && !s.blocker && (!s.check_review || s.check_review.status !== 'pending')).length;
       const completed = new Set(showingMatches ? [] : rowsShown.filter(([s, displayState, k]) => {
-        const ch = `${f.id}/${s.key}`;
+        const ch = seqCh(f, s);
         return ['done', 'idle', 'off', 'rest'].includes(displayState) && ch !== current && !unseenDone(s) && !unreadList(ch).length;
       }));
       const active = rowsShown.filter((row) => !completed.has(row));
@@ -3105,7 +3143,7 @@ function renderSide() {
         html.push(`<div class="bot-row ${current === b.channel ? 'active' : ''}" data-go="${esc(b.channel)}" title="${esc(`${b.name}${b.is_default ? '（默认 bot）' : ''}${b.scope_text ? `\n负责：${b.scope_text}` : ''}${b.purpose ? `\n用途：${b.purpose}` : ''}`)}">
           <div class="br-top">${sdot(bLive ? liveKey(b.channel) : bs)}<span class="bn">${esc(b.name)}</span>${b.is_default && bots.length > 1 ? '<span class="bot-tag">默认</span>' : ''}
           <span class="fc">${bNrun ? `${bNrun} 在跑` : ''}</span>
-          ${unreadBadge([b.channel])}${ctxChip(b.producer)}${bLive && !['busy', 'stuck', 'apierr'].includes(bs) ? pill(liveKey(b.channel)) : pill(bs)}</div>
+          ${b.needs ? `<span class="badge gold" title="${b.needs} 件等你">${b.needs}</span>` : ''}${unreadBadge([b.channel])}${ctxChip(b.producer)}${bLive && !['busy', 'stuck', 'apierr'].includes(bs) ? pill(liveKey(b.channel)) : pill(bs)}</div>
           ${bDet.text ? `<div class="fh-detail ${detailTone(bs, bLive)}" title="${esc(bDet.full)}"><span class="st-dt">${esc(bDet.text)}</span>${bDet.age ? `<span class="st-age">${esc(bDet.age)}</span>` : ''}</div>` : ''}</div>`);
         seqBlock(bAll, bShown, `${f.id}@${b.id}`);
       }
@@ -3115,7 +3153,8 @@ function renderSide() {
   // 3. 项目之外的历史与登记入口
   const nArch = archAll.reduce((n, [, total]) => n + total, 0);
   const archivedMatches = archAll.filter(([, , rows]) => rows.length);
-  if (!state.films.length) html.push('<div class="cand"><span>还没有项目。点上面的 ＋ 登记，或在主对话里让麻薯登记。</span></div>');
+  if (!state.films.length && !teamTried) html.push('<div class="cand"><span>正在取工作区…</span></div>');
+  else if (!state.films.length) html.push('<div class="cand"><span>还没有项目。点上面的 ＋ 登记，或在主对话里让麻薯登记。</span></div>');
   else if (showingMatches && !html.length && !archivedMatches.length) html.push('<div class="cand"><span>没有符合条件的项目或功能</span></div>');
   if (archivedMatches.length) {
     const aOpen = !!collapsed['archOpen:_all'] || !!q;
@@ -3596,6 +3635,12 @@ function renderHeadInner() {
     return modelBarHtml(MAIN, 'assistant', a);
   }
   const [f, s] = seqOf(current);
+  if (isHubCh(current)) {
+    const name = f ? chanName(current) : current.startsWith('worker:') ? '已经结束的 worker' : current, k = f ? chanState(current) : 'done', worker = current.startsWith('worker:');
+    el.innerHTML = `${worker ? letterAv(name) : mashuAv('av')}<div class="meta"><div class="t"><span class="ht" title="${esc(f ? `${f.title} · ${name}` : name)}">${esc(name)}</span>${headDot(current, k, s?.detail || '')}</div></div>`;
+    input.placeholder = `给 ${name} 发消息…`;
+    return '';
+  }
   if (!f) { el.innerHTML = '<div class="meta"><div class="t">频道不存在</div></div>'; return ''; }
   if (!s) {
     if (chBotId(current) && !botsOf(f).some((x) => x.id === chBotId(current))) {
@@ -3619,7 +3664,7 @@ function renderHeadInner() {
     return modelBarHtml(b.channel, 'producer', p);
   }
   const c = s.crew;
-  const ref = `${f.id}/${s.key}`;
+  const ref = seqCh(f, s);
   const who = (c || s.last)?.name || '';
   const k = seqStateKey(f, s);
   const sDet = formatStatusDetail(s.detail || '', s.detail_since, k, ref, s.waits, s.waited_by);
@@ -3668,7 +3713,7 @@ function fullMsgHtml(m, name, role, body, tail) {
     <div class="mf-body">${body}</div>${tail}<div class="mf-foot"><span class="ts">${timeText(m.ts)}</span>${copyBtn(m)}<button class="msg-copy" data-quotemsg="${m.id}" title="引用到输入框">${icon('chat', 12)}引用</button></div></div></div>`;
 }
 function liveFullHtml(l) {
-  const m = { sender: l.role, film_id: l.film_id, camera_name: l.name }, name = l.role === 'crew' ? l.name || '执行者' : whoOf(m)[0], key = `flive:${current}`;
+  const m = { sender: isHubCh(current) ? current.split(':')[0] : l.role, film_id: l.film_id, camera_name: l.name, channel: current }, name = l.role === 'crew' ? l.name || '执行者' : whoOf(m)[0], key = `flive:${current}`;
   if (!openDetails.has(`${key}:off`)) openDetails.add(key);      // 正在跑的过程默认展开；手动收起过就尊重
   const tool = l.tool ? l.tool.split(' · ') : [], doing = l.waiting ? '等待接收' : tool.length ? `${toolName(tool[0])}${tool[1] ? `　${tool.slice(1).join(' · ')}` : ''}` : l.progress_text || '思考中';
   return `<div class="msg full ${l.role} live" id="liveMsg"><div class="body">${healthBanner(l)}
@@ -3706,6 +3751,8 @@ function whoOf(m) {
     const multi = f && botsOf(f).length > 1, b = multi ? botOfCh(f, m.channel) : null;
     return ['麻薯', `${f ? f.title : m.film_id} ${b ? b.name : '子脑'}`];
   }
+  if (m.sender === 'bot' && /^worker:/.test(m.channel || current)) { const [f, x] = seqOf(m.channel || current), b = x && botsOf(f).find((y) => y.id === x.bot); return [b?.name || 'bot', 'bot']; }      // worker 的对话里，bot 是派工的那个
+  if (m.sender === 'bot' || m.sender === 'worker') { const ch = m.channel || current; return [seqOf(ch)[0] ? chanName(ch) : m.camera_name || ch, m.sender === 'worker' ? 'worker' : '']; }
   if (m.sender === 'crew') {
     const c = state.cameras.find((x) => x.id === m.camera_id);
     return [`「${m.camera_name || ''}」`, roleName(c?.crew_role) || '执行者'];
@@ -3713,7 +3760,7 @@ function whoOf(m) {
   return ['调度器', '系统'];
 }
 function avOf(m) {
-  if (m.sender === 'assistant' || m.sender === 'producer') return mashuAv();
+  if (['assistant', 'producer', 'bot'].includes(m.sender)) return mashuAv();
   if (m.sender === 'system') return letterAv('');
   return letterAv(m.camera_name || m.sender);
 }
@@ -4179,7 +4226,7 @@ function renderMsg(m) {
     default: break;
   }
   if (m.sender === 'executive') {
-    const to = m.target === MAIN || m.target.startsWith('producer:') ? '' : `→ 执行者`;
+    const to = m.target === MAIN || m.target.startsWith('producer:') || isHubCh(m.channel) || isHubCh(m.target) ? '' : `→ 执行者`;
     return `<div class="msg me"><div class="body"><div class="who">${copyBtn(m)}${to ? `<span class="tag">${to}</span>` : ''}<b>我</b><span class="sep">·</span><span class="ts">${timeText(m.ts)}</span></div>
       <div class="bubble${chatFull() && m.text.length > 700 && !expanded.has(`me${m.id}`) ? ' clip' : ''}">${md(m.text)}</div>${chatFull() && m.text.length > 700 ? `<button class="term-link" type="button" data-mf-more="me${m.id}">${expanded.has(`me${m.id}`) ? '收起' : '展开全文'}</button>` : ''}${galleryHtml(m.text)}</div></div>`;
   }
@@ -4188,7 +4235,7 @@ function renderMsg(m) {
   let text = m.text;
   let quick = '';
   // 选项行不一定在最后（比如联网搜索后会在末尾附 Sources），取最后一个选项行，按钮放在气泡下面
-  const qm = (m.sender === 'assistant' || m.sender === 'producer') && m.kind === 'reply'
+  const qm = ['assistant', 'producer', 'bot'].includes(m.sender) && m.kind === 'reply'
     ? [...text.matchAll(/^[ \t]*(?:选项|快捷回复)[:：][ \t]*(.*\S.*)$/gm)].pop() : null;
   if (qm) {
     text = (text.slice(0, qm.index).replace(/\s+$/, '') + '\n\n' + text.slice(qm.index + qm[0].length).replace(/^\s+/, '')).trim();
@@ -4198,7 +4245,7 @@ function renderMsg(m) {
   }
   // 回复用「详情」标题标出可折叠的部分，普通正文和代码块按原样显示。
   const reply = text.trim();
-  const split = m.kind === 'reply' && ['assistant', 'producer', 'crew'].includes(m.sender)
+  const split = m.kind === 'reply' && ['assistant', 'producer', 'crew', 'bot', 'worker'].includes(m.sender)
     ? [...reply.matchAll(/\x60{3}[\s\S]*?(?:\x60{3}|$)|(?:^|\n)#{2,6}[ \t]+(详情|详细说明)[ \t]*(?=\r?\n|$)/g)].find((match) => match[1]) : null;
   const lead = split ? reply.slice(0, split.index).trim() : '';
   const rest = split ? reply.slice(split.index + split[0].length).trim() : '';
@@ -4225,7 +4272,7 @@ function renderEvent(m) {
   const text = i > 0 ? m.text.slice(i + 1) : m.text;
   const f = filmOf(m.film_id);
   const s = f && m.seq_key ? f.sequences.find((x) => x.key === m.seq_key) : null;
-  const ch = f ? (s ? `${f.id}/${s.key}` : f.id) : '';
+  const ch = f ? (s ? seqCh(f, s) : f.id) : '';
   const [ic, label] = { stage: ['check-c', '阶段完成'], done: ['flag', '已完成'], warn: ['alert', '注意'] }[type] || ['bell', '动态'];
   return `<div class="card compact event ev-${esc(type)}"><div class="av ev-av">${icon(ic, 17)}</div>
     <div class="card-main"><div class="ch"><span class="tag k-ev">${label}</span><span class="origin">${f ? `${esc(f.title)}${s ? ` #${esc(s.num ?? '')} ${esc(s.title)}` : ''}` : ''}</span><span class="time">${timeText(m.ts)}</span></div>
@@ -4543,7 +4590,7 @@ function liveHtml(l) {
   if (!l) return '';
   if (chatFull()) return liveFullHtml(l);
   const key = `live:${current}`;
-  const m = { sender: l.role, film_id: l.film_id, camera_name: l.name };
+  const m = { sender: isHubCh(current) ? current.split(':')[0] : l.role, film_id: l.film_id, camera_name: l.name, channel: current };
   const [name] = l.role === 'crew' ? [`「${l.name || ''}」`] : whoOf(m);
   const got = liveGotText(l);
   const hasServerTools = Array.isArray(l.tools) && l.tools.length > 0;
@@ -7153,7 +7200,7 @@ function schTargets() {
     const bs = botsOf(f);
     if (bs.length > 1) for (const b of bs) out.push([b.is_default ? f.id : `${f.id}@${b.id}`, `${f.title} · ${b.name}`]);
     else out.push([f.id, `${f.title} · 子脑`]);
-    for (const s of f.sequences || []) if (!s.done) out.push([`${f.id}/${s.key}`, `${f.title} #${s.num} ${s.title || ''} · 执行者`]);
+    for (const s of f.sequences || []) if (!s.done) out.push([seqCh(f, s), `${f.title} #${s.num} ${s.title || ''} · 执行者`]);
   }
   return out;
 }
@@ -7945,6 +7992,7 @@ async function camApi(body) {
 }
 function camOfChannel(ch) {
   if (ch === MAIN) return state.assistant;
+  if (isHubCh(ch)) return null;      // 独立 bot 的会话细节后台另管，不走原来的会话诊断
   const [f, s] = seqOf(ch);
   return s ? s.crew : (f ? botOfCh(f, ch).producer : null);
 }
@@ -8974,7 +9022,7 @@ function paletteItems() {
   out.push({ sec: '对话', ic: 'user', t: '麻薯 · 主脑', s: '主对话', run: () => go(MAIN) });
   for (const f of state.films) {
     for (const b of botsOf(f)) out.push({ sec: '对话', ic: 'brain', t: botsOf(f).length > 1 ? `${f.title} · ${b.name}` : `${f.title} · 子脑`, s: f.id, run: () => go(b.channel) });
-    for (const x of f.sequences) out.push({ sec: '功能', ic: 'hash', t: `${f.title} #${x.num} ${x.title}`, s: statusName(x), run: () => go(`${f.id}/${x.key}`) });
+    for (const x of f.sequences) out.push({ sec: '功能', ic: 'hash', t: `${f.title} #${x.num} ${x.title}`, s: statusName(x), run: () => go(seqCh(f, x)) });
   }
   out.push({ sec: '页面', ic: 'clipboard', t: 'Task', s: '⌥0', run: () => setView('task') });
   VIEWS.forEach(([v, ic, t], i) => out.push({ sec: '页面', ic, t, s: `⌥${i + 1}`, run: () => setView(v) }));
@@ -8984,7 +9032,7 @@ function paletteItems() {
   out.push({ sec: '布局', ic: 'panel-bottom', t: '底部分屏打开会话监控', s: '', run: () => dockViewTo('wall', 'bottom') });
   out.push({ sec: '布局', ic: 'panel-left', t: '收起 / 展开左侧栏', s: '⌘B', run: () => toggleSide() });
   out.push({ sec: '布局', ic: 'refresh', t: '恢复默认网页布局', s: '', run: () => resetWorkspaceLayout() });
-  for (const f of state.films) out.push({ sec: '操作', ic: 'plus', t: `给 ${f.title} 开新功能`, s: '', run: () => pitchModal(f.id) });
+  for (const f of state.films) if (!f.hub) out.push({ sec: '操作', ic: 'plus', t: `给 ${f.title} 开新功能`, s: '', run: () => pitchModal(f.id) });
   out.push({ sec: '操作', ic: 'plus', t: '登记一个项目', s: '', run: () => greenlightModal() });
   if (inbox.length) out.push({ sec: '操作', ic: 'arrow-d', t: '逐件处理等你的事', s: '⌘J', run: () => nextPending(0) });
   out.push({ sec: '操作', ic: 'contrast', t: '切换主题（跟随系统 / 浅色 / 深色）', s: '', run: cycleTheme });
@@ -9145,7 +9193,7 @@ function feedItem(m) {
     const x = f && m.seq_key ? f.sequences.find((y) => y.key === m.seq_key) : null;
     const where = f ? (x ? `${f.title} #${x.num ?? ''} ${x.title}` : f.title) : '全局';
     return { id: m.id, ic: { stage: 'check-c', done: 'flag', warn: 'alert' }[type] || 'bell', cls: type, t: where, d: m.text.slice(i + 1),
-      ch: f ? (x ? `${f.id}/${x.key}` : f.id) : MAIN, ts: m.ts };
+      ch: f ? (x ? seqCh(f, x) : f.id) : MAIN, ts: m.ts };
   }
   if (m.kind === 'card') {
     const r = reports[m.report_id];
@@ -9334,6 +9382,7 @@ function refreshState(force) {
     }
     stateLoaded = true;
     state = s;
+    if (!PANE_EMBED) { attachTeam(); refreshTeam(); }      // 小窗口拿到的已经是并好的
     // SSE 已提供更新的实时内容，较慢的状态响应只补项目数据。
     if (!livePushed) { live = s.live || {}; trackLive(); }
     if (isViewVisible('wall') && renderWall() && $('#wallTerminals').open) refreshScreens();

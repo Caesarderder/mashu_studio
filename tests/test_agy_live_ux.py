@@ -374,6 +374,7 @@ const detailsOpen = (k) => opened.has(k) ? 'open' : '';
 const liveText = () => '正在用 Bash · Run tests';
 const toolName = (s) => s;
 const healthBanner = () => '';
+const chatFull = () => false, isHubCh = () => false;
 const fmtDur = (s) => `${{Math.round(s)}}s`;
 const firstLine = (t, n = 90) => {{
   const l = String(t || '').split('\\n').map((x) => x.replace(/^[#>*\\-\\s]+/, '').trim()).find(Boolean) || '';
