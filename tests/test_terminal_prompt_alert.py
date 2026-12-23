@@ -104,6 +104,13 @@ class ParseTest(unittest.TestCase):
         self.assertIsNotNone(p)
         self.assertEqual(p['options'][0]['label'], 'Yes, I trust this folder')
 
+    def test_new_trust_wording_is_recognised(self):
+        """Claude Code 2.1.354 起说 repository；认不出就会在投递时回车选中默认的「No, exit」，会话直接退出。"""
+        text = TRUST_PROMPT_TEXT.replace('Is this a project you created or one you trust?', 'Trust this repository?') \
+            .replace('Yes, I trust this folder', 'Yes, I trust this repository')
+        self.assertTrue(any(m in text for m in studio.TRUST_MARKERS))
+        self.assertIsNotNone(studio.parse_terminal_prompt(text))
+
     def test_plain_numbered_list_is_not_a_prompt(self):
         self.assertIsNone(studio.parse_terminal_prompt(PLAIN_LIST_TEXT))
         self.assertIsNone(studio.parse_terminal_prompt('没有任何选项的普通输出\n只是文字\n'))

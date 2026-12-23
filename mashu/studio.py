@@ -5719,16 +5719,19 @@ def launch(conn, cid, pane=None, no_prompt=False):
     else:
         launch_ex, fb_info = resolve_launch_exec(conn, c)
         prov = launch_ex['cli']
+        quiet = c['role'] in ('assistant', *hub.ROLES)      # 麻薯和 bot / worker 换了备选只记日志，不往机主对话里发
         if fb_info and fb_info.get('switched'):
-            notice(conn, channel_of(c),
-                   f'主预设「{fb_info["from_name"]}」不能用（{fb_info["reason"]}），已改用「{fb_info["to_name"]}」')
+            if not quiet:
+                notice(conn, channel_of(c),
+                       f'主预设「{fb_info["from_name"]}」不能用（{fb_info["reason"]}），已改用「{fb_info["to_name"]}」')
             audit(conn, 'system', 'preset-fallback', c['film_id'], c['seq_key'],
                   f'{fb_info["from_name"]} -> {fb_info["to_name"]}：{fb_info["reason"]}')
             log_event(conn, 'preset-fallback', c, level='warn', from_preset=fb_info['from_id'],
                       to_preset=fb_info['to_id'], reason=fb_info['reason'])
         elif fb_info and fb_info.get('exhausted'):
-            notice(conn, channel_of(c),
-                   f'主预设「{fb_info["from_name"]}」不能用（{fb_info["reason"]}），备选预设也都不可用，仍按原预设尝试启动')
+            if not quiet:
+                notice(conn, channel_of(c),
+                       f'主预设「{fb_info["from_name"]}」不能用（{fb_info["reason"]}），备选预设也都不可用，仍按原预设尝试启动')
             log_event(conn, 'preset-fallback-exhausted', c, level='warn', from_preset=fb_info['from_id'],
                       reason=fb_info['reason'])
     st = platform_status(prov)
@@ -10949,7 +10952,8 @@ def has_approval(conn, film_id, key, gate):
 
 # ---------- 调度器（调度） ----------
 
-TRUST_MARKERS = ('Yes, I trust this folder', 'Do you trust the files', 'Is this a project you created or one you trust')
+TRUST_MARKERS = ('Yes, I trust this folder', 'Yes, I trust this repository', 'Do you trust the files',     # 2.1.354 起改说 repository
+                 'Is this a project you created or one you trust')
 IMPORT_PROMPT = 'Allow external CLAUDE.md file imports?'
 _dialog_done = set()   # 每个窗格每种确认框只处理一次
 
@@ -10987,7 +10991,7 @@ def auto_confirm_dialogs(conn):
 # ---------- 终端确认框（#36）：执行者卡在 Claude Code 的选择框里，网页提示并可点选项 ----------
 # 只认交互式选择框：选项上方有标题句、选项从 1 连续编号、并且有选中标记（❯）或底部操作提示。
 # 普通回复里的编号列表没有这些标记，不算。提示文案随 CLI 版本变：新句式只改这里。
-TERM_PROMPT_HEADS = ('Do you want to', 'Would you like to', 'Do you trust', 'Trust this folder', 'Yes, I trust',
+TERM_PROMPT_HEADS = ('Do you want to', 'Would you like to', 'Do you trust', 'Trust this folder', 'Trust this repository', 'Yes, I trust',
                      'Is this a project', 'Do you approve', 'Allow external', 'Allow Claude to')
 _TERM_OPT_RE = re.compile(r'^\s*([❯›>]\s*)?(\d{1,2})[.)]\s+(\S.*?)\s*$')
 _TERM_FOOT_RE = re.compile(r'Esc to (cancel|exit)|Enter to (confirm|select)|arrow keys', re.I)
